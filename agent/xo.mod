@@ -1,1 +1,2 @@
-module example.com/agent
+module github.com/xo-lang/llm/agent
+edition preview

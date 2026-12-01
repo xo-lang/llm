@@ -1,2 +1,2 @@
-module example.com/llm
+module github.com/xo-lang/llm/engine
 edition preview
