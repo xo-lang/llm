@@ -1,0 +1,124 @@
+// Unit tests for pure-Xo zero-Python Muon optimizer and LoRA trainer.
+
+test "newton_schulz5 orthogonalizes both wide and tall 2D matrices accurately" {
+  // Keller Jordan's quintic NS5 polynomial drives off-diagonal entries near 0
+  // and singular values into [0.7, 1.3] in 5 iterations.
+  // Wide matrix (8 x 24): Q @ Q.T ~= I_8
+  let g_wide = mat_randn(8, 24, 1.0, 101)
+  let q_wide = newton_schulz5(g_wide, 5)
+  let gram_w = matmul_nt(q_wide, q_wide)
+  var off_w = 0.0
+  var diag_w = 0.0
+  for r in 0..8 {
+    for c in 0..8 {
+      let v = gram_w.data[r * 8 + c]
+      if r == c {
+        diag_w = diag_w + (v - 1.0).abs()
+      } else {
+        off_w = off_w + v.abs()
+      }
+    }
+  }
+  expect(off_w / 56.0 < 0.12) == true
+  expect(diag_w / 8.0 < 0.25) == true
+
+  // Tall matrix (24 x 8): Q.T @ Q ~= I_8
+  let g_tall = mat_randn(24, 8, 1.0, 202)
+  let q_tall = newton_schulz5(g_tall, 5)
+  let gram_t = matmul_tn(q_tall, q_tall)
+  var off_t = 0.0
+  var diag_t = 0.0
+  for r in 0..8 {
+    for c in 0..8 {
+      let v = gram_t.data[r * 8 + c]
+      if r == c {
+        diag_t = diag_t + (v - 1.0).abs()
+      } else {
+        off_t = off_t + v.abs()
+      }
+    }
+  }
+  expect(off_t / 56.0 < 0.12) == true
+  expect(diag_t / 8.0 < 0.25) == true
+}
+
+test "LoRALinear analytical backward matches finite-difference gradients and fuse is exact" {
+  let w = mat_randn(6, 8, 0.3, 11)
+  var l = new_lora_linear(w, 3, 6.0, 22)
+  // Give B non-zero values so both grad_A and grad_B are active.
+  l = LoRALinear{
+    w: l.w,
+    a: l.a,
+    b: mat_randn(6, 3, 0.25, 33),
+    scale: l.scale,
+    st_a: l.st_a,
+    st_b: l.st_b,
+  }
+  let x = mat_randn(4, 8, 0.5, 44)
+  let (y, cache) = l.forward(x)
+
+  // Verify fused weight gives identical forward output!
+  let y_fused = matmul_nt(x, l.fuse())
+  var fuse_err = 0.0
+  for i in 0..y.data.len() {
+    fuse_err = fuse_err + (y.data[i] - y_fused.data[i]).abs()
+  }
+  expect(fuse_err < 1e-6) == true
+
+  // Loss = 0.5 * sum(y^2) -> grad_y = y
+  let (_, grad_a, grad_b) = l.backward(cache, y)
+  let eps = 1e-5
+
+  // Spot-check finite differences on A[0, 2] and B[1, 1]
+  var a_plus = Mat{rows: l.a.rows, cols: l.a.cols, data: l.a.data[0..l.a.data.len()]}
+  var a_minus = Mat{rows: l.a.rows, cols: l.a.cols, data: l.a.data[0..l.a.data.len()]}
+  a_plus.data[2] = a_plus.data[2] + eps
+  a_minus.data[2] = a_minus.data[2] - eps
+  let lp = LoRALinear{w: l.w, a: a_plus, b: l.b, scale: l.scale, st_a: l.st_a, st_b: l.st_b}
+  let lm = LoRALinear{w: l.w, a: a_minus, b: l.b, scale: l.scale, st_a: l.st_a, st_b: l.st_b}
+  let (yp, _) = lp.forward(x)
+  let (ym, _) = lm.forward(x)
+  var sp = 0.0
+  var sm = 0.0
+  for i in 0..yp.data.len() {
+    sp = sp + 0.5 * yp.data[i] * yp.data[i]
+    sm = sm + 0.5 * ym.data[i] * ym.data[i]
+  }
+  let fd_a = (sp - sm) / (2.0 * eps)
+  expect((grad_a.data[2] - fd_a).abs() < 1e-4) == true
+
+  var b_plus = Mat{rows: l.b.rows, cols: l.b.cols, data: l.b.data[0..l.b.data.len()]}
+  var b_minus = Mat{rows: l.b.rows, cols: l.b.cols, data: l.b.data[0..l.b.data.len()]}
+  b_plus.data[4] = b_plus.data[4] + eps
+  b_minus.data[4] = b_minus.data[4] - eps
+  let lbp = LoRALinear{w: l.w, a: l.a, b: b_plus, scale: l.scale, st_a: l.st_a, st_b: l.st_b}
+  let lbm = LoRALinear{w: l.w, a: l.a, b: b_minus, scale: l.scale, st_a: l.st_a, st_b: l.st_b}
+  let (ybp, _) = lbp.forward(x)
+  let (ybm, _) = lbm.forward(x)
+  var sbp = 0.0
+  var sbm = 0.0
+  for i in 0..ybp.data.len() {
+    sbp = sbp + 0.5 * ybp.data[i] * ybp.data[i]
+    sbm = sbm + 0.5 * ybm.data[i] * ybm.data[i]
+  }
+  let fd_b = (sbp - sbm) / (2.0 * eps)
+  expect((grad_b.data[4] - fd_b).abs() < 1e-4) == true
+}
+
+test "pure-Xo Muon LoRA trainer drops next-token cross-entropy loss sharply with zero Python" {
+  // Train next-token prediction on a tiny Xo-syntax token sequence (vocab=16, dim=24, rank=6)
+  var lm = new_pure_xo_lora_lm(16, 24, 6, 12.0, 42)
+  let inp = [1, 2, 3, 4, 5, 6, 7, 8, 2, 3, 4, 9]
+  let tgt = [2, 3, 4, 5, 6, 7, 8, 9, 3, 4, 9, 10]
+  var first_loss = 0.0
+  var last_loss = 0.0
+  for step in 0..35 {
+    let (next_lm, loss) = lm.train_step(inp, tgt, 0.08)
+    lm = next_lm
+    if step == 0 { first_loss = loss }
+    last_loss = loss
+  }
+  // Cross-entropy should drop from ~2.8 nats (random 16-way) down below 0.35 nats!
+  expect(first_loss > 2.0) == true
+  expect(last_loss < 0.35) == true
+}

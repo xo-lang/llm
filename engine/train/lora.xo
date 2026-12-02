@@ -1,0 +1,137 @@
+// Pure-Xo LoRA Linear layer with exact analytical forward + backward pass
+// and Muon optimizer integration (zero Python, zero PyTorch).
+
+pub struct LoRALinear {
+  pub w: Mat       // frozen base weight (out_dim x in_dim)
+  pub a: Mat       // trainable LoRA A (rank x in_dim)
+  pub b: Mat       // trainable LoRA B (out_dim x rank)
+  pub scale: Float // alpha / rank
+  pub st_a: MuonState
+  pub st_b: MuonState
+}
+
+pub fn new_lora_linear(base_w: Mat, rank: Int, alpha: Float, seed: Int) -> LoRALinear {
+  let in_dim = base_w.cols
+  let out_dim = base_w.rows
+  let std = 1.0 / Float(in_dim).sqrt()
+  LoRALinear{
+    w: base_w,
+    a: mat_randn(rank, in_dim, std, seed),
+    b: mat_zeros(out_dim, rank),
+    scale: alpha / Float(rank),
+    st_a: new_muon_state(rank, in_dim),
+    st_b: new_muon_state(out_dim, rank),
+  }
+}
+
+pub struct LoRACache {
+  pub x: Mat // input (T x in_dim)
+  pub h: Mat // x @ A.T (T x rank)
+}
+
+/// Forward pass: y = x @ W.T + scale * (x @ A.T) @ B.T.
+pub fn (l: LoRALinear) forward(x: Mat) -> (Mat, LoRACache) {
+  let base_y = matmul_nt(x, l.w)
+  let h = matmul_nt(x, l.a)
+  let delta = mat_scale(matmul_nt(h, l.b), l.scale)
+  (mat_add(base_y, delta), LoRACache{x: x, h: h})
+}
+
+/// Exact analytical backward pass returning `(grad_x, grad_a, grad_b)`.
+pub fn (l: LoRALinear) backward(cache: LoRACache, grad_y: Mat) -> (Mat, Mat, Mat) {
+  // grad_b = scale * (grad_y.T @ h)  -> (out_dim x rank)
+  let grad_b = mat_scale(matmul_tn(grad_y, cache.h), l.scale)
+  // grad_h = scale * (grad_y @ B)    -> (T x rank)
+  let grad_h = mat_scale(matmul(grad_y, l.b), l.scale)
+  // grad_a = grad_h.T @ x            -> (rank x in_dim)
+  let grad_a = matmul_tn(grad_h, cache.x)
+  // grad_x = grad_y @ W + grad_h @ A -> (T x in_dim)
+  let grad_x = mat_add(matmul(grad_y, l.w), matmul(grad_h, l.a))
+  (grad_x, grad_a, grad_b)
+}
+
+/// Apply one pure-Xo Muon step to both LoRA A and LoRA B matrices.
+pub fn (l: LoRALinear) step_muon(grad_a: Mat, grad_b: Mat, lr: Float, beta: Float = 0.95, wd: Float = 0.01) -> LoRALinear {
+  let (na, nsa) = muon_step(l.a, grad_a, l.st_a, lr, beta, wd, 5)
+  let (nb, nsb) = muon_step(l.b, grad_b, l.st_b, lr, beta, wd, 5)
+  LoRALinear{
+    w: l.w,
+    a: na,
+    b: nb,
+    scale: l.scale,
+    st_a: nsa,
+    st_b: nsb,
+  }
+}
+
+/// Fuse LoRA weights into base weight in-place: W_fused = W + scale * (B @ A).
+pub fn (l: LoRALinear) fuse() -> Mat {
+  mat_add(l.w, mat_scale(matmul(l.b, l.a), l.scale))
+}
+
+/// Pure-Xo 2-layer LoRA next-token language model (frozen pretrained backbone +
+/// trainable LoRA adapters on both hidden projection and LM head) for zero-Python
+/// end-to-end Muon fine-tuning tests.
+pub struct PureXoLoRALm {
+  pub embed: Mat       // frozen (vocab x dim)
+  pub proj: LoRALinear // (dim x dim)
+  pub head: LoRALinear // (vocab x dim)
+}
+
+pub fn new_pure_xo_lora_lm(vocab: Int, dim: Int, rank: Int, alpha: Float, seed: Int) -> PureXoLoRALm {
+  let emb = mat_randn(vocab, dim, 0.4, seed)
+  let w_proj = mat_randn(dim, dim, 1.0 / Float(dim).sqrt(), seed + 1)
+  let w_head = mat_randn(vocab, dim, 1.0 / Float(dim).sqrt(), seed + 2)
+  PureXoLoRALm{
+    embed: emb,
+    proj: new_lora_linear(w_proj, rank, alpha, seed + 3),
+    head: new_lora_linear(w_head, rank, alpha, seed + 4),
+  }
+}
+
+fn gather_rows(table: Mat, ids: List[Int]) -> Mat {
+  var out = mat_zeros(ids.len(), table.cols)
+  for (i, id) in ids.indexed() {
+    let src_off = id * table.cols
+    let dst_off = i * table.cols
+    for j in 0..table.cols {
+      out.data[dst_off + j] = table.data[src_off + j]
+    }
+  }
+  out
+}
+
+fn relu_forward(x: Mat) -> Mat {
+  var d: List[Float] = []
+  for v in x.data {
+    d.push(if v > 0.0 { v } else { 0.0 })
+  }
+  Mat{rows: x.rows, cols: x.cols, data: d}
+}
+
+fn relu_backward(pre: Mat, grad_out: Mat) -> Mat {
+  var d: List[Float] = []
+  for i in 0..pre.data.len() {
+    d.push(if pre.data[i] > 0.0 { grad_out.data[i] } else { 0.0 })
+  }
+  Mat{rows: pre.rows, cols: pre.cols, data: d}
+}
+
+/// Run one pure-Xo forward + exact backward + Muon update step on a token sequence.
+pub fn (m: PureXoLoRALm) train_step(input_ids: List[Int], target_ids: List[Int], lr: Float) -> (PureXoLoRALm, Float) {
+  let x = gather_rows(m.embed, input_ids)
+  let (h_pre, c_proj) = m.proj.forward(x)
+  let h_act = relu_forward(h_pre)
+  // Residual connection: h = x + relu(proj(x))
+  let h = mat_add(x, h_act)
+  let (logits, c_head) = m.head.forward(h)
+  let (loss, g_logits) = cross_entropy_loss_and_grad(logits, target_ids)
+
+  let (g_h, g_ha, g_hb) = m.head.backward(c_head, g_logits)
+  let g_pre = relu_backward(h_pre, g_h)
+  let (_g_x, g_pa, g_pb) = m.proj.backward(c_proj, g_pre)
+
+  let next_proj = m.proj.step_muon(g_pa, g_pb, lr)
+  let next_head = m.head.step_muon(g_ha, g_hb, lr)
+  (PureXoLoRALm{embed: m.embed, proj: next_proj, head: next_head}, loss)
+}
