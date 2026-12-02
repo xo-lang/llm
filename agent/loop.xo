@@ -12,6 +12,8 @@ pub struct RunOutcome {
   pub output_tokens: Int
   pub canceled: Bool
   pub error: Str
+  pub edits_made: Int = 0
+  pub verified_ok: Bool = false
 }
 
 fn build_turn_reminder(
@@ -81,6 +83,9 @@ pub fn run_session_turn(
     state_dir: st.state_dir,
     skills_dir: base_cfg.skills_dir,
     tool_profile: base_cfg.tool_profile,
+    verify_xo: base_cfg.verify_xo,
+    require_edit: base_cfg.require_edit,
+    escalate_thinking: base_cfg.escalate_thinking,
   }
   let pol = load_policy(os.fs, s.workspace, st.state_dir)
   let skills = discover_skills(os.fs, s.workspace, st.state_dir, base_cfg.skills_dir)
@@ -115,6 +120,10 @@ pub fn run_session_turn(
   var run_err = ""
   var was_canceled = false
   var turn_i = 0
+  var edits_made = 0
+  var verify_bounces = 0
+  var last_verify_ok = false
+  var escalated_next = false
 
   while turn_i < cfg.max_turns {
     if s.cancel_flag.get() {
@@ -148,7 +157,30 @@ pub fn run_session_turn(
     let mem_once = if turn_i == 1 { recalled_mems } else { "" }
     let reminder = build_turn_reminder(mem_once, s.scratchpad, s.todos, unread_inbox)
 
-    let reply = match call_llm(os.net, cfg, dyn_sys, reminder, s.messages, cfg.seed + s.turns, mcp_schemas) {
+    // Optionally escalate to thinking mode for one turn after repeated LoopGuard hits or verify failure.
+    let call_cfg = if escalated_next && cfg.escalate_thinking && cfg.effort == "" {
+      escalated_next = false
+      AgentConfig{
+        llm_url: cfg.llm_url,
+        model: cfg.model,
+        effort: "high",
+        xo_bin: cfg.xo_bin,
+        max_turns: cfg.max_turns,
+        max_tokens: cfg.max_tokens,
+        temp: cfg.temp,
+        seed: cfg.seed,
+        state_dir: cfg.state_dir,
+        skills_dir: cfg.skills_dir,
+        tool_profile: cfg.tool_profile,
+        verify_xo: cfg.verify_xo,
+        require_edit: cfg.require_edit,
+        escalate_thinking: cfg.escalate_thinking,
+      }
+    } else {
+      cfg
+    }
+
+    let reply = match call_llm(os.net, call_cfg, dyn_sys, reminder, s.messages, cfg.seed + s.turns, mcp_schemas) {
       Ok(r) => r
       Err(e) => {
         run_err = e
@@ -170,6 +202,34 @@ pub fn run_session_turn(
     s.messages.push(ChatMsg{role: "assistant", content: reply_to_content_blocks(reply)})
 
     if reply.calls.is_empty() {
+      // Mandatory Verification Gate: before accepting a final answer on a writable Xo
+      // workspace, verify `xo check . && xo test .` (and that an edit was made if required).
+      if !s.read_only && cfg.verify_xo && turn_i < cfg.max_turns && verify_bounces < 3 {
+        if edits_made > 0 || cfg.require_edit {
+          let (v_ok, v_msg) = verify_xo_workspace(os, s.workspace, xo_bin)
+          last_verify_ok = v_ok
+          if !v_ok {
+            verify_bounces = verify_bounces + 1
+            escalated_next = true
+            st.push_event(os.clock, sid, "verify_failed", s.turns, truncate_str(v_msg, 300))
+            s.messages.push(ChatMsg{
+              role: "user",
+              content: jstr("[HARNESS VERIFICATION GATE: Do not stop yet — local verification failed.]\n${v_msg}\n\nInspect the failing file/lines, apply a minimal surgical Edit to fix the root cause, and run `xo test .` to confirm all tests pass."),
+            })
+            continue
+          }
+          if cfg.require_edit && edits_made == 0 {
+            verify_bounces = verify_bounces + 1
+            escalated_next = true
+            st.push_event(os.clock, sid, "verify_no_edit", s.turns, "No Edit applied yet on bug-fix task")
+            s.messages.push(ChatMsg{
+              role: "user",
+              content: jstr("[HARNESS VERIFICATION GATE: You have not edited any file yet.]\nRe-read the issue description carefully, inspect the relevant implementation file with Grep/Read, and apply a minimal surgical Edit to fix the bug before finishing."),
+            })
+            continue
+          }
+        }
+      }
       st.push_event(os.clock, sid, "turn_done", s.turns, "Finished with text response")
       break
     }
@@ -234,6 +294,11 @@ pub fn run_session_turn(
           s.scratchpad = sp_cur
         }
 
+        if (c.name == "Edit" || c.name == "Write") && (out_txt.starts_with("Edited ") || out_txt.starts_with("Wrote ")) {
+          edits_made = edits_made + 1
+          last_verify_ok = false
+        }
+
         // Optional post_edit_cmd hook from policy.json (e.g. `xo fmt .` or custom linter).
         if (c.name == "Edit" || c.name == "Write") && pol.post_edit_cmd != "" {
           match os.proc.cmd("/bin/sh", ["-c", pol.post_edit_cmd]).dir(s.workspace).merge_stderr().output() {
@@ -254,6 +319,9 @@ pub fn run_session_turn(
       s.loop_guard = lg
       if warn != "" {
         out_txt = out_txt + warn
+        if lg.consecutive_dups >= 2 {
+          escalated_next = true
+        }
         st.push_event(os.clock, sid, "loop_warning", s.turns, "Duplicate ${c.name} call intercepted")
       }
 
@@ -330,5 +398,7 @@ pub fn run_session_turn(
     output_tokens: final_snap.output_tokens,
     canceled: was_canceled,
     error: run_err,
+    edits_made: edits_made,
+    verified_ok: last_verify_ok,
   }
 }

@@ -315,6 +315,28 @@ fn walk_files(fs: Fs, root: Str, dir: Str, max_files: Int, var out: List[Str]) u
   }
 }
 
+/// Extract `std/<mod>` targets mentioned in Xo compiler diagnostics so Edit/Write
+/// can automatically append concise `xo doc` signatures without wasting a turn.
+pub fn extract_doc_hint_targets(diag: Str) -> List[Str] {
+  var out: List[Str] = []
+  let tokens = diag.split("`")
+  for (i, tok) in tokens.indexed() {
+    if i % 2 == 1 {
+      let t = tok.trim()
+      if t.starts_with("std/") && !t.contains(" ") {
+        var seen = false
+        for prev in out {
+          if prev == t { seen = true }
+        }
+        if !seen && out.len() < 2 {
+          out.push(t)
+        }
+      }
+    }
+  }
+  out
+}
+
 pub fn quick_xo_check(os: Os, workspace: Str, xo_bin: Str) -> Str uses proc {
   let res = os.proc.cmd(xo_bin, ["check", "."]).dir(workspace).merge_stderr().output()
   match res {
@@ -325,9 +347,55 @@ pub fn quick_xo_check(os: Os, workspace: Str, xo_bin: Str) -> Str uses proc {
       let txt = (out.stdout.to_str_lossy()).trim()
       let lines = txt.split("\n")
       let lim = if lines.len() > 16 { 16 } else { lines.len() }
-      "xo check FAILED:\n" + lines[0..lim].join("\n")
+      var msg = "xo check FAILED:\n" + lines[0..lim].join("\n")
+      // Auto-attach concise `xo doc` signatures for referenced stdlib modules on error.
+      let targets = extract_doc_hint_targets(txt)
+      for tgt in targets {
+        match os.proc.cmd(xo_bin, ["doc", tgt]).dir(workspace).merge_stderr().output() {
+          Ok(d_out) => {
+            if d_out.code == 0 {
+              let d_lines = (d_out.stdout.to_str_lossy()).trim().split("\n")
+              let d_lim = if d_lines.len() > 14 { 14 } else { d_lines.len() }
+              msg = msg + "\n\n[auto xo doc ${tgt}]:\n" + d_lines[0..d_lim].join("\n")
+            }
+          }
+          Err(_) => {}
+        }
+      }
+      msg
     }
     Err(e) => "xo check error: ${e}"
+  }
+}
+
+/// Run `xo check .` and (if check passes) `xo test .` in `workspace`.
+/// Returns `(passed, summary_text)` for the mandatory verification gate.
+pub fn verify_xo_workspace(os: Os, workspace: Str, xo_bin: Str) -> (Bool, Str) uses (fs.read, proc) {
+  let root = path.clean(path.eval_symlinks(os.fs, workspace) ?? _ => workspace)
+  // Only run Xo verification when workspace has xo.mod.
+  if os.fs.read_text(path.join(root, "xo.mod")).is_err() {
+    return (true, "")
+  }
+  let chk = os.proc.cmd(xo_bin, ["check", "."]).dir(root).merge_stderr().output()
+  match chk {
+    Ok(out) => {
+      if out.code != 0 {
+        let body = truncate_str((out.stdout.to_str_lossy()).trim(), 1600)
+        return (false, "xo check FAILED:\n${body}")
+      }
+    }
+    Err(e) => return (false, "xo check error: ${e}")
+  }
+  let tst = os.proc.cmd(xo_bin, ["test", "."]).dir(root).merge_stderr().output()
+  match tst {
+    Ok(out) => {
+      if out.code != 0 {
+        let body = truncate_str((out.stdout.to_str_lossy()).trim(), 1600)
+        return (false, "xo test FAILED:\n${body}")
+      }
+      (true, "xo check & xo test: OK")
+    }
+    Err(e) => (false, "xo test error: ${e}")
   }
 }
 
@@ -433,6 +501,109 @@ pub fn exec_grep(fs: Fs, workspace: Str, inp: json.Value) -> Str uses fs.read {
   truncate_str(hits.join("\n"), 8000)
 }
 
+fn leading_ws(s: Str) -> Str {
+  let bs = s.bytes()
+  var i = 0
+  while i < bs.len() && (Int(bs[i]) == 32 || Int(bs[i]) == 9) {
+    i = i + 1
+  }
+  s[0..i]
+}
+
+/// Apply an Edit replacement: tries exact verbatim match first, then unique
+/// line-trimmed (indentation-tolerant) match preserving target indentation,
+/// and returns a closest-line numbered snippet when no match is found.
+pub fn apply_resilient_edit(txt: Str, old_s: Str, new_s: Str) -> (Str, Str) ! Str {
+  match txt.find(old_s) {
+    Some(at) => {
+      let updated = txt[0..at] + new_s + txt[at + old_s.len()..txt.len()]
+      return Ok((updated, ""))
+    }
+    None => {}
+  }
+  let src_lines = txt.split("\n")
+  var old_lines = old_s.split("\n")
+  if old_lines.len() > 1 && old_lines[old_lines.len() - 1] == "" {
+    old_lines = old_lines[0..old_lines.len() - 1]
+  }
+  let m = old_lines.len()
+  if m > 0 && m <= src_lines.len() {
+    var hits: List[Int] = []
+    for i in 0..(src_lines.len() - m + 1) {
+      var ok = true
+      for k in 0..m {
+        if src_lines[i + k].trim() != old_lines[k].trim() {
+          ok = false
+          break
+        }
+      }
+      if ok {
+        hits.push(i)
+      }
+    }
+    if hits.len() == 1 {
+      let hit = hits[0]
+      var old_ind = ""
+      var src_ind = ""
+      for k in 0..m {
+        if old_lines[k].trim() != "" {
+          old_ind = leading_ws(old_lines[k])
+          src_ind = leading_ws(src_lines[hit + k])
+          break
+        }
+      }
+      var new_lines = new_s.split("\n")
+      if new_lines.len() > 1 && new_lines[new_lines.len() - 1] == "" && old_s.ends_with("\n") {
+        new_lines = new_lines[0..new_lines.len() - 1]
+      }
+      var rep_lines: List[Str] = []
+      for nl in new_lines {
+        if nl.trim() == "" || src_ind == old_ind {
+          rep_lines.push(nl)
+        } else if old_ind != "" && nl.starts_with(old_ind) {
+          rep_lines.push(src_ind + nl[old_ind.len()..nl.len()])
+        } else if old_ind == "" {
+          rep_lines.push(src_ind + nl)
+        } else {
+          rep_lines.push(nl)
+        }
+      }
+      var out_lines: List[Str] = []
+      for i in 0..hit { out_lines.push(src_lines[i]) }
+      for rl in rep_lines { out_lines.push(rl) }
+      for i in (hit + m)..src_lines.len() { out_lines.push(src_lines[i]) }
+      return Ok((out_lines.join("\n"), " (whitespace-normalized lines ${hit + 1}-${hit + m})"))
+    }
+    if hits.len() > 1 {
+      return Err("old_string matched ${hits.len()} locations (lines ${hits[0] + 1}, ${hits[1] + 1}); include 2 more surrounding lines to make it unique.")
+    }
+  }
+  // Build a helpful closest-line hint so the agent can fix its Edit without re-reading the whole file.
+  var anchor = ""
+  for ol in old_lines {
+    let tr = ol.trim()
+    if tr.len() >= 4 {
+      anchor = tr
+      break
+    }
+  }
+  if anchor != "" {
+    for (idx, sl) in src_lines.indexed() {
+      if sl.contains(anchor) {
+        let lo = if idx > 2 { idx - 2 } else { 0 }
+        let hi = if idx + 5 < src_lines.len() { idx + 5 } else { src_lines.len() }
+        var sb = StrBuilder.new()
+        sb.write("old_string not found verbatim. Closest lines around line ${idx + 1}:\n")
+        for j in lo..hi {
+          sb.write("${j + 1}: ${src_lines[j]}\n")
+        }
+        return Err(sb.freeze())
+      }
+    }
+  }
+  Err("old_string not found verbatim. Use Read to inspect the exact lines first.")
+}
+
 pub fn exec_edit(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str uses (fs.read, fs.write, proc) {
   let raw_p = get_str(inp, "file_path")
   let old_s = get_str(inp, "old_string")
@@ -442,19 +613,15 @@ pub fn exec_edit(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str us
   }
   let fp = resolve_workspace_path(os.fs, workspace, raw_p) ?? e => return "error: ${e}"
   let txt = os.fs.read_text(fp) ?? e => return "error reading ${raw_p}: ${e}"
-  let at = match txt.find(old_s) {
-    Some(i) => i
-    None => return "error: old_string not found verbatim in ${raw_p}. Use Read to inspect the exact lines first."
-  }
-  let updated = txt[0..at] + new_s + txt[at + old_s.len()..txt.len()]
+  let (updated, match_note) = apply_resilient_edit(txt, old_s, new_s) ?? e => return "error in ${raw_p}: ${e}"
   os.fs.write(fp, updated.bytes()) ?? e => return "error writing ${raw_p}: ${e}"
   let root = path.clean(path.eval_symlinks(os.fs, workspace) ?? _ => workspace)
   let rel = rel_display(root, fp)
   if rel.ends_with(".xo") {
     let chk = quick_xo_check(os, root, xo_bin)
-    return "Edited ${rel}\n${chk}"
+    return "Edited ${rel}${match_note}\n${chk}"
   }
-  "Edited ${rel}"
+  "Edited ${rel}${match_note}"
 }
 
 pub fn exec_write(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str uses (fs.read, fs.write, proc) {
