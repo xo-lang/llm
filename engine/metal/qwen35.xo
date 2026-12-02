@@ -79,6 +79,9 @@ struct Q35 {
   dk: Int
   dv: Int
   max_pos: Int
+  kv_cap: Int
+  kv_init: Int
+  kv_used: Int
   layers: List[Q35Layer]
   emb: QP
   head: QP
@@ -455,6 +458,7 @@ fn load_q35(fs: Fs, dir: Str, max_pos: Int, pool_mb: Int, marks: Bool) -> Q35 ! 
   var d = Q35Loader{l: XLoader{fs: fs, files: files, keep: [], bytes: 0}, copy: pooled || !aligned, paths: paths, starts: starts, bytes: 0}
   let src = gemma_src(false, 0) + "\n" + metal_src(K_QWEN, "qwen.metal", []) + "\n" + metal_src(K_Q35, "qwen35.metal", [])
   let cdim = 2 * hk * dk + hv * dv
+  let kv_init = if max_pos > 16384 { 16384 } else { max_pos }
   var layers: List[Q35Layer] = []
   for i in 0..n {
     let p = "language_model.model.layers.${i}."
@@ -542,8 +546,8 @@ fn load_q35(fs: Fs, dir: Str, max_pos: Int, pool_mb: Int, marks: Bool) -> Q35 ! 
         o: d.qp(sa + "o_proj")?,
         qn: d.buf(sa + "q_norm.weight", "BF16")?,
         kn: d.buf(sa + "k_norm.weight", "BF16")?,
-        k16: scratch(kvh * max_pos * hd / 2 + 256 * hd)?,
-        v16: scratch(kvh * max_pos * hd / 2 + 256 * hd)?,
+        k16: scratch(kvh * kv_init * hd / 2 + 256 * hd)?,
+        v16: scratch(kvh * kv_init * hd / 2 + 256 * hd)?,
         gate: m_gate,
         sg: m_sg,
         sgp: m_sgp,
@@ -644,6 +648,9 @@ fn load_q35(fs: Fs, dir: Str, max_pos: Int, pool_mb: Int, marks: Bool) -> Q35 ! 
     dk: dk,
     dv: dv,
     max_pos: max_pos,
+    kv_cap: kv_init,
+    kv_init: kv_init,
+    kv_used: 0,
     layers: layers,
     emb: emb,
     head: head,
@@ -852,8 +859,11 @@ fn (var m: Q35) expert(li: Int, e: Int) -> Int {
 // picks it lacks carry over soft_max of their weight, and what a token
 // wanted and lacked is read in behind the next tokens (qwen.xo's Qw.run).
 fn (var m: Q35) step(id: Int, pos: Int) -> Int {
-  if pos >= m.max_pos {
+  if pos >= m.max_pos || !m.ensure_kv(pos + 1) {
     return -1
+  }
+  if pos + 1 > m.kv_used {
+    m.kv_used = pos + 1
   }
   m.tick = m.tick + 1
   let xper = if m.pooled { m.per } else { 0 }
@@ -911,12 +921,12 @@ fn (var m: Q35) step(id: Int, pos: Int) -> Int {
             m.lin(ly.k, m.xn, m.kraw, m.kvh * hd, h)
             m.lin(ly.v, m.xn, m.vraw, m.kvh * hd, h)
           }
-          run(m.k_qkv, [m.qraw, m.kraw, m.vraw, ly.qn, ly.kn, m.qb, m.gatev, ly.k16, ly.v16], m.heads + 2 * m.kvh, [u(hd), u(m.heads), u(m.kvh), fbits(m.eps), u(pos), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
+          run(m.k_qkv, [m.qraw, m.kraw, m.vraw, ly.qn, ly.kn, m.qb, m.gatev, ly.k16, ly.v16], m.heads + 2 * m.kvh, [u(hd), u(m.heads), u(m.kvh), fbits(m.eps), u(pos), fbits(m.theta), u(m.kv_cap), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
           let hpg = m.heads / m.kvh
           let sg = if pos < 6144 { 256 } else { 512 }
           let segs = pos / sg + 1
           run_plain(m.k_toh, [m.qb, m.qh], qw / 4, none)
-          let _f = kadd(m.k_flseg, [m.qh, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 128 * segs, m.kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(m.max_pos * hd), u(segs)])
+          let _f = kadd(m.k_flseg, [m.qh, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 128 * segs, m.kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(m.kv_cap * hd), u(segs)])
           run_plain(m.k_flmerge, [m.fpo, m.fpm, m.fps, m.att], qw / 4, [u(m.heads), u(hd), u(hpg), u(segs)])
           run_plain(m.k_agate, [m.att, m.gatev], qw, none)
           if m.fuse {
@@ -1244,8 +1254,11 @@ fn (m: Q35) vmm_add(v: Q35V, x: Int, xh: Int, w: QP, res: Int, out: Int, rows: I
 // Otherwise verifies [anchor, draft_1..draft_{nb-1}] and returns 1..nb greedy tokens.
 fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool) -> List[Int] {
   let nb = ids.len()
-  if !m.is_dense || nb < 2 || nb > 16 || pos + nb > m.max_pos {
+  if !m.is_dense || nb < 2 || nb > 16 || pos + nb > m.max_pos || !m.ensure_kv(pos + nb) {
     return []
+  }
+  if pos + nb > m.kv_used {
+    m.kv_used = pos + nb
   }
   if m.vt.is_empty() {
     match q35_verify_init(m, m.vkind) {
@@ -1298,11 +1311,11 @@ fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool) -> Li
       m.vmm(v, v.bxn, v.xh, ly.q, v.vqraw, 2 * qw, h, nb)
       m.vmm(v, v.bxn, v.xh, ly.k, v.vkraw, kw, h, nb)
       m.vmm(v, v.bxn, v.xh, ly.v, v.vvraw, kw, h, nb)
-      run(v.k_qkvb, [v.vqraw, v.vkraw, v.vvraw, ly.qn, ly.kn, v.bq, v.bgate, ly.k16, ly.v16], nb * (m.heads + 2 * m.kvh), [u(hd), u(m.heads), u(m.kvh), eps, u(pos), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
+      run(v.k_qkvb, [v.vqraw, v.vkraw, v.vvraw, ly.qn, ly.kn, v.bq, v.bgate, ly.k16, ly.v16], nb * (m.heads + 2 * m.kvh), [u(hd), u(m.heads), u(m.kvh), eps, u(pos), fbits(m.theta), u(m.kv_cap), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
       let blk = nb * hpg
       let ta = (blk + 31) / 32
       run_plain(v.k_qpermh, [v.bq, v.bqp], nb * qw, [u(nb), u(m.heads), u(m.kvh), u(hd), u(0)])
-      let _f = kadd(v.k_flash, [v.bqp, ly.k16, ly.v16, v.bq], 128, m.kvh * ta, 128, [u(blk), u(hd), u(hpg), u(pos), u(ta), u(m.max_pos * hd), u(0)])
+      let _f = kadd(v.k_flash, [v.bqp, ly.k16, ly.v16, v.bq], 128, m.kvh * ta, 128, [u(blk), u(hd), u(hpg), u(pos), u(ta), u(m.kv_cap * hd), u(0)])
       run_plain(v.k_qperm, [v.bq, v.batt], nb * qw, [u(nb), u(m.heads), u(m.kvh), u(hd), u(1)])
       run_plain(m.k_agate, [v.batt, v.bgate], nb * qw, none)
       if use_h4 {
@@ -1470,8 +1483,8 @@ fn load_q35_mtp(fs: Fs, m: Q35, path: Str) -> Q35MTP ! Str {
     o: d.qp(sa + "o_proj")?,
     qn: d.bf16_plus1_buf(sa + "q_norm.weight")?,
     kn: d.bf16_plus1_buf(sa + "k_norm.weight")?,
-    k16: scratch(m.kvh * m.max_pos * m.hd / 2 + 256 * m.hd)?,
-    v16: scratch(m.kvh * m.max_pos * m.hd / 2 + 256 * m.hd)?,
+    k16: scratch(m.kvh * m.kv_cap * m.hd / 2 + 256 * m.hd)?,
+    v16: scratch(m.kvh * m.kv_cap * m.hd / 2 + 256 * m.hd)?,
     gate: q35_none(),
     sg: q35_none(),
     sgp: d.qp(mp + "gate_proj")?,
@@ -1525,12 +1538,12 @@ fn (m: Q35) mtp_enc(mtp: Q35MTP, next_tok: Int, h_buf: Int, h_off_bytes: Int, po
   m.rms(mtp.hview, mtp.hnorm, mtp.cat_h)
   let _fc = kadd(mtp.k_bflin, [mtp.fc, mtp.cat, mtp.dx], 128, (h + 3) / 4, 128, [u(2 * h), u(h)])
   run(m.k_lin3n, [ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, mtp.dx, m.qraw, m.kraw, m.vraw, m.miss, ly.n1], 2 * qw + 2 * m.kvh * hd, [u(h), u(2 * qw), u(m.kvh * hd), fbits(m.eps)])
-  run(m.k_qkv, [m.qraw, m.kraw, m.vraw, ly.qn, ly.kn, m.qb, m.gatev, ly.k16, ly.v16], m.heads + 2 * m.kvh, [u(hd), u(m.heads), u(m.kvh), fbits(m.eps), u(pos), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
+  run(m.k_qkv, [m.qraw, m.kraw, m.vraw, ly.qn, ly.kn, m.qb, m.gatev, ly.k16, ly.v16], m.heads + 2 * m.kvh, [u(hd), u(m.heads), u(m.kvh), fbits(m.eps), u(pos), fbits(m.theta), u(m.kv_cap), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
   let hpg = m.heads / m.kvh
   let sg = if pos < 6144 { 256 } else { 512 }
   let segs = pos / sg + 1
   run_plain(m.k_toh, [m.qb, m.qh], qw / 4, none)
-  let _f = kadd(m.k_flseg, [m.qh, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 128 * segs, m.kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(m.max_pos * hd), u(segs)])
+  let _f = kadd(m.k_flseg, [m.qh, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 128 * segs, m.kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(m.kv_cap * hd), u(segs)])
   run_plain(m.k_flmerge, [m.fpo, m.fpm, m.fps, m.att], qw / 4, [u(m.heads), u(hd), u(hpg), u(segs)])
   run_plain(m.k_agate, [m.att, m.gatev], qw, none)
   run(m.k_linadd, [ly.o.w, ly.o.s, ly.o.b, m.att, mtp.dx, mtp.dh, m.miss], h, [u(qw)])
@@ -1549,6 +1562,12 @@ fn (m: Q35) mtp_enc(mtp: Q35MTP, next_tok: Int, h_buf: Int, h_off_bytes: Int, po
 fn (var m: Q35) mtp_feed_true(toks: List[Int], h_buf: Int, pos0: Int) -> Bool {
   if m.mtp.is_empty() || toks.is_empty() {
     return true
+  }
+  if !m.ensure_kv(pos0 + toks.len()) {
+    return false
+  }
+  if pos0 + toks.len() > m.kv_used {
+    m.kv_used = pos0 + toks.len()
   }
   let mtp = m.mtp[0]
   var zero = BytesBuilder.with_capacity(4)
@@ -1570,6 +1589,12 @@ fn (var m: Q35) mtp_feed_true(toks: List[Int], h_buf: Int, pos0: Int) -> Bool {
 fn (var m: Q35) mtp_draft_k(tok: Int, h_buf: Int, h_off: Int, pos0: Int, k: Int, use_post: Bool) -> List[Int] {
   if m.mtp.is_empty() || k <= 0 {
     return []
+  }
+  if !m.ensure_kv(pos0 + k) {
+    return []
+  }
+  if pos0 + k > m.kv_used {
+    m.kv_used = pos0 + k
   }
   let mtp = m.mtp[0]
   var zero = BytesBuilder.with_capacity(4)
@@ -1683,6 +1708,69 @@ fn (m: Q35) restore_mark() {
   }
 }
 
+// Grow or shrink one attention layer's k16/v16 buffers while preserving the
+// first `used` positions per KV head. Keeps wired Metal memory proportional to
+// active context instead of pre-wiring 17 GB upfront at XO_QWEN_POS=262144.
+fn q35_kv_realloc(kvh: Int, hd: Int, old_cap: Int, new_cap: Int, used: Int, old_k: Int, old_v: Int) -> (Int, Int) {
+  let bytes = (kvh * new_cap * hd / 2 + 256 * hd) * 4
+  let nk = mg.xg_alloc(bytes)
+  if nk == 0 {
+    return (0, 0)
+  }
+  let nv = mg.xg_alloc(bytes)
+  if nv == 0 {
+    mg.xg_free(nk)
+    return (0, 0)
+  }
+  let ncopy = if used > old_cap { old_cap } else { used }
+  if ncopy > 0 {
+    let row_b = ncopy * hd * 2
+    for hi in 0..kvh {
+      mg.xg_copy_at(nk, hi * new_cap * hd * 2, old_k, hi * old_cap * hd * 2, row_b)
+      mg.xg_copy_at(nv, hi * new_cap * hd * 2, old_v, hi * old_cap * hd * 2, row_b)
+    }
+  }
+  mg.xg_free(old_k)
+  mg.xg_free(old_v)
+  (nk, nv)
+}
+
+fn (var m: Q35) ensure_kv(need: Int) -> Bool {
+  if need <= m.kv_cap {
+    return true
+  }
+  if need > m.max_pos {
+    return false
+  }
+  var new_cap = if m.kv_cap > 0 { m.kv_cap } else { 16384 }
+  while new_cap < need {
+    new_cap = new_cap * 2
+  }
+  if new_cap > m.max_pos {
+    new_cap = m.max_pos
+  }
+  for li in 0..m.layers.len() {
+    if !m.layers[li].linear {
+      let (nk, nv) = q35_kv_realloc(m.kvh, m.hd, m.kv_cap, new_cap, m.kv_used, m.layers[li].k16, m.layers[li].v16)
+      if nk == 0 {
+        return false
+      }
+      m.layers[li].k16 = nk
+      m.layers[li].v16 = nv
+    }
+  }
+  if !m.mtp.is_empty() {
+    let (nk, nv) = q35_kv_realloc(m.kvh, m.hd, m.kv_cap, new_cap, m.kv_used, m.mtp[0].layer.k16, m.mtp[0].layer.v16)
+    if nk == 0 {
+      return false
+    }
+    m.mtp[0].layer.k16 = nk
+    m.mtp[0].layer.v16 = nv
+  }
+  m.kv_cap = new_cap
+  true
+}
+
 // A new conversation: the delta nets' states and their convolutions'
 // positions before are zero again (attention's caches are written over).
 fn (var m: Q35) reset() {
@@ -1701,6 +1789,33 @@ fn (var m: Q35) reset() {
     if ly.linear {
       mg.xg_write_at(ly.state, 0, zb)
       mg.xg_write_at(ly.cst, 0, zc)
+    }
+  }
+  m.kv_used = 0
+  if m.kv_cap > m.kv_init {
+    var ok = true
+    for li in 0..m.layers.len() {
+      if !m.layers[li].linear {
+        let (nk, nv) = q35_kv_realloc(m.kvh, m.hd, m.kv_cap, m.kv_init, 0, m.layers[li].k16, m.layers[li].v16)
+        if nk == 0 {
+          ok = false
+          break
+        }
+        m.layers[li].k16 = nk
+        m.layers[li].v16 = nv
+      }
+    }
+    if ok && !m.mtp.is_empty() {
+      let (nk, nv) = q35_kv_realloc(m.kvh, m.hd, m.kv_cap, m.kv_init, 0, m.mtp[0].layer.k16, m.mtp[0].layer.v16)
+      if nk == 0 {
+        ok = false
+      } else {
+        m.mtp[0].layer.k16 = nk
+        m.mtp[0].layer.v16 = nv
+      }
+    }
+    if ok {
+      m.kv_cap = m.kv_init
     }
   }
 }
@@ -2263,8 +2378,11 @@ fn (var m: Q35) bcut(i: Int) -> Bool {
 // The ids at positions pos0 on, all at once (pieces of the batch's
 // capacity): the most likely token after the last, or -1.
 fn (var m: Q35) run_many(ids: List[Int], pos0: Int, chunk: Int) -> Int {
-  if pos0 + ids.len() > m.max_pos {
+  if pos0 + ids.len() > m.max_pos || !m.ensure_kv(pos0 + ids.len()) {
     return -1
+  }
+  if pos0 + ids.len() > m.kv_used {
+    m.kv_used = pos0 + ids.len()
   }
   if m.bt.is_empty() || (m.bt[m.bt.len() - 1].cap < ids.len() && m.bt[m.bt.len() - 1].cap < chunk) {
     // (a longer prompt than the buffers were made for: new ones, the
@@ -2322,11 +2440,11 @@ fn (var m: Q35) run_many(ids: List[Int], pos0: Int, chunk: Int) -> Int {
         m.dense(b, ly.q, b.xh, b.wide, 2 * qw, h, n)
         m.dense(b, ly.k, b.xh, b.bkraw, kw, h, n)
         m.dense(b, ly.v, b.xh, b.bvraw, kw, h, n)
-        run(b.k_qkvb, [b.wide, b.bkraw, b.bvraw, ly.qn, ly.kn, b.bq, b.bgate, ly.k16, ly.v16], n * (m.heads + 2 * m.kvh), [u(hd), u(m.heads), u(m.kvh), eps, u(p0), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
+        run(b.k_qkvb, [b.wide, b.bkraw, b.bvraw, ly.qn, ly.kn, b.bq, b.bgate, ly.k16, ly.v16], n * (m.heads + 2 * m.kvh), [u(hd), u(m.heads), u(m.kvh), eps, u(p0), fbits(m.theta), u(m.kv_cap), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
         let blk = n * hpg
         let ta = (blk + 31) / 32
         run_plain(b.k_qpermh, [b.bq, b.bqp], n * qw, [u(n), u(m.heads), u(m.kvh), u(hd), u(0)])
-        let _f = kadd(b.k_flash, [b.bqp, ly.k16, ly.v16, b.bq], 128, m.kvh * ta, 128, [u(blk), u(hd), u(hpg), u(p0), u(ta), u(m.max_pos * hd), u(0)])
+        let _f = kadd(b.k_flash, [b.bqp, ly.k16, ly.v16, b.bq], 128, m.kvh * ta, 128, [u(blk), u(hd), u(hpg), u(p0), u(ta), u(m.kv_cap * hd), u(0)])
         run_plain(b.k_qperm, [b.bq, b.batt], n * qw, [u(n), u(m.heads), u(m.kvh), u(hd), u(1)])
         run_plain(m.k_agate, [b.batt, b.bgate], n * qw, none)
         run_plain(b.k_toh, [b.batt, b.xh], n * qw / 4, none)

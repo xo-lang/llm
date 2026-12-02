@@ -6,12 +6,22 @@ use std/regexp
 
 pub const SYSTEM_PROMPT: Str = "You are an expert Xo 0.56 software engineering agent running inside a real workspace.\n\nWorkflow:\n1. Use Glob and Grep to locate relevant files and functions; use Read with start_line/end_line for large files.\n2. Use `xo doc <sym>` via Bash whenever unsure of exact prelude or stdlib APIs.\n3. For multi-step work, keep Scratchpad and Todo updated so you never repeat searches or lose track. Use Memory to save durable repo conventions or decisions across sessions.\n4. Prefer minimal surgical Edit calls (Edit and Write automatically snapshot a Checkpoint and run `xo check .` on .xo files; use Checkpoint restore if an edit goes wrong).\n5. For parallel research or delegation, use SpawnAgent, SendMessage, and ListAgents to coordinate subagents.\n6. Always verify with `xo test .` (and `git diff` if in a git repo) before giving a concise final answer."
 
+pub const CODING_SYSTEM_PROMPT: Str = "You are an expert Xo software engineering agent working inside a real Xo module.\n\nWorkflow:\n1. Start from the `[WORKSPACE SYMBOL MAP]` (and Grep) to jump straight to ALL relevant functions and parallel code paths (e.g. both top-level wrappers and locked/streaming helpers) using Read with start_line/end_line.\n2. Use `xo doc <sym>` via Bash whenever unsure of exact prelude or stdlib APIs.\n3. Keep Scratchpad updated on complex multi-file bugs so you never repeat searches. Edit and Write automatically snapshot a Checkpoint and run `xo check .` on `.xo` files (use Checkpoint restore if an edit goes wrong).\n4. Make minimal, surgical Edit calls covering every code path required by the issue.\n5. Always verify with `xo check .` and `xo test .` before giving a concise final answer."
+
+pub fn system_prompt_for_profile(profile: Str) -> Str {
+  if profile == "coding" {
+    CODING_SYSTEM_PROMPT
+  } else {
+    SYSTEM_PROMPT
+  }
+}
+
 /// Anthropic-format tool schemas sent to `/v1/messages`.
 pub fn anthropic_tools() -> json.Value {
   jlist([
     jobj([
       ("name", jstr("Read")),
-      ("description", jstr("Read a file (or line range start_line..end_line, 1-indexed) with line numbers. Capped at 120 lines per call.")),
+      ("description", jstr("Read a file (or line range start_line..end_line, 1-indexed) with line numbers.")),
       ("input_schema", jobj([
         ("type", jstr("object")),
         ("properties", jobj([
@@ -399,7 +409,7 @@ pub fn verify_xo_workspace(os: Os, workspace: Str, xo_bin: Str) -> (Bool, Str) u
   }
 }
 
-pub fn exec_read(fs: Fs, workspace: Str, inp: json.Value) -> Str uses fs.read {
+pub fn exec_read(fs: Fs, workspace: Str, inp: json.Value, max_lines: Int = 240, max_bytes: Int = 11000) -> Str uses fs.read {
   let raw_p = get_str(inp, "file_path")
   if raw_p == "" {
     return "error: Read requires file_path"
@@ -410,9 +420,10 @@ pub fn exec_read(fs: Fs, workspace: Str, inp: json.Value) -> Str uses fs.read {
   let total = lines.len()
   let s0 = get_int(inp, "start_line", 1)
   let start = if s0 < 1 { 1 } else { s0 }
-  let default_end = start + 119
+  let span = if max_lines > 1 { max_lines - 1 } else { 239 }
+  let default_end = start + span
   let e0 = get_int(inp, "end_line", default_end)
-  let capped = if e0 - start > 119 { start + 119 } else { e0 }
+  let capped = if e0 - start > span { start + span } else { e0 }
   let end = if capped > total { total } else if capped < start { start } else { capped }
   var sb = StrBuilder.new()
   let root = path.clean(path.eval_symlinks(fs, workspace) ?? _ => workspace)
@@ -425,7 +436,7 @@ pub fn exec_read(fs: Fs, workspace: Str, inp: json.Value) -> Str uses fs.read {
   if end < total {
     sb.write("... (${total - end} more lines; call Read with start_line=${end + 1})")
   }
-  truncate_str(sb.freeze(), 5500)
+  truncate_str(sb.freeze(), if max_bytes > 0 { max_bytes } else { 11000 })
 }
 
 pub fn exec_glob(fs: Fs, workspace: Str, inp: json.Value) -> Str uses fs.read {
@@ -457,7 +468,7 @@ pub fn exec_glob(fs: Fs, workspace: Str, inp: json.Value) -> Str uses fs.read {
   out
 }
 
-pub fn exec_grep(fs: Fs, workspace: Str, inp: json.Value) -> Str uses fs.read {
+pub fn exec_grep(fs: Fs, workspace: Str, inp: json.Value, max_bytes: Int = 16000) -> Str uses fs.read {
   let pat = get_str(inp, "pattern")
   if pat == "" {
     return "error: Grep requires pattern"
@@ -498,7 +509,7 @@ pub fn exec_grep(fs: Fs, workspace: Str, inp: json.Value) -> Str uses fs.read {
   if hits.is_empty() {
     return "No matches for '${pat}'"
   }
-  truncate_str(hits.join("\n"), 8000)
+  truncate_str(hits.join("\n"), if max_bytes > 0 { max_bytes } else { 16000 })
 }
 
 fn leading_ws(s: Str) -> Str {
@@ -645,7 +656,7 @@ pub fn exec_write(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str u
   "Wrote ${rel}"
 }
 
-pub fn exec_bash(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str uses (fs.read, proc) {
+pub fn exec_bash(os: Os, workspace: Str, xo_bin: Str, inp: json.Value, max_bytes: Int = 12000) -> Str uses (fs.read, proc) {
   let raw_cmd = get_str(inp, "command").trim()
   if raw_cmd == "" {
     return "error: Bash requires command"
@@ -661,7 +672,7 @@ pub fn exec_bash(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str us
   match res {
     Ok(out) => {
       let body = (out.stdout.to_str_lossy()).trim()
-      let trimmed = truncate_str(body, 6000)
+      let trimmed = truncate_str(body, if max_bytes > 0 { max_bytes } else { 12000 })
       if out.code == 0 {
         if trimmed == "" { "OK (exit 0)" } else { trimmed }
       } else {
@@ -682,17 +693,21 @@ pub fn run_tool_ext(
   var sp: Scratchpad,
   skills: List[SkillMeta],
   mcp: McpHub,
+  read_max_lines: Int = 240,
+  read_max_bytes: Int = 11000,
+  grep_max_bytes: Int = 16000,
+  bash_max_bytes: Int = 12000,
 ) -> Str uses (clock, fs.read, fs.write, net.dial, proc) {
   if name.starts_with("mcp__") {
     return mcp.call_tool(os.net, os.clock, name, inp)
   }
   match name {
-    "Read" => exec_read(os.fs, workspace, inp)
-    "Grep" => exec_grep(os.fs, workspace, inp)
+    "Read" => exec_read(os.fs, workspace, inp, read_max_lines, read_max_bytes)
+    "Grep" => exec_grep(os.fs, workspace, inp, grep_max_bytes)
     "Glob" => exec_glob(os.fs, workspace, inp)
     "Edit" => exec_edit(os, workspace, xo_bin, inp)
     "Write" => exec_write(os, workspace, xo_bin, inp)
-    "Bash" => exec_bash(os, workspace, xo_bin, inp)
+    "Bash" => exec_bash(os, workspace, xo_bin, inp, bash_max_bytes)
     "Scratchpad" => {
       sp = apply_scratchpad_update(sp, inp)
       "Scratchpad updated:\n${format_scratchpad(sp)}"
@@ -705,4 +720,70 @@ pub fn run_tool_ext(
 /// Backwards-compatible helper without skills/MCP.
 pub fn run_tool(os: Os, workspace: Str, xo_bin: Str, name: Str, inp: json.Value, var sp: Scratchpad) -> Str uses (clock, fs.read, fs.write, net.dial, proc) {
   run_tool_ext(os, workspace, xo_bin, name, inp, sp, [], empty_mcp_hub())
+}
+
+fn is_xo_symbol_decl(ln: Str) -> Bool {
+  ln.starts_with("pub fn ") || ln.starts_with("fn ") || ln.starts_with("pub struct ") || ln.starts_with("struct ") || ln.starts_with("pub enum ") || ln.starts_with("enum ") || ln.starts_with("pub trait ") || ln.starts_with("trait ")
+}
+
+fn compact_symbol_sig(ln: Str) -> Str {
+  let clean = match ln.find("{") {
+    Some(idx) => ln[0..idx].trim()
+    None => ln.trim()
+  }
+  truncate_str(clean, 100)
+}
+
+/// Build a compact Turn-0 workspace outline listing all `.xo` files, line counts,
+/// and top-level `fn`/`struct`/`enum`/`trait` declarations with 1-indexed line numbers.
+pub fn build_workspace_symbol_map(fs: Fs, workspace: Str) -> Str uses fs.read {
+  let root = path.clean(path.eval_symlinks(fs, workspace) ?? _ => workspace)
+  var all: List[Str] = []
+  walk_files(fs, root, root, 120, all)
+  var xo_files: List[Str] = []
+  for f in all {
+    if f.ends_with(".xo") {
+      xo_files.push(f)
+    }
+  }
+  if xo_files.is_empty() {
+    return ""
+  }
+  var sb = StrBuilder.new()
+  sb.write("[WORKSPACE SYMBOL MAP]\n")
+  var budget = 3200
+  for full in xo_files {
+    if budget <= 120 {
+      sb.write("... (additional files omitted)\n")
+      break
+    }
+    let rel = rel_display(root, full)
+    let txt = fs.read_text(full) ?? _ => continue
+    let lines = txt.split("\n")
+    let hdr = "${rel} (${lines.len()} lines):\n"
+    sb.write(hdr)
+    budget = budget - hdr.len()
+    let is_test = rel.ends_with("_test.xo")
+    var shown = 0
+    for (i, raw_ln) in lines.indexed() {
+      if budget <= 80 {
+        break
+      }
+      if is_test {
+        if raw_ln.starts_with("test ") && shown < 8 {
+          let entry = "  L${i + 1}: ${compact_symbol_sig(raw_ln)}\n"
+          sb.write(entry)
+          budget = budget - entry.len()
+          shown = shown + 1
+        }
+      } else if is_xo_symbol_decl(raw_ln) {
+        let entry = "  L${i + 1}: ${compact_symbol_sig(raw_ln)}\n"
+        sb.write(entry)
+        budget = budget - entry.len()
+        shown = shown + 1
+      }
+    }
+  }
+  sb.write("[/WORKSPACE SYMBOL MAP]")
+  sb.freeze()
 }

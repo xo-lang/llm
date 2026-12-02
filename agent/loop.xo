@@ -85,9 +85,15 @@ pub fn run_session_turn(
     tool_profile: base_cfg.tool_profile,
     verify_xo: base_cfg.verify_xo,
     require_edit: base_cfg.require_edit,
+    require_test_edit: base_cfg.require_test_edit,
+    inject_symbol_map: base_cfg.inject_symbol_map,
     escalate_thinking: base_cfg.escalate_thinking,
     compact_budget_chars: base_cfg.compact_budget_chars,
     roll_max_msgs: base_cfg.roll_max_msgs,
+    read_max_lines: base_cfg.read_max_lines,
+    read_max_bytes: base_cfg.read_max_bytes,
+    grep_max_bytes: base_cfg.grep_max_bytes,
+    bash_max_bytes: base_cfg.bash_max_bytes,
   }
   let pol = load_policy(os.fs, s.workspace, st.state_dir)
   let skills = discover_skills(os.fs, s.workspace, st.state_dir, base_cfg.skills_dir)
@@ -114,6 +120,20 @@ pub fn run_session_turn(
       }
       None => {}
     }
+    // Inject Turn-0 Workspace Symbol Map into the initial user turn (keeps system prompt
+    // 100% static for cross-task KV-cache prefix reuse while giving immediate line-number nav).
+    if cfg.inject_symbol_map && s.messages.len() > 0 {
+      let sym_map = build_workspace_symbol_map(os.fs, s.workspace)
+      if sym_map != "" {
+        let last_i = s.messages.len() - 1
+        match s.messages[last_i].content {
+          json.Value.Str(u_txt) => {
+            s.messages[last_i] = ChatMsg{role: s.messages[last_i].role, content: jstr("${u_txt}\n\n${sym_map}")}
+          }
+          _ => {}
+        }
+      }
+    }
   }
 
   st.push_event(os.clock, sid, "user", s.turns, truncate_str(user_prompt, 400))
@@ -123,7 +143,9 @@ pub fn run_session_turn(
   var was_canceled = false
   var turn_i = 0
   var edits_made = 0
+  var test_edits_made = 0
   var verify_bounces = 0
+  var tdd_bounces = 0
   var last_verify_ok = false
   var escalated_next = false
 
@@ -179,9 +201,15 @@ pub fn run_session_turn(
         tool_profile: cfg.tool_profile,
         verify_xo: cfg.verify_xo,
         require_edit: cfg.require_edit,
+        require_test_edit: cfg.require_test_edit,
+        inject_symbol_map: cfg.inject_symbol_map,
         escalate_thinking: cfg.escalate_thinking,
         compact_budget_chars: cfg.compact_budget_chars,
         roll_max_msgs: cfg.roll_max_msgs,
+        read_max_lines: cfg.read_max_lines,
+        read_max_bytes: cfg.read_max_bytes,
+        grep_max_bytes: cfg.grep_max_bytes,
+        bash_max_bytes: cfg.bash_max_bytes,
       }
     } else {
       cfg
@@ -232,6 +260,17 @@ pub fn run_session_turn(
             s.messages.push(ChatMsg{
               role: "user",
               content: jstr("[HARNESS VERIFICATION GATE: You have not edited any file yet.]\nRe-read the issue description carefully, inspect the relevant implementation file with Grep/Read, and apply a minimal surgical Edit to fix the bug before finishing."),
+            })
+            continue
+          }
+          // Stage 2 TDD Gate: require a targeted regression test covering the reported issue!
+          if cfg.require_test_edit && edits_made > 0 && test_edits_made == 0 && tdd_bounces == 0 {
+            tdd_bounces = tdd_bounces + 1
+            escalated_next = true
+            st.push_event(os.clock, sid, "verify_tdd_nudge", s.turns, "Prompting for targeted regression test")
+            s.messages.push(ChatMsg{
+              role: "user",
+              content: jstr("[HARNESS TDD GATE: Your edit compiles and pre-existing tests pass, but you have not added a regression test covering the specific bug/edge case described in the issue.]\nAdd a targeted `test \"...\"` in `*_test.xo` (or create one if none exists) that exercises EVERY edge case mentioned in the issue prompt, run `xo test .`, and fix any failures it reveals across ALL relevant functions before finishing."),
             })
             continue
           }
@@ -297,12 +336,19 @@ pub fn run_session_turn(
           out_txt = exec_list_agents(st, sid)
         } else {
           var sp_cur = s.scratchpad
-          out_txt = run_tool_ext(os, s.workspace, xo_bin, c.name, c.input, sp_cur, skills, mcp)
+          out_txt = run_tool_ext(
+            os, s.workspace, xo_bin, c.name, c.input, sp_cur, skills, mcp,
+            cfg.read_max_lines, cfg.read_max_bytes, cfg.grep_max_bytes, cfg.bash_max_bytes,
+          )
           s.scratchpad = sp_cur
         }
 
         if (c.name == "Edit" || c.name == "Write") && (out_txt.starts_with("Edited ") || out_txt.starts_with("Wrote ")) {
           edits_made = edits_made + 1
+          let edited_p = get_str(c.input, "file_path")
+          if edited_p.ends_with("_test.xo") {
+            test_edits_made = test_edits_made + 1
+          }
           last_verify_ok = false
         }
 
@@ -320,16 +366,21 @@ pub fn run_session_turn(
         }
       }
 
-      // Duplicate-call loop breaker!
+      // Duplicate-call loop breaker (failed Edit/Write calls also count as duplicates!).
       var lg = s.loop_guard
-      let warn = lg.observe(c.name, c.input)
+      let call_ok = !out_txt.starts_with("error") && !out_txt.starts_with("Policy denied:") && !out_txt.contains("xo check FAILED")
+      let warn = lg.observe_result(c.name, c.input, call_ok)
       s.loop_guard = lg
+      var hard_loop_abort = false
       if warn != "" {
         out_txt = out_txt + warn
         if lg.consecutive_dups >= 2 {
           escalated_next = true
         }
-        st.push_event(os.clock, sid, "loop_warning", s.turns, "Duplicate ${c.name} call intercepted")
+        if lg.consecutive_dups >= 5 {
+          hard_loop_abort = true
+        }
+        st.push_event(os.clock, sid, "loop_warning", s.turns, "Duplicate ${c.name} call intercepted (streak=${lg.consecutive_dups})")
       }
 
       st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_str(out_txt, 240)}")
@@ -338,9 +389,17 @@ pub fn run_session_turn(
         ("tool_use_id", jstr(c.id)),
         ("content", jstr(out_txt)),
       ]))
+      if hard_loop_abort {
+        run_err = "aborted after ${lg.consecutive_dups} consecutive duplicate ${c.name} calls"
+        st.push_event(os.clock, sid, "loop_abort", s.turns, run_err)
+        break
+      }
     }
 
     s.messages.push(ChatMsg{role: "user", content: jlist(results)})
+    if run_err != "" {
+      break
+    }
 
     // Sync intermediate session state so GET /sessions/{id} stays live mid-run.
     let snap = s
