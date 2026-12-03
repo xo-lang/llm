@@ -148,7 +148,194 @@ pub fn reply_to_content_blocks(r: LlmReply) -> json.Value {
   jlist(blocks)
 }
 
-/// Call the configured Anthropic `/v1/messages` endpoint over HTTP.
+/// Build an OpenAI `/v1/chat/completions` request JSON body compatible with
+/// `llama-server` (`llama.cpp`), Ollama, LM Studio, and `vLLM`.
+pub fn build_openai_chat_payload_ext(
+  cfg: AgentConfig,
+  system_extra: Str,
+  turn_reminder: Str,
+  msgs: List[ChatMsg],
+  seed: Int,
+  extra_mcp_tools: List[json.Value],
+) -> Str {
+  var sys = system_prompt_for_profile(cfg.tool_profile)
+  if system_extra != "" {
+    sys = sys + "\n\n" + system_extra
+  }
+  var last_user_idx = -1
+  if turn_reminder.trim() != "" {
+    for (i, m) in msgs.indexed() {
+      if m.role == "user" {
+        last_user_idx = i
+      }
+    }
+  }
+  var oa_msgs: List[json.Value] = [
+    jobj([("role", jstr("system")), ("content", jstr(sys))]),
+  ]
+  for (i, m) in msgs.indexed() {
+    let add_rem = i == last_user_idx && turn_reminder.trim() != ""
+    if m.role == "user" {
+      match m.content {
+        json.Value.Str(txt) => {
+          let body = if add_rem { txt + "\n\n" + turn_reminder } else { txt }
+          oa_msgs.push(jobj([("role", jstr("user")), ("content", jstr(body))]))
+        }
+        json.Value.List(blocks) => {
+          var user_texts: List[Str] = []
+          for b in blocks {
+            let bt = get_str(b, "type")
+            if bt == "tool_result" {
+              oa_msgs.push(jobj([
+                ("role", jstr("tool")),
+                ("tool_call_id", jstr(get_str(b, "tool_use_id"))),
+                ("content", jstr(get_str(b, "content"))),
+              ]))
+            } else if bt == "text" {
+              let tx = get_str(b, "text")
+              if tx != "" {
+                user_texts.push(tx)
+              }
+            }
+          }
+          if add_rem {
+            user_texts.push(turn_reminder)
+          }
+          if !user_texts.is_empty() {
+            oa_msgs.push(jobj([("role", jstr("user")), ("content", jstr(user_texts.join("\n\n")))]))
+          }
+        }
+        _ => {}
+      }
+    } else if m.role == "assistant" {
+      match m.content {
+        json.Value.Str(txt) => {
+          oa_msgs.push(jobj([("role", jstr("assistant")), ("content", jstr(txt))]))
+        }
+        json.Value.List(blocks) => {
+          var texts: List[Str] = []
+          var tcalls: List[json.Value] = []
+          for b in blocks {
+            let bt = get_str(b, "type")
+            if bt == "text" {
+              let tx = get_str(b, "text")
+              if tx != "" {
+                texts.push(tx)
+              }
+            } else if bt == "tool_use" {
+              let inp = b.get("input") ?? jobj([])
+              tcalls.push(jobj([
+                ("id", jstr(get_str(b, "id"))),
+                ("type", jstr("function")),
+                ("function", jobj([
+                  ("name", jstr(get_str(b, "name"))),
+                  ("arguments", jstr(inp.encode())),
+                ])),
+              ]))
+            }
+          }
+          var afields: List[(Str, json.Value)] = [
+            ("role", jstr("assistant")),
+            ("content", jstr(texts.join("\n"))),
+          ]
+          if !tcalls.is_empty() {
+            afields.push(("tool_calls", jlist(tcalls)))
+          }
+          oa_msgs.push(jobj(afields))
+        }
+        _ => {}
+      }
+    }
+  }
+  var fields: List[(Str, json.Value)] = [
+    ("model", jstr(cfg.model)),
+    ("messages", jlist(oa_msgs)),
+    ("tools", all_openai_tools(extra_mcp_tools, cfg.tool_profile)),
+    ("max_tokens", jint(cfg.max_tokens)),
+    ("temperature", json.Value.Num(cfg.temp)),
+    ("seed", jint(seed)),
+  ]
+  if cfg.effort != "" {
+    fields.push(("reasoning_effort", jstr(cfg.effort)))
+  }
+  jobj(fields).encode()
+}
+
+/// Extract optional `<think>...</think>` prefix when a server embeds thinking inside `content`.
+fn split_inline_think(raw: Str) -> (Str, Str) {
+  let tr = raw.trim()
+  if !tr.starts_with("<think>") {
+    return ("", raw)
+  }
+  match tr.find("</think>") {
+    Some(end_idx) => {
+      let th = tr[7..end_idx].trim()
+      let rest = tr[end_idx + 8..tr.len()].trim()
+      (th, rest)
+    }
+    None => (tr[7..tr.len()].trim(), "")
+  }
+}
+
+/// Parse an OpenAI `/v1/chat/completions` JSON response into thinking, text, and tool_use blocks.
+pub fn parse_openai_chat_response(raw: Str) -> LlmReply ! Str {
+  let v = json.parse_value(raw) ?? e => return Err("invalid JSON from LLM: ${e}")
+  match v.get("error") {
+    Some(err_v) => return Err("LLM error: ${err_v.encode()}")
+    None => {}
+  }
+  var choice = jobj([])
+  match v.get("choices") {
+    Some(json.Value.List(items)) => {
+      if !items.is_empty() {
+        choice = items[0]
+      }
+    }
+    _ => {}
+  }
+  let msg = choice.get("message") ?? jobj([])
+  var thinking = get_str(msg, "reasoning_content").trim()
+  if thinking == "" {
+    thinking = get_str(msg, "reasoning").trim()
+  }
+  var text = get_str(msg, "content")
+  if thinking == "" && text.trim().starts_with("<think>") {
+    let (th, rest) = split_inline_think(text)
+    thinking = th
+    text = rest
+  }
+  var calls: List[ToolUse] = []
+  match msg.get("tool_calls") {
+    Some(json.Value.List(tcs)) => {
+      for (i, tc) in tcs.indexed() {
+        let fn_obj = tc.get("function") ?? jobj([])
+        let id0 = get_str(tc, "id")
+        let id = if id0 != "" { id0 } else { "tc_${i + 1}" }
+        let name = get_str(fn_obj, "name")
+        let arg_v = match fn_obj.get("arguments") {
+          Some(json.Value.Str(s)) => json.parse_value(s) ?? _ => jobj([])
+          Some(other) => other
+          None => jobj([])
+        }
+        calls.push(ToolUse{id: id, name: name, input: arg_v})
+      }
+    }
+    _ => {}
+  }
+  let finish = get_str(choice, "finish_reason")
+  let stop_reason = if finish == "length" { "max_tokens" } else if finish == "tool_calls" { "tool_use" } else { finish }
+  let usage = v.get("usage") ?? jobj([])
+  Ok(LlmReply{
+    thinking: thinking,
+    text: text,
+    calls: calls,
+    input_tokens: get_int(usage, "prompt_tokens", 0),
+    output_tokens: get_int(usage, "completion_tokens", 0),
+    stop_reason: stop_reason,
+  })
+}
+
+/// Call the configured LLM endpoint over HTTP (Anthropic `/messages` or OpenAI `/chat/completions`).
 pub fn call_llm(
   net: Net,
   cfg: AgentConfig,
@@ -159,19 +346,28 @@ pub fn call_llm(
   extra_mcp_tools: List[json.Value] = [],
 ) -> LlmReply ! Str uses net.dial {
   let base = if cfg.llm_url.ends_with("/") { cfg.llm_url[0..cfg.llm_url.len() - 1] } else { cfg.llm_url }
-  let url = "${base}/messages"
-  let body = build_messages_payload_ext(cfg, system_extra, turn_reminder, msgs, seed, extra_mcp_tools)
-  let req = http.new_request(
-    "POST",
-    url,
-    {"Content-Type": "application/json", "anthropic-version": "2023-06-01"},
-    body.bytes(),
-  )
+  let is_openai = cfg.api_format == "openai"
+  let url = if is_openai { "${base}/chat/completions" } else { "${base}/messages" }
+  let body = if is_openai {
+    build_openai_chat_payload_ext(cfg, system_extra, turn_reminder, msgs, seed, extra_mcp_tools)
+  } else {
+    build_messages_payload_ext(cfg, system_extra, turn_reminder, msgs, seed, extra_mcp_tools)
+  }
+  let headers = if is_openai {
+    {"Content-Type": "application/json"}
+  } else {
+    {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+  }
+  let req = http.new_request("POST", url, headers, body.bytes())
   let cli = http.client(net, 180s)
   let resp = cli.send(req) ?? e => return Err("HTTP call to ${url} failed: ${e}")
   let raw = resp.body.to_str_lossy()
   if resp.status < 200 || resp.status >= 300 {
     return Err("LLM HTTP ${resp.status}: ${truncate_str(raw, 400)}")
   }
-  parse_messages_response(raw)
+  if is_openai {
+    parse_openai_chat_response(raw)
+  } else {
+    parse_messages_response(raw)
+  }
 }

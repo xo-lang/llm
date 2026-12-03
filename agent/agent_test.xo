@@ -1,5 +1,6 @@
 // Unit & integration tests for the native Xo agent daemon & 27B-optimized harness.
 use std/json
+use std/path
 
 test "scratchpad updates preserve unspecified fields and format cleanly" {
   var sp = Scratchpad{}
@@ -417,11 +418,11 @@ test "system_prompt_for_profile removes phantom tools from coding profile" {
   expect(fp.contains("SpawnAgent")) == true
 }
 
-test "build_workspace_symbol_map lists xo functions and line numbers" uses (clock, fs) {
-  let tmp = "/tmp/xo_symmap_test_${os.clock.now().unix_millis()}"
+test "build_workspace_symbol_map lists xo functions and line numbers" uses (clock, env, fs) {
+  let tmp = path.join(host_temp_dir(os.env), "xo_symmap_test_${os.clock.now().unix_millis()}")
   let _ = os.fs.create_dir_all(tmp)?
-  os.fs.write("${tmp}/mod.xo", "pub struct Foo {\n  pub x: Int\n}\n\npub fn run_up(to: Int) -> Int {\n  to\n}\n\nfn has_pending_list() -> Bool {\n  false\n}\n".bytes())?
-  os.fs.write("${tmp}/mod_test.xo", "test \"smoke\" {\n  expect(run_up(1)) == 1\n}\n".bytes())?
+  os.fs.write(path.join(tmp, "mod.xo"), "pub struct Foo {\n  pub x: Int\n}\n\npub fn run_up(to: Int) -> Int {\n  to\n}\n\nfn has_pending_list() -> Bool {\n  false\n}\n".bytes())?
+  os.fs.write(path.join(tmp, "mod_test.xo"), "test \"smoke\" {\n  expect(run_up(1)) == 1\n}\n".bytes())?
   let sym = build_workspace_symbol_map(os.fs, tmp)
   let _ = os.fs.remove_all(tmp).ignore_err("cleanup symmap test dir")
   expect(sym.contains("[WORKSPACE SYMBOL MAP]")) == true
@@ -459,4 +460,47 @@ test "parse_xo_test_counts extracts passed and total counts from xo test output"
   let (p2, t2) = parse_xo_test_counts("--- FAIL: bad\nFAIL: 7 passed, 3 failed, 0 skipped\n")
   expect(p2) == 7
   expect(t2) == 10
+}
+
+test "build_openai_chat_payload_ext converts multi-turn tool messages and schemas" {
+  let cfg = AgentConfig{api_format: "openai", model: "qwen3.5-9b", effort: "high", tool_profile: "coding"}
+  let msgs: List[ChatMsg] = [
+    ChatMsg{role: "user", content: jstr("Fix main.xo")},
+    ChatMsg{role: "assistant", content: jlist([
+      jobj([("type", jstr("thinking")), ("thinking", jstr("inspect file"))]),
+      jobj([("type", jstr("tool_use")), ("id", jstr("c1")), ("name", jstr("Read")), ("input", jobj([("file_path", jstr("main.xo"))]))]),
+    ])},
+    ChatMsg{role: "user", content: jlist([
+      jobj([("type", jstr("tool_result")), ("tool_use_id", jstr("c1")), ("content", jstr("1: fn main() {}"))]),
+    ])},
+  ]
+  let raw = build_openai_chat_payload_ext(cfg, "", "[REMINDER]", msgs, 7, [])
+  let v = json.parse_value(raw) ?? _ => jobj([])
+  expect(get_str(v, "model")) == "qwen3.5-9b"
+  expect(get_str(v, "reasoning_effort")) == "high"
+  expect(raw.contains("\"role\":\"tool\"")) == true
+  expect(raw.contains("\"tool_call_id\":\"c1\"")) == true
+  expect(raw.contains("\"type\":\"function\"")) == true
+  expect(raw.contains("[REMINDER]")) == true
+  // Prior thinking block must not leak into OpenAI history.
+  expect(raw.contains("inspect file")) == false
+}
+
+test "parse_openai_chat_response handles tool_calls, reasoning_content, inline think, and length" {
+  let raw1 = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"reasoning_content\":\"plan step\",\"content\":\"Reading file\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"file_path\\\":\\\"a.xo\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":45}}"
+  let r1 = parse_openai_chat_response(raw1) ?? _ => LlmReply{thinking: "", text: "", calls: [], input_tokens: 0, output_tokens: 0, stop_reason: ""}
+  expect(r1.thinking) == "plan step"
+  expect(r1.text) == "Reading file"
+  expect(r1.calls.len()) == 1
+  expect(r1.calls[0].name) == "Read"
+  expect(get_str(r1.calls[0].input, "file_path")) == "a.xo"
+  expect(r1.input_tokens) == 120
+  expect(r1.output_tokens) == 45
+  expect(r1.stop_reason) == "tool_use"
+
+  let raw2 = "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"role\":\"assistant\",\"content\":\"<think>deep thought</think>done\"}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":8192}}"
+  let r2 = parse_openai_chat_response(raw2) ?? _ => LlmReply{thinking: "", text: "", calls: [], input_tokens: 0, output_tokens: 0, stop_reason: ""}
+  expect(r2.thinking) == "deep thought"
+  expect(r2.text) == "done"
+  expect(r2.stop_reason) == "max_tokens"
 }

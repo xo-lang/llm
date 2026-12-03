@@ -52,3 +52,21 @@ xo run . -- ask --workspace /path/to/repo "Inspect failing tests and fix the roo
 # 5. Or benchmark directly on Xo SWE-bench commits and export passing trajectories
 xo run . -- bench-swe --data xo_swebench_eval.jsonl --out results.json --traj pass_trajs.jsonl
 ```
+
+## Windows & `llama.cpp` (`--api openai`)
+
+`xo-agent` supports OpenAI-compatible `/v1/chat/completions` servers (such as `llama-server`, Ollama, LM Studio, and `vLLM`) via `--api openai` and builds natively on Windows `amd64`:
+
+```powershell
+# 1. Build xo-agent natively on Windows (inside agent/)
+xo build -o xo-agent.exe .
+
+# 2. Start llama-server with Jinja tool calling enabled (e.g. Qwen 3.5 9B, Gemma 4 12B, or a 27B GGUF)
+llama-server -m model.gguf --jinja --host 127.0.0.1 --port 8080
+
+# 3. Run a coding turn against llama-server
+.\xo-agent.exe run --workspace C:\path\to\repo --llm http://127.0.0.1:8080/v1 --api openai --model local "Inspect failing tests and fix the root cause."
+
+# Or start the background daemon
+.\xo-agent.exe daemon --addr 127.0.0.1:7780 --llm http://127.0.0.1:8080/v1 --api openai --model local
+```
