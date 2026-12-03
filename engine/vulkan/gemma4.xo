@@ -265,7 +265,7 @@ fn load_gemma4_gguf(f: GgufFile, max_pos0: Int, slots0: Int) -> G4Model ! Str us
   })
 }
 
-fn g4_step(m: G4Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses ffi {
+fn g4_step_lora(m: G4Model, lora: G4Lora, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses ffi {
   let n = ids.len()
   if n == 0 || n > G4_CHUNK || pos + n > m.max_pos {
     return (-1, 0)
@@ -275,6 +275,7 @@ fn g4_step(m: G4Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses 
   let ks = m.ks
   let eps = f32_bits(m.eps)
   let attn_scale = f32_bits(1.0) // Gemma 4 uses Q/K/V RMSNorm with attention scale 1.0
+  let has_lora = lora.rank > 0 && lora.layers.len() == m.layers.len()
 
   var id_words: List[UInt32] = List.with_capacity(n)
   for id in ids {
@@ -299,25 +300,47 @@ fn g4_step(m: G4Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses 
     // Q, K, (V or k_eq_v)
     let _r1 = dispatch_linear(c, ly.wq, m.h, m.qraw, n, 0, 0, false)
     let _r2 = dispatch_linear(c, ly.wk, m.h, m.kraw, n, 0, 0, false)
+    if has_lora {
+      let ll = lora.layers[li]
+      let _la1 = dispatch_lora(c, m.h, 0, m.hidden, ll.q.a, ll.q.b, lora.tmp, m.qraw, 0, ly.wq.rows, n, lora.rank, lora.scale)
+      let _la2 = dispatch_lora(c, m.h, 0, m.hidden, ll.k.a, ll.k.b, lora.tmp, m.kraw, 0, ly.wk.rows, n, lora.rank, lora.scale)
+    }
     let v_src = if ly.k_eq_v {
       m.kraw
     } else {
       let _r3 = dispatch_linear(c, ly.wv, m.h, m.vraw, n, 0, 0, false)
+      if has_lora {
+        let ll = lora.layers[li]
+        let _la3 = dispatch_lora(c, m.h, 0, m.hidden, ll.v.a, ll.v.b, lora.tmp, m.vraw, 0, ly.wv.rows, n, lora.rank, lora.scale)
+      }
       m.vraw
     }
     // Q/K RMSNorm + proportional RoPE + V plain RMSNorm -> KV cache
     let _r4 = dispatch(ks.qkv_prep, [m.qraw, m.kraw, v_src, ly.q_norm, ly.k_norm, m.q_buf, ly.keys, ly.values], m.heads + 2 * ly.kvh, n, 1, [u32(ly.hd), u32(m.heads), u32(ly.kvh), eps, u32(pos), f32_bits(ly.theta), u32(ly.rotated), u32(n)])
     // Causal GQA attention (with sliding window on SWA layers, scale=1.0)
-    let _r5 = dispatch(c.attention, [m.q_buf, ly.keys, ly.values, m.att_buf], m.heads, n, 1, [u32(m.heads), u32(ly.kvh), u32(ly.hd), u32(pos), attn_scale, u32(n), u32(ly.window)])
+    let _r5 = dispatch_attention(c, m.q_buf, ly.keys, ly.values, m.att_buf, m.heads, ly.kvh, ly.hd, pos, attn_scale, n, ly.window)
     // Output projection -> post-attention RMSNorm + residual into x
     let _r6 = dispatch_linear(c, ly.wo, m.att_buf, m.o_buf, n, 0, 0, false)
+    if has_lora {
+      let ll = lora.layers[li]
+      let _la4 = dispatch_lora(c, m.att_buf, 0, ly.wo.cols, ll.o.a, ll.o.b, lora.tmp, m.o_buf, 0, ly.wo.rows, n, lora.rank, lora.scale)
+    }
     let _r7 = dispatch(ks.post_add, [m.o_buf, ly.post_attn_norm, m.x, ly.out_scale], 1, n, 1, [u32(m.hidden), eps, u32(n), u32(0)])
     // Pre-FFN RMSNorm + GeGLU + FFN down -> post-FFN RMSNorm + residual + layer_output_scale
     let _f0 = dispatch(c.rmsnorm, [m.x, ly.ffn_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
     let _f1 = dispatch_linear(c, ly.ffn_gate, m.h, m.fg, n, 0, 0, false)
     let _f2 = dispatch_linear(c, ly.ffn_up, m.h, m.fu, n, 0, 0, false)
+    if has_lora {
+      let ll = lora.layers[li]
+      let _lf1 = dispatch_lora(c, m.h, 0, m.hidden, ll.gate.a, ll.gate.b, lora.tmp, m.fg, 0, m.inter, n, lora.rank, lora.scale)
+      let _lf2 = dispatch_lora(c, m.h, 0, m.hidden, ll.up.a, ll.up.b, lora.tmp, m.fu, 0, m.inter, n, lora.rank, lora.scale)
+    }
     let _f3 = dispatch(ks.geglu, [m.fg, m.fu, m.ff], div_ceil(n * m.inter, 64), 1, 1, [u32(n * m.inter)])
     let _f4 = dispatch_linear(c, ly.ffn_down, m.ff, m.o_buf, n, 0, 0, false)
+    if has_lora {
+      let ll = lora.layers[li]
+      let _lf3 = dispatch_lora(c, m.ff, 0, m.inter, ll.down.a, ll.down.b, lora.tmp, m.o_buf, 0, m.hidden, n, lora.rank, lora.scale)
+    }
     let _f5 = dispatch(ks.post_add, [m.o_buf, ly.post_ffw_norm, m.x, ly.out_scale], 1, n, 1, [u32(m.hidden), eps, u32(n), u32(1)])
 
     // TDR-safe periodic flush on Windows WDDM
@@ -337,6 +360,9 @@ fn g4_step(m: G4Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses 
   if want {
     let _rn = dispatch(c.rmsnorm, [m.x, m.out_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
     let _rh = dispatch_linear(c, m.head, m.h, m.logits, 1, (n - 1) * m.hidden, 0, false)
+    if has_lora {
+      let _lh = dispatch_lora(c, m.h, (n - 1) * m.hidden, m.hidden, lora.head.a, lora.head.b, lora.tmp, m.logits, 0, m.vocab, 1, lora.rank, lora.scale)
+    }
 
     var cnt = m.vocab
     var first = 1
@@ -378,13 +404,17 @@ fn g4_step(m: G4Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses 
   (tok, total_us)
 }
 
-fn g4_read(m: G4Model, ids: List[Int], pos: Int, want: Bool) -> Int uses ffi {
+fn g4_step(m: G4Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses ffi {
+  g4_step_lora(m, empty_g4_lora(), ids, pos, want)
+}
+
+fn g4_read_lora(m: G4Model, lora: G4Lora, ids: List[Int], pos: Int, want: Bool) -> Int uses ffi {
   let chunk = G4_CHUNK
   var at = 0
   var tok = -1
   while at < ids.len() {
     let end = if at + chunk < ids.len() { at + chunk } else { ids.len() }
-    let (next, _) = g4_step(m, ids[at..end], pos + at, want && end == ids.len())
+    let (next, _) = g4_step_lora(m, lora, ids[at..end], pos + at, want && end == ids.len())
     if next < 0 {
       return -1
     }
@@ -392,4 +422,8 @@ fn g4_read(m: G4Model, ids: List[Int], pos: Int, want: Bool) -> Int uses ffi {
     at = end
   }
   tok
+}
+
+fn g4_read(m: G4Model, ids: List[Int], pos: Int, want: Bool) -> Int uses ffi {
+  g4_read_lora(m, empty_g4_lora(), ids, pos, want)
 }

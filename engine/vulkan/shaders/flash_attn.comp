@@ -1,0 +1,196 @@
+#version 450
+
+// Tiled Flash Attention 2 (Br=8 queries x Bc=32 keys, Bd=64 head-dim chunks)
+// with online softmax, GQA, causal masking, and optional sliding window.
+// Supports head_dim up to 512 (SmolLM2=64, Qwen3.5=256, Gemma4 SWA=256 / Global=512).
+// Portable across AMD wave64 and NVIDIA warp32 (no subgroup-size assumptions).
+// Dispatch: gx = n_heads, gy = (n_toks + 7) / 8, gz = 1.
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { float k[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { float v[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float out_buf[]; };
+
+layout(push_constant) uniform Params {
+  uint n_heads;
+  uint n_kv_heads;
+  uint head_dim;
+  uint pos;        // logical start position of token 0 in Q
+  uint scale_bits; // float(1.0 / sqrt(head_dim)) or 1.0 for Gemma 4
+  uint n_toks;
+  uint window;     // 0 = full causal, >0 = sliding window length
+} p;
+
+shared float sKV[32][64];  // 8 KiB: K tile during QK^T, V tile during PV
+shared float sQ[8][64];    // 2 KiB: current 64-dim slice of 8 queries
+shared float sS[8][32];    // 1 KiB: 8 x 32 score / probability tile
+shared float sO[8][512];   // 16 KiB: output accumulators (zero VGPR spilling up to hd=512)
+shared float sM[8];
+shared float sL[8];
+shared float sAlpha[8];
+
+const float NEG_INF = -1.0e38;
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint q0 = gl_WorkGroupID.y << 3u;
+  if (h >= p.n_heads || q0 >= p.n_toks) return;
+
+  uint tid = gl_LocalInvocationID.x; // 0..63
+  uint wy = gl_LocalInvocationID.y;  // 0..3
+  uint lin = (wy << 6u) | tid;       // 0..255
+
+  uint hd = p.head_dim;
+  uint chunks = (hd + 63u) >> 6u;
+  uint kv_h = h / (p.n_heads / p.n_kv_heads);
+  uint kv_stride = p.n_kv_heads * hd;
+  float scale = uintBitsToFloat(p.scale_bits);
+
+  // Initialize output accumulator and online softmax stats.
+  for (uint c = 0u; c < chunks; c++) {
+    uint d = (c << 6u) + tid;
+    if (d < hd) {
+      sO[wy][d] = 0.0;
+      sO[wy + 4u][d] = 0.0;
+    }
+  }
+  if (lin < 8u) {
+    sM[lin] = NEG_INF;
+    sL[lin] = 0.0;
+    sAlpha[lin] = 1.0;
+  }
+  barrier();
+
+  uint min_start = (p.window > 0u && (p.pos + q0 + 1u) > p.window) ? (p.pos + q0 + 1u - p.window) : 0u;
+  uint last_q = min(q0 + 7u, p.n_toks - 1u);
+  uint max_keys = p.pos + last_q + 1u;
+
+  // Mapping of 256 threads to (q_local, k_local) for 8 x 32 QK^T dot products.
+  uint sq = lin >> 5u;  // 0..7
+  uint sk = lin & 31u;  // 0..31
+
+  for (uint k0 = min_start; k0 < max_keys; k0 += 32u) {
+    float score = 0.0;
+
+    // 1) Tiled QK^T across head_dim in chunks of 64.
+    for (uint c = 0u; c < chunks; c++) {
+      uint d = (c << 6u) + tid;
+      // Load 8 x 64 slice of Q (2 queries per wy row).
+      if (d < hd) {
+        uint tqa = q0 + wy;
+        uint tqb = tqa + 4u;
+        sQ[wy][tid] = (tqa < p.n_toks) ? q[(tqa * p.n_heads + h) * hd + d] : 0.0;
+        sQ[wy + 4u][tid] = (tqb < p.n_toks) ? q[(tqb * p.n_heads + h) * hd + d] : 0.0;
+      } else {
+        sQ[wy][tid] = 0.0;
+        sQ[wy + 4u][tid] = 0.0;
+      }
+      // Cooperatively load 32 x 64 slice of K (8 key rows per wy row, coalesced across tid).
+      for (uint r = 0u; r < 8u; r++) {
+        uint kr = (r << 2u) | wy;
+        uint k_pos = k0 + kr;
+        if (k_pos < max_keys && d < hd) {
+          sKV[kr][tid] = k[k_pos * kv_stride + kv_h * hd + d];
+        } else {
+          sKV[kr][tid] = 0.0;
+        }
+      }
+      barrier();
+
+      uint d_lim = min(64u, hd - (c << 6u));
+      for (uint i = 0u; i < d_lim; i++) {
+        score = fma(sQ[sq][i], sKV[sk][i], score);
+      }
+      barrier();
+    }
+
+    // Apply causal & sliding-window mask, write scaled score to sS[8][32].
+    uint tq_s = q0 + sq;
+    uint k_pos_s = k0 + sk;
+    bool valid = false;
+    if (tq_s < p.n_toks && k_pos_s < max_keys) {
+      uint q_pos = p.pos + tq_s;
+      uint q_start = (p.window > 0u && (q_pos + 1u) > p.window) ? (q_pos + 1u - p.window) : 0u;
+      valid = (k_pos_s >= q_start && k_pos_s <= q_pos);
+    }
+    sS[sq][sk] = valid ? (score * scale) : NEG_INF;
+    barrier();
+
+    // 2) Online softmax update for each of the 8 queries.
+    if (lin < 8u) {
+      float tile_m = NEG_INF;
+      for (uint j = 0u; j < 32u; j++) {
+        tile_m = max(tile_m, sS[lin][j]);
+      }
+      if (tile_m > -1.0e30) {
+        float m_old = sM[lin];
+        float m_new = max(m_old, tile_m);
+        float alpha = (m_old > -1.0e30) ? exp(m_old - m_new) : 0.0;
+        float tile_l = 0.0;
+        for (uint j = 0u; j < 32u; j++) {
+          float sv = sS[lin][j];
+          float pv = (sv > -1.0e30) ? exp(sv - m_new) : 0.0;
+          sS[lin][j] = pv;
+          tile_l += pv;
+        }
+        sL[lin] = sL[lin] * alpha + tile_l;
+        sM[lin] = m_new;
+        sAlpha[lin] = alpha;
+      } else {
+        sAlpha[lin] = 1.0;
+        for (uint j = 0u; j < 32u; j++) {
+          sS[lin][j] = 0.0;
+        }
+      }
+    }
+    barrier();
+
+    // 3) Tiled PV accumulation across head_dim in chunks of 64.
+    float aa = sAlpha[wy];
+    float ab = sAlpha[wy + 4u];
+    for (uint c = 0u; c < chunks; c++) {
+      uint d = (c << 6u) + tid;
+      for (uint r = 0u; r < 8u; r++) {
+        uint kr = (r << 2u) | wy;
+        uint k_pos = k0 + kr;
+        if (k_pos < max_keys && d < hd) {
+          sKV[kr][tid] = v[k_pos * kv_stride + kv_h * hd + d];
+        } else {
+          sKV[kr][tid] = 0.0;
+        }
+      }
+      barrier();
+
+      if (d < hd) {
+        float pa = 0.0;
+        float pb = 0.0;
+        for (uint j = 0u; j < 32u; j++) {
+          float vv = sKV[j][tid];
+          pa = fma(sS[wy][j], vv, pa);
+          pb = fma(sS[wy + 4u][j], vv, pb);
+        }
+        sO[wy][d] = sO[wy][d] * aa + pa;
+        sO[wy + 4u][d] = sO[wy + 4u][d] * ab + pb;
+      }
+      barrier();
+    }
+  }
+
+  // 4) Final normalization & writeback.
+  uint tqa = q0 + wy;
+  uint tqb = tqa + 4u;
+  float inv_la = (sL[wy] > 0.0) ? (1.0 / sL[wy]) : 0.0;
+  float inv_lb = (sL[wy + 4u] > 0.0) ? (1.0 / sL[wy + 4u]) : 0.0;
+  for (uint c = 0u; c < chunks; c++) {
+    uint d = (c << 6u) + tid;
+    if (d < hd) {
+      if (tqa < p.n_toks) {
+        out_buf[(tqa * p.n_heads + h) * hd + d] = sO[wy][d] * inv_la;
+      }
+      if (tqb < p.n_toks) {
+        out_buf[(tqb * p.n_heads + h) * hd + d] = sO[wy + 4u][d] * inv_lb;
+      }
+    }
+  }
+}

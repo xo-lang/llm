@@ -466,3 +466,133 @@ test "argmax multi-round reduction and tie breaking" {
   vk.xv_free(b2i)
   free_core_kernels(ks)
 }
+
+test "flash_attn tiled online softmax parity (causal, sliding window, hd=512)" {
+  let ks = match load_core_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  // Test 1: GQA causal + sliding window across multiple Br=8 query tiles and Bc=32 KV tiles.
+  for (hd, window) in [(64, 0), (256, 17), (512, 0)] {
+    let n_heads = 4
+    let n_kv = 2
+    let pos = 29
+    let n_toks = 11
+    let held = pos + n_toks
+    let scale = 1.0 / Float(hd).sqrt()
+
+    let qv = test_gen(n_toks * n_heads * hd, 100 + hd)
+    let kv = test_gen(held * n_kv * hd, 200 + hd)
+    let vv = test_gen(held * n_kv * hd, 300 + hd)
+
+    let bq = vk.xv_buffer(view_of(qv).as_bytes())
+    let bk = vk.xv_buffer(view_of(kv).as_bytes())
+    let bv = vk.xv_buffer(view_of(vv).as_bytes())
+    let bo_ref = vk.xv_alloc(n_toks * n_heads * hd * 4)
+    let bo_fa = vk.xv_alloc(n_toks * n_heads * hd * 4)
+
+    let ps = [u32(n_heads), u32(n_kv), u32(hd), u32(pos), f32_bits(scale), u32(n_toks), u32(window)]
+    expect(run_one(ks.attention, [bq, bk, bv, bo_ref], n_heads, n_toks, 1, ps) >= 0) == true
+    expect(run_one(ks.flash_attn, [bq, bk, bv, bo_fa], n_heads, div_ceil(n_toks, 8), 1, ps) >= 0) == true
+
+    let ref_out = vk.xv_read(bo_ref).view[Float32]()
+    let fa_out = vk.xv_read(bo_fa).view[Float32]()
+    var max_err = 0.0
+    for i in 0..ref_out.len() {
+      let e = (Float(ref_out[i]) - Float(fa_out[i])).abs()
+      if e > max_err { max_err = e }
+    }
+    expect(max_err < 1e-4) == true
+
+    vk.xv_free(bq)
+    vk.xv_free(bk)
+    vk.xv_free(bv)
+    vk.xv_free(bo_ref)
+    vk.xv_free(bo_fa)
+  }
+  free_core_kernels(ks)
+}
+
+test "sample_logits banned and allowed token filtering" {
+  var lv: List[Float32] = []
+  for i in 0..16 {
+    lv.push(Float32(i))
+  }
+  let buf = vk.xv_buffer(view_of(lv).as_bytes())
+  // Greedy with banned=[15] picks 14
+  let g1 = sample_logits(buf, 16, 0.0, SampleOpts{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1, step: 0, banned: [15], allowed: []})
+  expect(g1) == 14
+  // Greedy with allowed=[3, 7, 11] picks 11
+  let g2 = sample_logits(buf, 16, 0.0, SampleOpts{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1, step: 0, banned: [], allowed: [3, 7, 11]})
+  expect(g2) == 11
+  // Greedy with allowed=[3, 7, 11] and banned=[11] picks 7
+  let g3 = sample_logits(buf, 16, 0.0, SampleOpts{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1, step: 0, banned: [11], allowed: [3, 7, 11]})
+  expect(g3) == 7
+  // Temperature > 0 with allowed=[2, 5] always returns one of [2, 5]
+  let g4 = sample_logits(buf, 16, 0.0, SampleOpts{temp: 0.8, top_p: 0.9, min_p: 0.0, seed: 12345, step: 0, banned: [], allowed: [2, 5]})
+  expect(g4 == 2 || g4 == 5) == true
+  vk.xv_free(buf)
+}
+
+test "lora_a and lora_b numerical parity" {
+  let ks = match load_core_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  let n_toks = 3
+  let k = 128
+  let rank = 8
+  let rows = 64
+  let scale = 1.5
+
+  let xv = test_gen(n_toks * k, 401)
+  let av = test_gen(k * rank, 402)
+  let bv = test_gen(rank * rows, 403)
+  let y0 = test_gen(n_toks * rows, 404)
+
+  let bx = vk.xv_buffer(view_of(xv).as_bytes())
+  let ba = vk.xv_buffer(view_of(av).as_bytes())
+  let bb = vk.xv_buffer(view_of(bv).as_bytes())
+  let by = vk.xv_buffer(view_of(y0).as_bytes())
+  let bt = vk.xv_alloc(n_toks * rank * 4)
+
+  expect(vk.xv_begin() >= 0) == true
+  expect(dispatch_lora(ks, bx, 0, k, ba, bb, bt, by, 0, rows, n_toks, rank, scale) >= 0) == true
+  expect(vk.xv_commit() >= 0) == true
+
+  let got = vk.xv_read(by).view[Float32]()
+  var max_err = 0.0
+  for t in 0..n_toks {
+    var mid: List[Float] = []
+    for j in 0..rank {
+      var s = 0.0
+      for i in 0..k {
+        s += Float(xv[t * k + i]) * Float(av[i * rank + j])
+      }
+      mid.push(s)
+    }
+    for r in 0..rows {
+      var acc = 0.0
+      for j in 0..rank {
+        acc += mid[j] * Float(bv[j * rows + r])
+      }
+      let want = Float(y0[t * rows + r]) + scale * acc
+      let e = (want - Float(got[t * rows + r])).abs()
+      if e > max_err { max_err = e }
+    }
+  }
+  expect(max_err < 1e-4) == true
+
+  vk.xv_free(bx)
+  vk.xv_free(ba)
+  vk.xv_free(bb)
+  vk.xv_free(by)
+  vk.xv_free(bt)
+  free_core_kernels(ks)
+}

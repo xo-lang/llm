@@ -1,0 +1,193 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// GGML Q4_K fused 64x64x32 FP16-packed register-tiled GEMM for prefill (n_toks >= 8).
+// Uses f16vec2 shared tiles (8 KiB total LDS) and packed f16vec2 FMAs (2x ALU throughput on
+// AMD RDNA and NVIDIA Ampere/Ada) with FP32 outer accumulation every 32 K-elements.
+// Dispatch: gx = (M + 63) / 64, gy = (n_toks + 63) / 64, gz = 1.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { vec4 x4[]; };
+layout(set = 0, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags; // bit 0: accumulate into y
+  uint n_toks;
+} p;
+
+shared f16vec2 sA[16][64];
+shared f16vec2 sB[16][64];
+
+void get_scale_min_k4(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+  uint sc_u, mn_u;
+  if (j < 4u) {
+    uint sh = j << 3u;
+    sc_u = (s0 >> sh) & 63u;
+    mn_u = (s1 >> sh) & 63u;
+  } else {
+    uint sh = (j - 4u) << 3u;
+    uint b8 = (s2 >> sh) & 0xFFu;
+    sc_u = (b8 & 0x0Fu) | (((s0 >> (sh + 6u)) & 3u) << 4u);
+    mn_u = (b8 >> 4u)   | (((s1 >> (sh + 6u)) & 3u) << 4u);
+  }
+  sc = float(sc_u);
+  mn = float(mn_u);
+}
+
+void main() {
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+  uint lin = (ly << 4u) | lx;
+
+  uint row_base = gl_WorkGroupID.x << 6u;
+  uint tok_base = gl_WorkGroupID.y << 6u;
+
+  uint nb = p.K >> 8u;
+  uint n_subs = p.K >> 5u;
+
+  uint a_row = lin >> 2u;
+  uint a_col4 = lin & 3u;
+  uint gr_a = row_base + a_row;
+  bool valid_a = gr_a < p.M;
+  uint a_row_u32 = valid_a ? (gr_a * nb * 36u) : 0u;
+  uint kp_off = a_col4 << 2u; // 0, 4, 8, 12 (4 f16vec2 pairs = 8 weights)
+
+  uint b_tok = lin >> 2u;
+  uint b_col4 = lin & 3u;
+  uint gt_b = tok_base + b_tok;
+  bool valid_b = gt_b < p.n_toks;
+  uint b_x4_row = valid_b ? ((p.x_off + gt_b * p.K) >> 2u) : 0u;
+
+  vec4 c0 = vec4(0.0);
+  vec4 c1 = vec4(0.0);
+  vec4 c2 = vec4(0.0);
+  vec4 c3 = vec4(0.0);
+
+  for (uint st = 0u; st < n_subs; st++) {
+    uint b = st >> 3u;
+    uint sub = st & 7u;
+    uint chunk = sub >> 1u;
+    uint shift = (sub & 1u) << 2u;
+
+    if (valid_a) {
+      uint base = a_row_u32 + b * 36u;
+      vec2 dm = unpackHalf2x16(w[base]);
+      float sc, mn;
+      get_scale_min_k4(sub, w[base + 1u], w[base + 2u], w[base + 3u], sc, mn);
+      float d_sc = dm.x * sc;
+      float d_mn = dm.y * mn;
+
+      uint qoff = base + 4u + (chunk << 3u) + (a_col4 << 1u);
+      uint qw0 = w[qoff];
+      uint qw1 = w[qoff + 1u];
+
+      float w0 = d_sc * float((qw0 >> (0u + shift)) & 0x0Fu) - d_mn;
+      float w1 = d_sc * float((qw0 >> (8u + shift)) & 0x0Fu) - d_mn;
+      float w2 = d_sc * float((qw0 >> (16u + shift)) & 0x0Fu) - d_mn;
+      float w3 = d_sc * float((qw0 >> (24u + shift)) & 0x0Fu) - d_mn;
+      float w4 = d_sc * float((qw1 >> (0u + shift)) & 0x0Fu) - d_mn;
+      float w5 = d_sc * float((qw1 >> (8u + shift)) & 0x0Fu) - d_mn;
+      float w6 = d_sc * float((qw1 >> (16u + shift)) & 0x0Fu) - d_mn;
+      float w7 = d_sc * float((qw1 >> (24u + shift)) & 0x0Fu) - d_mn;
+
+      sA[kp_off + 0u][a_row] = f16vec2(w0, w1);
+      sA[kp_off + 1u][a_row] = f16vec2(w2, w3);
+      sA[kp_off + 2u][a_row] = f16vec2(w4, w5);
+      sA[kp_off + 3u][a_row] = f16vec2(w6, w7);
+    } else {
+      sA[kp_off + 0u][a_row] = f16vec2(0.0);
+      sA[kp_off + 1u][a_row] = f16vec2(0.0);
+      sA[kp_off + 2u][a_row] = f16vec2(0.0);
+      sA[kp_off + 3u][a_row] = f16vec2(0.0);
+    }
+
+    if (valid_b) {
+      uint xb = b_x4_row + (st << 3u) + (b_col4 << 1u);
+      vec4 v0 = clamp(x4[xb], vec4(-65000.0), vec4(65000.0));
+      vec4 v1 = clamp(x4[xb + 1u], vec4(-65000.0), vec4(65000.0));
+      sB[kp_off + 0u][b_tok] = f16vec2(v0.xy);
+      sB[kp_off + 1u][b_tok] = f16vec2(v0.zw);
+      sB[kp_off + 2u][b_tok] = f16vec2(v1.xy);
+      sB[kp_off + 3u][b_tok] = f16vec2(v1.zw);
+    } else {
+      sB[kp_off + 0u][b_tok] = f16vec2(0.0);
+      sB[kp_off + 1u][b_tok] = f16vec2(0.0);
+      sB[kp_off + 2u][b_tok] = f16vec2(0.0);
+      sB[kp_off + 3u][b_tok] = f16vec2(0.0);
+    }
+
+    barrier();
+
+    f16vec2 p00 = f16vec2(0.0), p10 = f16vec2(0.0), p20 = f16vec2(0.0), p30 = f16vec2(0.0);
+    f16vec2 p01 = f16vec2(0.0), p11 = f16vec2(0.0), p21 = f16vec2(0.0), p31 = f16vec2(0.0);
+    f16vec2 p02 = f16vec2(0.0), p12 = f16vec2(0.0), p22 = f16vec2(0.0), p32 = f16vec2(0.0);
+    f16vec2 p03 = f16vec2(0.0), p13 = f16vec2(0.0), p23 = f16vec2(0.0), p33 = f16vec2(0.0);
+
+    for (uint kk = 0u; kk < 16u; kk++) {
+      f16vec2 a0 = sA[kk][ly];
+      f16vec2 a1 = sA[kk][ly + 16u];
+      f16vec2 a2 = sA[kk][ly + 32u];
+      f16vec2 a3 = sA[kk][ly + 48u];
+      f16vec2 b0 = sB[kk][lx];
+      f16vec2 b1 = sB[kk][lx + 16u];
+      f16vec2 b2 = sB[kk][lx + 32u];
+      f16vec2 b3 = sB[kk][lx + 48u];
+
+      p00 = fma(a0, b0, p00); p10 = fma(a1, b0, p10); p20 = fma(a2, b0, p20); p30 = fma(a3, b0, p30);
+      p01 = fma(a0, b1, p01); p11 = fma(a1, b1, p11); p21 = fma(a2, b1, p21); p31 = fma(a3, b1, p31);
+      p02 = fma(a0, b2, p02); p12 = fma(a1, b2, p12); p22 = fma(a2, b2, p22); p32 = fma(a3, b2, p32);
+      p03 = fma(a0, b3, p03); p13 = fma(a1, b3, p13); p23 = fma(a2, b3, p23); p33 = fma(a3, b3, p33);
+    }
+
+    c0 += vec4(float(p00.x) + float(p00.y), float(p10.x) + float(p10.y), float(p20.x) + float(p20.y), float(p30.x) + float(p30.y));
+    c1 += vec4(float(p01.x) + float(p01.y), float(p11.x) + float(p11.y), float(p21.x) + float(p21.y), float(p31.x) + float(p31.y));
+    c2 += vec4(float(p02.x) + float(p02.y), float(p12.x) + float(p12.y), float(p22.x) + float(p22.y), float(p32.x) + float(p32.y));
+    c3 += vec4(float(p03.x) + float(p03.y), float(p13.x) + float(p13.y), float(p23.x) + float(p23.y), float(p33.x) + float(p33.y));
+
+    barrier();
+  }
+
+  bool acc_y = (p.flags & 1u) != 0u;
+  uint r0 = row_base + ly;
+  uint r1 = r0 + 16u;
+  uint r2 = r0 + 32u;
+  uint r3 = r0 + 48u;
+
+  uint t0 = tok_base + lx;
+  if (t0 < p.n_toks) {
+    uint yb = p.out_off + t0 * p.M;
+    if (r0 < p.M) { if (acc_y) y[yb + r0] += c0.x; else y[yb + r0] = c0.x; }
+    if (r1 < p.M) { if (acc_y) y[yb + r1] += c0.y; else y[yb + r1] = c0.y; }
+    if (r2 < p.M) { if (acc_y) y[yb + r2] += c0.z; else y[yb + r2] = c0.z; }
+    if (r3 < p.M) { if (acc_y) y[yb + r3] += c0.w; else y[yb + r3] = c0.w; }
+  }
+  uint t1 = t0 + 16u;
+  if (t1 < p.n_toks) {
+    uint yb = p.out_off + t1 * p.M;
+    if (r0 < p.M) { if (acc_y) y[yb + r0] += c1.x; else y[yb + r0] = c1.x; }
+    if (r1 < p.M) { if (acc_y) y[yb + r1] += c1.y; else y[yb + r1] = c1.y; }
+    if (r2 < p.M) { if (acc_y) y[yb + r2] += c1.z; else y[yb + r2] = c1.z; }
+    if (r3 < p.M) { if (acc_y) y[yb + r3] += c1.w; else y[yb + r3] = c1.w; }
+  }
+  uint t2 = t0 + 32u;
+  if (t2 < p.n_toks) {
+    uint yb = p.out_off + t2 * p.M;
+    if (r0 < p.M) { if (acc_y) y[yb + r0] += c2.x; else y[yb + r0] = c2.x; }
+    if (r1 < p.M) { if (acc_y) y[yb + r1] += c2.y; else y[yb + r1] = c2.y; }
+    if (r2 < p.M) { if (acc_y) y[yb + r2] += c2.z; else y[yb + r2] = c2.z; }
+    if (r3 < p.M) { if (acc_y) y[yb + r3] += c2.w; else y[yb + r3] = c2.w; }
+  }
+  uint t3 = t0 + 48u;
+  if (t3 < p.n_toks) {
+    uint yb = p.out_off + t3 * p.M;
+    if (r0 < p.M) { if (acc_y) y[yb + r0] += c3.x; else y[yb + r0] = c3.x; }
+    if (r1 < p.M) { if (acc_y) y[yb + r1] += c3.y; else y[yb + r1] = c3.y; }
+    if (r2 < p.M) { if (acc_y) y[yb + r2] += c3.z; else y[yb + r2] = c3.z; }
+    if (r3 < p.M) { if (acc_y) y[yb + r3] += c3.w; else y[yb + r3] = c3.w; }
+  }
+}

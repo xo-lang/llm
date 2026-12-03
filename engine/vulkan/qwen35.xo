@@ -345,8 +345,9 @@ fn q35_restore_checkpoint(m: Q35Model) uses ffi {
   }
 }
 
-// Runs ids (at most Q35_CHUNK) at positions pos..pos+n-1 in one Vulkan command batch.
-fn q35_step(m: Q35Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses ffi {
+// Runs ids (at most Q35_CHUNK) at positions pos..pos+n-1 in one Vulkan command batch,
+// optionally applying a hot-loaded dynamic LoRA adapter (no-op when lora.rank == 0).
+fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses ffi {
   let n = ids.len()
   if n == 0 || n > Q35_CHUNK || pos + n > m.max_pos {
     return (-1, 0)
@@ -358,6 +359,7 @@ fn q35_step(m: Q35Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) use
   let theta = f32_bits(m.theta)
   let scale = f32_bits(1.0 / Float(m.hd).sqrt())
   let v_off = 2 * m.hk * m.dk
+  let has_lora = lora.rank > 0 && lora.layers.len() == m.layers.len()
 
   var id_words: List[UInt32] = List.with_capacity(n)
   for id in ids {
@@ -385,6 +387,13 @@ fn q35_step(m: Q35Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) use
       let _r2 = dispatch_linear(c, ly.gate, m.h, m.z_buf, n, 0, 0, false)
       let _r3 = dispatch_linear(c, ly.alpha, m.h, m.a_buf, n, 0, 0, false)
       let _r4 = dispatch_linear(c, ly.beta, m.h, m.b_buf, n, 0, 0, false)
+      if has_lora {
+        let ll = lora.layers[li]
+        let _la1 = dispatch_lora(c, m.h, 0, m.hidden, ll.qkv.a, ll.qkv.b, lora.tmp, m.qkv_buf, 0, ly.qkv.rows, n, lora.rank, lora.scale)
+        let _la2 = dispatch_lora(c, m.h, 0, m.hidden, ll.z.a, ll.z.b, lora.tmp, m.z_buf, 0, ly.gate.rows, n, lora.rank, lora.scale)
+        let _la3 = dispatch_lora(c, m.h, 0, m.hidden, ll.a.a, ll.a.b, lora.tmp, m.a_buf, 0, ly.alpha.rows, n, lora.rank, lora.scale)
+        let _la4 = dispatch_lora(c, m.h, 0, m.hidden, ll.b.a, ll.b.b, lora.tmp, m.b_buf, 0, ly.beta.rows, n, lora.rank, lora.scale)
+      }
       // Causal depthwise conv1d + SiLU (updates ly.cst in-place)
       let _r5 = dispatch(ks.conv, [m.qkv_buf, ly.cst, ly.conv_w, m.cb_buf], div_ceil(m.cdim, 64), 1, 1, [u32(m.cdim), u32(n)])
       // Q/K L2 normalization (Q scaled by 1/sqrt(Dk))
@@ -395,23 +404,46 @@ fn q35_step(m: Q35Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) use
       let _r8 = dispatch(ks.gnorm, [m.y_buf, m.z_buf, ly.ssm_norm, m.gn_buf], m.hv, n, 1, [u32(m.hv), u32(m.dv), eps, u32(n)])
       // Output projection + residual add into x
       let _r9 = dispatch_linear(c, ly.ssm_out, m.gn_buf, m.x, n, 0, 0, true)
+      if has_lora {
+        let ll = lora.layers[li]
+        let _la5 = dispatch_lora(c, m.gn_buf, 0, ly.ssm_out.cols, ll.outp.a, ll.outp.b, lora.tmp, m.x, 0, ly.ssm_out.rows, n, lora.rank, lora.scale)
+      }
     } else {
       // Full GQA attention with output gate and partial RoPE
       let _r1 = dispatch_linear(c, ly.wq, m.h, m.qraw, n, 0, 0, false)
       let _r2 = dispatch_linear(c, ly.wk, m.h, m.kraw, n, 0, 0, false)
       let _r3 = dispatch_linear(c, ly.wv, m.h, m.vraw, n, 0, 0, false)
+      if has_lora {
+        let ll = lora.layers[li]
+        let _la1 = dispatch_lora(c, m.h, 0, m.hidden, ll.q.a, ll.q.b, lora.tmp, m.qraw, 0, ly.wq.rows, n, lora.rank, lora.scale)
+        let _la2 = dispatch_lora(c, m.h, 0, m.hidden, ll.k.a, ll.k.b, lora.tmp, m.kraw, 0, ly.wk.rows, n, lora.rank, lora.scale)
+        let _la3 = dispatch_lora(c, m.h, 0, m.hidden, ll.v.a, ll.v.b, lora.tmp, m.vraw, 0, ly.wv.rows, n, lora.rank, lora.scale)
+      }
       let _r4 = dispatch(ks.qkv_prep, [m.qraw, m.kraw, m.vraw, ly.q_norm, ly.k_norm, m.q_buf, m.agate_buf, ly.keys, ly.values], m.heads + 2 * m.kvh, n, 1, [u32(m.hd), u32(m.heads), u32(m.kvh), eps, u32(pos), theta, u32(m.rot), u32(n)])
-      let _r5 = dispatch(c.attention, [m.q_buf, ly.keys, ly.values, m.att_buf], m.heads, n, 1, [u32(m.heads), u32(m.kvh), u32(m.hd), u32(pos), scale, u32(n), u32(0)])
+      let _r5 = dispatch_attention(c, m.q_buf, ly.keys, ly.values, m.att_buf, m.heads, m.kvh, m.hd, pos, scale, n, 0)
       let _r6 = dispatch(ks.agate, [m.att_buf, m.agate_buf], div_ceil(n * m.heads * m.hd, 64), 1, 1, [u32(n * m.heads * m.hd)])
       let _r7 = dispatch_linear(c, ly.wo, m.att_buf, m.x, n, 0, 0, true)
+      if has_lora {
+        let ll = lora.layers[li]
+        let _la4 = dispatch_lora(c, m.att_buf, 0, ly.wo.cols, ll.o.a, ll.o.b, lora.tmp, m.x, 0, ly.wo.rows, n, lora.rank, lora.scale)
+      }
     }
 
     // Post-attention RMSNorm + Dense SwiGLU FFN + residual
     let _f0 = dispatch(c.rmsnorm, [m.x, ly.post_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
     let _f1 = dispatch_linear(c, ly.ffn_gate, m.h, m.fg, n, 0, 0, false)
     let _f2 = dispatch_linear(c, ly.ffn_up, m.h, m.fu, n, 0, 0, false)
+    if has_lora {
+      let ll = lora.layers[li]
+      let _lf1 = dispatch_lora(c, m.h, 0, m.hidden, ll.gate.a, ll.gate.b, lora.tmp, m.fg, 0, m.inter, n, lora.rank, lora.scale)
+      let _lf2 = dispatch_lora(c, m.h, 0, m.hidden, ll.up.a, ll.up.b, lora.tmp, m.fu, 0, m.inter, n, lora.rank, lora.scale)
+    }
     let _f3 = dispatch(c.silu_mul, [m.fg, m.fu, m.ff], div_ceil(n * m.inter, 64), 1, 1, [u32(n * m.inter)])
     let _f4 = dispatch_linear(c, ly.ffn_down, m.ff, m.x, n, 0, 0, true)
+    if has_lora {
+      let ll = lora.layers[li]
+      let _lf3 = dispatch_lora(c, m.ff, 0, m.inter, ll.down.a, ll.down.b, lora.tmp, m.x, 0, m.hidden, n, lora.rank, lora.scale)
+    }
 
     // Flush periodically to stay well below Windows' 2s WDDM GPU TDR timeout on low-CU iGPUs.
     let flush_every = if n > 8 { 2 } else if n > 1 { 4 } else { 16 }
@@ -431,6 +463,9 @@ fn q35_step(m: Q35Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) use
   if want {
     let _rn = dispatch(c.rmsnorm, [m.x, m.out_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
     let _rh = dispatch_linear(c, m.head, m.h, m.logits, 1, (n - 1) * m.hidden, 0, false)
+    if has_lora {
+      let _lh = dispatch_lora(c, m.h, (n - 1) * m.hidden, m.hidden, lora.head.a, lora.head.b, lora.tmp, m.logits, 0, m.vocab, 1, lora.rank, lora.scale)
+    }
 
     var cnt = m.vocab
     var first = 1
@@ -472,13 +507,17 @@ fn q35_step(m: Q35Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) use
   (tok, total_us)
 }
 
-fn q35_read(m: Q35Model, ids: List[Int], pos: Int, want: Bool) -> Int uses ffi {
+fn q35_step(m: Q35Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses ffi {
+  q35_step_lora(m, empty_q35_lora(), ids, pos, want)
+}
+
+fn q35_read_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Bool) -> Int uses ffi {
   let chunk = Q35_CHUNK
   var at = 0
   var tok = -1
   while at < ids.len() {
     let end = if at + chunk < ids.len() { at + chunk } else { ids.len() }
-    let (next, _) = q35_step(m, ids[at..end], pos + at, want && end == ids.len())
+    let (next, _) = q35_step_lora(m, lora, ids[at..end], pos + at, want && end == ids.len())
     if next < 0 {
       return -1
     }
@@ -486,4 +525,8 @@ fn q35_read(m: Q35Model, ids: List[Int], pos: Int, want: Bool) -> Int uses ffi {
     at = end
   }
   tok
+}
+
+fn q35_read(m: Q35Model, ids: List[Int], pos: Int, want: Bool) -> Int uses ffi {
+  q35_read_lora(m, empty_q35_lora(), ids, pos, want)
 }

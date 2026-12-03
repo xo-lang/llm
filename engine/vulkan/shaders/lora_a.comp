@@ -1,0 +1,50 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Dynamic LoRA step A: tmp[t * R + j] = sum_{i=0..K-1} x[x_off + t * K + i] * A[i * R + j]
+// A has MLX row-major layout [K, R].
+// Dispatch: gx = R, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 1) readonly buffer BufA { float a[]; };
+layout(set = 0, binding = 2) writeonly buffer BufT { float tmp[]; };
+
+layout(push_constant) uniform Params {
+  uint K;
+  uint R;
+  uint x_off;
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+void main() {
+  uint j = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (j >= p.R) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint xb = p.x_off + t * p.K;
+  float acc = 0.0;
+  for (uint i = tid; i < p.K; i += 64u) {
+    acc = fma(x[xb + i], a[i * p.R + j], acc);
+  }
+  float sum = wg_sum(acc);
+  if (tid == 0u) {
+    tmp[t * p.R + j] = sum;
+  }
+}

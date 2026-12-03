@@ -1,0 +1,396 @@
+// Dynamic LoRA adapter loader and GPU state for Vulkan models (Qwen 3.5 and Gemma 4).
+// Supports both MLX-format adapters (`adapter_config.json` with `lora_parameters` +
+// `adapters[-aligned].safetensors`) and HuggingFace PEFT adapters (`r`/`lora_alpha` +
+// `adapter_model.safetensors`), across F32, BF16, and F16 tensor dtypes.
+use c "xovulkan.h" link "libxovulkan.a" as vk
+use std/json
+use std/safetensors
+
+struct LoraPair {
+  a: Int
+  b: Int
+}
+
+struct Q35LoraLayer {
+  qkv: LoraPair
+  z: LoraPair
+  a: LoraPair
+  b: LoraPair
+  outp: LoraPair
+  q: LoraPair
+  k: LoraPair
+  v: LoraPair
+  o: LoraPair
+  gate: LoraPair
+  up: LoraPair
+  down: LoraPair
+}
+
+struct Q35Lora {
+  rank: Int
+  scale: Float
+  dir: Str
+  tmp: Int
+  layers: List[Q35LoraLayer]
+  head: LoraPair
+}
+
+struct G4LoraLayer {
+  q: LoraPair
+  k: LoraPair
+  v: LoraPair
+  o: LoraPair
+  gate: LoraPair
+  up: LoraPair
+  down: LoraPair
+}
+
+struct G4Lora {
+  rank: Int
+  scale: Float
+  dir: Str
+  tmp: Int
+  layers: List[G4LoraLayer]
+  head: LoraPair
+}
+
+fn empty_pair() -> LoraPair {
+  LoraPair{a: 0, b: 0}
+}
+
+fn free_pair(p: LoraPair) uses ffi {
+  if p.a != 0 { vk.xv_free(p.a) }
+  if p.b != 0 { vk.xv_free(p.b) }
+}
+
+fn empty_q35_lora() -> Q35Lora {
+  Q35Lora{rank: 0, scale: 0.0, dir: "", tmp: 0, layers: [], head: empty_pair()}
+}
+
+fn free_q35_lora(l: Q35Lora) uses ffi {
+  for ly in l.layers {
+    free_pair(ly.qkv)
+    free_pair(ly.z)
+    free_pair(ly.a)
+    free_pair(ly.b)
+    free_pair(ly.outp)
+    free_pair(ly.q)
+    free_pair(ly.k)
+    free_pair(ly.v)
+    free_pair(ly.o)
+    free_pair(ly.gate)
+    free_pair(ly.up)
+    free_pair(ly.down)
+  }
+  free_pair(l.head)
+  if l.tmp != 0 { vk.xv_free(l.tmp) }
+}
+
+fn empty_g4_lora() -> G4Lora {
+  G4Lora{rank: 0, scale: 0.0, dir: "", tmp: 0, layers: [], head: empty_pair()}
+}
+
+fn free_g4_lora(l: G4Lora) uses ffi {
+  for ly in l.layers {
+    free_pair(ly.q)
+    free_pair(ly.k)
+    free_pair(ly.v)
+    free_pair(ly.o)
+    free_pair(ly.gate)
+    free_pair(ly.up)
+    free_pair(ly.down)
+  }
+  free_pair(l.head)
+  if l.tmp != 0 { vk.xv_free(l.tmp) }
+}
+
+fn lora_json_num(v: json.Value, key: Str) -> Float ! Str {
+  match v.get(key) {
+    Some(json.Value.Int(i)) => Ok(Float(i))
+    Some(json.Value.Num(f)) => Ok(f)
+    _ => Err("adapter_config.json: missing numeric field ${key}")
+  }
+}
+
+fn lora_f16_to_f32(h: Int) -> Float32 {
+  let sign = (h >> 15) & 1
+  let exp = (h >> 10) & 0x1F
+  let mant = h & 0x03FF
+  if exp == 0 {
+    if mant == 0 {
+      return Float32.from_bits(UInt32(sign) << UInt32(31))
+    }
+    let v = Float(mant) / 1024.0 * 0.00006103515625
+    return Float32(if sign != 0 { -v } else { v })
+  }
+  if exp == 31 {
+    return Float32(0.0)
+  }
+  let bits = (UInt32(sign) << UInt32(31)) | (UInt32(exp - 15 + 127) << UInt32(23)) | (UInt32(mant) << UInt32(13))
+  Float32.from_bits(bits)
+}
+
+// Decodes a 2D safetensors tensor (F32/BF16/F16) to FP32 and uploads it to a Vulkan GPU buffer,
+// optionally transposing [rows, cols] -> [cols, rows] when PEFT layout is detected.
+fn lora_upload_tensor(raw_file: Bytes, data_off: Int, t: safetensors.Tensor, transpose: Bool) -> Int ! Str uses ffi {
+  let start = data_off + t.offset
+  let end = start + t.size
+  if start < 0 || end > raw_file.len() || end < start {
+    return Err("${t.name}: out-of-bounds safetensors slice")
+  }
+  let raw = raw_file[start..end]
+  var vals: List[Float32] = []
+  if t.dtype == "F32" {
+    if !transpose {
+      let h = vk.xv_buffer(raw)
+      if h == 0 {
+        return Err("${t.name}: ${vk.xv_last_error()}")
+      }
+      return Ok(h)
+    }
+    let fv = raw.view[Float32]()
+    vals = List.with_capacity(fv.len())
+    for v in fv {
+      vals.push(v)
+    }
+  } else if t.dtype == "BF16" {
+    let u16v = raw.view[UInt16]()
+    vals = List.with_capacity(u16v.len())
+    for u in u16v {
+      vals.push(Float32.from_bits(UInt32(u) << UInt32(16)))
+    }
+  } else if t.dtype == "F16" {
+    let u16v = raw.view[UInt16]()
+    vals = List.with_capacity(u16v.len())
+    for u in u16v {
+      vals.push(lora_f16_to_f32(Int(u)))
+    }
+  } else {
+    return Err("${t.name}: unsupported LoRA dtype ${t.dtype}")
+  }
+
+  if transpose {
+    if t.shape.len() != 2 {
+      return Err("${t.name}: expected 2D tensor for transpose")
+    }
+    let r = t.shape[0]
+    let c = t.shape[1]
+    var tr: List[Float32] = List.with_capacity(r * c)
+    for _ in 0..r * c {
+      tr.push(Float32(0.0))
+    }
+    for i in 0..r {
+      for j in 0..c {
+        tr[j * r + i] = vals[i * c + j]
+      }
+    }
+    vals = tr
+  }
+
+  let h = vk.xv_buffer(view_of(vals).as_bytes())
+  if h == 0 {
+    return Err("${t.name}: ${vk.xv_last_error()}")
+  }
+  Ok(h)
+}
+
+fn lora_find_tensor(lf: safetensors.File, names: List[Str]) -> Option[safetensors.Tensor] {
+  for nm in names {
+    match lf.get(nm) {
+      Some(t) => return Some(t)
+      None => {}
+    }
+  }
+  None
+}
+
+// Loads one LoRA (A, B) pair into MLX layout: A=[in_dim, rank], B=[rank, out_dim].
+// Automatically transposes HuggingFace PEFT tensors ([rank, in_dim] / [out_dim, rank]).
+fn lora_load_pair(raw_file: Bytes, data_off: Int, lf: safetensors.File, prefixes: List[Str], key: Str, rank: Int) -> LoraPair ! Str uses ffi {
+  var a_names: List[Str] = []
+  var b_names: List[Str] = []
+  for p in prefixes {
+    a_names.push("${p}${key}.lora_a")
+    b_names.push("${p}${key}.lora_b")
+    a_names.push("base_model.model.${p}${key}.lora_A.weight")
+    b_names.push("base_model.model.${p}${key}.lora_B.weight")
+    a_names.push("${p}${key}.lora_A.weight")
+    b_names.push("${p}${key}.lora_B.weight")
+  }
+  let ta = lora_find_tensor(lf, a_names)
+  let tb = lora_find_tensor(lf, b_names)
+  match (ta, tb) {
+    (None, None) => Ok(empty_pair())
+    (Some(a), Some(b)) => {
+      // Expected MLX layout: A=[K, R] (shape[1]==rank), B=[R, M] (shape[0]==rank).
+      let tr_a = a.shape.len() == 2 && a.shape[0] == rank && a.shape[1] != rank
+      let tr_b = b.shape.len() == 2 && b.shape[1] == rank && b.shape[0] != rank
+      let ha = lora_upload_tensor(raw_file, data_off, a, tr_a)?
+      let hb = match lora_upload_tensor(raw_file, data_off, b, tr_b) {
+        Ok(h) => h
+        Err(e) => {
+          vk.xv_free(ha)
+          return Err(e)
+        }
+      }
+      Ok(LoraPair{a: ha, b: hb})
+    }
+    _ => Err("incomplete LoRA pair for ${key}")
+  }
+}
+
+struct OpenedLora {
+  rank: Int
+  scale: Float
+  lf: safetensors.File
+  raw: Bytes
+  data_off: Int
+}
+
+fn open_lora_dir(fs: Fs, dir: Str) -> OpenedLora ! Str uses fs.read {
+  let ltext = fs.read_text("${dir}/adapter_config.json") ?? e => return Err("adapter_config.json: ${e}")
+  let lc = json.parse_value(ltext) ?? e => return Err("adapter_config.json: ${e}")
+
+  var rank = 0
+  var scale = 0.0
+  match lc.get("lora_parameters") {
+    Some(lp) => {
+      rank = Int(lora_json_num(lp, "rank")?)
+      scale = lora_json_num(lp, "scale")?
+    }
+    None => {
+      rank = Int(lora_json_num(lc, "r")?)
+      let alpha = lora_json_num(lc, "lora_alpha")?
+      scale = if rank > 0 { alpha / Float(rank) } else { 0.0 }
+    }
+  }
+  if rank < 1 {
+    return Err("adapter_config.json: invalid rank ${rank}")
+  }
+
+  let candidates = ["${dir}/adapters-aligned.safetensors", "${dir}/adapters.safetensors", "${dir}/adapter_model.safetensors"]
+  var wpath = ""
+  for c in candidates {
+    if fs.exists(c).ok() ?? false {
+      wpath = c
+      break
+    }
+  }
+  if wpath == "" {
+    return Err("no adapters.safetensors or adapter_model.safetensors found in ${dir}")
+  }
+
+  let lf = safetensors.load(fs, wpath) ?? e => return Err("${wpath}: ${e}")
+  let raw = fs.read(wpath) ?? e => return Err("${wpath}: ${e}")
+  if raw.len() < 8 {
+    return Err("${wpath}: truncated safetensors header")
+  }
+  let hdr_len = Int(raw[0..8].view[UInt64]()[0])
+  Ok(OpenedLora{rank: rank, scale: scale, lf: lf, raw: raw, data_off: 8 + hdr_len})
+}
+
+fn load_q35_lora(fs: Fs, dir: Str, layers: List[Q35Layer]) -> (Q35Lora, Int) ! Str uses (ffi, fs.read) {
+  let trimmed = dir.trim()
+  if trimmed == "" {
+    return Ok((empty_q35_lora(), 0))
+  }
+  let ol = open_lora_dir(fs, trimmed)?
+  var out_layers: List[Q35LoraLayer] = []
+  var loaded = 0
+  for (il, ly) in layers.indexed() {
+    let prefs = ["language_model.model.layers.${il}.", "model.layers.${il}."]
+    var qkv = empty_pair()
+    var z = empty_pair()
+    var a = empty_pair()
+    var b = empty_pair()
+    var outp = empty_pair()
+    var q = empty_pair()
+    var k = empty_pair()
+    var v = empty_pair()
+    var o = empty_pair()
+    if ly.linear {
+      qkv = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "linear_attn.in_proj_qkv", ol.rank)?
+      z = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "linear_attn.in_proj_z", ol.rank)?
+      a = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "linear_attn.in_proj_a", ol.rank)?
+      b = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "linear_attn.in_proj_b", ol.rank)?
+      outp = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "linear_attn.out_proj", ol.rank)?
+      if qkv.a != 0 { loaded += 1 }
+      if z.a != 0 { loaded += 1 }
+      if a.a != 0 { loaded += 1 }
+      if b.a != 0 { loaded += 1 }
+      if outp.a != 0 { loaded += 1 }
+    } else {
+      q = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.q_proj", ol.rank)?
+      k = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.k_proj", ol.rank)?
+      v = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.v_proj", ol.rank)?
+      o = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.o_proj", ol.rank)?
+      if q.a != 0 { loaded += 1 }
+      if k.a != 0 { loaded += 1 }
+      if v.a != 0 { loaded += 1 }
+      if o.a != 0 { loaded += 1 }
+    }
+    let gate = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "mlp.gate_proj", ol.rank)?
+    let up = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "mlp.up_proj", ol.rank)?
+    let down = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "mlp.down_proj", ol.rank)?
+    if gate.a != 0 { loaded += 1 }
+    if up.a != 0 { loaded += 1 }
+    if down.a != 0 { loaded += 1 }
+    out_layers.push(Q35LoraLayer{qkv: qkv, z: z, a: a, b: b, outp: outp, q: q, k: k, v: v, o: o, gate: gate, up: up, down: down})
+  }
+  let head = lora_load_pair(ol.raw, ol.data_off, ol.lf, ["language_model.", ""], "lm_head", ol.rank)?
+  if head.a != 0 { loaded += 1 }
+
+  let res = Q35Lora{rank: ol.rank, scale: ol.scale, dir: trimmed, tmp: 0, layers: out_layers, head: head}
+  if loaded == 0 {
+    free_q35_lora(res)
+    return Err("no matching Qwen3.5 LoRA tensors found in ${trimmed}")
+  }
+  let tmp = vk.xv_alloc(Q35_CHUNK * ol.rank * 4)
+  if tmp == 0 {
+    free_q35_lora(res)
+    return Err("lora scratch alloc: ${vk.xv_last_error()}")
+  }
+  Ok((Q35Lora{rank: ol.rank, scale: ol.scale, dir: trimmed, tmp: tmp, layers: out_layers, head: head}, loaded))
+}
+
+fn load_g4_lora(fs: Fs, dir: Str, n_layers: Int) -> (G4Lora, Int) ! Str uses (ffi, fs.read) {
+  let trimmed = dir.trim()
+  if trimmed == "" {
+    return Ok((empty_g4_lora(), 0))
+  }
+  let ol = open_lora_dir(fs, trimmed)?
+  var out_layers: List[G4LoraLayer] = []
+  var loaded = 0
+  for il in 0..n_layers {
+    let prefs = ["language_model.model.layers.${il}.", "model.layers.${il}."]
+    let q = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.q_proj", ol.rank)?
+    let k = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.k_proj", ol.rank)?
+    let v = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.v_proj", ol.rank)?
+    let o = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.o_proj", ol.rank)?
+    let gate = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "mlp.gate_proj", ol.rank)?
+    let up = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "mlp.up_proj", ol.rank)?
+    let down = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "mlp.down_proj", ol.rank)?
+    if q.a != 0 { loaded += 1 }
+    if k.a != 0 { loaded += 1 }
+    if v.a != 0 { loaded += 1 }
+    if o.a != 0 { loaded += 1 }
+    if gate.a != 0 { loaded += 1 }
+    if up.a != 0 { loaded += 1 }
+    if down.a != 0 { loaded += 1 }
+    out_layers.push(G4LoraLayer{q: q, k: k, v: v, o: o, gate: gate, up: up, down: down})
+  }
+  let head = lora_load_pair(ol.raw, ol.data_off, ol.lf, ["language_model.", ""], "lm_head", ol.rank)?
+  if head.a != 0 { loaded += 1 }
+
+  let res = G4Lora{rank: ol.rank, scale: ol.scale, dir: trimmed, tmp: 0, layers: out_layers, head: head}
+  if loaded == 0 {
+    free_g4_lora(res)
+    return Err("no matching Gemma4 LoRA tensors found in ${trimmed}")
+  }
+  let tmp = vk.xv_alloc(G4_CHUNK * ol.rank * 4)
+  if tmp == 0 {
+    free_g4_lora(res)
+    return Err("lora scratch alloc: ${vk.xv_last_error()}")
+  }
+  Ok((G4Lora{rank: ol.rank, scale: ol.scale, dir: trimmed, tmp: tmp, layers: out_layers, head: head}, loaded))
+}

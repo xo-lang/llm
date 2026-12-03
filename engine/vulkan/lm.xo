@@ -12,33 +12,61 @@ type Cache = chat.Cache
 type SampleOpts = chat.SampleOpts
 
 // Tracks the exact token history held inside Qwen 3.5's recurrent DeltaNet GPU state,
-// plus a saved checkpoint position (mark_len) for fast multi-turn prefix rewind.
+// plus a saved checkpoint position (mark_len) and active dynamic LoRA adapter.
 struct Q35State {
   held: List[Int]
   mark_len: Int
+  lora: Q35Lora
 }
 
 enum Lm {
   Llama(m: LlamaModel)
   Qwen35(m: Q35Model, st: Mutex[Q35State], think: Bool)
-  Gemma4(m: G4Model)
+  Gemma4(m: G4Model, lora: Mutex[G4Lora])
+}
+
+fn parse_prefill_mode(s: Str) -> Int {
+  if s == "f32" { return 1 }
+  if s == "f16" { return 2 }
+  if s == "coop" { return 3 }
+  0
 }
 
 fn load_lm_and_tok(os: Os, path: Str, slots: Int) -> (Lm, chat.Tokenizer) ! Str {
+  let lora_dir = os.env.get("XO_VULKAN_LORA") ?? (os.env.get("XO_Q35_LORA") ?? "")
+  let pmode = parse_prefill_mode(os.env.get("XO_VULKAN_PREFILL") ?? "")
   if path.ends_with(".gguf") {
     let f = open_gguf(path)?
     let arch = gguf_str(f, "general.architecture", "")
     let tk = gguf_tokenizer(f)?
     let ctx = Int.parse(os.env.get("XO_VULKAN_CTX") ?? "8192") ?? 8192
     if arch == "qwen35" {
-      let m = load_qwen35_gguf(f, ctx)?
+      var m = load_qwen35_gguf(f, ctx)?
+      m.ks.core.prefill_mode = pmode
       let think = (os.env.get("XO_VULKAN_THINK") ?? "0") == "1"
-      let st = Mutex.new(Q35State{held: [], mark_len: -1})
+      let (lora, n_pairs) = if lora_dir.trim() != "" {
+        load_q35_lora(os.fs, lora_dir, m.layers)?
+      } else {
+        (empty_q35_lora(), 0)
+      }
+      if n_pairs > 0 {
+        os.stdio.eprintln("vulkan qwen35: loaded dynamic LoRA from ${lora.dir} (rank=${lora.rank}, scale=${lora.scale}, ${n_pairs} pairs)")
+      }
+      let st = Mutex.new(Q35State{held: [], mark_len: -1, lora: lora})
       return Ok((Lm.Qwen35(m: m, st: st, think: think), tk))
     }
     if arch == "gemma4" {
-      let m = load_gemma4_gguf(f, ctx, slots)?
-      return Ok((Lm.Gemma4(m: m), tk))
+      var m = load_gemma4_gguf(f, ctx, slots)?
+      m.ks.core.prefill_mode = pmode
+      let (lora, n_pairs) = if lora_dir.trim() != "" {
+        load_g4_lora(os.fs, lora_dir, m.layers.len())?
+      } else {
+        (empty_g4_lora(), 0)
+      }
+      if n_pairs > 0 {
+        os.stdio.eprintln("vulkan gemma4: loaded dynamic LoRA from ${lora.dir} (rank=${lora.rank}, scale=${lora.scale}, ${n_pairs} pairs)")
+      }
+      return Ok((Lm.Gemma4(m: m, lora: Mutex.new(lora)), tk))
     }
     return Err("unsupported GGUF architecture: ${arch}")
   }
@@ -60,7 +88,7 @@ fn (n: Lm) max_pos() -> Int {
   match n {
     Lm.Llama(_) => MAX_POS
     Lm.Qwen35(m, _, _) => m.max_pos
-    Lm.Gemma4(m) => m.max_pos
+    Lm.Gemma4(m, _) => m.max_pos
   }
 }
 
@@ -77,7 +105,7 @@ fn (n: Lm) kv_slots() -> (List[Int], List[Int], List[Int]) {
         va.push(ly.values)
       }
     }
-    Lm.Gemma4(m) => {
+    Lm.Gemma4(m, _) => {
       for ly in m.layers {
         w.push(ly.kvh * ly.hd)
         ka.push(ly.keys)
@@ -97,7 +125,7 @@ fn (n: Lm) take_slot() -> Int {
       l = l[0..l.len() - 1]
       s
     })
-    Lm.Gemma4(m) => m.free.with(fn(var l) {
+    Lm.Gemma4(m, _) => m.free.with(fn(var l) {
       if l.is_empty() { return -1 }
       let s = l[l.len() - 1]
       l = l[0..l.len() - 1]
@@ -134,12 +162,16 @@ fn (n: Lm) warm() -> Int uses ffi {
   n.bind(0)
   let (_, us) = match n {
     Lm.Llama(m) => llama_step(m, [1], 0, true)
-    Lm.Qwen35(m, _, _) => {
-      let r = q35_step(m, [1], 0, true)
+    Lm.Qwen35(m, st, _) => {
+      let lora = st.with(fn(var s) { s.lora })
+      let r = q35_step_lora(m, lora, [1], 0, true)
       q35_reset_state(m)
       r
     }
-    Lm.Gemma4(m) => g4_step(m, [m.bos_id], 0, true)
+    Lm.Gemma4(m, lcell) => {
+      let lora = lcell.with(fn(var l) { l })
+      g4_step_lora(m, lora, [m.bos_id], 0, true)
+    }
   }
   us
 }
@@ -147,8 +179,8 @@ fn (n: Lm) warm() -> Int uses ffi {
 // Reconciles Qwen 3.5's recurrent DeltaNet GPU state to match `target_pos` before
 // feeding `ids`, using the saved checkpoint when possible or replaying held tokens.
 fn q35_sync_and_run(m: Q35Model, st: Mutex[Q35State], ids: List[Int], target_pos: Int, want: Bool, save_mark: Bool) -> Int uses ffi {
-  let (held_now, mark_len) = st.with(fn(var s) {
-    (s.held, s.mark_len)
+  let (held_now, mark_len, lora) = st.with(fn(var s) {
+    (s.held, s.mark_len, s.lora)
   })
   var replay: List[Int] = []
   var cur_pos = held_now.len()
@@ -168,7 +200,7 @@ fn q35_sync_and_run(m: Q35Model, st: Mutex[Q35State], ids: List[Int], target_pos
     }
   }
   if !replay.is_empty() {
-    if q35_read(m, replay, cur_pos, false) < 0 {
+    if q35_read_lora(m, lora, replay, cur_pos, false) < 0 {
       return -1
     }
     cur_pos += replay.len()
@@ -180,14 +212,14 @@ fn q35_sync_and_run(m: Q35Model, st: Mutex[Q35State], ids: List[Int], target_pos
   var tok = -1
   if save_mark && ids.len() > 8 {
     let split = ids.len() - 8
-    if q35_read(m, ids[0..split], cur_pos, false) < 0 {
+    if q35_read_lora(m, lora, ids[0..split], cur_pos, false) < 0 {
       return -1
     }
     q35_save_checkpoint(m)
     next_mark = cur_pos + split
-    tok = q35_read(m, ids[split..ids.len()], cur_pos + split, want)
+    tok = q35_read_lora(m, lora, ids[split..ids.len()], cur_pos + split, want)
   } else {
-    tok = q35_read(m, ids, cur_pos, want)
+    tok = q35_read_lora(m, lora, ids, cur_pos, want)
   }
   if tok < 0 {
     return -1
@@ -223,11 +255,12 @@ fn (n: Lm) read(ids: List[Int], cache: Cache) -> (Int, Cache) uses ffi {
       let tok = llama_read(m, ids, c.len, true)
       (tok, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
     }
-    Lm.Gemma4(m) => {
+    Lm.Gemma4(m, lcell) => {
       let c = n.ensure(cache)
       if c.keys.is_empty() { return (-1, c) }
       n.bind(c.keys[0])
-      let tok = g4_read(m, ids, c.len, true)
+      let lora = lcell.with(fn(var l) { l })
+      let tok = g4_read_lora(m, lora, ids, c.len, true)
       (tok, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
     }
   }
@@ -246,11 +279,12 @@ fn (n: Lm) step(ids: List[Int], cache: Cache) -> (Int, Cache) uses ffi {
       let (tok, _) = llama_step(m, ids, c.len, true)
       (tok, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
     }
-    Lm.Gemma4(m) => {
+    Lm.Gemma4(m, lcell) => {
       let c = n.ensure(cache)
       if c.keys.is_empty() { return (-1, c) }
       n.bind(c.keys[0])
-      let (tok, _) = g4_step(m, ids, c.len, true)
+      let lora = lcell.with(fn(var l) { l })
+      let (tok, _) = g4_step_lora(m, lora, ids, c.len, true)
       (tok, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
     }
   }
@@ -269,11 +303,12 @@ fn (n: Lm) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) uses ffi {
       let tok = llama_read(m, ids, c.len, false)
       (tok >= 0, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
     }
-    Lm.Gemma4(m) => {
+    Lm.Gemma4(m, lcell) => {
       let c = n.ensure(cache)
       if c.keys.is_empty() { return (false, c) }
       n.bind(c.keys[0])
-      let tok = g4_read(m, ids, c.len, false)
+      let lora = lcell.with(fn(var l) { l })
+      let tok = g4_read_lora(m, lora, ids, c.len, false)
       (tok >= 0, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
     }
   }
@@ -287,7 +322,7 @@ fn (n: Lm) key() -> Int uses ffi {
   match n {
     Lm.Llama(m) => m.kv_key
     Lm.Qwen35(_, _, _) => 0
-    Lm.Gemma4(_) => 0
+    Lm.Gemma4(_, _) => 0
   }
 }
 
@@ -337,19 +372,90 @@ fn (n: Lm) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List
   (outs, next)
 }
 
-// Temperature + top-p + banned-token sampling over the last step's logits buffer.
+// Temperature + top-p + banned/allowed-token sampling over the last step's logits buffer.
 fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses ffi {
   let temp = opts.temp
   let top_p = opts.top_p
   let banned = opts.banned
+  let allowed = opts.allowed
   let u = Float(opts.seed) / 2147483648.0
   let has_ban = !banned.is_empty()
-  if temp <= 0.0 && !has_ban {
+  let has_allow = !allowed.is_empty()
+  if temp <= 0.0 && !has_ban && !has_allow {
     return -1
   }
   let lv = vk.xv_read(buf).view[Float32]()
   if lv.len() < vocab {
     return -1
+  }
+  if has_allow {
+    if temp <= 0.0 {
+      var best_id = -1
+      var best_v = Float32(-1000000000.0)
+      for id in allowed {
+        if id >= 0 && id < vocab && (!has_ban || !banned.contains(id)) {
+          let v = lv[id]
+          if best_id < 0 || v > best_v {
+            best_id = id
+            best_v = v
+          }
+        }
+      }
+      return best_id
+    }
+    var top32 = Float32(-1000000000.0)
+    var has_top = false
+    var ids: List[Int] = []
+    var ps: List[Float] = []
+    for id in allowed {
+      if id >= 0 && id < vocab && (!has_ban || !banned.contains(id)) {
+        let v = lv[id]
+        if !has_top || v > top32 {
+          top32 = v
+          has_top = true
+        }
+        ids.push(id)
+        ps.push(Float(v))
+      }
+    }
+    if !has_top || ids.is_empty() {
+      return -1
+    }
+    let top = Float(top32)
+    let ctop = if cap > 0.0 { cap * (top / cap).tanh() } else { top }
+    var total = 0.0
+    for (j, x) in ps.indexed() {
+      let c = if cap > 0.0 { cap * (x / cap).tanh() } else { x }
+      let p = ((c - ctop) / temp).exp()
+      ps[j] = p
+      total = total + p
+    }
+    var order: List[Int] = []
+    var used: List[Bool] = []
+    for _ in ps {
+      used.push(false)
+    }
+    var mass = 0.0
+    let want = if top_p <= 0.0 || top_p > 1.0 { 1.0 } else { top_p }
+    while order.len() < ps.len() && mass < want * total {
+      var best = -1
+      for (j, p) in ps.indexed() {
+        if !used[j] && (best < 0 || p > ps[best]) {
+          best = j
+        }
+      }
+      used[best] = true
+      order.push(best)
+      mass = mass + ps[best]
+    }
+    var r = u * mass
+    for j in order {
+      r = r - ps[j]
+      if r <= 0.0 {
+        return ids[j]
+      }
+    }
+    return ids[order[order.len() - 1]]
   }
   if temp <= 0.0 {
     var best_id = -1
@@ -447,7 +553,7 @@ fn (n: Lm) sample_last(opts: SampleOpts) -> Int uses ffi {
   match n {
     Lm.Llama(m) => sample_logits(m.logits, m.cfg.vocab, 0.0, opts)
     Lm.Qwen35(m, _, _) => sample_logits(m.logits, m.vocab, 0.0, opts)
-    Lm.Gemma4(m) => sample_logits(m.logits, m.vocab, m.softcap, opts)
+    Lm.Gemma4(m, _) => sample_logits(m.logits, m.vocab, m.softcap, opts)
   }
 }
 
@@ -458,7 +564,7 @@ fn (n: Lm) truncate(cache: Cache, k: Int) -> Cache uses ffi {
 fn (n: Lm) fork(cache: Cache, k: Int) -> Cache uses ffi {
   match n {
     Lm.Qwen35(_, _, _) => Cache{keys: [0], values: [], len: 0}
-    Lm.Llama(_) | Lm.Gemma4(_) => {
+    Lm.Llama(_) | Lm.Gemma4(_, _) => {
       let s = n.take_slot()
       if s < 0 || cache.keys.is_empty() {
         return Cache{keys: if s < 0 { [] } else { [s] }, values: [], len: 0}
@@ -484,7 +590,7 @@ fn (n: Lm) free(cache: Cache) uses ffi {
   let s = cache.keys[0]
   match n {
     Lm.Llama(m) => m.free.with(fn(var l) { l.push(s) })
-    Lm.Gemma4(m) => m.free.with(fn(var l) { l.push(s) })
+    Lm.Gemma4(m, _) => m.free.with(fn(var l) { l.push(s) })
     Lm.Qwen35(_, _, _) => {}
   }
 }
@@ -499,29 +605,77 @@ fn (n: Lm) is_eos(tok: Int) -> Bool {
   match n {
     Lm.Llama(m) => tok == m.cfg.eos
     Lm.Qwen35(m, _, _) => m.eos_ids.contains(tok)
-    Lm.Gemma4(m) => m.eos_ids.contains(tok)
+    Lm.Gemma4(m, _) => m.eos_ids.contains(tok)
   }
 }
 
 fn (n: Lm) is_gemma() -> Bool {
   match n {
-    Lm.Gemma4(_) => true
+    Lm.Gemma4(_, _) => true
     Lm.Llama(_) | Lm.Qwen35(_, _, _) => false
   }
 }
 
+fn (n: Lm) adapted() -> Bool {
+  match n {
+    Lm.Llama(_) => false
+    Lm.Qwen35(_, st, _) => st.with(fn(var s) { s.lora.rank > 0 })
+    Lm.Gemma4(_, lcell) => lcell.with(fn(var l) { l.rank > 0 })
+  }
+}
+
 fn (n: Lm) last_error() -> Str uses ffi { vk.xv_last_error() }
-fn (n: Lm) stats() -> Str uses ffi { "\"live_handles\":${vk.xv_live()},\"peak_bytes\":${vk.xv_peak_footprint()}" }
+
+fn (n: Lm) stats() -> Str uses ffi {
+  let (lr, ldir) = match n {
+    Lm.Llama(_) => (0, "")
+    Lm.Qwen35(_, st, _) => st.with(fn(var s) { (s.lora.rank, s.lora.dir) })
+    Lm.Gemma4(_, lcell) => lcell.with(fn(var l) { (l.rank, l.dir) })
+  }
+  "\"live_handles\":${vk.xv_live()},\"peak_bytes\":${vk.xv_peak_footprint()},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)}"
+}
 
 fn (n: Lm) id() -> Str {
   match n {
     Lm.Llama(_) => "xo-vulkan"
     Lm.Qwen35(_, _, think) => if think { "qwen3-think" } else { "qwen3-vulkan" }
-    Lm.Gemma4(_) => "gemma4-vulkan"
+    Lm.Gemma4(_, _) => "gemma4-vulkan"
   }
 }
 
 fn (n: Lm) room() -> Int { n.max_pos() }
-fn (n: Lm) set_lora(_fs: Fs, _dir: Str) -> Str ! Str uses (ffi, fs.read) {
-  Err("dynamic LoRA hot-swap arrives in Phase 3")
+
+fn (n: Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str uses (ffi, fs.read) {
+  match n {
+    Lm.Llama(_) => Err("dynamic LoRA hot-swap is supported on Qwen 3.5 and Gemma 4")
+    Lm.Qwen35(m, st, _) => {
+      let (new_lora, loaded) = load_q35_lora(fs, dir, m.layers)?
+      let old_lora = st.with(fn(var s) {
+        let prev = s.lora
+        s.lora = new_lora
+        s.held = []
+        s.mark_len = -1
+        prev
+      })
+      free_q35_lora(old_lora)
+      q35_reset_state(m)
+      if loaded == 0 {
+        return Ok("unloaded LoRA adapter")
+      }
+      Ok("loaded rank=${new_lora.rank} scale=${new_lora.scale} pairs=${loaded}")
+    }
+    Lm.Gemma4(m, lcell) => {
+      let (new_lora, loaded) = load_g4_lora(fs, dir, m.layers.len())?
+      let old_lora = lcell.with(fn(var l) {
+        let prev = l
+        l = new_lora
+        prev
+      })
+      free_g4_lora(old_lora)
+      if loaded == 0 {
+        return Ok("unloaded LoRA adapter")
+      }
+      Ok("loaded rank=${new_lora.rank} scale=${new_lora.scale} pairs=${loaded}")
+    }
+  }
 }
