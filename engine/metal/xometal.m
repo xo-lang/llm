@@ -459,12 +459,14 @@ int64_t xg_buffer_in_place(const unsigned char *data, int64_t n) {
 }
 
 int64_t xg_alloc(int64_t n) {
-  if (!ready() || n <= 0) { fail(@"empty buffer"); return 0; }
-  id<MTLBuffer> b = [dev newBufferWithLength:(NSUInteger)n options:MTLResourceStorageModeShared];
-  // a new buffer is zero filled by Metal; clearing it again here would
-  // touch every page of scratch space that may never be used
-  if (!b) { fail(@"buffer allocation failed"); return 0; }
-  return keep(b);
+  @autoreleasepool {
+    if (!ready() || n <= 0) { fail(@"empty buffer"); return 0; }
+    id<MTLBuffer> b = [dev newBufferWithLength:(NSUInteger)n options:MTLResourceStorageModeShared];
+    // a new buffer is zero filled by Metal; clearing it again here would
+    // touch every page of scratch space that may never be used
+    if (!b) { fail(@"buffer allocation failed"); return 0; }
+    return keep(b);
+  }
 }
 
 static int64_t run(int64_t kernel, int64_t *hs, int64_t gx, int64_t gy, int64_t threads, uint32_t *ps) {
@@ -679,14 +681,16 @@ void xg_conc_set(int64_t level) { conc_on = level < 0 ? 0 : level > 7 ? 7 : (int
 int64_t xg_conc(void) { if (conc_on < 0) { const char *e = getenv("XO_METAL_CONC"); conc_on = e && e[0] >= '1' && e[0] <= '7' ? e[0] - '0' : 0; } return conc_on; }
 
 void xg_begin(void) {
-  if (!ready()) return;
-  batch_t0 = mach_absolute_time();
-  batch_cb = [queue commandBuffer];
-  batch_enc = new_enc(batch_cb);
-  free_next = 0;
-  batch_bad = 0;
-  batch_runs = 0;
-  batch_sent = [NSMutableArray array];
+  @autoreleasepool {
+    if (!ready()) return;
+    batch_t0 = mach_absolute_time();
+    batch_cb = [queue commandBuffer];
+    batch_enc = new_enc(batch_cb);
+    free_next = 0;
+    batch_bad = 0;
+    batch_runs = 0;
+    batch_sent = [NSMutableArray array];
+  }
 }
 
 // The i-th sample buffer, made on its first use (nil when it cannot be).
@@ -706,6 +710,7 @@ static id<MTLCounterSampleBuffer> prof_buf(NSUInteger i) {
 
 int64_t xg_add(int64_t kernel, const int64_t *bufs, int64_t buf_count,
                int64_t gx, int64_t gy, int64_t group_width, const uint32_t *params, int64_t count) {
+  @autoreleasepool {
   if (!batch_enc) { fail(@"xg_add outside a batch"); return -1; }
   id<MTLComputePipelineState> p = get(kernel);
   if (!p || buf_count > 29) { fail(@"no such kernel, or more than 29 buffers"); batch_bad = 1; return -1; }
@@ -803,6 +808,7 @@ int64_t xg_add(int64_t kernel, const int64_t *bufs, int64_t buf_count,
     batch_enc = new_enc(batch_cb);
   }
   return 0;
+  }
 }
 
 // XO_METAL_CBLOG=1 (task #1051): after each batch's wait, one stderr line: the parts (command buffers), the
@@ -875,7 +881,9 @@ int64_t xg_wait(void) {
 // The oldest batch in flight is no longer waited for (it still runs,
 // and before anything handed over after it).
 void xg_forget(void) {
-  if (flying.count > 0) [flying removeObjectAtIndex:0];
+  @autoreleasepool {
+    if (flying.count > 0) [flying removeObjectAtIndex:0];
+  }
 }
 
 // (task #987: the microseconds of every xg_commit batch from xg_begin to the wait's return, and of the part
@@ -950,18 +958,22 @@ int64_t xg_commit(void) {
 }
 
 xg_bytes xg_read_at(int64_t buffer, int64_t offset, int64_t n) {
-  xg_bytes out = {0, 0};
-  id<MTLBuffer> b = get(buffer);
-  if (!b || offset < 0 || n < 0 || (NSUInteger)(offset + n) > b.length) { fail(@"read outside a buffer"); return out; }
-  out.p = (const char *)b.contents + offset;
-  out.n = n;
-  return out;
+  @autoreleasepool {
+    xg_bytes out = {0, 0};
+    id<MTLBuffer> b = get(buffer);
+    if (!b || offset < 0 || n < 0 || (NSUInteger)(offset + n) > b.length) { fail(@"read outside a buffer"); return out; }
+    out.p = (const char *)b.contents + offset;
+    out.n = n;
+    return out;
+  }
 }
 
 void xg_write_at(int64_t buffer, int64_t offset, const unsigned char *data, int64_t n) {
-  id<MTLBuffer> b = get(buffer);
-  if (!b || offset < 0 || n <= 0 || (NSUInteger)(offset + n) > b.length) return;
-  memcpy((char *)b.contents + offset, data, (size_t)n);
+  @autoreleasepool {
+    id<MTLBuffer> b = get(buffer);
+    if (!b || offset < 0 || n <= 0 || (NSUInteger)(offset + n) > b.length) return;
+    memcpy((char *)b.contents + offset, data, (size_t)n);
+  }
 }
 
 // File ranges read straight into a buffer's memory, several at once
@@ -994,10 +1006,12 @@ void xg_fread_cached(int64_t on) {
   for (NSString *k in fr_fds) fcntl(((NSNumber *)fr_fds[k]).intValue, F_NOCACHE, fr_cached ? 0 : 1);
 }
 struct xg_win xg_contents(int64_t buffer) {
-  struct xg_win w = {0, 0};
-  id<MTLBuffer> b = get(buffer);
-  if (b) { w.p = b.contents; w.n = (int64_t)b.length; }
-  return w;
+  @autoreleasepool {
+    struct xg_win w = {0, 0};
+    id<MTLBuffer> b = get(buffer);
+    if (b) { w.p = b.contents; w.n = (int64_t)b.length; }
+    return w;
+  }
 }
 int64_t xg_now_us(void) {
   mach_timebase_info_data_t tb;
@@ -1220,12 +1234,14 @@ int64_t xg_fread_chain_wait(int64_t stage) {
 }
 
 xg_bytes xg_read(int64_t buffer) {
-  xg_bytes out = {0, 0};
-  id<MTLBuffer> b = get(buffer);
-  if (!b) { fail(@"no such buffer"); return out; }
-  out.p = b.contents;
-  out.n = (int64_t)b.length;
-  return out;
+  @autoreleasepool {
+    xg_bytes out = {0, 0};
+    id<MTLBuffer> b = get(buffer);
+    if (!b) { fail(@"no such buffer"); return out; }
+    out.p = b.contents;
+    out.n = (int64_t)b.length;
+    return out;
+  }
 }
 
 int64_t xg_last_gpu_us(void) { return last_gpu_us; }
@@ -1234,65 +1250,81 @@ int64_t xg_last_encode_us(void) { return last_encode_us; }
 void xg_group_rows(int64_t rows) { group_rows = rows < 1 ? 1 : rows; }
 
 int64_t xg_alias(void) {
-  if (!ready()) return 0;
-  [lock lock];
-  int64_t h = next_id++;
-  aliases[@(h)] = @0;
-  [lock unlock];
-  return h;
+  @autoreleasepool {
+    if (!ready()) return 0;
+    [lock lock];
+    int64_t h = next_id++;
+    aliases[@(h)] = @0;
+    [lock unlock];
+    return h;
+  }
 }
 
 void xg_point_at(int64_t alias, int64_t buffer, int64_t offset) {
-  [lock lock];
-  if (aliases[@(alias)]) {
-    aliases[@(alias)] = @(buffer);
-    alias_at[@(alias)] = @(offset);
-    rc_drop(alias);
+  @autoreleasepool {
+    [lock lock];
+    if (aliases[@(alias)]) {
+      aliases[@(alias)] = @(buffer);
+      alias_at[@(alias)] = @(offset);
+      rc_drop(alias);
+    }
+    [lock unlock];
   }
-  [lock unlock];
 }
 
 void xg_point(int64_t alias, int64_t buffer) { xg_point_at(alias, buffer, 0); }
 
 int64_t xg_target(int64_t handle) {
-  [lock lock];
-  int64_t t = target(handle);
-  [lock unlock];
-  return t;
+  @autoreleasepool {
+    [lock lock];
+    int64_t t = target(handle);
+    [lock unlock];
+    return t;
+  }
 }
 
 void xg_copy_at(int64_t dst, int64_t doff, int64_t src, int64_t soff, int64_t n) {
-  id<MTLBuffer> d = get(dst), s = get(src);
-  if (!d || !s || n <= 0 || doff < 0 || soff < 0 || (NSUInteger)(doff + n) > d.length || (NSUInteger)(soff + n) > s.length) return;
-  memmove((char *)d.contents + doff, (char *)s.contents + soff, (size_t)n);
+  @autoreleasepool {
+    id<MTLBuffer> d = get(dst), s = get(src);
+    if (!d || !s || n <= 0 || doff < 0 || soff < 0 || (NSUInteger)(doff + n) > d.length || (NSUInteger)(soff + n) > s.length) return;
+    memmove((char *)d.contents + doff, (char *)s.contents + soff, (size_t)n);
+  }
 }
 
 int64_t xg_len(int64_t buffer) {
-  id<MTLBuffer> b = get(buffer);
-  return b ? (int64_t)b.length : 0;
+  @autoreleasepool {
+    id<MTLBuffer> b = get(buffer);
+    return b ? (int64_t)b.length : 0;
+  }
 }
 
 void xg_copy(int64_t dst, int64_t src, int64_t n) {
-  id<MTLBuffer> d = get(dst), s = get(src);
-  if (!d || !s || n <= 0 || (NSUInteger)n > d.length || (NSUInteger)n > s.length) return;
-  memcpy(d.contents, s.contents, (size_t)n);
+  @autoreleasepool {
+    id<MTLBuffer> d = get(dst), s = get(src);
+    if (!d || !s || n <= 0 || (NSUInteger)n > d.length || (NSUInteger)n > s.length) return;
+    memcpy(d.contents, s.contents, (size_t)n);
+  }
 }
 
 void xg_zero(int64_t buffer) {
-  id<MTLBuffer> b = get(buffer);
-  if (b) memset(b.contents, 0, b.length);
+  @autoreleasepool {
+    id<MTLBuffer> b = get(buffer);
+    if (b) memset(b.contents, 0, b.length);
+  }
 }
 
 void xg_free(int64_t handle) {
-  [lock lock];
-  id gone = objs[@(handle)];
-  if (gone && inplace) [inplace removeObject:gone];
-  [objs removeObjectForKey:@(handle)];
-  [offs removeObjectForKey:@(handle)];
-  [aliases removeObjectForKey:@(handle)];
-  [alias_at removeObjectForKey:@(handle)];
-  rc_clear();
-  [lock unlock];
+  @autoreleasepool {
+    [lock lock];
+    id gone = objs[@(handle)];
+    if (gone && inplace) [inplace removeObject:gone];
+    [objs removeObjectForKey:@(handle)];
+    [offs removeObjectForKey:@(handle)];
+    [aliases removeObjectForKey:@(handle)];
+    [alias_at removeObjectForKey:@(handle)];
+    rc_clear();
+    [lock unlock];
+  }
 }
 
 int64_t xg_peak_footprint(void) {
