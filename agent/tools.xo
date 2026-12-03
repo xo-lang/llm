@@ -384,6 +384,18 @@ pub fn quick_xo_check(os: Os, workspace: Str, xo_bin: Str) -> Str uses proc {
 
 /// Run `xo check .` and (if check passes) `xo test .` in `workspace`.
 /// Returns `(passed, summary_text)` for the mandatory verification gate.
+const BOUNDED_SH_WRAPPER = "kill_tree(){ for c in $(pgrep -P \"$1\" 2>/dev/null); do kill_tree \"$c\"; done; kill -9 \"$1\" 2>/dev/null || true; }; tree_rss(){ local s=0; local r=$(ps -o rss= -p \"$1\" 2>/dev/null | tr -d \" \"); [ -n \"$r\" ] && s=$((s+r)); for c in $(pgrep -P \"$1\" 2>/dev/null); do local cr=$(tree_rss \"$c\"); s=$((s+cr)); done; echo \"$s\"; }; /bin/sh -c \"$1\" & P=$!; i=0; lim=$(($2*2)); while [ \"$i\" -lt \"$lim\" ]; do kill -0 \"$P\" 2>/dev/null || break; rss=$(tree_rss \"$P\"); if [ \"$rss\" -gt \"$3\" ]; then kill_tree \"$P\"; wait \"$P\" 2>/dev/null || true; echo \"[killed: child exceeded memory limit ($rss KB > $3 KB) - likely infinite allocation loop]\" >&2; exit 137; fi; sleep 0.5; i=$((i+1)); done; if kill -0 \"$P\" 2>/dev/null; then kill_tree \"$P\"; wait \"$P\" 2>/dev/null || true; echo \"[killed: child exceeded $2s timeout - likely infinite loop]\" >&2; exit 124; fi; wait \"$P\""
+
+/// Run a shell command in `root` with strict wall-clock timeout and child-tree RSS cap
+/// so buggy generated code (e.g. infinite allocation loops in `xo test`) is killed safely.
+pub fn run_bounded_shell(os: Os, root: Str, cmd_str: Str, timeout_s: Int, max_rss_kb: Int) -> (Int, Str) uses proc {
+  let res = os.proc.cmd("/bin/sh", ["-c", BOUNDED_SH_WRAPPER, "_", cmd_str, "${timeout_s}", "${max_rss_kb}"]).dir(root).merge_stderr().output()
+  match res {
+    Ok(out) => (out.code, (out.stdout.to_str_lossy()).trim())
+    Err(e) => (1, "error running command: ${e}")
+  }
+}
+
 pub fn verify_xo_workspace(os: Os, workspace: Str, xo_bin: Str) -> (Bool, Str) uses (fs.read, proc) {
   let root = path.clean(path.eval_symlinks(os.fs, workspace) ?? _ => workspace)
   // Only run Xo verification when workspace has xo.mod.
@@ -400,17 +412,11 @@ pub fn verify_xo_workspace(os: Os, workspace: Str, xo_bin: Str) -> (Bool, Str) u
     }
     Err(e) => return (false, "xo check error: ${e}")
   }
-  let tst = os.proc.cmd(xo_bin, ["test", "."]).dir(root).merge_stderr().output()
-  match tst {
-    Ok(out) => {
-      if out.code != 0 {
-        let body = truncate_str((out.stdout.to_str_lossy()).trim(), 1600)
-        return (false, "xo test FAILED:\n${body}")
-      }
-      (true, "xo check & xo test: OK")
-    }
-    Err(e) => (false, "xo test error: ${e}")
+  let (tcode, tbody) = run_bounded_shell(os, root, "\"${xo_bin}\" test --timeout=12s .", 20, 4194304)
+  if tcode != 0 {
+    return (false, "xo test FAILED:\n${truncate_str(tbody, 1600)}")
   }
+  (true, "xo check & xo test: OK")
 }
 
 pub fn exec_read(fs: Fs, workspace: Str, inp: json.Value, max_lines: Int = 240, max_bytes: Int = 11000) -> Str uses fs.read {
@@ -672,18 +678,12 @@ pub fn exec_bash(os: Os, workspace: Str, xo_bin: Str, inp: json.Value, max_bytes
   } else {
     raw_cmd
   }
-  let res = os.proc.cmd("/bin/sh", ["-c", cmd_str]).dir(root).merge_stderr().output()
-  match res {
-    Ok(out) => {
-      let body = (out.stdout.to_str_lossy()).trim()
-      let trimmed = truncate_str(body, if max_bytes > 0 { max_bytes } else { 12000 })
-      if out.code == 0 {
-        if trimmed == "" { "OK (exit 0)" } else { trimmed }
-      } else {
-        "exit ${out.code}\n${trimmed}"
-      }
-    }
-    Err(e) => "error running command: ${e}"
+  let (code, body) = run_bounded_shell(os, root, cmd_str, 25, 4194304)
+  let trimmed = truncate_str(body, if max_bytes > 0 { max_bytes } else { 12000 })
+  if code == 0 {
+    if trimmed == "" { "OK (exit 0)" } else { trimmed }
+  } else {
+    "exit ${code}\n${trimmed}"
   }
 }
 
