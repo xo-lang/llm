@@ -1,0 +1,61 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Parallel argmax reduction (64 elements -> 1 per workgroup) with lowest-index tie-breaking.
+// Round 1 (is_first = 1): reads in_v[0..count-1], outputs (max_val, best_idx) per group of 64.
+// Subsequent rounds (is_first = 0): reads (in_v, in_i) from previous round.
+// Dispatch: gx = (count + 63) / 64, gy = 1, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufInV { float in_v[]; };
+layout(set = 0, binding = 1) readonly buffer BufInI { uint in_i[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOutV { float out_v[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOutI { uint out_i[]; };
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint is_first;
+} p;
+
+shared float s_val[8];
+shared uint s_idx[8];
+
+void main() {
+  uint wg = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint at = wg * 64u + tid;
+  bool valid = at < p.count;
+
+  float neg_inf = uintBitsToFloat(0xFF800000u);
+  float val = valid ? in_v[at] : neg_inf;
+  uint idx = valid ? (p.is_first != 0u ? at : in_i[at]) : 0xFFFFFFFFu;
+
+  float sm = subgroupMax(val);
+  uint si = subgroupMin((valid && val == sm) ? idx : 0xFFFFFFFFu);
+
+  if (gl_NumSubgroups == 1u) {
+    if (tid == 0u) {
+      out_v[wg] = sm;
+      out_i[wg] = si;
+    }
+    return;
+  }
+
+  if (gl_SubgroupInvocationID == 0u) {
+    s_val[gl_SubgroupID] = sm;
+    s_idx[gl_SubgroupID] = si;
+  }
+  barrier();
+
+  if (gl_SubgroupID == 0u) {
+    bool v2 = gl_SubgroupInvocationID < gl_NumSubgroups;
+    float fv = v2 ? s_val[gl_SubgroupInvocationID] : neg_inf;
+    uint fi = v2 ? s_idx[gl_SubgroupInvocationID] : 0xFFFFFFFFu;
+    float gm = subgroupMax(fv);
+    uint gi = subgroupMin((v2 && fv == gm) ? fi : 0xFFFFFFFFu);
+    if (gl_SubgroupInvocationID == 0u) {
+      out_v[wg] = gm;
+      out_i[wg] = gi;
+    }
+  }
+}

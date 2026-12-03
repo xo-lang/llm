@@ -1,0 +1,468 @@
+// Numerical unit tests for Vulkan compute kernels against CPU references.
+use c "xovulkan.h" link "libxovulkan.a" as vk
+
+fn test_gen(n: Int, seed: Int) -> List[Float32] {
+  var x = seed
+  var out: List[Float32] = []
+  for _ in 0..n {
+    x = (x * 1103515245 + 12345) % 2147483648
+    out.push(Float32(Float(x % 2001 - 1000) / 1000.0))
+  }
+  out
+}
+
+fn pack_bf16(xs: List[Float32]) -> List[UInt32] {
+  var out: List[UInt32] = []
+  var i = 0
+  while i < xs.len() {
+    let lo = (xs[i].to_bits() >> UInt32(16)) & UInt32(0xFFFF)
+    let hi = if i + 1 < xs.len() {
+      (xs[i + 1].to_bits() >> UInt32(16)) & UInt32(0xFFFF)
+    } else {
+      UInt32(0)
+    }
+    out.push(lo | (hi << UInt32(16)))
+    i += 2
+  }
+  out
+}
+
+fn bf16_round(x: Float32) -> Float {
+  let b = x.to_bits() & UInt32(0xFFFF0000)
+  Float(Float32.from_bits(b))
+}
+
+// IEEE-754 float32 -> float16 bit encoding (normal + zero values for unit tests).
+fn f32_to_f16_bits(v: Float32) -> UInt32 {
+  let bits = v.to_bits()
+  let sign = (bits >> UInt32(16)) & UInt32(0x8000)
+  let exp = Int((bits >> UInt32(23)) & UInt32(0xFF)) - 127 + 15
+  let mant = bits & UInt32(0x007FFFFF)
+  if exp <= 0 {
+    return sign
+  }
+  if exp >= 31 {
+    return sign | UInt32(0x7C00)
+  }
+  sign | (UInt32(exp) << UInt32(10)) | (mant >> UInt32(13))
+}
+
+fn pack_f16(xs: List[Float32]) -> List[UInt32] {
+  var out: List[UInt32] = []
+  var i = 0
+  while i < xs.len() {
+    let lo = f32_to_f16_bits(xs[i])
+    let hi = if i + 1 < xs.len() { f32_to_f16_bits(xs[i + 1]) } else { UInt32(0) }
+    out.push(lo | (hi << UInt32(16)))
+    i += 2
+  }
+  out
+}
+
+fn f16_round(v: Float32) -> Float {
+  let h = f32_to_f16_bits(v)
+  let sign = (h & UInt32(0x8000)) << UInt32(16)
+  let exp = Int((h >> UInt32(10)) & UInt32(0x1F))
+  let mant = h & UInt32(0x03FF)
+  if exp == 0 {
+    return 0.0
+  }
+  let fbits = sign | (UInt32(exp - 15 + 127) << UInt32(23)) | (mant << UInt32(13))
+  Float(Float32.from_bits(fbits))
+}
+
+test "vulkan device init and buffer roundtrip" {
+  let dev = vk.xv_device()
+  expect(dev.len() > 0) == true
+  expect(vk.xv_max_buffer() > 0) == true
+  expect(vk.xv_subgroup_size() >= 16) == true
+
+  let live0 = vk.xv_live()
+  let src = [Float32(1.5), Float32(-2.25), Float32(3.75), Float32(4.0)]
+  let b1 = vk.xv_buffer(view_of(src).as_bytes())
+  expect(b1 > 0) == true
+  expect(vk.xv_len(b1)) == 16
+
+  let b2 = vk.xv_alloc(32)
+  expect(b2 > 0) == true
+  vk.xv_copy_at(b2, 16, b1, 0, 16)
+
+  let al = vk.xv_alias()
+  vk.xv_point_at(al, b2, 16)
+  let got = vk.xv_read_at(al, 0, 16).view[Float32]()
+  expect(got.len()) == 4
+  expect(got[0]) == Float32(1.5)
+  expect(got[1]) == Float32(-2.25)
+  expect(got[2]) == Float32(3.75)
+  expect(got[3]) == Float32(4.0)
+
+  vk.xv_zero(b2)
+  let z = vk.xv_read_at(b2, 16, 16).view[Float32]()
+  expect(z[0]) == Float32(0.0)
+  expect(z[3]) == Float32(0.0)
+
+  vk.xv_free(al)
+  vk.xv_free(b1)
+  vk.xv_free(b2)
+  expect(vk.xv_live()) == live0
+}
+
+test "rmsnorm fp32 and bf16 numerical parity" {
+  let ks = match load_core_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  let rows = 3
+  let h = 128
+  let eps = 1e-5
+  let xv = test_gen(rows * h, 11)
+  let wv = test_gen(h, 22)
+
+  let bx = vk.xv_buffer(view_of(xv).as_bytes())
+  let bw = vk.xv_buffer(view_of(wv).as_bytes())
+  let bw_bf = vk.xv_buffer(view_of(pack_bf16(wv)).as_bytes())
+  let bout = vk.xv_alloc(rows * h * 4)
+  let bout_bf = vk.xv_alloc(rows * h * 4)
+
+  let us1 = run_one(ks.rmsnorm, [bx, bw, bout], 1, rows, 1, [u32(h), f32_bits(eps), u32(rows)])
+  expect(us1 >= 0) == true
+  let us2 = run_one(ks.rmsnorm_bf16, [bx, bw_bf, bout_bf], 1, rows, 1, [u32(h), f32_bits(eps), u32(rows)])
+  expect(us2 >= 0) == true
+
+  let got = vk.xv_read(bout).view[Float32]()
+  let got_bf = vk.xv_read(bout_bf).view[Float32]()
+
+  var max_err = 0.0
+  var max_err_bf = 0.0
+  for r in 0..rows {
+    var sq = 0.0
+    for i in 0..h {
+      let v = Float(xv[r * h + i])
+      sq += v * v
+    }
+    let scale = 1.0 / (sq / Float(h) + eps).sqrt()
+    for i in 0..h {
+      let want = Float(xv[r * h + i]) * scale * Float(wv[i])
+      let err = (want - Float(got[r * h + i])).abs()
+      if err > max_err { max_err = err }
+      let want_bf = Float(xv[r * h + i]) * scale * bf16_round(wv[i])
+      let err_bf = (want_bf - Float(got_bf[r * h + i])).abs()
+      if err_bf > max_err_bf { max_err_bf = err_bf }
+    }
+  }
+  expect(max_err < 1e-5) == true
+  expect(max_err_bf < 1e-5) == true
+
+  vk.xv_free(bx)
+  vk.xv_free(bw)
+  vk.xv_free(bw_bf)
+  vk.xv_free(bout)
+  vk.xv_free(bout_bf)
+  free_core_kernels(ks)
+}
+
+test "matvec fp32, bf16, and fp16 numerical parity" {
+  let ks = match load_core_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  let m = 48
+  let k = 128
+  let n_toks = 3
+  let wv = test_gen(m * k, 31)
+  let xv = test_gen(n_toks * k, 41)
+
+  let bw = vk.xv_buffer(view_of(wv).as_bytes())
+  let bw_bf = vk.xv_buffer(view_of(pack_bf16(wv)).as_bytes())
+  let bx = vk.xv_buffer(view_of(xv).as_bytes())
+  let by = vk.xv_alloc(n_toks * m * 4)
+  let by_bf = vk.xv_alloc(n_toks * m * 4)
+
+  // Overwrite mode (flags = 0), then accumulate mode (flags = 1) => 2x result.
+  expect(vk.xv_begin() >= 0) == true
+  expect(dispatch(ks.matvec_f32, [bw, bx, by], m, n_toks, 1, [u32(m), u32(k), u32(0), u32(0), u32(0)]) >= 0) == true
+  expect(dispatch(ks.matvec_f32, [bw, bx, by], m, n_toks, 1, [u32(m), u32(k), u32(0), u32(0), u32(1)]) >= 0) == true
+  expect(dispatch(ks.matvec_bf16, [bw_bf, bx, by_bf], m, n_toks, 1, [u32(m), u32(k), u32(0), u32(0), u32(0)]) >= 0) == true
+  expect(vk.xv_commit() >= 0) == true
+
+  let got = vk.xv_read(by).view[Float32]()
+  let got_bf = vk.xv_read(by_bf).view[Float32]()
+
+  var max_err = 0.0
+  var max_err_bf = 0.0
+  for t in 0..n_toks {
+    for row in 0..m {
+      var s = 0.0
+      var s_bf = 0.0
+      for j in 0..k {
+        let xval = Float(xv[t * k + j])
+        s += Float(wv[row * k + j]) * xval
+        s_bf += bf16_round(wv[row * k + j]) * xval
+      }
+      let e1 = (2.0 * s - Float(got[t * m + row])).abs()
+      if e1 > max_err { max_err = e1 }
+      let e2 = (s_bf - Float(got_bf[t * m + row])).abs()
+      if e2 > max_err_bf { max_err_bf = e2 }
+    }
+  }
+  expect(max_err < 1e-4) == true
+  expect(max_err_bf < 1e-4) == true
+
+  // FP16 weight test when hardware supports shaderFloat16 + 16bit storage.
+  if ks.matvec_f16 != 0 {
+    let bw_f16 = vk.xv_buffer(view_of(pack_f16(wv)).as_bytes())
+    let by_f16 = vk.xv_alloc(n_toks * m * 4)
+    expect(run_one(ks.matvec_f16, [bw_f16, bx, by_f16], m, n_toks, 1, [u32(m), u32(k), u32(0), u32(0), u32(0)]) >= 0) == true
+    let got_f16 = vk.xv_read(by_f16).view[Float32]()
+    var max_err_f16 = 0.0
+    for t in 0..n_toks {
+      for row in 0..m {
+        var s = 0.0
+        for j in 0..k {
+          s += f16_round(wv[row * k + j]) * Float(xv[t * k + j])
+        }
+        let e = (s - Float(got_f16[t * m + row])).abs()
+        if e > max_err_f16 { max_err_f16 = e }
+      }
+    }
+    expect(max_err_f16 < 1e-3) == true
+    vk.xv_free(bw_f16)
+    vk.xv_free(by_f16)
+  }
+
+  vk.xv_free(bw)
+  vk.xv_free(bw_bf)
+  vk.xv_free(bx)
+  vk.xv_free(by)
+  vk.xv_free(by_bf)
+  free_core_kernels(ks)
+}
+
+test "rope, silu_mul, add, embed_bf16 numerical parity" {
+  let ks = match load_core_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  // RoPE: 2 tokens, 3 heads, head_dim = 64, pos = 5, theta = 100000.0
+  let n_toks = 2
+  let n_heads = 3
+  let hd = 64
+  let pos = 5
+  let theta = 100000.0
+  let rv = test_gen(n_toks * n_heads * hd, 51)
+  let br = vk.xv_buffer(view_of(rv).as_bytes())
+  let pairs = n_toks * n_heads * (hd / 2)
+  expect(run_one(ks.rope, [br], div_ceil(pairs, 64), 1, 1, [u32(0), u32(n_heads), u32(hd), u32(pos), f32_bits(theta), u32(n_toks)]) >= 0) == true
+  let rgot = vk.xv_read(br).view[Float32]()
+  var rope_err = 0.0
+  let hf = hd / 2
+  for tt in 0..n_toks {
+    for h in 0..n_heads {
+      for i in 0..hf {
+        let at = tt * n_heads * hd + h * hd + i
+        let ang = Float(pos + tt) * (-Float(i) * theta.log() / Float(hf)).exp()
+        let c = ang.cos()
+        let s = ang.sin()
+        let a = Float(rv[at])
+        let b = Float(rv[at + hf])
+        let e0 = ((a * c - b * s) - Float(rgot[at])).abs()
+        let e1 = ((a * s + b * c) - Float(rgot[at + hf])).abs()
+        if e0 > rope_err { rope_err = e0 }
+        if e1 > rope_err { rope_err = e1 }
+      }
+    }
+  }
+  expect(rope_err < 1e-5) == true
+
+  // silu_mul + add
+  let n = 130
+  let av = test_gen(n, 61)
+  let bv = test_gen(n, 62)
+  let ba = vk.xv_buffer(view_of(av).as_bytes())
+  let bb = vk.xv_buffer(view_of(bv).as_bytes())
+  let bo = vk.xv_alloc(n * 4)
+  expect(vk.xv_begin() >= 0) == true
+  expect(dispatch(ks.silu_mul, [ba, bb, bo], div_ceil(n, 64), 1, 1, [u32(n)]) >= 0) == true
+  expect(dispatch(ks.add, [bo, ba], div_ceil(n, 64), 1, 1, [u32(n)]) >= 0) == true
+  expect(vk.xv_commit() >= 0) == true
+  let sgot = vk.xv_read(bo).view[Float32]()
+  var serr = 0.0
+  for i in 0..n {
+    let a = Float(av[i])
+    let b = Float(bv[i])
+    let want = (a / (1.0 + (-a).exp())) * b + a
+    let e = (want - Float(sgot[i])).abs()
+    if e > serr { serr = e }
+  }
+  expect(serr < 1e-5) == true
+
+  // embed_bf16
+  let vocab = 16
+  let emb_h = 32
+  let ev = test_gen(vocab * emb_h, 71)
+  let be = vk.xv_buffer(view_of(pack_bf16(ev)).as_bytes())
+  let ids = [u32(3), u32(11), u32(0)]
+  let bi = vk.xv_buffer(view_of(ids).as_bytes())
+  let bx = vk.xv_alloc(3 * emb_h * 4)
+  expect(run_one(ks.embed_bf16, [be, bi, bx], div_ceil(3 * emb_h, 64), 1, 1, [u32(emb_h), u32(3)]) >= 0) == true
+  let egot = vk.xv_read(bx).view[Float32]()
+  var eerr = 0.0
+  for (ti, id) in [3, 11, 0].indexed() {
+    for j in 0..emb_h {
+      let want = bf16_round(ev[id * emb_h + j])
+      let e = (want - Float(egot[ti * emb_h + j])).abs()
+      if e > eerr { eerr = e }
+    }
+  }
+  expect(eerr < 1e-6) == true
+
+  vk.xv_free(br)
+  vk.xv_free(ba)
+  vk.xv_free(bb)
+  vk.xv_free(bo)
+  vk.xv_free(be)
+  vk.xv_free(bi)
+  vk.xv_free(bx)
+  free_core_kernels(ks)
+}
+
+test "causal gqa attention numerical parity" {
+  let ks = match load_core_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  // Exact SmolLM2 head geometry: 9 query heads, 3 kv heads, head_dim 64.
+  // Cached prefix pos = 4, new chunk n_toks = 3 => held = 7.
+  let n_heads = 9
+  let n_kv = 3
+  let hd = 64
+  let pos = 4
+  let n_toks = 3
+  let held = pos + n_toks
+  let scale = 1.0 / Float(hd).sqrt()
+
+  let qv = test_gen(n_toks * n_heads * hd, 81)
+  let kv = test_gen(held * n_kv * hd, 82)
+  let vv = test_gen(held * n_kv * hd, 83)
+
+  let bq = vk.xv_buffer(view_of(qv).as_bytes())
+  let bk = vk.xv_buffer(view_of(kv).as_bytes())
+  let bv = vk.xv_buffer(view_of(vv).as_bytes())
+  let bo = vk.xv_alloc(n_toks * n_heads * hd * 4)
+
+  let us = run_one(ks.attention, [bq, bk, bv, bo], n_heads, n_toks, 1, [u32(n_heads), u32(n_kv), u32(hd), u32(pos), f32_bits(scale), u32(n_toks)])
+  expect(us >= 0) == true
+  let got = vk.xv_read(bo).view[Float32]()
+
+  var max_err = 0.0
+  let grp = n_heads / n_kv
+  for tq in 0..n_toks {
+    let n_keys = pos + tq + 1
+    for h in 0..n_heads {
+      let kvh = h / grp
+      var scores: List[Float] = []
+      var m = -1e30
+      for s in 0..n_keys {
+        var dot = 0.0
+        for d in 0..hd {
+          dot += Float(qv[(tq * n_heads + h) * hd + d]) * Float(kv[(s * n_kv + kvh) * hd + d])
+        }
+        let sc = dot * scale
+        scores.push(sc)
+        if sc > m { m = sc }
+      }
+      var exps: List[Float] = []
+      var sum = 0.0
+      for sc in scores {
+        let w = (sc - m).exp()
+        exps.push(w)
+        sum += w
+      }
+      for d in 0..hd {
+        var acc = 0.0
+        for s in 0..n_keys {
+          acc += exps[s] * Float(vv[(s * n_kv + kvh) * hd + d])
+        }
+        let want = acc / sum
+        let e = (want - Float(got[(tq * n_heads + h) * hd + d])).abs()
+        if e > max_err { max_err = e }
+      }
+    }
+  }
+  expect(max_err < 1e-5) == true
+
+  vk.xv_free(bq)
+  vk.xv_free(bk)
+  vk.xv_free(bv)
+  vk.xv_free(bo)
+  free_core_kernels(ks)
+}
+
+test "argmax multi-round reduction and tie breaking" {
+  let ks = match load_core_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  // Size 49152 (SmolLM2 vocab size), with duplicate max to test lowest-index tie-breaking.
+  let n = 49152
+  var vals = test_gen(n, 91)
+  vals[12345] = Float32(9.5)
+  vals[40000] = Float32(9.5)
+
+  let bv = vk.xv_buffer(view_of(vals).as_bytes())
+  let g1 = div_ceil(n, 64)
+  let av = vk.xv_alloc(g1 * 4)
+  let ai = vk.xv_alloc(g1 * 4)
+  let b2v = vk.xv_alloc(g1 * 4)
+  let b2i = vk.xv_alloc(g1 * 4)
+
+  expect(vk.xv_begin() >= 0) == true
+  var cnt = n
+  var first = 1
+  var src_v = bv
+  var src_i = ai
+  var dst_v = av
+  var dst_i = ai
+  var last_i = ai
+  while cnt > 1 {
+    let groups = div_ceil(cnt, 64)
+    expect(dispatch(ks.argmax, [src_v, src_i, dst_v, dst_i], groups, 1, 1, [u32(cnt), u32(first)]) >= 0) == true
+    last_i = dst_i
+    src_v = dst_v
+    src_i = dst_i
+    if dst_v == av {
+      dst_v = b2v
+      dst_i = b2i
+    } else {
+      dst_v = av
+      dst_i = ai
+    }
+    cnt = groups
+    first = 0
+  }
+  expect(vk.xv_commit() >= 0) == true
+  let best = Int(vk.xv_read_at(last_i, 0, 4).view[UInt32]()[0])
+  expect(best) == 12345
+
+  vk.xv_free(bv)
+  vk.xv_free(av)
+  vk.xv_free(ai)
+  vk.xv_free(b2v)
+  vk.xv_free(b2i)
+  free_core_kernels(ks)
+}

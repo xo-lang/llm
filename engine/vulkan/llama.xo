@@ -1,0 +1,331 @@
+// Llama-style decoder (SmolLM2) running natively on Vulkan SPIR-V compute shaders.
+// Weights are loaded from safetensors (BF16) into DEVICE_LOCAL GPU buffers;
+// activations and KV cache are FP32. Every step executes in a single Vulkan
+// command buffer submission (xv_begin .. xv_commit).
+use c "xovulkan.h" link "libxovulkan.a" as vk
+use std/json
+use std/safetensors
+
+const MAX_POS = 2048
+const CHUNK = 256
+const DEFAULT_SLOTS = 4
+
+struct LlamaConfig {
+  hidden: Int
+  layers: Int
+  heads: Int
+  kv_heads: Int
+  inter: Int
+  vocab: Int
+  eps: Float
+  theta: Float
+  eos: Int
+}
+
+struct LlamaLayer {
+  q: Int
+  k: Int
+  v: Int
+  o: Int
+  gate: Int
+  up: Int
+  down: Int
+  norm1: Int
+  norm2: Int
+  // Aliases pointing to the active conversation slot in the layer's KV buffers.
+  keys: Int
+  values: Int
+}
+
+struct LlamaModel {
+  free: Mutex[List[Int]]
+  cfg: LlamaConfig
+  ks: CoreKernels
+  emb: Int
+  norm: Int
+  layers: List[LlamaLayer]
+  // Scratch buffers
+  ids_buf: Int
+  x: Int
+  h: Int
+  q: Int
+  att: Int
+  g: Int
+  u: Int
+  ff: Int
+  logits: Int
+  // Argmax reduction ping-pong buffers
+  av: Int
+  ai: Int
+  bv: Int
+  bi: Int
+  weight_bytes: Int
+  kv_key: Int
+}
+
+fn cfg_num(v: json.Value, key: Str) -> Float ! Str {
+  match v.get(key) {
+    Some(json.Value.Int(n)) => Ok(Float(n))
+    Some(json.Value.Num(n)) => Ok(n)
+    _ => Err("config.json: missing number ${key}")
+  }
+}
+
+fn make_alias_buf(n_floats: Int) -> Int ! Str uses ffi {
+  let b = alloc_f32(n_floats)?
+  let al = vk.xv_alias()
+  if al == 0 {
+    vk.xv_free(b)
+    return Err("xv_alias: ${vk.xv_last_error()}")
+  }
+  vk.xv_point(al, b)
+  Ok(al)
+}
+
+fn make_free_slots(n: Int) -> List[Int] {
+  var out: List[Int] = []
+  var i = n - 1
+  while i >= 0 {
+    out.push(i)
+    i -= 1
+  }
+  out
+}
+
+fn le64(b: Bytes, o: Int) -> Int {
+  var v = 0
+  var i = 7
+  while i >= 0 {
+    v = v * 256 + Int(b[o + i])
+    i -= 1
+  }
+  v
+}
+
+fn load_llama(fs: Fs, dir: Str, slots0: Int) -> LlamaModel ! Str uses (ffi, fs.read) {
+  let slots = if slots0 < 1 { 1 } else { slots0 }
+  let text = fs.read_text("${dir}/config.json") ?? e => return Err("${e}")
+  let c = json.parse_value(text) ?? e => return Err("config.json: ${e}")
+  let cfg = LlamaConfig{
+    hidden: Int(cfg_num(c, "hidden_size")?),
+    layers: Int(cfg_num(c, "num_hidden_layers")?),
+    heads: Int(cfg_num(c, "num_attention_heads")?),
+    kv_heads: Int(cfg_num(c, "num_key_value_heads")?),
+    inter: Int(cfg_num(c, "intermediate_size")?),
+    vocab: Int(cfg_num(c, "vocab_size")?),
+    eps: cfg_num(c, "rms_norm_eps")?,
+    theta: cfg_num(c, "rope_theta")?,
+    eos: Int(cfg_num(c, "eos_token_id")?),
+  }
+
+  let st_path = "${dir}/model.safetensors"
+  let f = safetensors.load(fs, st_path) ?? e => return Err("${e}")
+  let st_bytes = fs.read(st_path) ?? e => return Err("${e}")
+  if st_bytes.len() < 8 {
+    return Err("${st_path}: truncated safetensors header")
+  }
+  let data_start = 8 + le64(st_bytes, 0)
+  var names = ["model.embed_tokens.weight", "model.norm.weight"]
+  for i in 0..cfg.layers {
+    for part in [
+      "self_attn.q_proj",
+      "self_attn.k_proj",
+      "self_attn.v_proj",
+      "self_attn.o_proj",
+      "mlp.gate_proj",
+      "mlp.up_proj",
+      "mlp.down_proj",
+      "input_layernorm",
+      "post_attention_layernorm",
+    ] {
+      names.push("model.layers.${i}.${part}.weight")
+    }
+  }
+
+  var hs: Map[Str, Int] = {}
+  var weight_bytes = 0
+  var kh1 = 7
+  var kh2 = 11
+  for name in names {
+    let t = f.get(name) ?? return Err("missing tensor ${name}")
+    if t.dtype != "BF16" {
+      return Err("${name} has dtype ${t.dtype}; expected BF16")
+    }
+    let lo = data_start + t.offset
+    let hi = lo + t.size
+    if hi > st_bytes.len() {
+      return Err("${name}: slice [${lo}..${hi}) exceeds file size ${st_bytes.len()}")
+    }
+    let raw = st_bytes[lo..hi]
+    let h = vk.xv_buffer(raw)
+    if h == 0 {
+      return Err("upload ${name}: ${vk.xv_last_error()}")
+    }
+    weight_bytes += raw.len()
+    kh1 = (kh1 * 131 + raw.len()) % 1000000007
+    kh2 = (kh2 * 137 + raw.len()) % 998244353
+    hs.put(name, h)
+  }
+
+  let ks = load_core_kernels()?
+  let hd = cfg.hidden / cfg.heads
+  let kvw = cfg.kv_heads * hd
+  var layers: List[LlamaLayer] = []
+  for i in 0..cfg.layers {
+    let p = "model.layers.${i}."
+    layers.push(LlamaLayer{
+      q: hs.get_or_fault(p + "self_attn.q_proj.weight", "loaded"),
+      k: hs.get_or_fault(p + "self_attn.k_proj.weight", "loaded"),
+      v: hs.get_or_fault(p + "self_attn.v_proj.weight", "loaded"),
+      o: hs.get_or_fault(p + "self_attn.o_proj.weight", "loaded"),
+      gate: hs.get_or_fault(p + "mlp.gate_proj.weight", "loaded"),
+      up: hs.get_or_fault(p + "mlp.up_proj.weight", "loaded"),
+      down: hs.get_or_fault(p + "mlp.down_proj.weight", "loaded"),
+      norm1: hs.get_or_fault(p + "input_layernorm.weight", "loaded"),
+      norm2: hs.get_or_fault(p + "post_attention_layernorm.weight", "loaded"),
+      keys: make_alias_buf(slots * MAX_POS * kvw)?,
+      values: make_alias_buf(slots * MAX_POS * kvw)?,
+    })
+  }
+
+  let amax_groups = div_ceil(cfg.vocab, 64)
+  Ok(LlamaModel{
+    free: Mutex.new(make_free_slots(slots)),
+    cfg: cfg,
+    ks: ks,
+    emb: hs.get_or_fault("model.embed_tokens.weight", "loaded"),
+    norm: hs.get_or_fault("model.norm.weight", "loaded"),
+    layers: layers,
+    ids_buf: alloc_f32(CHUNK)?,
+    x: alloc_f32(CHUNK * cfg.hidden)?,
+    h: alloc_f32(CHUNK * cfg.hidden)?,
+    q: alloc_f32(CHUNK * cfg.hidden)?,
+    att: alloc_f32(CHUNK * cfg.hidden)?,
+    g: alloc_f32(CHUNK * cfg.inter)?,
+    u: alloc_f32(CHUNK * cfg.inter)?,
+    ff: alloc_f32(CHUNK * cfg.inter)?,
+    logits: alloc_f32(cfg.vocab)?,
+    av: alloc_f32(amax_groups)?,
+    ai: alloc_f32(amax_groups)?,
+    bv: alloc_f32(amax_groups)?,
+    bi: alloc_f32(amax_groups)?,
+    weight_bytes: weight_bytes,
+    kv_key: kh1 * 1000000007 + kh2 + 1,
+  })
+}
+
+// Runs ids (at most CHUNK) at positions pos..pos+n-1 in one Vulkan command batch.
+// When `want` is true, computes logits for the last token and returns (argmax_tok, batch_us).
+fn llama_step(m: LlamaModel, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses ffi {
+  let c = m.cfg
+  let ks = m.ks
+  let n = ids.len()
+  if n == 0 || n > CHUNK || pos + n > MAX_POS {
+    return (-1, 0)
+  }
+
+  let h = c.hidden
+  let hd = h / c.heads
+  let kvw = c.kv_heads * hd
+  let eps = f32_bits(c.eps)
+  let theta = f32_bits(c.theta)
+  let scale = f32_bits(1.0 / Float(hd).sqrt())
+
+  var id_words: List[UInt32] = List.with_capacity(n)
+  for id in ids {
+    id_words.push(u32(id))
+  }
+  vk.xv_write_at(m.ids_buf, 0, view_of(id_words).as_bytes())
+
+  if vk.xv_begin() < 0 {
+    return (-1, 0)
+  }
+
+  // Embedding lookup
+  if dispatch(ks.embed_bf16, [m.emb, m.ids_buf, m.x], div_ceil(n * h, 64), 1, 1, [u32(h), u32(n)]) < 0 {
+    return (-1, 0)
+  }
+
+  let q_pairs = n * c.heads * (hd / 2)
+  let k_pairs = n * c.kv_heads * (hd / 2)
+  let kv_off = pos * kvw
+
+  for ly in m.layers {
+    // Input RMSNorm: h = rmsnorm(x, norm1)
+    let _r0 = dispatch(ks.rmsnorm_bf16, [m.x, ly.norm1, m.h], 1, n, 1, [u32(h), eps, u32(n)])
+    // Q, K, V projections
+    let _r1 = dispatch(ks.matvec_bf16, [ly.q, m.h, m.q], h, n, 1, [u32(h), u32(h), u32(0), u32(0), u32(0)])
+    let _r2 = dispatch(ks.matvec_bf16, [ly.k, m.h, ly.keys], kvw, n, 1, [u32(kvw), u32(h), u32(0), u32(kv_off), u32(0)])
+    let _r3 = dispatch(ks.matvec_bf16, [ly.v, m.h, ly.values], kvw, n, 1, [u32(kvw), u32(h), u32(0), u32(kv_off), u32(0)])
+    // RoPE on Q and newly written K slice
+    let _r4 = dispatch(ks.rope, [m.q], div_ceil(q_pairs, 64), 1, 1, [u32(0), u32(c.heads), u32(hd), u32(pos), theta, u32(n)])
+    let _r5 = dispatch(ks.rope, [ly.keys], div_ceil(k_pairs, 64), 1, 1, [u32(kv_off), u32(c.kv_heads), u32(hd), u32(pos), theta, u32(n)])
+    // Causal GQA attention
+    let _r6 = dispatch(ks.attention, [m.q, ly.keys, ly.values, m.att], c.heads, n, 1, [u32(c.heads), u32(c.kv_heads), u32(hd), u32(pos), scale, u32(n)])
+    // Output projection + residual add into x
+    let _r7 = dispatch(ks.matvec_bf16, [ly.o, m.att, m.x], h, n, 1, [u32(h), u32(h), u32(0), u32(0), u32(1)])
+    // Post-attention RMSNorm: h = rmsnorm(x, norm2)
+    let _r8 = dispatch(ks.rmsnorm_bf16, [m.x, ly.norm2, m.h], 1, n, 1, [u32(h), eps, u32(n)])
+    // MLP gate + up, SwiGLU, down + residual add into x
+    let _r9 = dispatch(ks.matvec_bf16, [ly.gate, m.h, m.g], c.inter, n, 1, [u32(c.inter), u32(h), u32(0), u32(0), u32(0)])
+    let _r10 = dispatch(ks.matvec_bf16, [ly.up, m.h, m.u], c.inter, n, 1, [u32(c.inter), u32(h), u32(0), u32(0), u32(0)])
+    let _r11 = dispatch(ks.silu_mul, [m.g, m.u, m.ff], div_ceil(n * c.inter, 64), 1, 1, [u32(n * c.inter)])
+    let _r12 = dispatch(ks.matvec_bf16, [ly.down, m.ff, m.x], h, n, 1, [u32(h), u32(c.inter), u32(0), u32(0), u32(1)])
+  }
+
+  var last_i = m.ai
+  if want {
+    // Final RMSNorm (all n rows; lm_head reads the last token row at offset (n-1)*h)
+    let _rf = dispatch(ks.rmsnorm_bf16, [m.x, m.norm, m.h], 1, n, 1, [u32(h), eps, u32(n)])
+    let _rh = dispatch(ks.matvec_bf16, [m.emb, m.h, m.logits], c.vocab, 1, 1, [u32(c.vocab), u32(h), u32((n - 1) * h), u32(0), u32(0)])
+
+    // Parallel GPU argmax reduction (64 -> 1 per round)
+    var cnt = c.vocab
+    var first = 1
+    var src_v = m.logits
+    var src_i = m.ai
+    var dst_v = m.av
+    var dst_i = m.ai
+    while cnt > 1 {
+      let groups = div_ceil(cnt, 64)
+      let _ra = dispatch(ks.argmax, [src_v, src_i, dst_v, dst_i], groups, 1, 1, [u32(cnt), u32(first)])
+      last_i = dst_i
+      src_v = dst_v
+      src_i = dst_i
+      if dst_v == m.av {
+        dst_v = m.bv
+        dst_i = m.bi
+      } else {
+        dst_v = m.av
+        dst_i = m.ai
+      }
+      cnt = groups
+      first = 0
+    }
+  }
+
+  let us = vk.xv_commit()
+  if us < 0 {
+    return (-1, 0)
+  }
+  if !want {
+    return (0, us)
+  }
+  let tok = Int(vk.xv_read_at(last_i, 0, 4).view[UInt32]()[0])
+  (tok, us)
+}
+
+fn llama_read(m: LlamaModel, ids: List[Int], pos: Int, want: Bool) -> Int uses ffi {
+  var at = 0
+  var tok = -1
+  while at < ids.len() {
+    let end = if at + CHUNK < ids.len() { at + CHUNK } else { ids.len() }
+    let (next, _) = llama_step(m, ids[at..end], pos + at, want && end == ids.len())
+    if next < 0 {
+      return -1
+    }
+    tok = next
+    at = end
+  }
+  tok
+}

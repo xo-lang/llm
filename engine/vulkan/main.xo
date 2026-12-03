@@ -1,0 +1,132 @@
+// Vulkan native inference engine CLI for xo-lang/llm.
+// Commands:
+//   xo-vulkan info                        print detected Vulkan device & capabilities
+//   xo-vulkan kcheck                      validate all embedded SPIR-V compute pipelines
+//   xo-vulkan gen DIR [PROMPT [MAX]]      run greedy SmolLM2 generation on Vulkan
+//   xo-vulkan serve DIR [ADDR [SESSIONS]] serve OpenAI + Anthropic endpoints via engine/chat
+use c "xovulkan.h" link "libxovulkan.a" as vk
+use github.com/xo-lang/llm/engine/chat
+
+const SYSTEM = "You are a helpful AI assistant named SmolLM, trained by Hugging Face"
+
+fn cmd_info(os: Os) {
+  let dev = vk.xv_device()
+  if dev == "" {
+    os.stdio.println("vulkan init failed: ${vk.xv_last_error()}")
+    return
+  }
+  os.stdio.println("device:       ${dev}")
+  os.stdio.println("subgroup:     ${vk.xv_subgroup_size()}")
+  os.stdio.println("max_buffer:   ${vk.xv_max_buffer()} bytes")
+  os.stdio.println("fp16:         ${vk.xv_has_fp16() != 0}")
+  os.stdio.println("int8:         ${vk.xv_has_int8() != 0}")
+  os.stdio.println("coop_matrix:  ${vk.xv_has_coop_matrix() != 0}")
+}
+
+fn cmd_kcheck(os: Os) {
+  let t0 = os.clock.now()
+  let ks = match load_core_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      os.stdio.println("kcheck FAIL: ${e}")
+      os.proc.exit(1)
+      return
+    }
+  }
+  let us = os.clock.since(t0).micros()
+  os.stdio.println("kcheck OK: loaded 11 SPIR-V pipelines on ${vk.xv_device()} in ${us} us (fp16=${ks.matvec_f16 != 0})")
+  free_core_kernels(ks)
+}
+
+fn cmd_gen(os: Os, dir: Str, prompt: Str, max_tokens: Int) -> () ! Str {
+  let t0 = os.clock.now()
+  let tk = chat.load_tokenizer(os.fs, dir)?
+  let m = load_llama(os.fs, dir, 1)?
+  let load = os.clock.since(t0)
+
+  let text = "<|im_start|>system\n${SYSTEM}<|im_end|>\n<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n"
+  let ids = tk.encode(text)
+
+  let t1 = os.clock.now()
+  var tok = llama_read(m, ids, 0, true)
+  if tok < 0 {
+    return Err("prefill failed: ${vk.xv_last_error()}")
+  }
+  let prefill = os.clock.since(t1)
+
+  var pos = ids.len()
+  var out: List[Int] = []
+  var gpu_us = 0
+  let t2 = os.clock.now()
+  while tok >= 0 && tok != m.cfg.eos && out.len() < max_tokens && pos < MAX_POS {
+    out.push(tok)
+    os.stdio.print(tk.decode([tok]))
+    if out.len() >= max_tokens || pos >= MAX_POS {
+      break
+    }
+    let (next, us) = llama_step(m, [tok], pos, true)
+    tok = next
+    gpu_us += us
+    pos += 1
+  }
+  let decode = os.clock.since(t2)
+  os.stdio.println("")
+  if tok < 0 {
+    return Err("decode failed: ${vk.xv_last_error()}")
+  }
+  os.stdio.println("IDS ${out}")
+  let n = if out.len() > 1 { out.len() - 1 } else { 1 }
+  let tps = if decode.micros() > 0 { Float(out.len()) * 1000000.0 / Float(decode.micros()) } else { 0.0 }
+  let ptps = if prefill.micros() > 0 { Float(ids.len()) * 1000000.0 / Float(prefill.micros()) } else { 0.0 }
+  os.stdio.println("device: ${vk.xv_device()}")
+  os.stdio.println("load ${load.millis()} ms (${m.weight_bytes / 1048576} MB BF16); prefill ${ids.len()} tok in ${prefill.millis()} ms (${ptps.to_fixed(1)} tok/s); decode ${out.len()} tok at ${tps.to_fixed(1)} tok/s (avg batch ${gpu_us / n} us); peak ${vk.xv_peak_footprint() / 1048576} MB")
+  Ok(())
+}
+
+fn cmd_serve(os: Os, dir: Str, addr: Str, sessions: Int, slots: Int) -> () ! Str {
+  let tk = chat.load_tokenizer(os.fs, dir)?
+  let m = load_lm(os.fs, dir, slots)?
+  os.stdio.println("vulkan device: ${vk.xv_device()}")
+  os.stdio.println("${slots} conversation slots, warm-up ${m.warm() / 1000} ms")
+  chat.serve(os, m, tk, dir, addr, sessions, CHUNK, "")
+}
+
+fn main(os: Os) {
+  let args = os.env.args()
+  if args.len() < 1 {
+    cmd_info(os)
+    return
+  }
+  let cmd = args[0]
+  if cmd == "info" {
+    cmd_info(os)
+  } else if cmd == "kcheck" {
+    cmd_kcheck(os)
+  } else if cmd == "gen" {
+    let dir = args.get(1) ?? "."
+    let prompt = args.get(2) ?? "What is the capital of France? Answer in one sentence."
+    let max_tok = Int.parse(args.get(3) ?? "64") ?? 64
+    match cmd_gen(os, dir, prompt, max_tok) {
+      Ok(_) => {}
+      Err(e) => {
+        os.stdio.println("gen: ${e}")
+        os.proc.exit(1)
+      }
+    }
+  } else if cmd == "serve" {
+    let dir = args.get(1) ?? "."
+    let addr = args.get(2) ?? "127.0.0.1:8089"
+    let sessions = Int.parse(args.get(3) ?? "4") ?? 4
+    let slots = Int.parse(args.get(4) ?? "${DEFAULT_SLOTS}") ?? DEFAULT_SLOTS
+    match cmd_serve(os, dir, addr, sessions, slots) {
+      Ok(_) => {}
+      Err(e) => {
+        os.stdio.println("serve: ${e}")
+        os.proc.exit(1)
+      }
+    }
+  } else {
+    os.stdio.println("usage: xo-vulkan <info|kcheck|gen DIR [PROMPT [MAX]]|serve DIR [ADDR [SESSIONS [SLOTS]]]>")
+    os.proc.exit(1)
+  }
+}

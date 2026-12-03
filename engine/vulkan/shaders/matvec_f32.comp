@@ -1,0 +1,58 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// FP32 matrix-vector / batched linear projection:
+// out[out_off + t * M + row] = (flags & 1 ? out[...] : 0) + sum_k W[row * K + k] * x[x_off + t * K + k]
+// Dispatch: gx = M (output rows), gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags; // bit 0: add to existing y instead of overwrite
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (row >= p.M) return;
+  uint tid = gl_LocalInvocationID.x;
+
+  uint w_base = row * p.K;
+  uint x_base = p.x_off + t * p.K;
+  float acc = 0.0;
+  for (uint k = tid; k < p.K; k += 64u) {
+    acc += w[w_base + k] * x[x_base + k];
+  }
+  float sum = wg_sum(acc);
+  if (tid == 0u) {
+    uint dst = p.out_off + t * p.M + row;
+    if ((p.flags & 1u) != 0u) {
+      y[dst] += sum;
+    } else {
+      y[dst] = sum;
+    }
+  }
+}

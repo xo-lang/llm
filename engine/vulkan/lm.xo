@@ -1,0 +1,349 @@
+// chat.Engine implementation over Vulkan models (Llama / SmolLM2 in Phase 1;
+// Qwen 3.5 & Gemma 4 GGUF in Phase 2). Automatically inherits OpenAI + Anthropic
+// endpoints, SSE streaming, POST /v1/lora, and SamplerPlugin from engine/chat.
+use c "xovulkan.h" link "libxovulkan.a" as vk
+use std/json
+use github.com/xo-lang/llm/engine/chat
+
+type Cache = chat.Cache
+type SampleOpts = chat.SampleOpts
+
+enum Lm {
+  Llama(m: LlamaModel)
+}
+
+fn load_lm(fs: Fs, dir: Str, slots: Int) -> Lm ! Str uses (ffi, fs.read) {
+  let text = fs.read_text("${dir}/config.json") ?? e => return Err("${e}")
+  let c = json.parse_value(text) ?? e => return Err("config.json: ${e}")
+  match c.get("model_type") {
+    Some(json.Value.Str(s)) => {
+      if s == "llama" {
+        return Ok(Lm.Llama(m: load_llama(fs, dir, slots)?))
+      }
+      Err("model_type ${s}: Phase 1 supports llama (SmolLM2); GGUF models arrive in Phase 2")
+    }
+    _ => Err("config.json: missing model_type")
+  }
+}
+
+fn (n: Lm) max_pos() -> Int {
+  match n {
+    Lm.Llama(_) => MAX_POS
+  }
+}
+
+fn (n: Lm) kv_slots() -> (List[Int], List[Int], List[Int]) {
+  var w: List[Int] = []
+  var ka: List[Int] = []
+  var va: List[Int] = []
+  match n {
+    Lm.Llama(m) => {
+      let kvw = m.cfg.kv_heads * (m.cfg.hidden / m.cfg.heads)
+      for ly in m.layers {
+        w.push(kvw)
+        ka.push(ly.keys)
+        va.push(ly.values)
+      }
+    }
+  }
+  (w, ka, va)
+}
+
+fn (n: Lm) take_slot() -> Int {
+  match n {
+    Lm.Llama(m) => m.free.with(fn(var l) {
+      if l.is_empty() {
+        return -1
+      }
+      let s = l[l.len() - 1]
+      l = l[0..l.len() - 1]
+      s
+    })
+  }
+}
+
+fn (n: Lm) ensure(c: Cache) -> Cache {
+  if !c.keys.is_empty() {
+    return c
+  }
+  let s = n.take_slot()
+  if s < 0 {
+    return c
+  }
+  Cache{keys: [s], values: [], len: 0}
+}
+
+fn (n: Lm) bind(slot: Int) uses ffi {
+  let (w, ka, va) = n.kv_slots()
+  let rows = slot * n.max_pos()
+  for (i, a) in ka.indexed() {
+    vk.xv_point_at(a, vk.xv_target(a), rows * w[i] * 4)
+    vk.xv_point_at(va[i], vk.xv_target(va[i]), rows * w[i] * 4)
+  }
+}
+
+fn (n: Lm) warm() -> Int uses ffi {
+  n.bind(0)
+  let (_, us) = match n {
+    Lm.Llama(m) => llama_step(m, [1], 0, true)
+  }
+  us
+}
+
+fn (n: Lm) read(ids: List[Int], cache: Cache) -> (Int, Cache) uses ffi {
+  let c = n.ensure(cache)
+  if c.keys.is_empty() {
+    return (-1, c)
+  }
+  n.bind(c.keys[0])
+  let tok = match n {
+    Lm.Llama(m) => llama_read(m, ids, c.len, true)
+  }
+  (tok, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
+}
+
+fn (n: Lm) step(ids: List[Int], cache: Cache) -> (Int, Cache) uses ffi {
+  let c = n.ensure(cache)
+  if c.keys.is_empty() {
+    return (-1, c)
+  }
+  n.bind(c.keys[0])
+  let (tok, _) = match n {
+    Lm.Llama(m) => llama_step(m, ids, c.len, true)
+  }
+  (tok, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
+}
+
+fn (n: Lm) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) uses ffi {
+  let c = n.ensure(cache)
+  if c.keys.is_empty() {
+    return (false, c)
+  }
+  n.bind(c.keys[0])
+  let tok = match n {
+    Lm.Llama(m) => llama_read(m, ids, c.len, false)
+  }
+  (tok >= 0, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
+}
+
+fn (n: Lm) snapshot(_ids: List[Int], _cache: Cache, _part: Int) -> Bytes uses ffi {
+  BytesBuilder.with_capacity(0).freeze()
+}
+
+fn (n: Lm) key() -> Int uses ffi {
+  match n {
+    Lm.Llama(m) => m.kv_key
+  }
+}
+
+fn (n: Lm) load(_fs: Fs, _path: Str) -> (List[Int], Cache) uses (ffi, fs.read) {
+  ([], Cache{keys: [], values: [], len: 0})
+}
+
+fn (n: Lm) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cache]) uses ffi {
+  var outs: List[Int] = []
+  var next: List[Cache] = []
+  for (i, tok) in toks.indexed() {
+    let (o, c) = n.step([tok], caches[i])
+    if o < 0 {
+      return ([], caches)
+    }
+    outs.push(o)
+    next.push(c)
+  }
+  (outs, next)
+}
+
+fn (n: Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) uses ffi {
+  if toks.is_empty() {
+    return ([], cache)
+  }
+  let (t, c) = n.step([toks[0]], cache)
+  if t < 0 {
+    return ([], c)
+  }
+  ([t], c)
+}
+
+fn (n: Lm) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) uses ffi {
+  var outs: List[List[Int]] = []
+  var next: List[Cache] = []
+  for (i, ts) in toks.indexed() {
+    if ts.is_empty() {
+      return ([], caches)
+    }
+    let (o, c) = n.step([ts[0]], caches[i])
+    if o < 0 {
+      return ([], caches)
+    }
+    outs.push([o])
+    next.push(c)
+  }
+  (outs, next)
+}
+
+// Temperature + top-p + banned-token sampling over the last step's logits buffer.
+fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses ffi {
+  let temp = opts.temp
+  let top_p = opts.top_p
+  let banned = opts.banned
+  let u = Float(opts.seed) / 2147483648.0
+  let has_ban = !banned.is_empty()
+  if temp <= 0.0 && !has_ban {
+    return -1
+  }
+  let lv = vk.xv_read(buf).view[Float32]()
+  if lv.len() < vocab {
+    return -1
+  }
+  if temp <= 0.0 {
+    var best_id = -1
+    var best_v = Float32(-1000000000.0)
+    var i = 0
+    while i < vocab {
+      if !banned.contains(i) {
+        let v = lv[i]
+        if best_id < 0 || v > best_v {
+          best_id = i
+          best_v = v
+        }
+      }
+      i += 1
+    }
+    return best_id
+  }
+  var top32 = Float32(-1000000000.0)
+  var has_top = false
+  var i = 0
+  while i < vocab {
+    if !has_ban || !banned.contains(i) {
+      let v = lv[i]
+      if !has_top || v > top32 {
+        top32 = v
+        has_top = true
+      }
+    }
+    i += 1
+  }
+  if !has_top {
+    return -1
+  }
+  let top = Float(top32)
+  var span = 16.0 * temp
+  var ids: List[Int] = []
+  var ps: List[Float] = []
+  while true {
+    ids = []
+    ps = []
+    let low = Float32(top - span)
+    i = 0
+    while i < vocab {
+      if !has_ban || !banned.contains(i) {
+        let x = lv[i]
+        if x >= low {
+          ids.push(i)
+          ps.push(Float(x))
+        }
+      }
+      i += 1
+    }
+    if ids.len() <= 2048 || span < 0.5 {
+      break
+    }
+    span = span / 2.0
+  }
+  let ctop = if cap > 0.0 { cap * (top / cap).tanh() } else { top }
+  var total = 0.0
+  for (j, x) in ps.indexed() {
+    let c = if cap > 0.0 { cap * (x / cap).tanh() } else { x }
+    let p = ((c - ctop) / temp).exp()
+    ps[j] = p
+    total = total + p
+  }
+  var order: List[Int] = []
+  var used: List[Bool] = []
+  for _ in ps {
+    used.push(false)
+  }
+  var mass = 0.0
+  let want = if top_p <= 0.0 || top_p > 1.0 { 1.0 } else { top_p }
+  while order.len() < ps.len() && mass < want * total {
+    var best = -1
+    for (j, p) in ps.indexed() {
+      if !used[j] && (best < 0 || p > ps[best]) {
+        best = j
+      }
+    }
+    used[best] = true
+    order.push(best)
+    mass = mass + ps[best]
+  }
+  var r = u * mass
+  for j in order {
+    r = r - ps[j]
+    if r <= 0.0 {
+      return ids[j]
+    }
+  }
+  ids[order[order.len() - 1]]
+}
+
+fn (n: Lm) sample_last(opts: SampleOpts) -> Int uses ffi {
+  match n {
+    Lm.Llama(m) => sample_logits(m.logits, m.cfg.vocab, 0.0, opts)
+  }
+}
+
+fn (n: Lm) truncate(cache: Cache, k: Int) -> Cache uses ffi {
+  Cache{keys: cache.keys, values: [], len: if k < cache.len { k } else { cache.len }}
+}
+
+fn (n: Lm) fork(cache: Cache, k: Int) -> Cache uses ffi {
+  let s = n.take_slot()
+  if s < 0 || cache.keys.is_empty() {
+    return Cache{keys: if s < 0 { [] } else { [s] }, values: [], len: 0}
+  }
+  let (w, ka, va) = n.kv_slots()
+  let from = cache.keys[0] * n.max_pos()
+  let to = s * n.max_pos()
+  for (i, a) in ka.indexed() {
+    let kb = vk.xv_target(a)
+    let vb = vk.xv_target(va[i])
+    vk.xv_copy_at(kb, to * w[i] * 4, kb, from * w[i] * 4, k * w[i] * 4)
+    vk.xv_copy_at(vb, to * w[i] * 4, vb, from * w[i] * 4, k * w[i] * 4)
+  }
+  Cache{keys: [s], values: [], len: k}
+}
+
+fn (n: Lm) free(cache: Cache) uses ffi {
+  if cache.keys.is_empty() {
+    return
+  }
+  let s = cache.keys[0]
+  match n {
+    Lm.Llama(m) => m.free.with(fn(var l) {
+      l.push(s)
+    })
+  }
+}
+
+fn (n: Lm) mark(_cache: Cache) uses (ffi, fs.read, fs.write) {}
+
+fn (n: Lm) resume(_ids: List[Int], _marks: List[Int], _cache: Cache) -> (Cache, Int) uses (ffi, fs.read, fs.write) {
+  (Cache{keys: [], values: [], len: 0}, -1)
+}
+
+fn (n: Lm) is_eos(tok: Int) -> Bool {
+  match n {
+    Lm.Llama(m) => tok == m.cfg.eos
+  }
+}
+
+fn (n: Lm) is_gemma() -> Bool { false }
+fn (n: Lm) last_error() -> Str uses ffi { vk.xv_last_error() }
+fn (n: Lm) stats() -> Str uses ffi { "\"live_handles\":${vk.xv_live()},\"peak_bytes\":${vk.xv_peak_footprint()}" }
+fn (n: Lm) id() -> Str { "xo-vulkan" }
+fn (n: Lm) room() -> Int { n.max_pos() }
+fn (n: Lm) set_lora(_fs: Fs, _dir: Str) -> Str ! Str uses (ffi, fs.read) {
+  Err("dynamic LoRA hot-swap arrives in Phase 3")
+}
