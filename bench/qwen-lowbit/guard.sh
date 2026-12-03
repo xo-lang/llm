@@ -28,7 +28,7 @@
 # GiB[, peak footprint N GiB], load N, others N% CPU[, over 200% in K of N samples, mean M%][, TIMING VOID: ...][, STOPPED: why]). rss
 # is not a Metal program's footprint (its GPU buffers count in rss only
 # while they are resident): the footprint is the model's own `peak
-# footprint N MB` line, which examples/llm/metal's runs print at their
+# footprint N MB` line, which engine/metal's runs print at their
 # end (xg_peak_footprint), read from OUT. A run that was stopped did not
 # print it. TIMING VOID: the peak rss was under GUARD_MIN_RSS_PCT (95)
 # percent of the footprint, so the weights were paged in at each use

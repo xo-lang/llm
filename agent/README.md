@@ -1,6 +1,6 @@
-# `examples/agent` — Native Xo Agent Harness Daemon
+# agent: a coding agent daemon in Xo
 
-An Antigravity-style background agent daemon and CLI written in pure Xo 0.56, designed to carry local 27B models (such as `Qwen3.8-27B` on `examples/llm/metal` `serve`) cleanly across long multi-file coding sessions and multi-agent orchestration while logging clean trajectories for SFT and GRPO training.
+A background agent daemon and CLI written in Xo, designed to carry local 27B models (such as `Qwen3.8-27B` on `engine/metal` `serve`) cleanly across long multi-file coding sessions and multi-agent orchestration while logging clean trajectories for SFT and GRPO training.
 
 ## Architecture
 
@@ -19,20 +19,20 @@ An Antigravity-style background agent daemon and CLI written in pure Xo 0.56, de
 
 ## Daemon HTTP + SSE API
 
-- `GET /health` — daemon status, active sessions, and connected MCP server/tool counts
-- `GET /skills?workspace=.` — list discovered `SKILL.md` skills
-- `GET /mcp` — list connected MCP servers and their discovered tools
-- `GET /memories?workspace=.&q=` / `POST /memories` — search or save cross-session SQLite memories
-- `GET /sessions` / `POST /sessions` — list or create sessions (supports `parent_id`, `role`, `read_only`)
-- `GET /sessions/{id}` — session summary, scratchpad, todos, and recorded events
-- `POST /sessions/{id}/messages` — enqueue an async prompt (`202 Accepted`)
-- `GET /sessions/{id}/inbox` / `POST /sessions/{id}/inbox` — inspect or deliver inter-agent / orchestrator messages (wakes idle agents)
-- `GET /sessions/{id}/agents` — list session and its spawned child subagents
-- `GET /sessions/{id}/checkpoints` / `POST /sessions/{id}/checkpoints/{cid}/restore` — inspect and restore file checkpoints
-- `POST /sessions/{id}/approve` — approve or deny a pending policy approval (`{"id": "apr-1", "allow": true}`)
-- `GET /sessions/{id}/events?after=N` — live SSE event stream (`turn_start`, `thinking`, `text`, `tool_start`, `tool_done`, `todos_updated`, `inbox_delivered`, `agent_message`, `subagent_spawned`, `approval_required`, `compacted`, `rolled_history`, `loop_warning`, `turn_done`, `done`, `error`)
-- `POST /sessions/{id}/cancel` — cancel an in-flight turn
-- `GET /sessions/{id}/trajectory` / `GET /trajectories?min_reward=0.5` — export OpenAI/Qwen training JSONL
+- `GET /health`: daemon status, active sessions, and connected MCP server/tool counts
+- `GET /skills?workspace=.`: list discovered `SKILL.md` skills
+- `GET /mcp`: list connected MCP servers and their discovered tools
+- `GET /memories?workspace=.&q=` / `POST /memories`: search or save cross-session SQLite memories
+- `GET /sessions` / `POST /sessions`: list or create sessions (supports `parent_id`, `role`, `read_only`)
+- `GET /sessions/{id}`: session summary, scratchpad, todos, and recorded events
+- `POST /sessions/{id}/messages`: enqueue an async prompt (`202 Accepted`)
+- `GET /sessions/{id}/inbox` / `POST /sessions/{id}/inbox`: inspect or deliver inter-agent / orchestrator messages (wakes idle agents)
+- `GET /sessions/{id}/agents`: list session and its spawned child subagents
+- `GET /sessions/{id}/checkpoints` / `POST /sessions/{id}/checkpoints/{cid}/restore`: inspect and restore file checkpoints
+- `POST /sessions/{id}/approve`: approve or deny a pending policy approval (`{"id": "apr-1", "allow": true}`)
+- `GET /sessions/{id}/events?after=N`: live SSE event stream (`turn_start`, `thinking`, `text`, `tool_start`, `tool_done`, `todos_updated`, `inbox_delivered`, `agent_message`, `subagent_spawned`, `approval_required`, `compacted`, `rolled_history`, `loop_warning`, `turn_done`, `done`, `error`)
+- `POST /sessions/{id}/cancel`: cancel an in-flight turn
+- `GET /sessions/{id}/trajectory` / `GET /trajectories?min_reward=0.5`: export OpenAI/Qwen training JSONL
 
 ## Quick Start
 

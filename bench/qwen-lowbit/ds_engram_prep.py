@@ -1,5 +1,5 @@
 # ds_engram_prep.py MODEL_DIR: writes engram_token_map.json and engram_hash.json beside a DeepSeek-V4.1 model
-# (what examples/llm/metal/ds41.xo reads for the n-gram lookups): the compressed id of every token id, and a
+# (what engine/metal/ds41.xo reads for the n-gram lookups): the compressed id of every token id, and a
 # layer's multipliers (numpy's default_rng, as the reference draws them), primes and offsets. Made with
 # mlx-vlm's own NgramHashState from the model's tokenizer.json, so the hashes are the reference's.
 # Run with a Python that has mlx-vlm (python -I). No weights are read.

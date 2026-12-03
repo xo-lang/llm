@@ -1,6 +1,6 @@
 # snapcompose: are two documents' saved states usable together? (task #1003)
 
-A snapshot (examples/llm/metal/ink.xo, `XO_INK_SNAP`) is exact as the prefix it was read as. This test asks what
+A snapshot (engine/metal/ink.xo, `XO_INK_SNAP`) is exact as the prefix it was read as. This test asks what
 is lost when two documents are read and saved separately and then put together (`XO_INK_SNAP2`, snap_append: the
 second document's long-range keys and values appended after the first's, its recent positions written into the
 windowed steps' rings), against the two documents read in one prompt.

@@ -1,7 +1,7 @@
 # bench/qwen-lowbit
 
 The scripts behind `bench/results/qwen3-lowbit-experts-2026-11-25.md`: low bit
-experts for the Qwen3 mixture of experts models that `examples/llm/metal` runs
+experts for the Qwen3 mixture of experts models that `engine/metal` runs
 (tasks #934 and #936). They need Python 3 and numpy and work on model
 directories outside the repository.
 

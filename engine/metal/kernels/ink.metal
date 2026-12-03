@@ -1,5 +1,5 @@
 // Inkling 2 Mini (inkling2_loop) on the GPU (ink.xo, task #1001): the kernels of one token's step, float32
-// throughout. The math is examples/llm/inkref's (task #1008), which follows mlx-vlm's models/inkling and
+// throughout. The math is engine/inkref's (task #1008), which follows mlx-vlm's models/inkling and
 // llama.cpp's src/models/inkling2-loop.cpp: 24 layers of which 6..17 run three times (48 layer steps a token,
 // each with its own attention cache and convolution states), 20 layers attend over a window of 1,024 positions
 // and 4 over every position, relative position logits, a sink logit, a mix over depth before attention and

@@ -7,7 +7,7 @@
 # Command Line Tools (no metal), through Xcode's developer directory
 # (gotchas/metal-toolchain-needs-xcode-developer-dir.md).
 set -e
-prog=${1:?usage: kcheck.sh PROGRAM (built from examples/llm/metal)}
+prog=${1:?usage: kcheck.sh PROGRAM (built from engine/metal)}
 metal=$(xcrun -sdk macosx -f metal 2>/dev/null || true)
 if [ -z "$metal" ]; then
   for d in /Applications/Xcode.app/Contents/Developer /Applications/Xcode-beta.app/Contents/Developer; do

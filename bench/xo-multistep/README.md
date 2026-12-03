@@ -2,7 +2,7 @@
 
 The sandbox side of the multi-step eval: a fixed Xo module with two planted defects, three tools, eight
 steps, and a command, `xomstep`, that says whether a model's reply at a step passes. The models, the sampling
-and the snapshots are the engine's side (examples/llm/metal and a client of llama.cpp's server); both call this
+and the snapshots are the engine's side (engine/metal and a client of llama.cpp's server); both call this
 command, so both are held to the same rules.
 
 ## The task
@@ -116,7 +116,7 @@ XOMSTEP=/abs/xomstep XOMSTEP_XO=/abs/xo XOMRUN_BOX=/abs/sandbox ./xomrun message
 XOMSTEP=... ./xomrun chat http://127.0.0.1:8080 qwen out.jsonl temperature=1.0 top_p=0.95 top_k=20
 ```
 
-- `messages` is Anthropic's `POST /v1/messages` (examples/llm/chat's serve.xo, Inkling). The system turn and
+- `messages` is Anthropic's `POST /v1/messages` (engine/chat's serve.xo, Inkling). The system turn and
   the conversation's last block carry a `cache_control` mark: the server keeps a state at each, so every branch
   of a step goes back to it and costs only its own tokens. The request asks with `"xo_ids": true` for the
   reply's token ids and the prompt's token count, which that server then adds to its answer.

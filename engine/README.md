@@ -1,4 +1,4 @@
-# examples/llm
+# engine
 
 Language model inference written in Xo, three ways and a reference. Each reads the
 model's safetensors file in place with `std/safetensors` and
@@ -35,8 +35,7 @@ of its header.
 ## Build and run (metal)
 
 ```
-sh examples/llm/metal/build.sh
-xo build -o metalgen examples/llm/metal
+cd engine/metal && ./build.sh && xo build -o metalgen .
 ./metalgen kcheck
 ./metalgen gen MODEL_DIR "a prompt" 64
 ./metalgen serve MODEL_DIR 127.0.0.1:8089

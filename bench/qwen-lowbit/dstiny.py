@@ -3,7 +3,7 @@
 # build (mlx-community/DeepSeek-V4.1-Flash-1017-oQ2e-mtp: experts stacked a layer and 2 bit, attention, shared
 # experts, indexer and compressor 8 bit, engram tables 4 bit in groups of 32, engram wkv mxfp8, the rest bf16 or
 # float32), then run through mlx-vlm's deepseek_v41 LanguageModel: the greedy tokens after a prompt and the mean
-# of the four copies at the last position before every layer, for examples/llm/metal's port to be checked
+# of the four copies at the last position before every layer, for engine/metal's port to be checked
 # against. The MTP layers and the vision tower are left out.
 # Run with a Python that has mlx-vlm (python -I).
 import json, os, sys

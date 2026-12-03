@@ -3,7 +3,7 @@
 # widths (experts gate/up 4 bit, down 5 bit, shared expert 6 bit, dense MLP 4/5 bit, sparse attention's q_a, q_b,
 # kv_a and o 4 bit, the rest bf16 or float32), then run through mlx-vlm's glm5_next LanguageModel (its sanitize
 # does the renaming, as for the real files): the greedy tokens after a prompt, and the last position's hidden
-# state after every layer, for examples/llm/metal's port to be checked against (task #969).
+# state after every layer, for engine/metal's port to be checked against (task #969).
 # Run with a local script -I.
 import json, os, sys
 import mlx.core as mx
