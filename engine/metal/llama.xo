@@ -123,13 +123,120 @@ fn kernel_src(fast: Bool) -> Str {
   metal_src(K_LLAMA, "llama.metal", ["XO_FAST ${if fast { 1 } else { 0 }}"])
 }
 
+fn pp_strip_comment(s: Str) -> Str {
+  match s.find("//") {
+    Some(idx) => s[0..idx].trim()
+    None => s.trim()
+  }
+}
+
+fn pp_ident(s: Str) -> Str {
+  let clean = pp_strip_comment(s)
+  let tok = clean.split(" ")[0].split("\t")[0].trim()
+  match tok.find("(") {
+    Some(idx) => tok[0..idx].trim()
+    None => tok
+  }
+}
+
+fn pp_is_defined(defs: Map[Str, Option[Str]], sym: Str) -> Bool {
+  match defs.get(sym) {
+    Some(Some(_)) => true
+    _ => false
+  }
+}
+
+fn pp_eval_if(expr_raw: Str, defs: Map[Str, Option[Str]]) -> Bool {
+  let expr = pp_strip_comment(expr_raw)
+  if expr == "0" {
+    return false
+  }
+  if expr == "1" {
+    return true
+  }
+  if expr.starts_with("defined(") && expr.ends_with(")") {
+    let sym = expr[8..expr.len() - 1].trim()
+    return pp_is_defined(defs, sym)
+  }
+  if expr.starts_with("!defined(") && expr.ends_with(")") {
+    let sym = expr[9..expr.len() - 1].trim()
+    return !pp_is_defined(defs, sym)
+  }
+  if !expr.contains(" ") && !expr.contains("\t") && !expr.contains("(") && !expr.contains("&") && !expr.contains("|") && !expr.contains("!") && !expr.contains("=") && !expr.contains("<") && !expr.contains(">") {
+    match defs.get(expr) {
+      Some(Some(val)) => return val.trim() != "0"
+      _ => return false
+    }
+  }
+  true
+}
+
+// Keep only the lines active under the preprocessor #define / #undef / #if / #ifdef /
+// #ifndef / #elif / #else / #endif directives in `src`, so kernel_names sees the exact
+// kernel declarations the Metal compiler sees for that source variant.
+fn active_metal_src(src: Str) -> Str {
+  var defs: Map[Str, Option[Str]] = {}
+  var frames: List[(Bool, Bool, Bool)] = []
+  var out = StrBuilder.new()
+  for ln in src.split("\n") {
+    let t = ln.trim()
+    let active = if frames.is_empty() { true } else { frames[frames.len() - 1].1 }
+    if t.starts_with("#ifdef ") || t.starts_with("#ifdef\t") {
+      let sym = pp_ident(t[6..t.len()])
+      let take = active && pp_is_defined(defs, sym)
+      frames.push((active, take, take))
+    } else if t.starts_with("#ifndef ") || t.starts_with("#ifndef\t") {
+      let sym = pp_ident(t[7..t.len()])
+      let take = active && !pp_is_defined(defs, sym)
+      frames.push((active, take, take))
+    } else if t.starts_with("#if ") || t.starts_with("#if\t") {
+      let take = active && pp_eval_if(t[3..t.len()], defs)
+      frames.push((active, take, take))
+    } else if t.starts_with("#elif ") || t.starts_with("#elif\t") {
+      if !frames.is_empty() {
+        let top = frames[frames.len() - 1]
+        let take = top.0 && !top.2 && pp_eval_if(t[5..t.len()], defs)
+        frames[frames.len() - 1] = (top.0, take, top.2 || take)
+      }
+    } else if t == "#else" || t.starts_with("#else ") || t.starts_with("#else\t") || t.starts_with("#else/") {
+      if !frames.is_empty() {
+        let top = frames[frames.len() - 1]
+        let take = top.0 && !top.2
+        frames[frames.len() - 1] = (top.0, take, true)
+      }
+    } else if t == "#endif" || t.starts_with("#endif ") || t.starts_with("#endif\t") || t.starts_with("#endif/") {
+      if !frames.is_empty() {
+        let _ = frames.pop()
+      }
+    } else if active {
+      if t.starts_with("#define ") || t.starts_with("#define\t") {
+        let rest = pp_strip_comment(t[7..t.len()])
+        let sym = pp_ident(rest)
+        if sym != "" {
+          let after = if rest.len() > sym.len() { rest[sym.len()..rest.len()].trim() } else { "1" }
+          defs[sym] = Some(if after == "" { "1" } else { after })
+        }
+      } else if t.starts_with("#undef ") || t.starts_with("#undef\t") {
+        let sym = pp_ident(t[6..t.len()])
+        if sym != "" {
+          defs[sym] = None
+        }
+      }
+      out.write(ln)
+      out.write("\n")
+    }
+  }
+  out.freeze()
+}
+
 // The kernel functions a Metal source declares, by the names the host
 // asks for: each `kernel void NAME(`, and for a template kernel the
 // `host_name("NAME")` of each explicit instantiation (the template
 // itself, `template <...>` on the line before, is no function).
 fn kernel_names(src: Str) -> List[Str] {
+  let active = active_metal_src(src)
   var out: List[Str] = []
-  let parts = src.split("kernel void ")
+  let parts = active.split("kernel void ")
   for (i, part) in parts.indexed() {
     if i == 0 {
       continue
