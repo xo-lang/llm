@@ -42,7 +42,8 @@ fn push_first_tok(var dst: List[Int], tk: Tokenizer, s: Str) {
 }
 
 /// Collect valid next token IDs extending `prefix` toward any string in `candidates`.
-/// When `prefix` is already an exact candidate, `terminators` are also allowed.
+/// Also includes `rem + terminator` combined BPE tokens (e.g. `json\n`, `stdio `)
+/// so multi-byte tokenizers complete cleanly in one step.
 pub fn next_tokens_for_strings(tk: Tokenizer, candidates: List[Str], prefix: Str, terminators: List[Str]) -> List[Int] {
   var allowed: List[Int] = []
   var exact = false
@@ -59,6 +60,9 @@ pub fn next_tokens_for_strings(tk: Tokenizer, candidates: List[Str], prefix: Str
     push_first_tok(allowed, tk, rem[0..1])
     if rem.len() >= 2 {
       push_first_tok(allowed, tk, rem[0..2])
+    }
+    for term in terminators {
+      push_first_tok(allowed, tk, rem + term)
     }
   }
   if exact {
@@ -242,7 +246,7 @@ pub fn (p: XoSyntaxStdlibPlugin) on_token(_tok: Int, all_out: List[Int]) -> Samp
   // Trigger 1: `use std/<prefix>` -> allow only real stdlib modules.
   match match_use_std_prefix(tail) {
     Some(pref) => {
-      let allowed = next_tokens_for_strings(p.tk, XO_STD_MODULES, pref, ["\n", " ", "\\n", "\""])
+      let allowed = next_tokens_for_strings(p.tk, XO_STD_MODULES, pref, ["\n", "\n\n", " ", "\\n", "\\n\\n", "\""])
       if !allowed.is_empty() {
         return SamplerAction.Allow(ids: allowed)
       }
@@ -253,7 +257,7 @@ pub fn (p: XoSyntaxStdlibPlugin) on_token(_tok: Int, all_out: List[Int]) -> Samp
   // Trigger 2: `uses <prefix>` / `uses (..., <prefix>` -> allow only real Xo effects.
   match match_uses_effect_prefix(tail) {
     Some((pref, allow_paren)) => {
-      var allowed = next_tokens_for_strings(p.tk, XO_EFFECTS, pref, [" ", "{", ",", ")", "\n", "\\n"])
+      var allowed = next_tokens_for_strings(p.tk, XO_EFFECTS, pref, [" ", " {", "{", ",", ", ", ")", ") {", "\n", "\n\n", "\\n"])
       if allow_paren {
         push_first_tok(allowed, p.tk, "(")
       }
@@ -264,25 +268,24 @@ pub fn (p: XoSyntaxStdlibPlugin) on_token(_tok: Int, all_out: List[Int]) -> Samp
     None => {}
   }
 
-  // Trigger 3: Non-Xo syntax traps at unambiguous boundaries.
+  // Trigger 3: Rare, unambiguous non-Xo syntax traps only (never fire on every
+  // newline, so MTP speculative decoding stays at full 4x speed across lines!).
   if ends_with_let_space(tail) && !p.ban_after_let.is_empty() {
     return SamplerAction.Ban(ids: p.ban_after_let)
   }
   if tail.ends_with("-> ") && !p.ban_after_arrow.is_empty() {
     return SamplerAction.Ban(ids: p.ban_after_arrow)
   }
-  if ends_at_line_start(tail) {
-    var bans: List[Int] = []
-    for id in p.ban_line_start {
-      push_unique_id(bans, id)
-    }
-    if tail.contains("test \"") {
-      for id in p.ban_assert {
-        push_unique_id(bans, id)
+  if tail.ends_with("#") && !p.ban_line_start.is_empty() {
+    // Only trigger if `#` starts a line (potential Rust `#[test]`/`#[derive]`), not mid-string.
+    let before_hash = tail[0..tail.len() - 1]
+    if ends_at_line_start(before_hash) {
+      var hb: List[Int] = []
+      push_first_tok(hb, p.tk, "[")
+      push_first_tok(hb, p.tk, "[test]")
+      if !hb.is_empty() {
+        return SamplerAction.Ban(ids: hb)
       }
-    }
-    if !bans.is_empty() {
-      return SamplerAction.Ban(ids: bans)
     }
   }
   SamplerAction.Pass
@@ -556,7 +559,12 @@ pub fn (p: VerbatimEditPlugin) on_token(_tok: Int, all_out: List[Int]) -> Sample
     }
     (dec, bs)
   }
-  let hits = find_file_match_positions(file_content, cur_text, 32)
+  // Wait until at least 4 verbatim chars anchor the edit location anywhere in the
+  // file (avoids restricting large files to only their first N lines), then lock on!
+  if cur_text.len() < 4 {
+    return SamplerAction.Pass
+  }
+  let hits = find_file_match_positions(file_content, cur_text, 64)
   if hits.is_empty() {
     return SamplerAction.Pass
   }
