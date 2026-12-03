@@ -22,6 +22,11 @@ struct Q35Run {
   pend_pos: Int
   pend_in: List[Int]
   pend_out: List[Int]
+  // Exact sampled speculative decoding state (MTP + prompt-copy at temp > 0).
+  samp_temp: Float
+  samp_top_p: Float
+  samp_seed: Int
+  pend_ready: Int
 }
 
 struct Q35Lm {
@@ -34,6 +39,7 @@ struct Q35Lm {
   // XO_Q35_TIMES=1: a prompt batch's time by part in the log
   times: Bool
   spec: Bool
+  spec_samp: Bool
   mtp_k: Int
 }
 
@@ -63,9 +69,10 @@ fn load_q35lm(os: Os, dir: Str) -> Q35Lm ! Str {
   let cap = m.max_pos
   let soft = m.pooled && os.env.get("XO_QWEN_SOFT").is_some()
   let spec = m.is_dense && (os.env.get("XO_Q35_SPEC") ?? "1") != "0"
+  let spec_samp = m.is_dense && (os.env.get("XO_Q35_SPEC_SAMP") ?? "1") != "0"
   let mtp_k = Int.parse(os.env.get("XO_Q35_MTP_K") ?? "") ?? 3
   let name = if os.env.get("XO_QWEN_THINK").is_some() { "qwen3-think" } else { "qwen3" }
-  Ok(Q35Lm{cell: Mutex.new(Q35Run{m: m, held: [], taken: false, copier: spec_copy_new(), pend_pos: 0, pend_in: [], pend_out: []}), eos: [248046, 248044], cap: cap, soft: soft, chunk: chunk, name: name, times: (os.env.get("XO_Q35_TIMES") ?? "") == "1", spec: spec, mtp_k: mtp_k})
+  Ok(Q35Lm{cell: Mutex.new(Q35Run{m: m, held: [], taken: false, copier: spec_copy_new(), pend_pos: 0, pend_in: [], pend_out: [], samp_temp: 0.0, samp_top_p: 1.0, samp_seed: 1, pend_ready: -1}), eos: [248046, 248044], cap: cap, soft: soft, chunk: chunk, name: name, times: (os.env.get("XO_Q35_TIMES") ?? "") == "1", spec: spec, spec_samp: spec_samp, mtp_k: mtp_k})
 }
 
 fn (n: Q35Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
@@ -82,8 +89,17 @@ fn (n: Q35Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
       r.pend_pos = 0
       r.pend_in = []
       r.pend_out = []
+      r.samp_temp = 0.0
+      r.pend_ready = -1
       r.m.reset()
       r.m.mark = -1
+    }
+    if !reply {
+      r.samp_temp = 0.0
+      r.pend_ready = -1
+      r.pend_pos = 0
+      r.pend_in = []
+      r.pend_out = []
     }
     if start != r.held.len() {
       return -1
@@ -174,6 +190,93 @@ fn (n: Q35Lm) read(ids: List[Int], cache: Cache) -> (Int, Cache) {
 }
 
 fn (n: Q35Lm) step(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  if ids.len() == 1 && !cache.keys.is_empty() && n.spec_samp {
+    let start = cache.len
+    let fast_or_spec = n.cell.with(fn(var r) {
+      if r.samp_temp <= 0.0 {
+        return -2
+      }
+      let idx = start - r.pend_pos
+      if idx >= 0 && idx < r.pend_out.len() && r.pend_in[idx] == ids[0] {
+        r.pend_ready = r.pend_out[idx]
+        return r.pend_out[idx]
+      }
+      let mtp_on = !r.m.mtp.is_empty() && n.mtp_k > 0
+      if !n.spec && !mtp_on {
+        return -2
+      }
+      if start != r.held.len() {
+        return -1
+      }
+      r.pend_pos = 0
+      r.pend_in = []
+      r.pend_out = []
+      r.pend_ready = -1
+      let rem = r.m.max_pos - start
+      let dlim = if rem - 1 < 8 { rem - 1 } else { 8 }
+      var draft: List[Int] = if n.spec && dlim > 0 { r.copier.propose_with(dlim, 4, 8) } else { [] }
+      let from_spec = draft.len() > 0
+      if !from_spec && mtp_on && rem >= 2 && start > 0 {
+        let mk = if rem - 1 < n.mtp_k { rem - 1 } else { n.mtp_k }
+        draft = r.m.mtp_draft_k(ids[0], r.m.x, 0, start - 1, mk, true)
+      }
+      if draft.is_empty() {
+        return -2
+      }
+      if from_spec && mtp_on && start > 0 {
+        mg.xg_write_at(r.m.mtp[0].dlast, 0, mg.xg_read_at(r.m.x, 0, r.m.hidden * 4))
+      }
+      var batch: List[Int] = [ids[0]]
+      for dt in draft {
+        batch.push(dt)
+      }
+      var sd = r.samp_seed % 2147483646
+      if sd < 1 {
+        sd = 1 - sd
+      }
+      sd = (sd * 16807) % 2147483647
+      r.samp_seed = sd
+      let acc = r.m.step_verify_sampled(batch, start, r.samp_temp, r.samp_top_p, sd)
+      if acc.is_empty() {
+        return -1
+      }
+      let kept = acc.len()
+      if from_spec {
+        r.copier.observe(kept - 1)
+        if mtp_on && start > 0 {
+          let _f0 = r.m.mtp_feed_true([batch[0]], r.m.mtp[0].dlast, start - 1)
+        }
+      }
+      if mtp_on && kept > 1 {
+        var ft: List[Int] = []
+        for j in 0..kept - 1 {
+          ft.push(acc[j])
+        }
+        let _f1 = r.m.mtp_feed_true(ft, r.m.vt[0].bx, start)
+      }
+      for j in 0..kept {
+        r.held.push(batch[j])
+        if n.spec {
+          r.copier.push(acc[j])
+        }
+      }
+      if kept > 1 {
+        r.pend_pos = start + 1
+        for j in 1..kept {
+          r.pend_in.push(batch[j])
+          r.pend_out.push(acc[j])
+        }
+      }
+      r.pend_ready = acc[0]
+      acc[0]
+    })
+    if fast_or_spec >= 0 {
+      return (fast_or_spec, Cache{keys: cache.keys, values: [], len: start + 1})
+    }
+    if fast_or_spec == -1 {
+      return (-1, cache)
+    }
+  }
   n.go(ids, cache, true)
 }
 
@@ -320,9 +423,25 @@ fn (n: Q35Lm) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[L
 }
 
 // chat.Engine.sample_last: draw a token at temperature/top_p from the last
-// read/step logits buffer (r.m.logits). -1 when temp <= 0 (greedy stands).
+// read/step logits buffer (r.m.logits), or return the exact Leviathan-verified
+// speculative token already sampled by step_verify_sampled. -1 when temp <= 0.
 fn (n: Q35Lm) sample_last(opts: SampleOpts) -> Int {
-  let (buf, vocab) = n.cell.with(fn(r) { (r.m.logits, r.m.vocab) })
+  let (ready, buf, vocab) = n.cell.with(fn(var r) {
+    r.samp_temp = opts.temp
+    r.samp_top_p = opts.top_p
+    if opts.seed > 0 {
+      r.samp_seed = opts.seed
+    }
+    if r.pend_ready >= 0 {
+      let tk = r.pend_ready
+      r.pend_ready = -1
+      return (tk, 0, 0)
+    }
+    (-1, r.m.logits, r.m.vocab)
+  })
+  if ready >= 0 {
+    return ready
+  }
   sample_buf(buf, vocab, 0.0, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0)
 }
 
@@ -367,6 +486,8 @@ fn (n: Q35Lm) truncate(cache: Cache, k: Int) -> Cache {
     r.pend_pos = 0
     r.pend_in = []
     r.pend_out = []
+    r.pend_ready = -1
+    r.samp_temp = 0.0
     if n.spec {
       r.copier = spec_copy_new()
       r.copier.extend(keep)

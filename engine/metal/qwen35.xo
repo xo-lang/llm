@@ -1252,7 +1252,113 @@ fn (m: Q35) vmm_add(v: Q35V, x: Int, xh: Int, w: QP, res: Int, out: Int, rows: I
 // Uses pure half4 FMA kernels (q35linvh4/6/8) for nb <= 8 and NAX matmul2d (qmrti16) for nb = 9..16.
 // When commit_all is true (small prompt/tail prefill), commits all nb states unconditionally.
 // Otherwise verifies [anchor, draft_1..draft_{nb-1}] and returns 1..nb greedy tokens.
-fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool) -> List[Int] {
+// Compute exact top-p/temperature probability table for row `row_off` of a logits view.
+fn q35_row_dist(lv: View[Float32], row_off: Int, vocab: Int, temp: Float, top_p: Float) -> (List[Int], List[Float], Float) {
+  var top32 = lv[row_off]
+  var i = 1
+  while i < vocab {
+    let v = lv[row_off + i]
+    if v > top32 {
+      top32 = v
+    }
+    i = i + 1
+  }
+  let top = Float(top32)
+  var span = 16.0 * temp
+  var ids: List[Int] = []
+  var ps: List[Float] = []
+  while true {
+    ids = []
+    ps = []
+    let low = Float32(top - span)
+    i = 0
+    while i < vocab {
+      let x = lv[row_off + i]
+      if x >= low {
+        ids.push(i)
+        ps.push(Float(x))
+      }
+      i = i + 1
+    }
+    if ids.len() <= 2048 || span < 0.5 {
+      break
+    }
+    span = span / 2.0
+  }
+  var total = 0.0
+  for (j, x) in ps.indexed() {
+    let p = ((x - top) / temp).exp()
+    ps[j] = p
+    total = total + p
+  }
+  var kept_ids: List[Int] = []
+  var kept_ps: List[Float] = []
+  var used: List[Bool] = []
+  for _x in ps {
+    used.push(false)
+  }
+  var mass = 0.0
+  let want = if top_p <= 0.0 || top_p > 1.0 { 1.0 } else { top_p }
+  while kept_ids.len() < ps.len() && mass < want * total {
+    var best = -1
+    for (j, p) in ps.indexed() {
+      if !used[j] && (best < 0 || p > ps[best]) {
+        best = j
+      }
+    }
+    used[best] = true
+    kept_ids.push(ids[best])
+    kept_ps.push(ps[best])
+    mass = mass + ps[best]
+  }
+  (kept_ids, kept_ps, mass)
+}
+
+// Exact Leviathan/Chen point-mass speculative rejection sampling for a draft token.
+// Guarantees the emitted token has exact distribution p(x) = ps[x] / mass.
+fn q35_reject_or_accept(ids: List[Int], ps: List[Float], mass: Float, draft: Int, u: Float) -> (Bool, Int) {
+  if ids.is_empty() {
+    return (false, if draft >= 0 { draft } else { 0 })
+  }
+  if draft >= 0 {
+    var draft_w = 0.0
+    for (k, id) in ids.indexed() {
+      if id == draft {
+        draft_w = ps[k]
+        break
+      }
+    }
+    let p_d = if mass > 0.0 { draft_w / mass } else { 0.0 }
+    if u < p_d || (ids.len() == 1 && ids[0] == draft) {
+      return (true, draft)
+    }
+    let rem_mass = mass - draft_w
+    let u2 = if p_d < 1.0 { (u - p_d) / (1.0 - p_d) } else { 0.0 }
+    var r = u2 * rem_mass
+    var last = ids[0]
+    for (k, id) in ids.indexed() {
+      if id == draft {
+        continue
+      }
+      last = id
+      r = r - ps[k]
+      if r <= 0.0 {
+        return (false, id)
+      }
+    }
+    return (false, last)
+  }
+  var r = u * mass
+  for (k, id) in ids.indexed() {
+    r = r - ps[k]
+    if r <= 0.0 {
+      return (true, id)
+    }
+  }
+  (true, ids[ids.len() - 1])
+}
+
+fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool, temp: Float = 0.0, top_p: Float = 1.0, seed: Int = 1) -> List[Int] {
   let nb = ids.len()
   if !m.is_dense || nb < 2 || nb > 16 || pos + nb > m.max_pos || !m.ensure_kv(pos + nb) {
     return []
@@ -1350,12 +1456,34 @@ fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool) -> Li
   m.gpu_us = m.gpu_us + mg.xg_last_gpu_us()
   m.enc_us = m.enc_us + mg.xg_last_encode_us()
 
-  let pv = mg.xg_read_at(v.arg_pick, 0, nb * 4).view[UInt32]()
   var acc: List[Int] = []
   var kept = nb
   if commit_all {
+    let pv = mg.xg_read_at(v.arg_pick, 0, nb * 4).view[UInt32]()
     acc.push(Int(pv[nb - 1]))
+  } else if temp > 0.0 {
+    let lv = mg.xg_read_at(v.logits, 0, nb * m.vocab * 4).view[Float32]()
+    var rng = seed % 2147483646
+    if rng < 1 {
+      rng = 1 - rng
+    }
+    for j in 0..nb {
+      rng = (rng * 16807) % 2147483647
+      let u01 = Float(rng) / 2147483647.0
+      let (cids, cps, cmass) = q35_row_dist(lv, j * m.vocab, m.vocab, temp, top_p)
+      let draft = if j + 1 < nb { ids[j + 1] } else { -1 }
+      let (accepted, picked) = q35_reject_or_accept(cids, cps, cmass, draft, u01)
+      acc.push(picked)
+      if !accepted {
+        break
+      }
+    }
+    kept = acc.len()
+    m.spec_rounds = m.spec_rounds + 1
+    m.spec_drafted = m.spec_drafted + (nb - 1)
+    m.spec_accepted = m.spec_accepted + (kept - 1)
   } else {
+    let pv = mg.xg_read_at(v.arg_pick, 0, nb * 4).view[UInt32]()
     acc.push(Int(pv[0]))
     var j = 1
     while j < nb && Int(pv[j - 1]) == ids[j] {
@@ -1406,11 +1534,15 @@ fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool) -> Li
 }
 
 fn (var m: Q35) step_verify(ids: List[Int], pos: Int) -> List[Int] {
-  m.step_verify_ex(ids, pos, false)
+  m.step_verify_ex(ids, pos, false, 0.0, 1.0, 1)
+}
+
+fn (var m: Q35) step_verify_sampled(ids: List[Int], pos: Int, temp: Float, top_p: Float, seed: Int) -> List[Int] {
+  m.step_verify_ex(ids, pos, false, temp, top_p, seed)
 }
 
 fn (var m: Q35) step_prefill_small(ids: List[Int], pos: Int) -> Int {
-  let out = m.step_verify_ex(ids, pos, true)
+  let out = m.step_verify_ex(ids, pos, true, 0.0, 1.0, 1)
   if out.is_empty() { -1 } else { out[0] }
 }
 
