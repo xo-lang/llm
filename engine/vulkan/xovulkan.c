@@ -711,6 +711,14 @@ static struct {
   unsigned char *read_scratch;
   int64_t read_scratch_cap;
 
+  // Cached open file handle for fast streaming GGUF / safetensors reads
+  char cached_path[1024];
+#if defined(_WIN32)
+  HANDLE cached_file;
+#else
+  FILE *cached_file;
+#endif
+
   // Batch state
   int in_batch;
   int batch_dispatches;
@@ -1641,6 +1649,155 @@ int64_t xv_buffer(const unsigned char *data, int64_t n) {
       return 0;
     }
   }
+  return h;
+}
+
+static int ensure_cached_file(const char *path) {
+  if (!path || path[0] == '\0') {
+    set_err("empty file path");
+    return 0;
+  }
+#if defined(_WIN32)
+  if (G.cached_file && G.cached_file != INVALID_HANDLE_VALUE &&
+      strcmp(G.cached_path, path) == 0) {
+    return 1;
+  }
+  if (G.cached_file && G.cached_file != INVALID_HANDLE_VALUE) {
+    CloseHandle(G.cached_file);
+    G.cached_file = INVALID_HANDLE_VALUE;
+  }
+  HANDLE fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (fh == INVALID_HANDLE_VALUE) {
+    set_err("CreateFileA(%s) failed: %lu", path, (unsigned long)GetLastError());
+    return 0;
+  }
+  G.cached_file = fh;
+  snprintf(G.cached_path, sizeof(G.cached_path), "%s", path);
+  return 1;
+#else
+  if (G.cached_file && strcmp(G.cached_path, path) == 0) {
+    return 1;
+  }
+  if (G.cached_file) {
+    fclose(G.cached_file);
+    G.cached_file = NULL;
+  }
+  FILE *fp = fopen(path, "rb");
+  if (!fp) {
+    set_err("fopen(%s) failed", path);
+    return 0;
+  }
+  G.cached_file = fp;
+  snprintf(G.cached_path, sizeof(G.cached_path), "%s", path);
+  return 1;
+#endif
+}
+
+static int64_t read_cached_exact(int64_t offset, unsigned char *dst, int64_t n) {
+#if defined(_WIN32)
+  LARGE_INTEGER li;
+  li.QuadPart = offset;
+  if (!SetFilePointerEx(G.cached_file, li, NULL, FILE_BEGIN)) {
+    set_err("SetFilePointerEx(%lld) failed: %lu", (long long)offset, (unsigned long)GetLastError());
+    return -1;
+  }
+  int64_t total = 0;
+  while (total < n) {
+    int64_t rem = n - total;
+    DWORD want = rem > (1LL << 28) ? (DWORD)(1u << 28) : (DWORD)rem;
+    DWORD got = 0;
+    if (!ReadFile(G.cached_file, dst + total, want, &got, NULL)) {
+      set_err("ReadFile failed: %lu", (unsigned long)GetLastError());
+      return -1;
+    }
+    if (got == 0) break;
+    total += (int64_t)got;
+  }
+  return total;
+#else
+  if (fseeko(G.cached_file, (off_t)offset, SEEK_SET) != 0) {
+    set_err("fseeko(%lld) failed", (long long)offset);
+    return -1;
+  }
+  size_t got = fread(dst, 1, (size_t)n, G.cached_file);
+  return (int64_t)got;
+#endif
+}
+
+xv_bytes xv_file_read(const char *path, int64_t file_offset, int64_t n) {
+  xv_bytes empty = {NULL, 0};
+  if (n <= 0 || file_offset < 0) return empty;
+  if (!ensure_cached_file(path)) return empty;
+  if (n > G.read_scratch_cap) {
+    unsigned char *nb = (unsigned char *)realloc(G.read_scratch, (size_t)n);
+    if (!nb) {
+      set_err("out of host memory reading %lld bytes from %s", (long long)n, path);
+      return empty;
+    }
+    G.read_scratch = nb;
+    G.read_scratch_cap = n;
+  }
+  int64_t got = read_cached_exact(file_offset, G.read_scratch, n);
+  if (got < 0) return empty;
+  clear_err();
+  xv_bytes r = {G.read_scratch, got};
+  return r;
+}
+
+int64_t xv_buffer_from_file(const char *path, int64_t file_offset, int64_t n) {
+  if (!xv_init()) return 0;
+  if (n <= 0 || file_offset < 0) {
+    set_err("xv_buffer_from_file: invalid range offset=%lld n=%lld",
+            (long long)file_offset, (long long)n);
+    return 0;
+  }
+  if (!ensure_cached_file(path)) return 0;
+
+  int64_t h = alloc_gpu_buf(n, 0);
+  if (h == 0) return 0;
+  XvSlot *s = get_slot(h);
+  if (!s) return 0;
+
+  if (s->mapped) {
+    int64_t got = read_cached_exact(file_offset, (unsigned char *)s->mapped, n);
+    if (got != n) {
+      set_err("short read from %s at %lld: got %lld of %lld",
+              path, (long long)file_offset, (long long)got, (long long)n);
+      xv_free(h);
+      return 0;
+    }
+    clear_err();
+    return h;
+  }
+
+  int64_t done = 0;
+  while (done < n) {
+    int64_t chunk = n - done;
+    if (chunk > G.staging_len) chunk = G.staging_len;
+    int64_t got = read_cached_exact(file_offset + done, (unsigned char *)G.staging_ptr, chunk);
+    if (got != chunk) {
+      set_err("short read from %s at %lld: got %lld of %lld",
+              path, (long long)(file_offset + done), (long long)got, (long long)chunk);
+      xv_free(h);
+      return 0;
+    }
+    if (!run_xfer_begin()) {
+      xv_free(h);
+      return 0;
+    }
+    VkBufferCopy region;
+    region.srcOffset = 0;
+    region.dstOffset = (VkDeviceSize)done;
+    region.size = (VkDeviceSize)chunk;
+    G.vkCmdCopyBuffer(G.xfer_cmd, G.staging_buf, s->buf, 1, &region);
+    if (!run_xfer_end()) {
+      xv_free(h);
+      return 0;
+    }
+    done += chunk;
+  }
+  clear_err();
   return h;
 }
 

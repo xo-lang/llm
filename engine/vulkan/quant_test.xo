@@ -1,0 +1,381 @@
+// Numerical unit tests for GGML Q4_0, Q8_0, Q4_K, Q5_K, and Q6_K Vulkan compute shaders
+// against exact CPU GGML reference dequantizers.
+use c "xovulkan.h" link "libxovulkan.a" as vk
+
+fn f16_to_f32_ref(h: Int) -> Float {
+  let sign = (h >> 15) & 1
+  let exp = (h >> 10) & 0x1F
+  let mant = h & 0x03FF
+  if exp == 0 {
+    if mant == 0 {
+      return if sign != 0 { -0.0 } else { 0.0 }
+    }
+    var v = Float(mant) / 1024.0 * 0.00006103515625
+    return if sign != 0 { -v } else { v }
+  }
+  if exp == 31 {
+    return 0.0
+  }
+  let bits = (UInt32(sign) << UInt32(31)) | (UInt32(exp - 15 + 127) << UInt32(23)) | (UInt32(mant) << UInt32(13))
+  Float(Float32.from_bits(bits))
+}
+
+fn push_u16_le(var bb: BytesBuilder, v: Int) -> BytesBuilder {
+  bb.write_byte(UInt8(v & 0xFF))
+  bb.write_byte(UInt8((v >> 8) & 0xFF))
+  bb
+}
+
+fn get_scale_min_k4_ref(j: Int, sc: List[Int]) -> (Int, Int) {
+  if j < 4 {
+    return (sc[j] & 63, sc[j + 4] & 63)
+  }
+  let s = (sc[j + 4] & 0x0F) | ((sc[j - 4] >> 6) << 4)
+  let m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)
+  (s, m)
+}
+
+test "matvec_q4_0 and matvec_q8_0 numerical parity" {
+  let ks = match load_core_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  let rows = 5
+  let cols = 128 // 4 blocks of 32
+  let nb = cols / 32
+  let xv = test_gen(2 * cols, 101)
+  let bx = vk.xv_buffer(view_of(xv).as_bytes())
+
+  // Build synthetic Q4_0 and Q8_0 blocks and exact CPU dequantized matrices.
+  var q4_bb = BytesBuilder.new()
+  var q8_bb = BytesBuilder.new()
+  var ref4: List[Float] = []
+  var ref8: List[Float] = []
+  var rng = 777
+  for _r in 0..rows {
+    for _b in 0..nb {
+      rng = (rng * 1103515245 + 12345) % 2147483648
+      let d_h = 0x3000 + (rng % 0x0C00) // positive fp16 ~0.125..1.5
+      let d = f16_to_f32_ref(d_h)
+      q4_bb = push_u16_le(q4_bb, d_h)
+      q8_bb = push_u16_le(q8_bb, d_h)
+
+      var lo_vals: List[Float] = []
+      var hi_vals: List[Float] = []
+      for _j in 0..16 {
+        rng = (rng * 1103515245 + 12345) % 2147483648
+        let byte = rng & 0xFF
+        q4_bb.write_byte(UInt8(byte))
+        lo_vals.push(Float((byte & 0x0F) - 8) * d)
+        hi_vals.push(Float((byte >> 4) - 8) * d)
+      }
+      for v in lo_vals { ref4.push(v) }
+      for v in hi_vals { ref4.push(v) }
+
+      for _j in 0..32 {
+        rng = (rng * 1103515245 + 12345) % 2147483648
+        let u = rng & 0xFF
+        q8_bb.write_byte(UInt8(u))
+        let s8 = if u >= 128 { u - 256 } else { u }
+        ref8.push(Float(s8) * d)
+      }
+    }
+  }
+
+  let bw4 = vk.xv_buffer(q4_bb.freeze())
+  let bw8 = vk.xv_buffer(q8_bb.freeze())
+  let by4 = vk.xv_alloc(2 * rows * 4)
+  let by8 = vk.xv_alloc(2 * rows * 4)
+
+  expect(run_one(ks.matvec_q4_0, [bw4, bx, by4], rows, 2, 1, [u32(rows), u32(cols), u32(0), u32(0), u32(0)]) >= 0) == true
+  expect(run_one(ks.matvec_q8_0, [bw8, bx, by8], div_ceil(rows, 4), 2, 1, [u32(rows), u32(cols), u32(0), u32(0), u32(0)]) >= 0) == true
+
+  let got4 = vk.xv_read(by4).view[Float32]()
+  let got8 = vk.xv_read(by8).view[Float32]()
+  // Also verify gemm_q8_0
+  expect(run_one(ks.gemm_q8_0, [bw8, bx, by8], div_ceil(rows, 64), div_ceil(2, 64), 1, [u32(rows), u32(cols), u32(0), u32(0), u32(0), u32(2)]) >= 0) == true
+  let got8g = vk.xv_read(by8).view[Float32]()
+  var err4 = 0.0
+  var err8 = 0.0
+  var err8g = 0.0
+  for t in 0..2 {
+    for r in 0..rows {
+      var s4 = 0.0
+      var s8 = 0.0
+      for k in 0..cols {
+        let xk = Float(xv[t * cols + k])
+        s4 += ref4[r * cols + k] * xk
+        s8 += ref8[r * cols + k] * xk
+      }
+      let e4 = (s4 - Float(got4[t * rows + r])).abs()
+      let e8 = (s8 - Float(got8[t * rows + r])).abs()
+      let e8g = (s8 - Float(got8g[t * rows + r])).abs()
+      if e4 > err4 { err4 = e4 }
+      if e8 > err8 { err8 = e8 }
+      if e8g > err8g { err8g = e8g }
+    }
+  }
+  expect(err4 < 1e-4) == true
+  expect(err8 < 1e-3) == true
+  expect(err8g < 1e-3) == true
+
+  // Also test embed_q8_0 lookup with scale 2.0
+  let ids = [u32(3), u32(1)]
+  let bi = vk.xv_buffer(view_of(ids).as_bytes())
+  let beo = vk.xv_alloc(2 * cols * 4)
+  expect(run_one(ks.embed_q8_0, [bw8, bi, beo], div_ceil(2 * cols, 64), 1, 1, [u32(cols), u32(2), f32_bits(2.0)]) >= 0) == true
+  let egot = vk.xv_read(beo).view[Float32]()
+  var eerr = 0.0
+  for (ti, id) in [3, 1].indexed() {
+    for k in 0..cols {
+      let e = (ref8[id * cols + k] * 2.0 - Float(egot[ti * cols + k])).abs()
+      if e > eerr { eerr = e }
+    }
+  }
+  expect(eerr < 1e-4) == true
+
+  vk.xv_free(bx)
+  vk.xv_free(bw4)
+  vk.xv_free(bw8)
+  vk.xv_free(by4)
+  vk.xv_free(by8)
+  vk.xv_free(bi)
+  vk.xv_free(beo)
+  free_core_kernels(ks)
+}
+
+test "matvec_q4_k, matvec_q5_k, matvec_q6_k and quantized embeds numerical parity" {
+  let ks = match load_core_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  let rows = 4
+  let cols = 512 // 2 super-blocks of 256
+  let nb = cols / 256
+  let xv = test_gen(2 * cols, 202)
+  let bx = vk.xv_buffer(view_of(xv).as_bytes())
+
+  var q4k_bb = BytesBuilder.new()
+  var q5k_bb = BytesBuilder.new()
+  var q6k_bb = BytesBuilder.new()
+  var ref4k: List[Float] = []
+  var ref5k: List[Float] = []
+  var ref6k: List[Float] = []
+  var rng = 999
+
+  for _r in 0..rows {
+    for _b in 0..nb {
+      rng = (rng * 1103515245 + 12345) % 2147483648
+      let d_h = 0x2400 + (rng % 0x0800) // ~0.015..0.06
+      let dmin_h = 0x2400 + ((rng >> 8) % 0x0800)
+      let d = f16_to_f32_ref(d_h)
+      let dmin = f16_to_f32_ref(dmin_h)
+
+      var sc: List[Int] = []
+      for _i in 0..12 {
+        rng = (rng * 1103515245 + 12345) % 2147483648
+        sc.push(rng & 0xFF)
+      }
+      var qh5: List[Int] = []
+      for _i in 0..32 {
+        rng = (rng * 1103515245 + 12345) % 2147483648
+        qh5.push(rng & 0xFF)
+      }
+      var qs: List[Int] = []
+      for _i in 0..128 {
+        rng = (rng * 1103515245 + 12345) % 2147483648
+        qs.push(rng & 0xFF)
+      }
+
+      // Write Q4_K block (144 B)
+      q4k_bb = push_u16_le(q4k_bb, d_h)
+      q4k_bb = push_u16_le(q4k_bb, dmin_h)
+      for v in sc { q4k_bb.write_byte(UInt8(v)) }
+      for v in qs { q4k_bb.write_byte(UInt8(v)) }
+
+      // Write Q5_K block (176 B)
+      q5k_bb = push_u16_le(q5k_bb, d_h)
+      q5k_bb = push_u16_le(q5k_bb, dmin_h)
+      for v in sc { q5k_bb.write_byte(UInt8(v)) }
+      for v in qh5 { q5k_bb.write_byte(UInt8(v)) }
+      for v in qs { q5k_bb.write_byte(UInt8(v)) }
+
+      // CPU reference dequant for Q4_K and Q5_K
+      for chunk in 0..4 {
+        let (sc1, m1) = get_scale_min_k4_ref(chunk * 2, sc)
+        let (sc2, m2) = get_scale_min_k4_ref(chunk * 2 + 1, sc)
+        let d1 = d * Float(sc1)
+        let mn1 = dmin * Float(m1)
+        let d2 = d * Float(sc2)
+        let mn2 = dmin * Float(m2)
+        let u1 = 1 << (chunk * 2)
+        let u2 = 1 << (chunk * 2 + 1)
+        for l in 0..32 {
+          let q = qs[chunk * 32 + l] & 0x0F
+          let h = if (qh5[l] & u1) != 0 { 16 } else { 0 }
+          ref4k.push(d1 * Float(q) - mn1)
+          ref5k.push(d1 * Float(q + h) - mn1)
+        }
+        for l in 0..32 {
+          let q = qs[chunk * 32 + l] >> 4
+          let h = if (qh5[l] & u2) != 0 { 16 } else { 0 }
+          ref4k.push(d2 * Float(q) - mn2)
+          ref5k.push(d2 * Float(q + h) - mn2)
+        }
+      }
+
+      // Build Q6_K block (210 B)
+      var ql6: List[Int] = []
+      var qh6: List[Int] = []
+      var sc6: List[Int] = []
+      for _i in 0..128 {
+        rng = (rng * 1103515245 + 12345) % 2147483648
+        let v = rng & 0xFF
+        ql6.push(v)
+        q6k_bb.write_byte(UInt8(v))
+      }
+      for _i in 0..64 {
+        rng = (rng * 1103515245 + 12345) % 2147483648
+        let v = rng & 0xFF
+        qh6.push(v)
+        q6k_bb.write_byte(UInt8(v))
+      }
+      for _i in 0..16 {
+        rng = (rng * 1103515245 + 12345) % 2147483648
+        let v = rng & 0xFF
+        sc6.push(if v >= 128 { v - 256 } else { v })
+        q6k_bb.write_byte(UInt8(v))
+      }
+      q6k_bb = push_u16_le(q6k_bb, d_h)
+
+      // CPU reference dequant for Q6_K (256 elems)
+      var blk6: List[Float] = []
+      for _ in 0..256 { blk6.push(0.0) }
+      for half in 0..2 {
+        let ql_off = half * 64
+        let qh_off = half * 32
+        let sc_off = half * 8
+        let y_off = half * 128
+        for l in 0..32 {
+          let is = l / 16
+          let q1 = ((ql6[ql_off + l] & 0x0F) | (((qh6[qh_off + l] >> 0) & 3) << 4)) - 32
+          let q2 = ((ql6[ql_off + l + 32] & 0x0F) | (((qh6[qh_off + l] >> 2) & 3) << 4)) - 32
+          let q3 = ((ql6[ql_off + l] >> 4) | (((qh6[qh_off + l] >> 4) & 3) << 4)) - 32
+          let q4 = ((ql6[ql_off + l + 32] >> 4) | (((qh6[qh_off + l] >> 6) & 3) << 4)) - 32
+          blk6[y_off + l + 0] = d * Float(sc6[sc_off + is + 0]) * Float(q1)
+          blk6[y_off + l + 32] = d * Float(sc6[sc_off + is + 2]) * Float(q2)
+          blk6[y_off + l + 64] = d * Float(sc6[sc_off + is + 4]) * Float(q3)
+          blk6[y_off + l + 96] = d * Float(sc6[sc_off + is + 6]) * Float(q4)
+        }
+      }
+      for v in blk6 { ref6k.push(v) }
+    }
+  }
+
+  let bw4k = vk.xv_buffer(q4k_bb.freeze())
+  let bw5k = vk.xv_buffer(q5k_bb.freeze())
+  let bw6k = vk.xv_buffer(q6k_bb.freeze())
+  let by4k = vk.xv_alloc(2 * rows * 4)
+  let by5k = vk.xv_alloc(2 * rows * 4)
+  let by6k = vk.xv_alloc(2 * rows * 4)
+
+  expect(vk.xv_begin() >= 0) == true
+  expect(dispatch(ks.matvec_q4_k, [bw4k, bx, by4k], div_ceil(rows, 4), 2, 1, [u32(rows), u32(cols), u32(0), u32(0), u32(0)]) >= 0) == true
+  expect(dispatch(ks.matvec_q5_k, [bw5k, bx, by5k], div_ceil(rows, 4), 2, 1, [u32(rows), u32(cols), u32(0), u32(0), u32(0)]) >= 0) == true
+  expect(dispatch(ks.matvec_q6_k, [bw6k, bx, by6k], div_ceil(rows, 4), 2, 1, [u32(rows), u32(cols), u32(0), u32(0), u32(0)]) >= 0) == true
+  expect(vk.xv_commit() >= 0) == true
+
+  let got4k = vk.xv_read(by4k).view[Float32]()
+  let got5k = vk.xv_read(by5k).view[Float32]()
+  let got6k = vk.xv_read(by6k).view[Float32]()
+
+  // Also test gemm_q4_k / gemm_q5_k / gemm_q6_k against exact reference
+  expect(vk.xv_begin() >= 0) == true
+  expect(dispatch(ks.gemm_q4_k, [bw4k, bx, by4k], div_ceil(rows, 64), div_ceil(2, 64), 1, [u32(rows), u32(cols), u32(0), u32(0), u32(0), u32(2)]) >= 0) == true
+  expect(dispatch(ks.gemm_q5_k, [bw5k, bx, by5k], div_ceil(rows, 64), div_ceil(2, 64), 1, [u32(rows), u32(cols), u32(0), u32(0), u32(0), u32(2)]) >= 0) == true
+  expect(dispatch(ks.gemm_q6_k, [bw6k, bx, by6k], div_ceil(rows, 64), div_ceil(2, 64), 1, [u32(rows), u32(cols), u32(0), u32(0), u32(0), u32(2)]) >= 0) == true
+  expect(vk.xv_commit() >= 0) == true
+  let got4k_gemm = vk.xv_read(by4k).view[Float32]()
+  let got5k_gemm = vk.xv_read(by5k).view[Float32]()
+  let got6k_gemm = vk.xv_read(by6k).view[Float32]()
+
+  var e4k = 0.0
+  var e4k_g = 0.0
+  var e5k = 0.0
+  var e5k_g = 0.0
+  var e6k = 0.0
+  var e6k_g = 0.0
+  for t in 0..2 {
+    for r in 0..rows {
+      var s4 = 0.0
+      var s5 = 0.0
+      var s6 = 0.0
+      for k in 0..cols {
+        let xk = Float(xv[t * cols + k])
+        s4 += ref4k[r * cols + k] * xk
+        s5 += ref5k[r * cols + k] * xk
+        s6 += ref6k[r * cols + k] * xk
+      }
+      let d4 = (s4 - Float(got4k[t * rows + r])).abs()
+      let d4g = (s4 - Float(got4k_gemm[t * rows + r])).abs()
+      let d5 = (s5 - Float(got5k[t * rows + r])).abs()
+      let d5g = (s5 - Float(got5k_gemm[t * rows + r])).abs()
+      let d6 = (s6 - Float(got6k[t * rows + r])).abs()
+      let d6g = (s6 - Float(got6k_gemm[t * rows + r])).abs()
+      if d4 > e4k { e4k = d4 }
+      if d4g > e4k_g { e4k_g = d4g }
+      if d5 > e5k { e5k = d5 }
+      if d5g > e5k_g { e5k_g = d5g }
+      if d6 > e6k { e6k = d6 }
+      if d6g > e6k_g { e6k_g = d6g }
+    }
+  }
+  expect(e4k < 1e-3) == true
+  expect(e4k_g < 1e-3) == true
+  expect(e5k < 1e-3) == true
+  expect(e5k_g < 1e-3) == true
+  expect(e6k < 1e-3) == true
+  expect(e6k_g < 1e-3) == true
+
+  // Also test embed_q4_k and embed_q6_k with scale = 3.5
+  let ids = [u32(2), u32(0)]
+  let bi = vk.xv_buffer(view_of(ids).as_bytes())
+  let be4 = vk.xv_alloc(2 * cols * 4)
+  let be6 = vk.xv_alloc(2 * cols * 4)
+  expect(vk.xv_begin() >= 0) == true
+  expect(dispatch(ks.embed_q4_k, [bw4k, bi, be4], div_ceil(2 * cols, 64), 1, 1, [u32(cols), u32(2), f32_bits(3.5)]) >= 0) == true
+  expect(dispatch(ks.embed_q6_k, [bw6k, bi, be6], div_ceil(2 * cols, 64), 1, 1, [u32(cols), u32(2), f32_bits(3.5)]) >= 0) == true
+  expect(vk.xv_commit() >= 0) == true
+  let eg4 = vk.xv_read(be4).view[Float32]()
+  let eg6 = vk.xv_read(be6).view[Float32]()
+  var ee4 = 0.0
+  var ee6 = 0.0
+  for (ti, id) in [2, 0].indexed() {
+    for k in 0..cols {
+      let d4 = (ref4k[id * cols + k] * 3.5 - Float(eg4[ti * cols + k])).abs()
+      let d6 = (ref6k[id * cols + k] * 3.5 - Float(eg6[ti * cols + k])).abs()
+      if d4 > ee4 { ee4 = d4 }
+      if d6 > ee6 { ee6 = d6 }
+    }
+  }
+  expect(ee4 < 1e-4) == true
+  expect(ee6 < 1e-4) == true
+
+  vk.xv_free(bx)
+  vk.xv_free(bw4k)
+  vk.xv_free(bw5k)
+  vk.xv_free(bw6k)
+  vk.xv_free(by4k)
+  vk.xv_free(by5k)
+  vk.xv_free(by6k)
+  vk.xv_free(bi)
+  vk.xv_free(be4)
+  vk.xv_free(be6)
+  free_core_kernels(ks)
+}

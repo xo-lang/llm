@@ -1,0 +1,106 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Qwen 3.5 Gated DeltaNet state recurrence across n_toks positions.
+// Uses GGUF's pre-computed ssm_a (= -exp(A_log), negative): g = exp(ssm_a[hv] * softplus(a + dt_bias)).
+// Each workgroup owns one state row S[hv, dv, 0..Dk-1] (Dk <= 256, 64 lanes => 2 elems/lane for Dk=128).
+// Dispatch: gx = Hv * Dv, gy = 1, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQN { float qn[]; };
+layout(set = 0, binding = 1) readonly buffer BufKN { float kn[]; };
+layout(set = 0, binding = 2) readonly buffer BufCB { float cb[]; };
+layout(set = 0, binding = 3) readonly buffer BufA { float a_buf[]; };
+layout(set = 0, binding = 4) readonly buffer BufB { float b_buf[]; };
+layout(set = 0, binding = 5) readonly buffer BufSsmA { float ssm_a[]; };
+layout(set = 0, binding = 6) readonly buffer BufDtB { float dt_bias[]; };
+layout(set = 0, binding = 7) buffer BufState { float state[]; };
+layout(set = 0, binding = 8) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint Dk;
+  uint Hk;
+  uint Hv;
+  uint Dv;
+  uint v_off; // 2 * Hk * Dk
+  uint C;     // 2 * Hk * Dk + Hv * Dv
+  uint n_toks;
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint total_rows = p.Hv * p.Dv;
+  if (row >= total_rows) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint hv = row / p.Dv;
+  uint dv = row % p.Dv;
+  uint hk = hv % p.Hk;
+  uint chunks = (p.Dk + 63u) >> 6u;
+  uint s_base = row * p.Dk;
+
+  float s_reg[4];
+  for (uint c = 0u; c < chunks; c++) {
+    uint i = c * 64u + tid;
+    s_reg[c] = (i < p.Dk) ? state[s_base + i] : 0.0;
+  }
+
+  float sa = ssm_a[hv];
+  float db = dt_bias[hv];
+
+  for (uint t = 0u; t < p.n_toks; t++) {
+    float sp = a_buf[t * p.Hv + hv] + db;
+    sp = (sp > 20.0) ? sp : log(1.0 + exp(sp));
+    float g = exp(sa * sp);
+    float beta = 1.0 / (1.0 + exp(-b_buf[t * p.Hv + hv]));
+
+    uint qk_base = (t * p.Hk + hk) * p.Dk;
+    float mem_part = 0.0;
+    float k_reg[4];
+    for (uint c = 0u; c < chunks; c++) {
+      uint i = c * 64u + tid;
+      float kv = (i < p.Dk) ? kn[qk_base + i] : 0.0;
+      k_reg[c] = kv;
+      s_reg[c] *= g;
+      mem_part += s_reg[c] * kv;
+    }
+    float mem = wg_sum(mem_part);
+    float v_val = cb[t * p.C + p.v_off + row];
+    float delta = (v_val - mem) * beta;
+
+    float o_part = 0.0;
+    for (uint c = 0u; c < chunks; c++) {
+      uint i = c * 64u + tid;
+      s_reg[c] += k_reg[c] * delta;
+      float qv = (i < p.Dk) ? qn[qk_base + i] : 0.0;
+      o_part += s_reg[c] * qv;
+    }
+    float o = wg_sum(o_part);
+    if (tid == 0u) {
+      y[t * total_rows + row] = o;
+    }
+  }
+
+  for (uint c = 0u; c < chunks; c++) {
+    uint i = c * 64u + tid;
+    if (i < p.Dk) {
+      state[s_base + i] = s_reg[c];
+    }
+  }
+}

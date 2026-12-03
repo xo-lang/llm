@@ -1,0 +1,489 @@
+// Qwen 3.5 dense hybrid decoder (3:1 Gated DeltaNet + Full GQA Attention)
+// loaded directly from GGUF (Q4_K / Q5_K / Q6_K / Q8_0 / F32) and executed on Vulkan.
+use c "xovulkan.h" link "libxovulkan.a" as vk
+
+const SPV_Q35_CONV: Bytes = embed("shaders/q35_conv.spv")
+const SPV_Q35_QK_NORM: Bytes = embed("shaders/q35_qk_norm.spv")
+const SPV_Q35_DELTA: Bytes = embed("shaders/q35_delta.spv")
+const SPV_Q35_GNORM: Bytes = embed("shaders/q35_gnorm.spv")
+const SPV_Q35_QKV_PREP: Bytes = embed("shaders/q35_qkv_prep.spv")
+const SPV_Q35_AGATE: Bytes = embed("shaders/q35_agate.spv")
+
+const Q35_CHUNK = 64
+
+struct Q35Kernels {
+  core: CoreKernels
+  conv: Int
+  qk_norm: Int
+  delta: Int
+  gnorm: Int
+  qkv_prep: Int
+  agate: Int
+}
+
+struct Q35Layer {
+  linear: Bool
+  attn_norm: Int
+  post_norm: Int
+  // DeltaNet weights + recurrent state (valid when linear == true)
+  qkv: QWeight
+  gate: QWeight
+  alpha: QWeight
+  beta: QWeight
+  conv_w: Int
+  ssm_a: Int
+  dt_bias: Int
+  ssm_norm: Int
+  ssm_out: QWeight
+  state: Int
+  cst: Int
+  // Checkpoint snapshot of state + cst for fast rewind
+  sstate: Int
+  scst: Int
+  // Full GQA attention weights + KV cache (valid when linear == false)
+  wq: QWeight
+  wk: QWeight
+  wv: QWeight
+  wo: QWeight
+  q_norm: Int
+  k_norm: Int
+  keys: Int
+  values: Int
+  // Dense SwiGLU FFN
+  ffn_gate: QWeight
+  ffn_up: QWeight
+  ffn_down: QWeight
+}
+
+struct Q35Model {
+  // Architecture dimensions
+  hidden: Int
+  layers_n: Int
+  heads: Int
+  kvh: Int
+  hd: Int
+  inter: Int
+  vocab: Int
+  eps: Float
+  theta: Float
+  rot: Int
+  hk: Int
+  hv: Int
+  dk: Int
+  dv: Int
+  cdim: Int
+  max_pos: Int
+  eos_ids: List[Int]
+  // Pipelines & weights
+  ks: Q35Kernels
+  emb: QWeight
+  out_norm: Int
+  head: QWeight
+  layers: List[Q35Layer]
+  weight_bytes: Int
+  // Scratch buffers (sized for Q35_CHUNK tokens)
+  ids_buf: Int
+  x: Int
+  h: Int
+  qkv_buf: Int
+  cb_buf: Int
+  qn_buf: Int
+  kn_buf: Int
+  z_buf: Int
+  a_buf: Int
+  b_buf: Int
+  y_buf: Int
+  gn_buf: Int
+  qraw: Int
+  kraw: Int
+  vraw: Int
+  q_buf: Int
+  agate_buf: Int
+  att_buf: Int
+  fg: Int
+  fu: Int
+  ff: Int
+  logits: Int
+  av: Int
+  ai: Int
+  bv: Int
+  bi: Int
+}
+
+fn empty_qw() -> QWeight {
+  QWeight{handle: 0, kind: 0, rows: 0, cols: 0}
+}
+
+fn load_q35_kernels() -> Q35Kernels ! Str uses ffi {
+  let core = load_core_kernels()?
+  Ok(Q35Kernels{
+    core: core,
+    conv: load_pipe("q35_conv", SPV_Q35_CONV, 4, 2)?,
+    qk_norm: load_pipe("q35_qk_norm", SPV_Q35_QK_NORM, 3, 5)?,
+    delta: load_pipe("q35_delta", SPV_Q35_DELTA, 9, 7)?,
+    gnorm: load_pipe("q35_gnorm", SPV_Q35_GNORM, 4, 4)?,
+    qkv_prep: load_pipe("q35_qkv_prep", SPV_Q35_QKV_PREP, 9, 8)?,
+    agate: load_pipe("q35_agate", SPV_Q35_AGATE, 2, 1)?,
+  })
+}
+
+fn load_qwen35_gguf(f: GgufFile, max_pos0: Int) -> Q35Model ! Str uses ffi {
+  let n_layers = gguf_int_or(f, "qwen35.block_count", 32)
+  let h = gguf_int_or(f, "qwen35.embedding_length", 4096)
+  let inter = gguf_int_or(f, "qwen35.feed_forward_length", 12288)
+  let heads = gguf_int_or(f, "qwen35.attention.head_count", 16)
+  let kvh = gguf_int_or(f, "qwen35.attention.head_count_kv", 4)
+  let hd = gguf_int_or(f, "qwen35.attention.key_length", 256)
+  let eps = gguf_float(f, "qwen35.attention.layer_norm_rms_epsilon", 1e-6)
+  let theta = gguf_float(f, "qwen35.rope.freq_base", 10000000.0)
+  let rot = gguf_int_or(f, "qwen35.rope.dimension_count", 64)
+  let every = gguf_int_or(f, "qwen35.full_attention_interval", 4)
+  let dk = gguf_int_or(f, "qwen35.ssm.state_size", 128)
+  let hk = gguf_int_or(f, "qwen35.ssm.group_count", 16)
+  let hv = gguf_int_or(f, "qwen35.ssm.time_step_rank", 32)
+  let inner = gguf_int_or(f, "qwen35.ssm.inner_size", 4096)
+  let dv = inner / hv
+  let cdim = 2 * hk * dk + hv * dv
+  let max_pos = if max_pos0 > 0 { max_pos0 } else { 8192 }
+
+  let eos0 = gguf_int_or(f, "tokenizer.ggml.eos_token_id", 248046)
+  var eos_ids = [eos0]
+  if !eos_ids.contains(248044) {
+    eos_ids.push(248044)
+  }
+
+  let ks = load_q35_kernels()?
+
+  var total_bytes = 0
+  let (emb, nb_emb) = gguf_load_mat(f, "token_embd.weight")?
+  total_bytes += nb_emb
+  let vocab = emb.rows
+  let (out_norm, nb_on) = gguf_load_f32(f, "output_norm.weight")?
+  total_bytes += nb_on
+  let (head, nb_hd) = match f.tensors.get("output.weight") {
+    Some(_) => gguf_load_mat(f, "output.weight")?
+    None => (emb, 0)
+  }
+  total_bytes += nb_hd
+
+  let kvw = kvh * hd
+  var layers: List[Q35Layer] = []
+  for i in 0..n_layers {
+    let p = "blk.${i}."
+    let linear = (i + 1) % every != 0
+    let (an, b1) = gguf_load_f32(f, p + "attn_norm.weight")?
+    let (pn, b2) = gguf_load_f32(f, p + "post_attention_norm.weight")?
+    let (fg, b3) = gguf_load_mat(f, p + "ffn_gate.weight")?
+    let (fu, b4) = gguf_load_mat(f, p + "ffn_up.weight")?
+    let (fd, b5) = gguf_load_mat(f, p + "ffn_down.weight")?
+    total_bytes += b1 + b2 + b3 + b4 + b5
+
+    if linear {
+      let (qkv, l1) = gguf_load_mat(f, p + "attn_qkv.weight")?
+      let (gate, l2) = gguf_load_mat(f, p + "attn_gate.weight")?
+      let (alpha, l3) = gguf_load_mat(f, p + "ssm_alpha.weight")?
+      let (beta, l4) = gguf_load_mat(f, p + "ssm_beta.weight")?
+      let (cw, l5) = gguf_load_f32(f, p + "ssm_conv1d.weight")?
+      let (sa, l6) = gguf_load_f32(f, p + "ssm_a")?
+      let (dtb, l7) = gguf_load_f32(f, p + "ssm_dt.bias")?
+      let (sn, l8) = gguf_load_f32(f, p + "ssm_norm.weight")?
+      let (sout, l9) = gguf_load_mat(f, p + "ssm_out.weight")?
+      total_bytes += l1 + l2 + l3 + l4 + l5 + l6 + l7 + l8 + l9
+
+      layers.push(Q35Layer{
+        linear: true,
+        attn_norm: an,
+        post_norm: pn,
+        qkv: qkv,
+        gate: gate,
+        alpha: alpha,
+        beta: beta,
+        conv_w: cw,
+        ssm_a: sa,
+        dt_bias: dtb,
+        ssm_norm: sn,
+        ssm_out: sout,
+        state: alloc_f32(hv * dv * dk)?,
+        cst: alloc_f32(3 * cdim)?,
+        sstate: alloc_f32(hv * dv * dk)?,
+        scst: alloc_f32(3 * cdim)?,
+        wq: empty_qw(),
+        wk: empty_qw(),
+        wv: empty_qw(),
+        wo: empty_qw(),
+        q_norm: 0,
+        k_norm: 0,
+        keys: 0,
+        values: 0,
+        ffn_gate: fg,
+        ffn_up: fu,
+        ffn_down: fd,
+      })
+    } else {
+      let (wq, l1) = gguf_load_mat(f, p + "attn_q.weight")?
+      let (wk, l2) = gguf_load_mat(f, p + "attn_k.weight")?
+      let (wv, l3) = gguf_load_mat(f, p + "attn_v.weight")?
+      let (wo, l4) = gguf_load_mat(f, p + "attn_output.weight")?
+      let (qn, l5) = gguf_load_f32(f, p + "attn_q_norm.weight")?
+      let (kn, l6) = gguf_load_f32(f, p + "attn_k_norm.weight")?
+      total_bytes += l1 + l2 + l3 + l4 + l5 + l6
+
+      layers.push(Q35Layer{
+        linear: false,
+        attn_norm: an,
+        post_norm: pn,
+        qkv: empty_qw(),
+        gate: empty_qw(),
+        alpha: empty_qw(),
+        beta: empty_qw(),
+        conv_w: 0,
+        ssm_a: 0,
+        dt_bias: 0,
+        ssm_norm: 0,
+        ssm_out: empty_qw(),
+        state: 0,
+        cst: 0,
+        sstate: 0,
+        scst: 0,
+        wq: wq,
+        wk: wk,
+        wv: wv,
+        wo: wo,
+        q_norm: qn,
+        k_norm: kn,
+        keys: alloc_f32(max_pos * kvw)?,
+        values: alloc_f32(max_pos * kvw)?,
+        ffn_gate: fg,
+        ffn_up: fu,
+        ffn_down: fd,
+      })
+    }
+  }
+
+  let amax_groups = div_ceil(vocab, 64)
+  Ok(Q35Model{
+    hidden: h,
+    layers_n: n_layers,
+    heads: heads,
+    kvh: kvh,
+    hd: hd,
+    inter: inter,
+    vocab: vocab,
+    eps: eps,
+    theta: theta,
+    rot: rot,
+    hk: hk,
+    hv: hv,
+    dk: dk,
+    dv: dv,
+    cdim: cdim,
+    max_pos: max_pos,
+    eos_ids: eos_ids,
+    ks: ks,
+    emb: emb,
+    out_norm: out_norm,
+    head: head,
+    layers: layers,
+    weight_bytes: total_bytes,
+    ids_buf: alloc_f32(Q35_CHUNK)?,
+    x: alloc_f32(Q35_CHUNK * h)?,
+    h: alloc_f32(Q35_CHUNK * h)?,
+    qkv_buf: alloc_f32(Q35_CHUNK * cdim)?,
+    cb_buf: alloc_f32(Q35_CHUNK * cdim)?,
+    qn_buf: alloc_f32(Q35_CHUNK * hk * dk)?,
+    kn_buf: alloc_f32(Q35_CHUNK * hk * dk)?,
+    z_buf: alloc_f32(Q35_CHUNK * hv * dv)?,
+    a_buf: alloc_f32(Q35_CHUNK * hv)?,
+    b_buf: alloc_f32(Q35_CHUNK * hv)?,
+    y_buf: alloc_f32(Q35_CHUNK * hv * dv)?,
+    gn_buf: alloc_f32(Q35_CHUNK * hv * dv)?,
+    qraw: alloc_f32(Q35_CHUNK * heads * 2 * hd)?,
+    kraw: alloc_f32(Q35_CHUNK * kvw)?,
+    vraw: alloc_f32(Q35_CHUNK * kvw)?,
+    q_buf: alloc_f32(Q35_CHUNK * heads * hd)?,
+    agate_buf: alloc_f32(Q35_CHUNK * heads * hd)?,
+    att_buf: alloc_f32(Q35_CHUNK * heads * hd)?,
+    fg: alloc_f32(Q35_CHUNK * inter)?,
+    fu: alloc_f32(Q35_CHUNK * inter)?,
+    ff: alloc_f32(Q35_CHUNK * inter)?,
+    logits: alloc_f32(vocab)?,
+    av: alloc_f32(amax_groups)?,
+    ai: alloc_f32(amax_groups)?,
+    bv: alloc_f32(amax_groups)?,
+    bi: alloc_f32(amax_groups)?,
+  })
+}
+
+fn q35_reset_state(m: Q35Model) uses ffi {
+  for ly in m.layers {
+    if ly.linear {
+      vk.xv_zero(ly.state)
+      vk.xv_zero(ly.cst)
+    }
+  }
+}
+
+fn q35_save_checkpoint(m: Q35Model) uses ffi {
+  let s_bytes = m.hv * m.dv * m.dk * 4
+  let c_bytes = 3 * m.cdim * 4
+  for ly in m.layers {
+    if ly.linear {
+      vk.xv_copy(ly.sstate, ly.state, s_bytes)
+      vk.xv_copy(ly.scst, ly.cst, c_bytes)
+    }
+  }
+}
+
+fn q35_restore_checkpoint(m: Q35Model) uses ffi {
+  let s_bytes = m.hv * m.dv * m.dk * 4
+  let c_bytes = 3 * m.cdim * 4
+  for ly in m.layers {
+    if ly.linear {
+      vk.xv_copy(ly.state, ly.sstate, s_bytes)
+      vk.xv_copy(ly.cst, ly.scst, c_bytes)
+    }
+  }
+}
+
+// Runs ids (at most Q35_CHUNK) at positions pos..pos+n-1 in one Vulkan command batch.
+fn q35_step(m: Q35Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses ffi {
+  let n = ids.len()
+  if n == 0 || n > Q35_CHUNK || pos + n > m.max_pos {
+    return (-1, 0)
+  }
+
+  let c = m.ks.core
+  let ks = m.ks
+  let eps = f32_bits(m.eps)
+  let theta = f32_bits(m.theta)
+  let scale = f32_bits(1.0 / Float(m.hd).sqrt())
+  let v_off = 2 * m.hk * m.dk
+
+  var id_words: List[UInt32] = List.with_capacity(n)
+  for id in ids {
+    id_words.push(u32(id))
+  }
+  vk.xv_write_at(m.ids_buf, 0, view_of(id_words).as_bytes())
+
+  if vk.xv_begin() < 0 {
+    return (-1, 0)
+  }
+
+  // Embedding lookup (scale = 1.0)
+  if dispatch_embed(c, m.emb, m.ids_buf, m.x, n, 1.0) < 0 {
+    return (-1, 0)
+  }
+
+  var total_us = 0
+  for (li, ly) in m.layers.indexed() {
+    // Pre-attention RMSNorm
+    let _r0 = dispatch(c.rmsnorm, [m.x, ly.attn_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
+
+    if ly.linear {
+      // DeltaNet projections
+      let _r1 = dispatch_linear(c, ly.qkv, m.h, m.qkv_buf, n, 0, 0, false)
+      let _r2 = dispatch_linear(c, ly.gate, m.h, m.z_buf, n, 0, 0, false)
+      let _r3 = dispatch_linear(c, ly.alpha, m.h, m.a_buf, n, 0, 0, false)
+      let _r4 = dispatch_linear(c, ly.beta, m.h, m.b_buf, n, 0, 0, false)
+      // Causal depthwise conv1d + SiLU (updates ly.cst in-place)
+      let _r5 = dispatch(ks.conv, [m.qkv_buf, ly.cst, ly.conv_w, m.cb_buf], div_ceil(m.cdim, 64), 1, 1, [u32(m.cdim), u32(n)])
+      // Q/K L2 normalization (Q scaled by 1/sqrt(Dk))
+      let _r6 = dispatch(ks.qk_norm, [m.cb_buf, m.qn_buf, m.kn_buf], 2 * m.hk, n, 1, [u32(m.dk), u32(m.hk), u32(m.cdim), eps, u32(n)])
+      // Gated DeltaNet state recurrence
+      let _r7 = dispatch(ks.delta, [m.qn_buf, m.kn_buf, m.cb_buf, m.a_buf, m.b_buf, ly.ssm_a, ly.dt_bias, ly.state, m.y_buf], m.hv * m.dv, 1, 1, [u32(m.dk), u32(m.hk), u32(m.hv), u32(m.dv), u32(v_off), u32(m.cdim), u32(n)])
+      // Per-head gated RMSNorm: gn = rmsnorm(y) * ssm_norm * silu(z)
+      let _r8 = dispatch(ks.gnorm, [m.y_buf, m.z_buf, ly.ssm_norm, m.gn_buf], m.hv, n, 1, [u32(m.hv), u32(m.dv), eps, u32(n)])
+      // Output projection + residual add into x
+      let _r9 = dispatch_linear(c, ly.ssm_out, m.gn_buf, m.x, n, 0, 0, true)
+    } else {
+      // Full GQA attention with output gate and partial RoPE
+      let _r1 = dispatch_linear(c, ly.wq, m.h, m.qraw, n, 0, 0, false)
+      let _r2 = dispatch_linear(c, ly.wk, m.h, m.kraw, n, 0, 0, false)
+      let _r3 = dispatch_linear(c, ly.wv, m.h, m.vraw, n, 0, 0, false)
+      let _r4 = dispatch(ks.qkv_prep, [m.qraw, m.kraw, m.vraw, ly.q_norm, ly.k_norm, m.q_buf, m.agate_buf, ly.keys, ly.values], m.heads + 2 * m.kvh, n, 1, [u32(m.hd), u32(m.heads), u32(m.kvh), eps, u32(pos), theta, u32(m.rot), u32(n)])
+      let _r5 = dispatch(c.attention, [m.q_buf, ly.keys, ly.values, m.att_buf], m.heads, n, 1, [u32(m.heads), u32(m.kvh), u32(m.hd), u32(pos), scale, u32(n), u32(0)])
+      let _r6 = dispatch(ks.agate, [m.att_buf, m.agate_buf], div_ceil(n * m.heads * m.hd, 64), 1, 1, [u32(n * m.heads * m.hd)])
+      let _r7 = dispatch_linear(c, ly.wo, m.att_buf, m.x, n, 0, 0, true)
+    }
+
+    // Post-attention RMSNorm + Dense SwiGLU FFN + residual
+    let _f0 = dispatch(c.rmsnorm, [m.x, ly.post_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
+    let _f1 = dispatch_linear(c, ly.ffn_gate, m.h, m.fg, n, 0, 0, false)
+    let _f2 = dispatch_linear(c, ly.ffn_up, m.h, m.fu, n, 0, 0, false)
+    let _f3 = dispatch(c.silu_mul, [m.fg, m.fu, m.ff], div_ceil(n * m.inter, 64), 1, 1, [u32(n * m.inter)])
+    let _f4 = dispatch_linear(c, ly.ffn_down, m.ff, m.x, n, 0, 0, true)
+
+    // Flush periodically to stay well below Windows' 2s WDDM GPU TDR timeout on low-CU iGPUs.
+    let flush_every = if n > 8 { 2 } else if n > 1 { 4 } else { 16 }
+    if (li + 1) % flush_every == 0 && (li + 1) < m.layers.len() {
+      let chunk_us = vk.xv_commit()
+      if chunk_us < 0 {
+        return (-1, 0)
+      }
+      total_us += chunk_us
+      if vk.xv_begin() < 0 {
+        return (-1, 0)
+      }
+    }
+  }
+
+  var last_i = m.ai
+  if want {
+    let _rn = dispatch(c.rmsnorm, [m.x, m.out_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
+    let _rh = dispatch_linear(c, m.head, m.h, m.logits, 1, (n - 1) * m.hidden, 0, false)
+
+    var cnt = m.vocab
+    var first = 1
+    var src_v = m.logits
+    var src_i = m.ai
+    var dst_v = m.av
+    var dst_i = m.ai
+    while cnt > 1 {
+      let groups = div_ceil(cnt, 64)
+      let _ra = dispatch(c.argmax, [src_v, src_i, dst_v, dst_i], groups, 1, 1, [u32(cnt), u32(first)])
+      last_i = dst_i
+      src_v = dst_v
+      src_i = dst_i
+      if dst_v == m.av {
+        dst_v = m.bv
+        dst_i = m.bi
+      } else {
+        dst_v = m.av
+        dst_i = m.ai
+      }
+      cnt = groups
+      first = 0
+    }
+  }
+
+  let us = vk.xv_commit()
+  if us < 0 {
+    return (-1, 0)
+  }
+  total_us += us
+  if !want {
+    return (0, total_us)
+  }
+  let rb = vk.xv_read_at(last_i, 0, 4)
+  if rb.len() < 4 {
+    return (-1, 0)
+  }
+  let tok = Int(rb.view[UInt32]()[0])
+  (tok, total_us)
+}
+
+fn q35_read(m: Q35Model, ids: List[Int], pos: Int, want: Bool) -> Int uses ffi {
+  let chunk = Q35_CHUNK
+  var at = 0
+  var tok = -1
+  while at < ids.len() {
+    let end = if at + chunk < ids.len() { at + chunk } else { ids.len() }
+    let (next, _) = q35_step(m, ids[at..end], pos + at, want && end == ids.len())
+    if next < 0 {
+      return -1
+    }
+    tok = next
+    at = end
+  }
+  tok
+}

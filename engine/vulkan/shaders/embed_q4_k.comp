@@ -1,0 +1,74 @@
+#version 450
+
+// GGML Q4_K token embedding lookup with optional float scale:
+// x[t * H + i] = dequant_q4_k(emb, ids[t], i) * scale
+// Dispatch: gx = (n_toks * H + 63) / 64, gy = 1, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufEmb { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer BufIds { uint ids[]; };
+layout(set = 0, binding = 2) writeonly buffer BufX { float x[]; };
+
+layout(push_constant) uniform Params {
+  uint H;
+  uint n_toks;
+  uint scale_bits;
+} p;
+
+void get_scale_min_k4(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+  uint b0 = (s0 >> 0u) & 0xFFu;
+  uint b1 = (s0 >> 8u) & 0xFFu;
+  uint b2 = (s0 >> 16u) & 0xFFu;
+  uint b3 = (s0 >> 24u) & 0xFFu;
+  uint b4 = (s1 >> 0u) & 0xFFu;
+  uint b5 = (s1 >> 8u) & 0xFFu;
+  uint b6 = (s1 >> 16u) & 0xFFu;
+  uint b7 = (s1 >> 24u) & 0xFFu;
+  uint b8 = (s2 >> 0u) & 0xFFu;
+  uint b9 = (s2 >> 8u) & 0xFFu;
+  uint b10 = (s2 >> 16u) & 0xFFu;
+  uint b11 = (s2 >> 24u) & 0xFFu;
+
+  uint sc_u = 0u;
+  uint mn_u = 0u;
+  if (j == 0u) { sc_u = b0 & 63u; mn_u = b4 & 63u; }
+  else if (j == 1u) { sc_u = b1 & 63u; mn_u = b5 & 63u; }
+  else if (j == 2u) { sc_u = b2 & 63u; mn_u = b6 & 63u; }
+  else if (j == 3u) { sc_u = b3 & 63u; mn_u = b7 & 63u; }
+  else if (j == 4u) { sc_u = (b8 & 0x0Fu) | ((b0 >> 6u) << 4u); mn_u = (b8 >> 4u) | ((b4 >> 6u) << 4u); }
+  else if (j == 5u) { sc_u = (b9 & 0x0Fu) | ((b1 >> 6u) << 4u); mn_u = (b9 >> 4u) | ((b5 >> 6u) << 4u); }
+  else if (j == 6u) { sc_u = (b10 & 0x0Fu) | ((b2 >> 6u) << 4u); mn_u = (b10 >> 4u) | ((b6 >> 6u) << 4u); }
+  else              { sc_u = (b11 & 0x0Fu) | ((b3 >> 6u) << 4u); mn_u = (b11 >> 4u) | ((b7 >> 6u) << 4u); }
+  sc = float(sc_u);
+  mn = float(mn_u);
+}
+
+void main() {
+  uint g = gl_GlobalInvocationID.x;
+  if (g >= p.n_toks * p.H) return;
+
+  uint t = g / p.H;
+  uint col = g % p.H;
+  uint tok = ids[t];
+  uint nb = p.H >> 8u;
+  uint b = col >> 8u;
+  uint elem = col & 255u;
+
+  uint base = (tok * nb + b) * 36u;
+  vec2 dm = unpackHalf2x16(w[base]);
+  uint chunk = elem >> 6u;       // 0..3
+  uint hi_nib = (elem >> 5u) & 1u;
+  uint l = elem & 31u;
+  uint sub = (chunk << 1u) | hi_nib;
+
+  float sc, mn;
+  get_scale_min_k4(sub, w[base + 1u], w[base + 2u], w[base + 3u], sc, mn);
+
+  uint qs_byte = (chunk << 5u) + l;
+  uint qw = w[base + 4u + (qs_byte >> 2u)];
+  uint bval = (qw >> ((qs_byte & 3u) << 3u)) & 0xFFu;
+  uint q = (hi_nib == 0u) ? (bval & 0x0Fu) : (bval >> 4u);
+
+  float val = dm.x * sc * float(q) - dm.y * mn;
+  x[g] = val * uintBitsToFloat(p.scale_bits);
+}

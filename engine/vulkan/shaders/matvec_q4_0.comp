@@ -1,0 +1,80 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// GGML Q4_0 matrix-vector / batched linear projection (QK4_0=32, 18 bytes/block).
+// Dispatch: gx = M (output rows), gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags; // bit 0: accumulate into y
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+uint rd_u8(uint bo) {
+  return (w[bo >> 2u] >> ((bo & 3u) << 3u)) & 0xFFu;
+}
+
+float rd_f16(uint bo) {
+  uint u = (w[bo >> 2u] >> ((bo & 2u) << 3u)) & 0xFFFFu;
+  return unpackHalf2x16(u).x;
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (row >= p.M) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint nb = p.K >> 5u; // K / 32
+  uint row_bytes = nb * 18u;
+  uint row_bo = row * row_bytes;
+  uint x_base = p.x_off + t * p.K;
+
+  // 8 lanes per block (4 pairs = 8 elements per lane? Better: 16 lanes per block, 4 blocks per iter)
+  uint blk_in_iter = tid >> 4u; // 0..3
+  uint j = tid & 15u;           // 0..15
+
+  float acc = 0.0;
+  for (uint b = blk_in_iter; b < nb; b += 4u) {
+    uint bo = row_bo + b * 18u;
+    float d = rd_f16(bo);
+    uint q = rd_u8(bo + 2u + j);
+    float v0 = float(int(q & 0x0Fu) - 8) * d;
+    float v1 = float(int(q >> 4u) - 8) * d;
+    uint xk = x_base + (b << 5u) + j;
+    acc += v0 * x[xk] + v1 * x[xk + 16u];
+  }
+
+  float sum = wg_sum(acc);
+  if (tid == 0u) {
+    uint dst = p.out_off + t * p.M + row;
+    if ((p.flags & 1u) != 0u) {
+      y[dst] += sum;
+    } else {
+      y[dst] = sum;
+    }
+  }
+}

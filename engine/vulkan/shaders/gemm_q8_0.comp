@@ -1,0 +1,143 @@
+#version 450
+
+// GGML Q8_0 fused 64x64x32 shared-memory register-tiled GEMM for prefill (n_toks >= 8).
+// Dispatch: gx = (M + 63) / 64, gy = (n_toks + 63) / 64, gz = 1.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { vec4 x4[]; };
+layout(set = 0, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags; // bit 0: accumulate into y
+  uint n_toks;
+} p;
+
+shared float sA[32][64];
+shared float sB[32][64];
+
+int rd_i8(uint bo) {
+  return bitfieldExtract(int(w[bo >> 2u]), int((bo & 3u) << 3u), 8);
+}
+
+float rd_f16(uint bo) {
+  uint u = (w[bo >> 2u] >> ((bo & 2u) << 3u)) & 0xFFFFu;
+  return unpackHalf2x16(u).x;
+}
+
+void main() {
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+  uint lin = (ly << 4u) | lx;
+
+  uint row_base = gl_WorkGroupID.x << 6u;
+  uint tok_base = gl_WorkGroupID.y << 6u;
+
+  uint nb = p.K >> 5u; // K / 32
+
+  uint a_row = lin >> 2u;
+  uint a_col4 = lin & 3u;
+  uint gr_a = row_base + a_row;
+  bool valid_a = gr_a < p.M;
+  uint a_row_bo = valid_a ? (gr_a * nb * 34u) : 0u;
+  uint k_off = a_col4 << 3u;
+
+  uint b_tok = lin >> 2u;
+  uint b_col4 = lin & 3u;
+  uint gt_b = tok_base + b_tok;
+  bool valid_b = gt_b < p.n_toks;
+  uint b_x4_row = valid_b ? ((p.x_off + gt_b * p.K) >> 2u) : 0u;
+
+  vec4 c0 = vec4(0.0);
+  vec4 c1 = vec4(0.0);
+  vec4 c2 = vec4(0.0);
+  vec4 c3 = vec4(0.0);
+
+  for (uint st = 0u; st < nb; st++) {
+    if (valid_a) {
+      uint bo = a_row_bo + st * 34u;
+      float d = rd_f16(bo);
+      uint qbase = bo + 2u + k_off;
+      for (uint i = 0u; i < 8u; i++) {
+        sA[k_off + i][a_row] = d * float(rd_i8(qbase + i));
+      }
+    } else {
+      for (uint i = 0u; i < 8u; i++) sA[k_off + i][a_row] = 0.0;
+    }
+
+    if (valid_b) {
+      uint xb = b_x4_row + (st << 3u) + (b_col4 << 1u);
+      vec4 v0 = x4[xb];
+      vec4 v1 = x4[xb + 1u];
+      sB[k_off + 0u][b_tok] = v0.x;
+      sB[k_off + 1u][b_tok] = v0.y;
+      sB[k_off + 2u][b_tok] = v0.z;
+      sB[k_off + 3u][b_tok] = v0.w;
+      sB[k_off + 4u][b_tok] = v1.x;
+      sB[k_off + 5u][b_tok] = v1.y;
+      sB[k_off + 6u][b_tok] = v1.z;
+      sB[k_off + 7u][b_tok] = v1.w;
+    } else {
+      for (uint i = 0u; i < 8u; i++) sB[k_off + i][b_tok] = 0.0;
+    }
+
+    barrier();
+
+    for (uint kk = 0u; kk < 32u; kk++) {
+      vec4 a = vec4(sA[kk][ly], sA[kk][ly + 16u], sA[kk][ly + 32u], sA[kk][ly + 48u]);
+      float b0 = sB[kk][lx];
+      float b1 = sB[kk][lx + 16u];
+      float b2 = sB[kk][lx + 32u];
+      float b3 = sB[kk][lx + 48u];
+      c0 = fma(a, vec4(b0), c0);
+      c1 = fma(a, vec4(b1), c1);
+      c2 = fma(a, vec4(b2), c2);
+      c3 = fma(a, vec4(b3), c3);
+    }
+
+    barrier();
+  }
+
+  bool acc_y = (p.flags & 1u) != 0u;
+  uint r0 = row_base + ly;
+  uint r1 = r0 + 16u;
+  uint r2 = r0 + 32u;
+  uint r3 = r0 + 48u;
+
+  uint t0 = tok_base + lx;
+  if (t0 < p.n_toks) {
+    uint yb = p.out_off + t0 * p.M;
+    if (r0 < p.M) { if (acc_y) y[yb + r0] += c0.x; else y[yb + r0] = c0.x; }
+    if (r1 < p.M) { if (acc_y) y[yb + r1] += c0.y; else y[yb + r1] = c0.y; }
+    if (r2 < p.M) { if (acc_y) y[yb + r2] += c0.z; else y[yb + r2] = c0.z; }
+    if (r3 < p.M) { if (acc_y) y[yb + r3] += c0.w; else y[yb + r3] = c0.w; }
+  }
+  uint t1 = t0 + 16u;
+  if (t1 < p.n_toks) {
+    uint yb = p.out_off + t1 * p.M;
+    if (r0 < p.M) { if (acc_y) y[yb + r0] += c1.x; else y[yb + r0] = c1.x; }
+    if (r1 < p.M) { if (acc_y) y[yb + r1] += c1.y; else y[yb + r1] = c1.y; }
+    if (r2 < p.M) { if (acc_y) y[yb + r2] += c1.z; else y[yb + r2] = c1.z; }
+    if (r3 < p.M) { if (acc_y) y[yb + r3] += c1.w; else y[yb + r3] = c1.w; }
+  }
+  uint t2 = t0 + 32u;
+  if (t2 < p.n_toks) {
+    uint yb = p.out_off + t2 * p.M;
+    if (r0 < p.M) { if (acc_y) y[yb + r0] += c2.x; else y[yb + r0] = c2.x; }
+    if (r1 < p.M) { if (acc_y) y[yb + r1] += c2.y; else y[yb + r1] = c2.y; }
+    if (r2 < p.M) { if (acc_y) y[yb + r2] += c2.z; else y[yb + r2] = c2.z; }
+    if (r3 < p.M) { if (acc_y) y[yb + r3] += c2.w; else y[yb + r3] = c2.w; }
+  }
+  uint t3 = t0 + 48u;
+  if (t3 < p.n_toks) {
+    uint yb = p.out_off + t3 * p.M;
+    if (r0 < p.M) { if (acc_y) y[yb + r0] += c3.x; else y[yb + r0] = c3.x; }
+    if (r1 < p.M) { if (acc_y) y[yb + r1] += c3.y; else y[yb + r1] = c3.y; }
+    if (r2 < p.M) { if (acc_y) y[yb + r2] += c3.z; else y[yb + r2] = c3.z; }
+    if (r3 < p.M) { if (acc_y) y[yb + r3] += c3.w; else y[yb + r3] = c3.w; }
+  }
+}

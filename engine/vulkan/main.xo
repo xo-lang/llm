@@ -2,8 +2,8 @@
 // Commands:
 //   xo-vulkan info                        print detected Vulkan device & capabilities
 //   xo-vulkan kcheck                      validate all embedded SPIR-V compute pipelines
-//   xo-vulkan gen DIR [PROMPT [MAX]]      run greedy SmolLM2 generation on Vulkan
-//   xo-vulkan serve DIR [ADDR [SESSIONS]] serve OpenAI + Anthropic endpoints via engine/chat
+//   xo-vulkan gen PATH [PROMPT [MAX]]     run greedy generation (safetensors dir or .gguf file)
+//   xo-vulkan serve PATH [ADDR [SESSIONS]] serve OpenAI + Anthropic endpoints via engine/chat
 use c "xovulkan.h" link "libxovulkan.a" as vk
 use github.com/xo-lang/llm/engine/chat
 
@@ -25,7 +25,15 @@ fn cmd_info(os: Os) {
 
 fn cmd_kcheck(os: Os) {
   let t0 = os.clock.now()
-  let ks = match load_core_kernels() {
+  let ks = match load_q35_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      os.stdio.println("kcheck FAIL: ${e}")
+      os.proc.exit(1)
+      return
+    }
+  }
+  let gks = match load_g4_kernels() {
     Ok(k) => k
     Err(e) => {
       os.stdio.println("kcheck FAIL: ${e}")
@@ -34,14 +42,196 @@ fn cmd_kcheck(os: Os) {
     }
   }
   let us = os.clock.since(t0).micros()
-  os.stdio.println("kcheck OK: loaded 11 SPIR-V pipelines on ${vk.xv_device()} in ${us} us (fp16=${ks.matvec_f16 != 0})")
+  os.stdio.println("kcheck OK: loaded 33 SPIR-V pipelines on ${vk.xv_device()} in ${us} us (fp16=${ks.core.matvec_f16 != 0})")
+  free_core_kernels(ks.core)
+  vk.xv_free(ks.conv)
+  vk.xv_free(ks.qk_norm)
+  vk.xv_free(ks.delta)
+  vk.xv_free(ks.gnorm)
+  vk.xv_free(ks.qkv_prep)
+  vk.xv_free(ks.agate)
+  free_core_kernels(gks.core)
+  vk.xv_free(gks.qkv_prep)
+  vk.xv_free(gks.post_add)
+  vk.xv_free(gks.geglu)
+}
+
+fn bench_mat(os: Os, label: Str, ks: CoreKernels, kind: Int, rows: Int, cols: Int, bytes_per_row: Int, n_toks: Int, iters: Int) uses (ffi, stdio) {
+  let w_bytes = rows * bytes_per_row
+  let bw = vk.xv_alloc(w_bytes)
+  let bx = vk.xv_alloc(n_toks * cols * 4)
+  let by = vk.xv_alloc(n_toks * rows * 4)
+  let qw = QWeight{handle: bw, kind: kind, rows: rows, cols: cols}
+  // Warmup
+  let _ = vk.xv_begin()
+  let _ = dispatch_linear(ks, qw, bx, by, n_toks, 0, 0, false)
+  let _ = vk.xv_commit()
+
+  var total_us = 0
+  for _ in 0..iters {
+    let _ = vk.xv_begin()
+    let _ = dispatch_linear(ks, qw, bx, by, n_toks, 0, 0, false)
+    let us = vk.xv_commit()
+    total_us += us
+  }
+  let avg_us = Float(total_us) / Float(iters)
+  let gbps = Float(w_bytes) / (avg_us * 1000.0)
+  let gflops = 2.0 * Float(rows) * Float(cols) * Float(n_toks) / (avg_us * 1000.0)
+  os.stdio.println("  ${label} [${rows}x${cols} n=${n_toks}]: ${avg_us.to_fixed(0)} us | ${gbps.to_fixed(1)} GB/s | ${gflops.to_fixed(1)} GFLOP/s")
+  vk.xv_free(bw)
+  vk.xv_free(bx)
+  vk.xv_free(by)
+}
+
+fn cmd_bench(os: Os) {
+  let ks = match load_core_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      os.stdio.println("bench FAIL: ${e}")
+      os.proc.exit(1)
+      return
+    }
+  }
+  os.stdio.println("device: ${vk.xv_device()} (subgroup=${vk.xv_subgroup_size()}, fp16=${vk.xv_has_fp16()}, int8=${vk.xv_has_int8()}, coop=${vk.xv_has_coop_matrix()})")
+  bench_mat(os, "bf16 ", ks, GGML_BF16, 4096, 4096, 4096 * 2, 1, 5)
+  bench_mat(os, "q8_0 ", ks, GGML_Q8_0, 4096, 4096, (4096 / 32) * 34, 1, 5)
+  bench_mat(os, "q4_k ", ks, GGML_Q4_K, 4096, 4096, (4096 / 256) * 144, 1, 5)
+  bench_mat(os, "q4_k ", ks, GGML_Q4_K, 12288, 4096, (4096 / 256) * 144, 1, 5)
+  bench_mat(os, "q4_k ", ks, GGML_Q4_K, 4096, 12288, (12288 / 256) * 144, 1, 5)
+  bench_mat(os, "q5_k ", ks, GGML_Q5_K, 4096, 4096, (4096 / 256) * 176, 1, 5)
+  bench_mat(os, "q6_k ", ks, GGML_Q6_K, 4096, 4096, (4096 / 256) * 210, 1, 5)
+  bench_mat(os, "q6_k ", ks, GGML_Q6_K, 12288, 4096, (4096 / 256) * 210, 1, 5)
+  os.stdio.println("--- prefill n=64 ---")
+  bench_mat(os, "q4_k ", ks, GGML_Q4_K, 12288, 4096, (4096 / 256) * 144, 64, 3)
+  bench_mat(os, "q4_k ", ks, GGML_Q4_K, 4096, 12288, (12288 / 256) * 144, 64, 3)
+  bench_mat(os, "q5_k ", ks, GGML_Q5_K, 12288, 4096, (4096 / 256) * 176, 64, 3)
+  bench_mat(os, "q6_k ", ks, GGML_Q6_K, 12288, 4096, (4096 / 256) * 210, 64, 3)
+  bench_mat(os, "q8_0 ", ks, GGML_Q8_0, 4096, 4096, (4096 / 32) * 34, 64, 3)
   free_core_kernels(ks)
 }
 
-fn cmd_gen(os: Os, dir: Str, prompt: Str, max_tokens: Int) -> () ! Str {
+fn cmd_gen_gguf(os: Os, path: Str, prompt: Str, max_tokens: Int) -> () ! Str {
   let t0 = os.clock.now()
-  let tk = chat.load_tokenizer(os.fs, dir)?
-  let m = load_llama(os.fs, dir, 1)?
+  let f = open_gguf(path)?
+  let arch = gguf_str(f, "general.architecture", "")
+  let tk = gguf_tokenizer(f)?
+  let ctx = Int.parse(os.env.get("XO_VULKAN_CTX") ?? "8192") ?? 8192
+
+  if arch == "qwen35" {
+    let m = load_qwen35_gguf(f, ctx)?
+    let load = os.clock.since(t0)
+    let think = (os.env.get("XO_VULKAN_THINK") ?? "0") == "1"
+    let text = if think {
+      "<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    } else {
+      "<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    }
+    let ids = tk.encode(text)
+    if (os.env.get("XO_VULKAN_DEBUG") ?? "") != "" {
+      os.stdio.println("PROMPT_IDS (${ids.len()}): ${ids}")
+    }
+
+    let t1 = os.clock.now()
+    var tok = q35_read(m, ids, 0, true)
+    if tok < 0 {
+      return Err("qwen35 prefill failed: ${vk.xv_last_error()}")
+    }
+    if (os.env.get("XO_VULKAN_DEBUG") ?? "") != "" {
+      let lv = vk.xv_read(m.logits).view[Float32]()
+      var lmax = Float32(-1e30)
+      var lmin = Float32(1e30)
+      var nans = 0
+      for v in lv {
+        if Float(v).is_nan() { nans += 1 }
+        if v > lmax { lmax = v }
+        if v < lmin { lmin = v }
+      }
+      os.stdio.println("LOGITS min=${lmin} max=${lmax} nans=${nans} top_id=${tok} top_str=${tk.decode([tok])}")
+    }
+    let prefill = os.clock.since(t1)
+
+    var pos = ids.len()
+    var out: List[Int] = []
+    var gpu_us = 0
+    let t2 = os.clock.now()
+    while tok >= 0 && !m.eos_ids.contains(tok) && out.len() < max_tokens && pos < m.max_pos {
+      out.push(tok)
+      os.stdio.print(tk.decode([tok]))
+      if out.len() >= max_tokens || pos >= m.max_pos {
+        break
+      }
+      let (next, us) = q35_step(m, [tok], pos, true)
+      tok = next
+      gpu_us += us
+      pos += 1
+    }
+    let decode = os.clock.since(t2)
+    os.stdio.println("")
+    if tok < 0 {
+      return Err("qwen35 decode failed: ${vk.xv_last_error()}")
+    }
+    os.stdio.println("IDS ${out}")
+    let n = if out.len() > 1 { out.len() - 1 } else { 1 }
+    let tps = if decode.micros() > 0 { Float(out.len()) * 1000000.0 / Float(decode.micros()) } else { 0.0 }
+    let ptps = if prefill.micros() > 0 { Float(ids.len()) * 1000000.0 / Float(prefill.micros()) } else { 0.0 }
+    os.stdio.println("device: ${vk.xv_device()}")
+    os.stdio.println("qwen35 load ${load.millis()} ms (${m.weight_bytes / 1048576} MB); prefill ${ids.len()} tok in ${prefill.millis()} ms (${ptps.to_fixed(1)} tok/s); decode ${out.len()} tok at ${tps.to_fixed(1)} tok/s (avg batch ${gpu_us / n} us); peak ${vk.xv_peak_footprint() / 1048576} MB")
+    return Ok(())
+  }
+  if arch == "gemma4" {
+    let m = load_gemma4_gguf(f, ctx, 1)?
+    let load = os.clock.since(t0)
+    let text = "<bos><|turn>user\n${prompt}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+    let ids = tk.encode(text)
+    if (os.env.get("XO_VULKAN_DEBUG") ?? "") != "" {
+      os.stdio.println("PROMPT_IDS (${ids.len()}): ${ids}")
+    }
+
+    let t1 = os.clock.now()
+    var tok = g4_read(m, ids, 0, true)
+    if tok < 0 {
+      return Err("gemma4 prefill failed: ${vk.xv_last_error()}")
+    }
+    let prefill = os.clock.since(t1)
+
+    var pos = ids.len()
+    var out: List[Int] = []
+    var gpu_us = 0
+    let t2 = os.clock.now()
+    while tok >= 0 && !m.eos_ids.contains(tok) && out.len() < max_tokens && pos < m.max_pos {
+      out.push(tok)
+      os.stdio.print(tk.decode([tok]))
+      if out.len() >= max_tokens || pos >= m.max_pos {
+        break
+      }
+      let (next, us) = g4_step(m, [tok], pos, true)
+      tok = next
+      gpu_us += us
+      pos += 1
+    }
+    let decode = os.clock.since(t2)
+    os.stdio.println("")
+    if tok < 0 {
+      return Err("gemma4 decode failed: ${vk.xv_last_error()}")
+    }
+    os.stdio.println("IDS ${out}")
+    let n = if out.len() > 1 { out.len() - 1 } else { 1 }
+    let tps = if decode.micros() > 0 { Float(out.len()) * 1000000.0 / Float(decode.micros()) } else { 0.0 }
+    let ptps = if prefill.micros() > 0 { Float(ids.len()) * 1000000.0 / Float(prefill.micros()) } else { 0.0 }
+    os.stdio.println("device: ${vk.xv_device()}")
+    os.stdio.println("gemma4 load ${load.millis()} ms (${m.weight_bytes / 1048576} MB); prefill ${ids.len()} tok in ${prefill.millis()} ms (${ptps.to_fixed(1)} tok/s); decode ${out.len()} tok at ${tps.to_fixed(1)} tok/s (avg batch ${gpu_us / n} us); peak ${vk.xv_peak_footprint() / 1048576} MB")
+    return Ok(())
+  }
+  Err("unsupported GGUF architecture: ${arch}")
+}
+
+fn cmd_gen(os: Os, path: Str, prompt: Str, max_tokens: Int) -> () ! Str {
+  if path.ends_with(".gguf") {
+    return cmd_gen_gguf(os, path, prompt, max_tokens)
+  }
+  let t0 = os.clock.now()
+  let tk = chat.load_tokenizer(os.fs, path)?
+  let m = load_llama(os.fs, path, 1)?
   let load = os.clock.since(t0)
 
   let text = "<|im_start|>system\n${SYSTEM}<|im_end|>\n<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n"
@@ -83,12 +273,15 @@ fn cmd_gen(os: Os, dir: Str, prompt: Str, max_tokens: Int) -> () ! Str {
   Ok(())
 }
 
-fn cmd_serve(os: Os, dir: Str, addr: Str, sessions: Int, slots: Int) -> () ! Str {
-  let tk = chat.load_tokenizer(os.fs, dir)?
-  let m = load_lm(os.fs, dir, slots)?
+fn cmd_serve(os: Os, path: Str, addr: Str, sessions: Int, slots: Int) -> () ! Str {
+  let (m, tk) = load_lm_and_tok(os, path, slots)?
+  let eff_sessions = match m {
+    Lm.Qwen35(_, _, _) => 1
+    Lm.Llama(_) | Lm.Gemma4(_) => sessions
+  }
   os.stdio.println("vulkan device: ${vk.xv_device()}")
-  os.stdio.println("${slots} conversation slots, warm-up ${m.warm() / 1000} ms")
-  chat.serve(os, m, tk, dir, addr, sessions, CHUNK, "")
+  os.stdio.println("model=${m.id()}, sessions=${eff_sessions}, slots=${slots}, warm-up ${m.warm() / 1000} ms")
+  chat.serve(os, m, tk, path, addr, eff_sessions, CHUNK, "")
 }
 
 fn main(os: Os) {
@@ -102,6 +295,8 @@ fn main(os: Os) {
     cmd_info(os)
   } else if cmd == "kcheck" {
     cmd_kcheck(os)
+  } else if cmd == "bench" {
+    cmd_bench(os)
   } else if cmd == "gen" {
     let dir = args.get(1) ?? "."
     let prompt = args.get(2) ?? "What is the capital of France? Answer in one sentence."
@@ -126,7 +321,7 @@ fn main(os: Os) {
       }
     }
   } else {
-    os.stdio.println("usage: xo-vulkan <info|kcheck|gen DIR [PROMPT [MAX]]|serve DIR [ADDR [SESSIONS [SLOTS]]]>")
+    os.stdio.println("usage: xo-vulkan <info|kcheck|gen PATH [PROMPT [MAX]]|serve PATH [ADDR [SESSIONS [SLOTS]]]>")
     os.proc.exit(1)
   }
 }

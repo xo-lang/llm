@@ -1,0 +1,65 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Qwen 3.5 DeltaNet Q and K per-head L2 normalization (Q also scaled by 1/sqrt(Dk)).
+// Reads Q (first Hk*Dk) and K (next Hk*Dk) from `cb[t * C + ...]`, writes `qn` and `kn`.
+// Dispatch: gx = 2 * Hk, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufCB { float cb[]; };
+layout(set = 0, binding = 1) writeonly buffer BufQN { float qn[]; };
+layout(set = 0, binding = 2) writeonly buffer BufKN { float kn[]; };
+
+layout(push_constant) uniform Params {
+  uint Dk;
+  uint Hk;
+  uint C;
+  uint eps_bits;
+  uint n_toks;
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+void main() {
+  uint g = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (g >= 2u * p.Hk || t >= p.n_toks) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  bool isq = g < p.Hk;
+  uint hi = isq ? g : (g - p.Hk);
+  uint src_base = t * p.C + (isq ? 0u : p.Hk * p.Dk) + hi * p.Dk;
+  uint dst_base = (t * p.Hk + hi) * p.Dk;
+
+  float ss = 0.0;
+  for (uint i = tid; i < p.Dk; i += 64u) {
+    float v = cb[src_base + i];
+    ss += v * v;
+  }
+  float total = wg_sum(ss);
+  float r = inversesqrt(total + uintBitsToFloat(p.eps_bits));
+  float sc = isq ? (r * inversesqrt(float(p.Dk))) : r;
+
+  for (uint i = tid; i < p.Dk; i += 64u) {
+    float v = cb[src_base + i] * sc;
+    if (isq) {
+      qn[dst_base + i] = v;
+    } else {
+      kn[dst_base + i] = v;
+    }
+  }
+}

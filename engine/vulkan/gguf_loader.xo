@@ -1,0 +1,401 @@
+// Self-contained pure-Xo GGUF v2/v3 reader + streaming Vulkan GPU uploader.
+// Reads only the header via xv_file_read (supports files of arbitrary size >4 GiB
+// on Windows and Linux) and streams tensors directly from disk into DEVICE_LOCAL VRAM.
+use c "xovulkan.h" link "libxovulkan.a" as vk
+use github.com/xo-lang/llm/engine/chat
+
+enum GVal {
+  Int(n: Int)
+  Float(x: Float)
+  Bool(b: Bool)
+  Str(s: Str)
+  IntList(items: List[Int])
+  BoolList(items: List[Bool])
+  StrList(items: List[Str])
+  Skipped
+}
+
+struct GTensor {
+  name: Str
+  kind: Int
+  shape: List[Int]
+  offset: Int
+  size: Int
+}
+
+struct GgufFile {
+  path: Str
+  version: Int
+  alignment: Int
+  data_start: Int
+  meta: Map[Str, GVal]
+  tensors: Map[Str, GTensor]
+}
+
+struct GReader {
+  path: Str
+  buf: Bytes
+  buf_off: Int
+  pos: Int
+}
+
+fn ggml_block_info(kind: Int) -> (Int, Int) ! Str {
+  if kind == 0 { return Ok((1, 4)) }      // F32
+  if kind == 1 { return Ok((1, 2)) }      // F16
+  if kind == 2 { return Ok((32, 18)) }    // Q4_0
+  if kind == 3 { return Ok((32, 20)) }    // Q4_1
+  if kind == 6 { return Ok((32, 22)) }    // Q5_0
+  if kind == 7 { return Ok((32, 24)) }    // Q5_1
+  if kind == 8 { return Ok((32, 34)) }    // Q8_0
+  if kind == 9 { return Ok((32, 36)) }    // Q8_1
+  if kind == 10 { return Ok((256, 84)) }  // Q2_K
+  if kind == 11 { return Ok((256, 110)) } // Q3_K
+  if kind == 12 { return Ok((256, 144)) } // Q4_K
+  if kind == 13 { return Ok((256, 176)) } // Q5_K
+  if kind == 14 { return Ok((256, 210)) } // Q6_K
+  if kind == 15 { return Ok((256, 292)) } // Q8_K
+  if kind == 30 { return Ok((1, 2)) }     // BF16
+  Err("gguf: unknown tensor kind ${kind}")
+}
+
+fn (var r: GReader) ensure(n: Int) -> () ! Str uses ffi {
+  let rel = r.pos - r.buf_off
+  if rel >= 0 && rel + n <= r.buf.len() {
+    return Ok(())
+  }
+  let want = if n > 16 * 1024 * 1024 { n } else { 16 * 1024 * 1024 }
+  let chunk = vk.xv_file_read(r.path, r.pos, want)
+  if chunk.len() < n {
+    let err = vk.xv_last_error()
+    return Err("gguf unexpected EOF at ${r.pos} (need ${n}, got ${chunk.len()}): ${err}")
+  }
+  r.buf = chunk
+  r.buf_off = r.pos
+  Ok(())
+}
+
+fn (var r: GReader) u8() -> Int ! Str uses ffi {
+  r.ensure(1)?
+  let v = Int(r.buf[r.pos - r.buf_off])
+  r.pos += 1
+  Ok(v)
+}
+
+fn (var r: GReader) u16() -> Int ! Str uses ffi {
+  r.ensure(2)?
+  let o = r.pos - r.buf_off
+  let v = Int(r.buf[o]) | (Int(r.buf[o + 1]) << 8)
+  r.pos += 2
+  Ok(v)
+}
+
+fn (var r: GReader) u32() -> Int ! Str uses ffi {
+  r.ensure(4)?
+  let o = r.pos - r.buf_off
+  let v = Int(r.buf[o]) | (Int(r.buf[o + 1]) << 8) | (Int(r.buf[o + 2]) << 16) | (Int(r.buf[o + 3]) << 24)
+  r.pos += 4
+  Ok(v)
+}
+
+fn (var r: GReader) u64() -> Int ! Str uses ffi {
+  r.ensure(8)?
+  let o = r.pos - r.buf_off
+  var v = 0
+  var i = 7
+  while i >= 0 {
+    v = v * 256 + Int(r.buf[o + i])
+    i -= 1
+  }
+  r.pos += 8
+  Ok(v)
+}
+
+fn (var r: GReader) f32() -> Float ! Str uses ffi {
+  let u = r.u32()?
+  Ok(Float(Float32.from_bits(UInt32(u))))
+}
+
+fn (var r: GReader) str() -> Str ! Str uses ffi {
+  let n = r.u64()?
+  if n == 0 {
+    return Ok("")
+  }
+  r.ensure(n)?
+  let o = r.pos - r.buf_off
+  let s = r.buf[o..o + n].to_str_lossy()
+  r.pos += n
+  Ok(s)
+}
+
+fn (var r: GReader) skip_val(vt: Int) -> () ! Str uses ffi {
+  if vt == 0 || vt == 1 || vt == 7 {
+    r.pos += 1
+    return Ok(())
+  }
+  if vt == 2 || vt == 3 {
+    r.pos += 2
+    return Ok(())
+  }
+  if vt == 4 || vt == 5 || vt == 6 {
+    r.pos += 4
+    return Ok(())
+  }
+  if vt == 10 || vt == 11 || vt == 12 {
+    r.pos += 8
+    return Ok(())
+  }
+  if vt == 8 {
+    let n = r.u64()?
+    r.pos += n
+    return Ok(())
+  }
+  if vt == 9 {
+    let et = r.u32()?
+    let n = r.u64()?
+    if et == 0 || et == 1 || et == 7 {
+      r.pos += n
+      return Ok(())
+    }
+    if et == 2 || et == 3 {
+      r.pos += n * 2
+      return Ok(())
+    }
+    if et == 4 || et == 5 || et == 6 {
+      r.pos += n * 4
+      return Ok(())
+    }
+    if et == 10 || et == 11 || et == 12 {
+      r.pos += n * 8
+      return Ok(())
+    }
+    for _ in 0..n {
+      r.skip_val(et)?
+    }
+    return Ok(())
+  }
+  Err("gguf: unknown metadata type ${vt}")
+}
+
+fn (var r: GReader) read_val(key: Str, vt: Int) -> GVal ! Str uses ffi {
+  if vt == 0 { return Ok(GVal.Int(n: r.u8()?)) }
+  if vt == 1 {
+    let u = r.u8()?
+    return Ok(GVal.Int(n: if u >= 128 { u - 256 } else { u }))
+  }
+  if vt == 2 { return Ok(GVal.Int(n: r.u16()?)) }
+  if vt == 3 {
+    let u = r.u16()?
+    return Ok(GVal.Int(n: if u >= 32768 { u - 65536 } else { u }))
+  }
+  if vt == 4 { return Ok(GVal.Int(n: r.u32()?)) }
+  if vt == 5 {
+    let u = r.u32()?
+    return Ok(GVal.Int(n: if u >= 2147483648 { u - 4294967296 } else { u }))
+  }
+  if vt == 6 { return Ok(GVal.Float(x: r.f32()?)) }
+  if vt == 7 { return Ok(GVal.Bool(b: r.u8()? != 0)) }
+  if vt == 8 { return Ok(GVal.Str(s: r.str()?)) }
+  if vt == 10 || vt == 11 { return Ok(GVal.Int(n: r.u64()?)) }
+  if vt == 12 {
+    // Skip float64 rarely needed; store as Skipped after advancing 8 bytes
+    r.pos += 8
+    return Ok(GVal.Skipped)
+  }
+  if vt == 9 {
+    let et = r.u32()?
+    let n = r.u64()?
+    // Keep tokenizer arrays and small architecture arrays; skip huge float arrays like scores
+    let want_str = key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges"
+    let want_int = key == "tokenizer.ggml.token_type" || n <= 128
+    let want_bool = n <= 128
+    if et == 8 && want_str {
+      var out: List[Str] = List.with_capacity(n)
+      for _ in 0..n {
+        out.push(r.str()?)
+      }
+      return Ok(GVal.StrList(items: out))
+    }
+    if (et == 4 || et == 5) && want_int {
+      var out: List[Int] = List.with_capacity(n)
+      for _ in 0..n {
+        let u = r.u32()?
+        let v = if et == 5 && u >= 2147483648 { u - 4294967296 } else { u }
+        out.push(v)
+      }
+      return Ok(GVal.IntList(items: out))
+    }
+    if et == 7 && want_bool {
+      var out: List[Bool] = List.with_capacity(n)
+      for _ in 0..n {
+        out.push(r.u8()? != 0)
+      }
+      return Ok(GVal.BoolList(items: out))
+    }
+    // Skip unneeded array quickly
+    if et == 0 || et == 1 || et == 7 {
+      r.pos += n
+      return Ok(GVal.Skipped)
+    }
+    if et == 2 || et == 3 {
+      r.pos += n * 2
+      return Ok(GVal.Skipped)
+    }
+    if et == 4 || et == 5 || et == 6 {
+      r.pos += n * 4
+      return Ok(GVal.Skipped)
+    }
+    if et == 10 || et == 11 || et == 12 {
+      r.pos += n * 8
+      return Ok(GVal.Skipped)
+    }
+    for _ in 0..n {
+      r.skip_val(et)?
+    }
+    return Ok(GVal.Skipped)
+  }
+  Err("gguf: unsupported metadata type ${vt} for ${key}")
+}
+
+fn open_gguf(path: Str) -> GgufFile ! Str uses ffi {
+  var r = GReader{path: path, buf: BytesBuilder.with_capacity(0).freeze(), buf_off: 0, pos: 0}
+  r.ensure(24)?
+  let magic = r.buf[0..4].to_str_lossy()
+  if magic != "GGUF" {
+    return Err("${path}: not a GGUF file (magic=${magic})")
+  }
+  r.pos = 4
+  let ver = r.u32()?
+  let n_tensors = r.u64()?
+  let n_kv = r.u64()?
+
+  var meta: Map[Str, GVal] = {}
+  var alignment = 32
+  for _ in 0..n_kv {
+    let key = r.str()?
+    let vt = r.u32()?
+    let val = r.read_val(key, vt)?
+    if key == "general.alignment" {
+      match val {
+        GVal.Int(a) => {
+          if a > 0 { alignment = a }
+        }
+        GVal.Float(_) | GVal.Bool(_) | GVal.Str(_) | GVal.IntList(_) | GVal.BoolList(_) | GVal.StrList(_) | GVal.Skipped => {}
+      }
+    }
+    meta.put(key, val)
+  }
+
+  var tensors: Map[Str, GTensor] = {}
+  for _ in 0..n_tensors {
+    let name = r.str()?
+    let nd = r.u32()?
+    var shape: List[Int] = []
+    var count = 1
+    for _ in 0..nd {
+      let d = r.u64()?
+      shape.push(d)
+      count = count * d
+    }
+    let kind = r.u32()?
+    let off = r.u64()?
+    let (bs, bb) = ggml_block_info(kind)?
+    let sz = (count / bs) * bb
+    tensors.put(name, GTensor{name: name, kind: kind, shape: shape, offset: off, size: sz})
+  }
+
+  let data_start = ((r.pos + alignment - 1) / alignment) * alignment
+  Ok(GgufFile{
+    path: path,
+    version: ver,
+    alignment: alignment,
+    data_start: data_start,
+    meta: meta,
+    tensors: tensors,
+  })
+}
+
+fn gguf_str(f: GgufFile, key: Str, fallback: Str) -> Str {
+  match f.meta.get(key) {
+    Some(GVal.Str(s)) => s
+    _ => fallback
+  }
+}
+
+fn gguf_float(f: GgufFile, key: Str, fallback: Float) -> Float {
+  match f.meta.get(key) {
+    Some(GVal.Float(x)) => x
+    Some(GVal.Int(n)) => Float(n)
+    _ => fallback
+  }
+}
+
+fn gguf_int_or(f: GgufFile, key: Str, fallback: Int) -> Int {
+  match f.meta.get(key) {
+    Some(GVal.Int(n)) => n
+    Some(GVal.Float(x)) => Int(x)
+    _ => fallback
+  }
+}
+
+fn gguf_int_list(f: GgufFile, key: Str) -> List[Int] {
+  match f.meta.get(key) {
+    Some(GVal.IntList(xs)) => xs
+    _ => []
+  }
+}
+
+fn gguf_bool_list(f: GgufFile, key: Str) -> List[Bool] {
+  match f.meta.get(key) {
+    Some(GVal.BoolList(xs)) => xs
+    _ => []
+  }
+}
+
+fn gguf_tokenizer(f: GgufFile) -> chat.Tokenizer ! Str {
+  let model = gguf_str(f, "tokenizer.ggml.model", "gpt2")
+  let tokens = match f.meta.get("tokenizer.ggml.tokens") {
+    Some(GVal.StrList(xs)) => xs
+    _ => return Err("gguf: missing tokenizer.ggml.tokens")
+  }
+  let token_types = match f.meta.get("tokenizer.ggml.token_type") {
+    Some(GVal.IntList(xs)) => xs
+    _ => []
+  }
+  let merges = match f.meta.get("tokenizer.ggml.merges") {
+    Some(GVal.StrList(xs)) => xs
+    _ => []
+  }
+  chat.build_tokenizer_gguf(model, tokens, token_types, merges)
+}
+
+fn gguf_upload_tensor(f: GgufFile, t: GTensor) -> Int ! Str uses ffi {
+  let h = vk.xv_buffer_from_file(f.path, f.data_start + t.offset, t.size)
+  if h == 0 {
+    return Err("upload ${t.name} (${t.size} B): ${vk.xv_last_error()}")
+  }
+  Ok(h)
+}
+
+fn gguf_load_mat(f: GgufFile, name: Str) -> (QWeight, Int) ! Str uses ffi {
+  let t = f.tensors.get(name) ?? return Err("gguf: missing tensor ${name}")
+  if t.shape.len() < 2 {
+    return Err("gguf: tensor ${name} expected >=2D, got ${t.shape.len()}D")
+  }
+  let cols = t.shape[0]
+  let rows = t.shape[1]
+  let supported = t.kind == GGML_Q4_K || t.kind == GGML_Q5_K || t.kind == GGML_Q6_K || t.kind == GGML_Q8_0 || t.kind == GGML_Q4_0 || t.kind == GGML_F32 || t.kind == GGML_BF16 || t.kind == GGML_F16
+  if !supported {
+    return Err("gguf: unsupported quant kind ${t.kind} for ${name}")
+  }
+  let h = gguf_upload_tensor(f, t)?
+  Ok((QWeight{handle: h, kind: t.kind, rows: rows, cols: cols}, t.size))
+}
+
+fn gguf_load_f32(f: GgufFile, name: Str) -> (Int, Int) ! Str uses ffi {
+  let t = f.tensors.get(name) ?? return Err("gguf: missing tensor ${name}")
+  if t.kind != GGML_F32 {
+    return Err("gguf: tensor ${name} has kind ${t.kind}, expected F32 (0)")
+  }
+  let h = gguf_upload_tensor(f, t)?
+  Ok((h, t.size))
+}

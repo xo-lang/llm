@@ -1,0 +1,128 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// GGML Q5_K fast 4-row register-cached decode / small-batch matvec (zero LDS, zero barriers in K loop).
+// Dispatch: gx = (M + 3) / 4, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { vec4 x4[]; };
+layout(set = 0, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags; // bit 0: accumulate into y
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+void get_scale_min_k4(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+  uint sc_u, mn_u;
+  if (j < 4u) {
+    uint sh = j << 3u;
+    sc_u = (s0 >> sh) & 63u;
+    mn_u = (s1 >> sh) & 63u;
+  } else {
+    uint sh = (j - 4u) << 3u;
+    uint b8 = (s2 >> sh) & 0xFFu;
+    sc_u = (b8 & 0x0Fu) | (((s0 >> (sh + 6u)) & 3u) << 4u);
+    mn_u = (b8 >> 4u)   | (((s1 >> (sh + 6u)) & 3u) << 4u);
+  }
+  sc = float(sc_u);
+  mn = float(mn_u);
+}
+
+float q5k_block_dot(uint base, uint l, uint q4_idx, uint chunk, vec4 xv_lo, vec4 xv_hi, float sum_lo, float sum_hi) {
+  vec2 dm = unpackHalf2x16(w[base]);
+  uint s0 = w[base + 1u];
+  uint s1 = w[base + 2u];
+  uint s2 = w[base + 3u];
+  uint qhw = w[base + 4u + q4_idx];
+  uint qw = w[base + 12u + l];
+
+  float sc_lo, mn_lo, sc_hi, mn_hi;
+  uint sub_lo = chunk << 1u;
+  get_scale_min_k4(sub_lo, s0, s1, s2, sc_lo, mn_lo);
+  get_scale_min_k4(sub_lo | 1u, s0, s1, s2, sc_hi, mn_hi);
+
+  uint hb_lo = 1u << sub_lo;
+  uint hb_hi = hb_lo << 1u;
+
+  vec4 q_lo = vec4(
+    float((qw & 0x0Fu) + (((qhw & hb_lo) != 0u) ? 16u : 0u)),
+    float(((qw >> 8u) & 0x0Fu) + ((((qhw >> 8u) & hb_lo) != 0u) ? 16u : 0u)),
+    float(((qw >> 16u) & 0x0Fu) + ((((qhw >> 16u) & hb_lo) != 0u) ? 16u : 0u)),
+    float(((qw >> 24u) & 0x0Fu) + ((((qhw >> 24u) & hb_lo) != 0u) ? 16u : 0u))
+  );
+  vec4 q_hi = vec4(
+    float(((qw >> 4u) & 0x0Fu) + (((qhw & hb_hi) != 0u) ? 16u : 0u)),
+    float(((qw >> 12u) & 0x0Fu) + ((((qhw >> 8u) & hb_hi) != 0u) ? 16u : 0u)),
+    float(((qw >> 20u) & 0x0Fu) + ((((qhw >> 16u) & hb_hi) != 0u) ? 16u : 0u)),
+    float(((qw >> 28u) & 0x0Fu) + ((((qhw >> 24u) & hb_hi) != 0u) ? 16u : 0u))
+  );
+  return ((dm.x * sc_lo) * dot(q_lo, xv_lo) - (dm.y * mn_lo) * sum_lo)
+       + ((dm.x * sc_hi) * dot(q_hi, xv_hi) - (dm.y * mn_hi) * sum_hi);
+}
+
+void main() {
+  uint row0 = gl_WorkGroupID.x << 2u;
+  uint t = gl_WorkGroupID.y;
+  if (row0 >= p.M) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint blk_off = tid >> 5u;
+  uint l = tid & 31u;
+  uint chunk = l >> 3u;
+  uint q4_idx = l & 7u;
+
+  uint nb = p.K >> 8u;
+  uint stride = nb * 44u;
+  uint b0 = row0 * stride;
+  bool v1 = (row0 + 1u) < p.M;
+  bool v2 = (row0 + 2u) < p.M;
+  bool v3 = (row0 + 3u) < p.M;
+
+  uint x4_base = (p.x_off + t * p.K) >> 2u;
+  uint x4_rel = (chunk << 4u) + q4_idx;
+
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  for (uint b = blk_off; b < nb; b += 2u) {
+    uint xb = x4_base + (b << 6u) + x4_rel;
+    vec4 xv_lo = x4[xb];
+    vec4 xv_hi = x4[xb + 8u];
+    float sum_lo = (xv_lo.x + xv_lo.y) + (xv_lo.z + xv_lo.w);
+    float sum_hi = (xv_hi.x + xv_hi.y) + (xv_hi.z + xv_hi.w);
+
+    uint bo = b * 44u;
+    a0 += q5k_block_dot(b0 + bo, l, q4_idx, chunk, xv_lo, xv_hi, sum_lo, sum_hi);
+    if (v1) a1 += q5k_block_dot(b0 + stride + bo, l, q4_idx, chunk, xv_lo, xv_hi, sum_lo, sum_hi);
+    if (v2) a2 += q5k_block_dot(b0 + 2u * stride + bo, l, q4_idx, chunk, xv_lo, xv_hi, sum_lo, sum_hi);
+    if (v3) a3 += q5k_block_dot(b0 + 3u * stride + bo, l, q4_idx, chunk, xv_lo, xv_hi, sum_lo, sum_hi);
+  }
+
+  uint dst0 = p.out_off + t * p.M + row0;
+  bool acc_y = (p.flags & 1u) != 0u;
+
+  float s0 = wg_sum(a0);
+  if (tid == 0u) { if (acc_y) y[dst0] += s0; else y[dst0] = s0; }
+  if (v1) { float s1 = wg_sum(a1); if (tid == 0u) { if (acc_y) y[dst0 + 1u] += s1; else y[dst0 + 1u] = s1; } }
+  if (v2) { float s2 = wg_sum(a2); if (tid == 0u) { if (acc_y) y[dst0 + 2u] += s2; else y[dst0 + 2u] = s2; } }
+  if (v3) { float s3 = wg_sum(a3); if (tid == 0u) { if (acc_y) y[dst0 + 3u] += s3; else y[dst0 + 3u] = s3; } }
+}

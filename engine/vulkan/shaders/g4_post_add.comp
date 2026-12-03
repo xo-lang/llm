@@ -1,0 +1,54 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Gemma 4 post-norm residual add + optional layer output scalar:
+// x[row, i] = (x[row, i] + rmsnorm(raw[row], w)[i]) * (use_scale ? scalar[0] : 1.0)
+// Dispatch: gx = 1, gy = n_rows, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufRaw { float raw[]; };
+layout(set = 0, binding = 1) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 2) buffer BufX { float x[]; };
+layout(set = 0, binding = 3) readonly buffer BufScalar { float scalar[]; };
+
+layout(push_constant) uniform Params {
+  uint H;
+  uint eps_bits;
+  uint n_rows;
+  uint use_scale;
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+void main() {
+  uint row = gl_WorkGroupID.y;
+  if (row >= p.n_rows) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint base = row * p.H;
+
+  float ss = 0.0;
+  for (uint i = tid; i < p.H; i += 64u) {
+    float v = raw[base + i];
+    ss += v * v;
+  }
+  float r = inversesqrt(wg_sum(ss) / float(p.H) + uintBitsToFloat(p.eps_bits));
+  float sc = (p.use_scale != 0u) ? scalar[0] : 1.0;
+
+  for (uint i = tid; i < p.H; i += 64u) {
+    x[base + i] = (x[base + i] + raw[base + i] * r * w[i]) * sc;
+  }
+}

@@ -32,6 +32,8 @@ int64_t xv_load_pipeline(const unsigned char *spv, int64_t n, int64_t num_bufs, 
 // Buffer allocation, upload, readback, copy, zero, and free.
 int64_t xv_alloc(int64_t n);
 int64_t xv_buffer(const unsigned char *data, int64_t n);
+int64_t xv_buffer_from_file(const char *path, int64_t file_offset, int64_t n);
+xv_bytes xv_file_read(const char *path, int64_t file_offset, int64_t n);
 void xv_free(int64_t handle);
 int64_t xv_len(int64_t handle);
 

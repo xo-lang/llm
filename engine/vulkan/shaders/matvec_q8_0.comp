@@ -1,0 +1,80 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// GGML Q8_0 fast 4-row register-cached decode / small-batch matvec (QK8_0=32, 34 bytes/block).
+// Dispatch: gx = (M + 3) / 4, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags; // bit 0: accumulate into y
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+int rd_i8(uint bo) {
+  return bitfieldExtract(int(w[bo >> 2u]), int((bo & 3u) << 3u), 8);
+}
+
+float rd_f16(uint bo) {
+  uint u = (w[bo >> 2u] >> ((bo & 2u) << 3u)) & 0xFFFFu;
+  return unpackHalf2x16(u).x;
+}
+
+void main() {
+  uint row0 = gl_WorkGroupID.x << 2u;
+  uint t = gl_WorkGroupID.y;
+  if (row0 >= p.M) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint nb = p.K >> 5u; // K / 32
+  uint stride = nb * 34u;
+  uint b0 = row0 * stride;
+  bool v1 = (row0 + 1u) < p.M;
+  bool v2 = (row0 + 2u) < p.M;
+  bool v3 = (row0 + 3u) < p.M;
+  uint x_base = p.x_off + t * p.K;
+
+  uint blk_in_iter = tid >> 5u; // 0..1
+  uint j = tid & 31u;           // 0..31
+
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  for (uint b = blk_in_iter; b < nb; b += 2u) {
+    float xv = x[x_base + (b << 5u) + j];
+    uint bo = b * 34u;
+    a0 += (float(rd_i8(b0 + bo + 2u + j)) * rd_f16(b0 + bo)) * xv;
+    if (v1) a1 += (float(rd_i8(b0 + stride + bo + 2u + j)) * rd_f16(b0 + stride + bo)) * xv;
+    if (v2) a2 += (float(rd_i8(b0 + 2u * stride + bo + 2u + j)) * rd_f16(b0 + 2u * stride + bo)) * xv;
+    if (v3) a3 += (float(rd_i8(b0 + 3u * stride + bo + 2u + j)) * rd_f16(b0 + 3u * stride + bo)) * xv;
+  }
+
+  uint dst0 = p.out_off + t * p.M + row0;
+  bool acc_y = (p.flags & 1u) != 0u;
+
+  float s0 = wg_sum(a0);
+  if (tid == 0u) { if (acc_y) y[dst0] += s0; else y[dst0] = s0; }
+  if (v1) { float s1 = wg_sum(a1); if (tid == 0u) { if (acc_y) y[dst0 + 1u] += s1; else y[dst0 + 1u] = s1; } }
+  if (v2) { float s2 = wg_sum(a2); if (tid == 0u) { if (acc_y) y[dst0 + 2u] += s2; else y[dst0 + 2u] = s2; } }
+  if (v3) { float s3 = wg_sum(a3); if (tid == 0u) { if (acc_y) y[dst0 + 3u] += s3; else y[dst0 + 3u] = s3; } }
+}

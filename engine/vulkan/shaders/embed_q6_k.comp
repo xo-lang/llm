@@ -1,0 +1,61 @@
+#version 450
+
+// GGML Q6_K token embedding lookup with optional float scale.
+// Dispatch: gx = (n_toks * H + 63) / 64, gy = 1, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufEmb { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer BufIds { uint ids[]; };
+layout(set = 0, binding = 2) writeonly buffer BufX { float x[]; };
+
+layout(push_constant) uniform Params {
+  uint H;
+  uint n_toks;
+  uint scale_bits;
+} p;
+
+uint rd_u8(uint bo) {
+  return (w[bo >> 2u] >> ((bo & 3u) << 3u)) & 0xFFu;
+}
+
+int rd_i8(uint bo) {
+  return bitfieldExtract(int(w[bo >> 2u]), int((bo & 3u) << 3u), 8);
+}
+
+float rd_f16(uint bo) {
+  uint u = (w[bo >> 2u] >> ((bo & 2u) << 3u)) & 0xFFFFu;
+  return unpackHalf2x16(u).x;
+}
+
+void main() {
+  uint g = gl_GlobalInvocationID.x;
+  if (g >= p.n_toks * p.H) return;
+
+  uint t = g / p.H;
+  uint col = g % p.H;
+  uint tok = ids[t];
+  uint nb = p.H >> 8u;
+  uint b = col >> 8u;
+  uint elem = col & 255u;
+
+  uint bo = (tok * nb + b) * 210u;
+  float d = rd_f16(bo + 208u);
+
+  uint half_idx = elem >> 7u;  // 0 or 1
+  uint rem = elem & 127u;
+  uint qidx = rem >> 5u;       // 0..3 (0:+0, 1:+32, 2:+64, 3:+96)
+  uint l = rem & 31u;
+  uint is = l >> 4u;
+
+  uint ql_off = (half_idx << 6u) + l + ((qidx & 1u) << 5u);
+  uint qh_off = 128u + (half_idx << 5u) + l;
+  uint sc_off = 192u + (half_idx << 3u) + is + (qidx << 1u);
+
+  uint qlb = rd_u8(bo + ql_off);
+  uint low4 = (qidx < 2u) ? (qlb & 0x0Fu) : (qlb >> 4u);
+  uint hi2 = (rd_u8(bo + qh_off) >> (qidx << 1u)) & 3u;
+  int q = int(low4 | (hi2 << 4u)) - 32;
+  float sc = float(rd_i8(bo + sc_off));
+
+  x[g] = d * sc * float(q) * uintBitsToFloat(p.scale_bits);
+}
