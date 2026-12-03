@@ -16,6 +16,10 @@ pub struct RunOutcome {
   pub verified_ok: Bool = false
 }
 
+pub fn is_runaway_truncation(reply: LlmReply) -> Bool {
+  reply.calls.is_empty() && (reply.stop_reason == "max_tokens" || reply.stop_reason == "length")
+}
+
 fn build_turn_reminder(
   recalled_mems: Str,
   sp: Scratchpad,
@@ -146,8 +150,10 @@ pub fn run_session_turn(
   var test_edits_made = 0
   var verify_bounces = 0
   var tdd_bounces = 0
+  var max_tok_bounces = 0
   var last_verify_ok = false
   var escalated_next = false
+  var force_fast_next = false
 
   while turn_i < cfg.max_turns {
     if s.cancel_flag.get() {
@@ -184,13 +190,22 @@ pub fn run_session_turn(
     let mem_once = if turn_i == 1 { recalled_mems } else { "" }
     let reminder = build_turn_reminder(mem_once, s.scratchpad, s.todos, unread_inbox)
 
-    // Optionally escalate to thinking mode for one turn after repeated LoopGuard hits or verify failure.
-    let call_cfg = if escalated_next && cfg.escalate_thinking && cfg.effort == "" {
+    // Optionally switch effort for one turn:
+    // - After a runaway max_tokens thinking loop, force fast mode (`effort=""`) to emit a concrete tool call.
+    // - After repeated LoopGuard hits or verify failure in fast mode, escalate to thinking (`effort="high"`).
+    var turn_effort = cfg.effort
+    if force_fast_next {
+      turn_effort = ""
+      force_fast_next = false
+    } else if escalated_next && cfg.escalate_thinking && cfg.effort == "" {
+      turn_effort = "high"
       escalated_next = false
+    }
+    let call_cfg = if turn_effort != cfg.effort {
       AgentConfig{
         llm_url: cfg.llm_url,
         model: cfg.model,
-        effort: "high",
+        effort: turn_effort,
         xo_bin: cfg.xo_bin,
         max_turns: cfg.max_turns,
         max_tokens: cfg.max_tokens,
@@ -225,6 +240,29 @@ pub fn run_session_turn(
     }
     s.input_tokens = s.input_tokens + reply.input_tokens
     s.output_tokens = s.output_tokens + reply.output_tokens
+
+    // Runaway-thinking / max_tokens guard: NEVER echo thousands of unclosed <think>
+    // or looping tokens back into history; drop the bloated text, nudge concisely,
+    // and run the immediate next turn in fast mode to issue one concrete tool call.
+    if is_runaway_truncation(reply) {
+      max_tok_bounces = max_tok_bounces + 1
+      st.push_event(os.clock, sid, "thinking_truncated", s.turns, "Hit max_tokens (${reply.output_tokens}t) without tool call (bounce ${max_tok_bounces}/2)")
+      s.messages.push(ChatMsg{role: "assistant", content: jstr("[truncated at max_tokens without issuing a tool call]")})
+      if max_tok_bounces <= 2 && turn_i < cfg.max_turns {
+        force_fast_next = true
+        s.messages.push(ChatMsg{
+          role: "user",
+          content: jstr("[HARNESS THINKING LIMIT: Your previous turn hit max_tokens (${call_cfg.max_tokens}) without issuing a tool call. Do NOT repeat long reasoning — immediately issue ONE concrete tool call (Read, Grep, Edit, or Bash) for your next step.]"),
+        })
+        continue
+      }
+      run_err = "aborted after ${max_tok_bounces} consecutive max_tokens truncations without tool calls"
+      st.push_event(os.clock, sid, "error", s.turns, run_err)
+      break
+    }
+    if !reply.calls.is_empty() {
+      max_tok_bounces = 0
+    }
 
     if reply.thinking != "" {
       st.push_event(os.clock, sid, "thinking", s.turns, truncate_str(reply.thinking, 600))
