@@ -14,7 +14,8 @@ step() {
 }
 step metal-lib sh "$LLM/engine/metal/build.sh"
 step mlx-lib sh "$LLM/engine/mlx/build.sh"
-for d in engine/metal engine/mlx engine/inkref engine/tokcheck serve/proxy agent; do
+step vulkan-lib sh "$LLM/engine/vulkan/build.sh"
+for d in engine/metal engine/mlx engine/vulkan engine/inkref engine/tokcheck serve/proxy agent; do
   step "build $d" bash -c "cd '$LLM/$d' && '$XO' build -o '$LLM/bin/$(basename "$d")' ."
 done
 for d in engine/chat serve agent; do
