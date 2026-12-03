@@ -752,22 +752,89 @@ fn (n: Lm) sample_last(opts: SampleOpts) -> Int {
     Lm.Llama(m) => (m.logits, m.cfg.vocab, 0.0)
     Lm.Gemma(g) => (g.logits, g.vocab, 30.0)
   }
-  sample_buf(buf, vocab, cap, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0, opts.banned)
+  sample_buf(buf, vocab, cap, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0, opts.banned, opts.allowed)
 }
 
 // A token drawn from a buffer of scores (vocab float32 values) at a
 // temperature, among the most likely making up top_p; `cap` is the
 // model's soft cap on its scores (cap * tanh(x / cap); 0 for none).
+// When `allowed` is non-empty, only those token IDs are considered (O(|allowed|)).
 // When `banned` is non-empty, those token IDs are excluded even at temp 0.
-// -1 for the unmasked greedy pick (temp 0 and no banned tokens, or no scores).
-fn sample_buf(buf: Int, vocab: Int, cap: Float, temp: Float, top_p: Float, u: Float, banned: List[Int] = []) -> Int {
+// -1 for the unmasked greedy pick (temp 0 and no mask, or no scores).
+fn sample_buf(buf: Int, vocab: Int, cap: Float, temp: Float, top_p: Float, u: Float, banned: List[Int] = [], allowed: List[Int] = []) -> Int {
   let has_ban = !banned.is_empty()
-  if temp <= 0.0 && !has_ban {
+  let has_allow = !allowed.is_empty()
+  if temp <= 0.0 && !has_ban && !has_allow {
     return -1
   }
   let lv = mg.xg_read(buf).view[Float32]()
   if lv.len() < vocab {
     return -1
+  }
+  if has_allow {
+    if temp <= 0.0 {
+      var best_id = -1
+      var best_v = Float32(-1000000000.0)
+      for id in allowed {
+        if id >= 0 && id < vocab && (!has_ban || !banned.contains(id)) {
+          let v = lv[id]
+          if best_id < 0 || v > best_v {
+            best_id = id
+            best_v = v
+          }
+        }
+      }
+      return best_id
+    }
+    var top32 = Float32(-1000000000.0)
+    var has_top = false
+    var ids: List[Int] = []
+    var ps: List[Float] = []
+    for id in allowed {
+      if id >= 0 && id < vocab && (!has_ban || !banned.contains(id)) {
+        let v = lv[id]
+        if !has_top || v > top32 {
+          top32 = v
+          has_top = true
+        }
+        ids.push(id)
+        ps.push(Float(v))
+      }
+    }
+    if !has_top || ids.is_empty() {
+      return -1
+    }
+    let top = Float(top32)
+    let ctop = if cap > 0.0 { cap * (top / cap).tanh() } else { top }
+    var total = 0.0
+    for (j, x) in ps.indexed() {
+      let c = if cap > 0.0 { cap * (x / cap).tanh() } else { x }
+      let p = ((c - ctop) / temp).exp()
+      ps[j] = p
+      total = total + p
+    }
+    var order: List[Int] = []
+    var used: List[Bool] = []
+    for _x in ps { used.push(false) }
+    var mass = 0.0
+    let want = if top_p <= 0.0 || top_p > 1.0 { 1.0 } else { top_p }
+    while order.len() < ps.len() && mass < want * total {
+      var best = -1
+      for (j, p) in ps.indexed() {
+        if !used[j] && (best < 0 || p > ps[best]) { best = j }
+      }
+      used[best] = true
+      order.push(best)
+      mass = mass + ps[best]
+    }
+    var r = u * mass
+    for j in order {
+      r = r - ps[j]
+      if r <= 0.0 {
+        return ids[j]
+      }
+    }
+    return ids[order[order.len() - 1]]
   }
   if temp <= 0.0 {
     var best_id = -1

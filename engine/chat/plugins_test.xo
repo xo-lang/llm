@@ -215,7 +215,7 @@ test "RepeatBreakerPlugin bans repeating token via sample_last and no_plugins di
   let tk = qwen_test_tokenizer()
   let close_tok = tk.encode("</think>")[0]
   let eos_tok = tk.encode("<|im_end|>")[0]
-  let loop_ids = tk.encode("abcd")
+  let loop_ids = tk.encode("abcdefghijkl")
   let eng = PluginTestEngine{
     cell: Mutex.new(PluginEngineState{held: [], banned_seen: [], saw_close: false, after_close_idx: 0}),
     loop_pat: loop_ids,
@@ -236,12 +236,12 @@ test "RepeatBreakerPlugin bans repeating token via sample_last and no_plugins di
     gpu: Mutex.new(0),
     default_repeat_breaker: true,
   }
-  // With repeat_breaker active (from server default), loop is caught at 48 tokens and banned!
+  // With repeat_breaker active (from server default), 12-tok x 4 loop is caught at 256 tokens and banned!
   let pick_on = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
   var g1 = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "", prefill_us: 0, how: "", emitted: false, err: ""}
   scope s {
     s.spawn_background(fn() { drive(eng, sh, os.clock) })
-    g1 = generate(eng, tk, sh, os.clock, "plain prompt", [], 80, pick_on, fn(_p, _f) { true })
+    g1 = generate(eng, tk, sh, os.clock, "plain prompt", [], 320, pick_on, fn(_p, _f) { true })
   }
   expect(g1.finish) == "stop"
   expect(g1.how.contains("repeat_breaker:ban")) == true
@@ -261,10 +261,10 @@ test "RepeatBreakerPlugin bans repeating token via sample_last and no_plugins di
   var g2 = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "", prefill_us: 0, how: "", emitted: false, err: ""}
   scope s {
     s.spawn_background(fn() { drive(eng2, sh, os.clock) })
-    g2 = generate(eng2, tk, sh, os.clock, "plain prompt", [], 60, pick_off, fn(_p, _f) { true })
+    g2 = generate(eng2, tk, sh, os.clock, "plain prompt", [], 280, pick_off, fn(_p, _f) { true })
   }
   expect(g2.finish) == "length"
-  expect(g2.tokens) == 60
+  expect(g2.tokens) == 280
   expect(g2.how.contains("repeat_breaker")) == false
 }
 
@@ -274,7 +274,7 @@ test "RepeatBreakerPlugin rescues thinking loop via Force(</think>) and recovers
   let eos_tok = tk.encode("<|im_end|>")[0]
   let eng = PluginTestEngine{
     cell: Mutex.new(PluginEngineState{held: [], banned_seen: [], saw_close: false, after_close_idx: 0}),
-    loop_pat: tk.encode("loop"),
+    loop_pat: tk.encode("loop_repeat!"),
     close_tok: close_tok,
     after_close: tk.encode("FIXED"),
     rescue_tok: eos_tok,
@@ -295,10 +295,109 @@ test "RepeatBreakerPlugin rescues thinking loop via Force(</think>) and recovers
   var g = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "", prefill_us: 0, how: "", emitted: false, err: ""}
   scope s {
     s.spawn_background(fn() { drive(eng, sh, os.clock) })
-    g = generate(eng, tk, sh, os.clock, "user\n<think>\n", [], 80, pick, fn(_p, _f) { true })
+    g = generate(eng, tk, sh, os.clock, "user\n<think>\n", [], 320, pick, fn(_p, _f) { true })
   }
   expect(g.finish) == "stop"
   expect(g.text.contains("</think>")) == true
   expect(g.text.ends_with("FIXED")) == true
   expect(g.how.contains("repeat_breaker:force")) == true
+}
+
+fn expect_allow_ids(act: SamplerAction) -> List[Int] {
+  match act {
+    SamplerAction.Allow(ids) => ids
+    SamplerAction.Pass | SamplerAction.Force(_) | SamplerAction.Ban(_) | SamplerAction.Stop(_) => []
+  }
+}
+
+fn expect_ban_ids(act: SamplerAction) -> List[Int] {
+  match act {
+    SamplerAction.Ban(ids) => ids
+    SamplerAction.Pass | SamplerAction.Force(_) | SamplerAction.Allow(_) | SamplerAction.Stop(_) => []
+  }
+}
+
+fn is_pass_action(act: SamplerAction) -> Bool {
+  match act {
+    SamplerAction.Pass => true
+    SamplerAction.Force(_) | SamplerAction.Ban(_) | SamplerAction.Allow(_) | SamplerAction.Stop(_) => false
+  }
+}
+
+test "XoSyntaxStdlibPlugin restricts use std/, uses effects, and bans Rust/Python syntax traps" {
+  let tk = qwen_test_tokenizer()
+  let p = new_xo_syntax_stdlib_plugin("qwen3", tk, "write xo")
+
+  // 1. After `use std/reg`, only `e` (extending `regexp`) is allowed — NOT `x` (`regex`)!
+  let out_std = tk.encode("use std/reg")
+  let ids1 = expect_allow_ids(p.on_token(out_std[out_std.len() - 1], out_std))
+  expect(ids1.contains(tk.encode("e")[0])) == true
+  expect(ids1.contains(tk.encode("x")[0])) == false
+
+  // 2. After `use std/regex`, ONLY `p` (to complete `regexp`) is allowed — newline is NOT allowed!
+  let out_regex = tk.encode("use std/regex")
+  let ids2 = expect_allow_ids(p.on_token(out_regex[out_regex.len() - 1], out_regex))
+  expect(ids2.contains(tk.encode("p")[0])) == true
+  expect(ids2.contains(tk.encode("\n")[0])) == false
+
+  // 3. After `fn main() uses std`, `i` (`stdio`) is allowed, `o` is NOT.
+  let out_eff = tk.encode("fn main() uses std")
+  let ids3 = expect_allow_ids(p.on_token(out_eff[out_eff.len() - 1], out_eff))
+  expect(ids3.contains(tk.encode("i")[0])) == true
+  expect(ids3.contains(tk.encode("o")[0])) == false
+
+  // 4. After `let `, bans `mut` token!
+  let out_let = tk.encode("fn f() {\n  let ")
+  let ids4 = expect_ban_ids(p.on_token(out_let[out_let.len() - 1], out_let))
+  expect(ids4.contains(tk.encode("mut")[0])) == true
+
+  // 5. After `-> `, bans `Result` token!
+  let out_arr = tk.encode("fn f() -> ")
+  let ids5 = expect_ban_ids(p.on_token(out_arr[out_arr.len() - 1], out_arr))
+  expect(ids5.contains(tk.encode("Result")[0])) == true
+
+  // 6. Inside <think>, plugin stays completely passive (Pass).
+  let p_th = new_xo_syntax_stdlib_plugin("qwen3-think", tk, "prompt\n<think>\n")
+  let out_th = tk.encode("maybe use std/reg")
+  expect(is_pass_action(p_th.on_token(out_th[out_th.len() - 1], out_th))) == true
+}
+
+test "VerbatimEditPlugin constrains Edit.old_string to exact file substrings and releases after closing quote" {
+  let tk = qwen_test_tokenizer()
+  var files: Map[Str, Str] = {}
+  files.put("mathutil.xo", "pub fn clamp(x: Int) -> Int {\n  if x < 0 { 0 } else { x }\n}\n")
+  let p = new_verbatim_edit_plugin("qwen3", tk, "fix mathutil.xo", files)
+
+  // Inside old_string after `pub fn cl`: ONLY `a` (from `clamp`) or closing `"` is allowed!
+  let s1 = "{\"name\":\"Edit\",\"input\":{\"file_path\":\"mathutil.xo\",\"old_string\":\"pub fn cl"
+  let out1 = tk.encode(s1)
+  let ids1 = expect_allow_ids(p.on_token(out1[out1.len() - 1], out1))
+  expect(ids1.contains(tk.encode("a")[0])) == true
+  expect(ids1.contains(tk.encode("\"")[0])) == true
+  expect(ids1.contains(tk.encode("z")[0])) == false
+
+  // At newline boundary inside JSON old_string: `\` (for `\n`) is allowed!
+  let s2 = "{\"file_path\":\"mathutil.xo\",\"old_string\":\"pub fn clamp(x: Int) -> Int {"
+  let out2 = tk.encode(s2)
+  let ids2 = expect_allow_ids(p.on_token(out2[out2.len() - 1], out2))
+  expect(ids2.contains(tk.encode("\\")[0])) == true
+
+  // After dangling `\` at newline: ONLY `n` (to finish `\n`) is allowed!
+  let s3 = "{\"file_path\":\"mathutil.xo\",\"old_string\":\"pub fn clamp(x: Int) -> Int {\\"
+  let out3 = tk.encode(s3)
+  let ids3 = expect_allow_ids(p.on_token(out3[out3.len() - 1], out3))
+  expect(ids3.contains(tk.encode("n")[0])) == true
+  expect(ids3.contains(tk.encode("t")[0])) == false
+
+  // Once old_string closes with `"` and enters `new_string`, plugin yields Pass so edits are unconstrained!
+  let s4 = "{\"file_path\":\"mathutil.xo\",\"old_string\":\"pub fn clamp\",\"new_string\":\"pub fn clip"
+  let out4 = tk.encode(s4)
+  expect(is_pass_action(p.on_token(out4[out4.len() - 1], out4))) == true
+}
+
+test "pick_of parses xo_syntax_guard and edit_files map cleanly" {
+  let v = json.parse_value("{\"xo_syntax_guard\":true,\"edit_files\":{\"a.xo\":\"fn a() {}\"}}") ?? _ => jobj([])
+  let pk = pick_of(v)
+  expect(pk.xo_syntax_guard) == true
+  expect(pk.edit_files.get("a.xo") ?? "") == "fn a() {}"
 }

@@ -1,0 +1,596 @@
+// Built-in Xo-aware sampler plugins:
+//   - Plugin #3: XoSyntaxStdlibPlugin (enforces real `use std/...` packages,
+//     valid `uses (...)` effects, and blocks common Rust/Go/Python syntax traps)
+//   - Plugin #4: VerbatimEditPlugin (constrains `Edit.old_string` tokens to exact
+//     verbatim substrings of the target file so Edit tool calls never mismatch)
+
+const XO_STD_MODULES: List[Str] = [
+  "adler32", "amqp", "amqptest", "archive", "asn1", "backoff", "base32", "base64",
+  "bcrypt", "big", "binary", "brotli", "bufio", "cbor", "charset", "cli", "compress",
+  "cookiejar", "crc32", "crc64", "cron", "crypto", "csv", "debug", "deque", "dns",
+  "embed", "float16", "fnv", "gguf", "gif", "grpc", "grpchealth", "grpcreflect",
+  "heap", "hpke", "html", "htmlent", "htmlparse", "htmltok", "http", "httpproxy",
+  "idna", "image", "jpeg", "json", "jsonrpc", "jwt", "log", "mail", "metrics",
+  "migrate", "mime", "multipart", "netip", "norm", "otlp", "otp", "path", "png",
+  "prelude", "protobuf", "protodesc", "protojson", "protoparse", "prototext",
+  "protowire", "protowkt", "pty", "publicsuffix", "random", "rate", "regexp",
+  "region", "safetensors", "smtp", "sql", "sqlite", "sse", "tabwriter", "task",
+  "template", "term", "testing", "textproto", "time", "timego", "tls", "toml",
+  "trace", "udp", "ui", "uniclass", "url", "uuid", "websocket", "x509", "xml",
+  "xmlcodec", "yaml",
+]
+
+const XO_EFFECTS: List[Str] = [
+  "clock", "env", "ffi", "fs", "fs.read", "fs.write", "net", "net.dial",
+  "net.listen", "proc", "rand", "stdio", "sync",
+]
+
+fn push_unique_id(var dst: List[Int], id: Int) {
+  if id >= 0 && !dst.contains(id) {
+    dst.push(id)
+  }
+}
+
+fn push_first_tok(var dst: List[Int], tk: Tokenizer, s: Str) {
+  if s.is_empty() {
+    return
+  }
+  let ids = tk.encode(s)
+  if !ids.is_empty() {
+    push_unique_id(dst, ids[0])
+  }
+}
+
+/// Collect valid next token IDs extending `prefix` toward any string in `candidates`.
+/// When `prefix` is already an exact candidate, `terminators` are also allowed.
+pub fn next_tokens_for_strings(tk: Tokenizer, candidates: List[Str], prefix: Str, terminators: List[Str]) -> List[Int] {
+  var allowed: List[Int] = []
+  var exact = false
+  for c in candidates {
+    if !c.starts_with(prefix) {
+      continue
+    }
+    if c.len() == prefix.len() {
+      exact = true
+      continue
+    }
+    let rem = c[prefix.len()..c.len()]
+    push_first_tok(allowed, tk, rem)
+    push_first_tok(allowed, tk, rem[0..1])
+    if rem.len() >= 2 {
+      push_first_tok(allowed, tk, rem[0..2])
+    }
+  }
+  if exact {
+    for term in terminators {
+      push_first_tok(allowed, tk, term)
+    }
+  }
+  allowed
+}
+
+fn is_ident_char(b: UInt8) -> Bool {
+  (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+fn is_effect_char(b: UInt8) -> Bool {
+  (b >= 97 && b <= 122) || b == 46
+}
+
+fn is_ws_byte(b: UInt8) -> Bool {
+  b == 32 || b == 9 || b == 10 || b == 13
+}
+
+/// If `tail` ends with `use std/<prefix>` (where `<prefix>` is `[a-z0-9_]*`),
+/// returns `Some(prefix)`, else `None`.
+pub fn match_use_std_prefix(tail: Str) -> Str? {
+  let bs = tail.bytes()
+  var i = bs.len()
+  while i > 0 && is_ident_char(bs[i - 1]) {
+    i = i - 1
+  }
+  let before = tail[0..i]
+  if before.ends_with("use std/") {
+    return Some(tail[i..tail.len()])
+  }
+  None
+}
+
+/// If `tail` ends inside a `uses ` or `uses (` effect list with identifier prefix,
+/// returns `Some((prefix, allow_open_paren))`, else `None`.
+pub fn match_uses_effect_prefix(tail: Str) -> (Str, Bool)? {
+  let bs = tail.bytes()
+  var i = bs.len()
+  while i > 0 && is_effect_char(bs[i - 1]) {
+    i = i - 1
+  }
+  let prefix = tail[i..tail.len()]
+  let before = tail[0..i]
+  if before.ends_with(") uses ") || before.ends_with(" uses ") {
+    return Some((prefix, prefix.is_empty()))
+  }
+  if before.ends_with("uses (") {
+    return Some((prefix, false))
+  }
+  // Multi-effect list: `uses (fs, <prefix>`
+  match before.find("uses (") {
+    Some(u0) => {
+      let inside = before[u0 + 6..before.len()]
+      if !inside.contains(")") && !inside.contains("{") && !inside.contains("\n") && (inside.ends_with(", ") || inside.ends_with(",")) {
+        return Some((prefix, false))
+      }
+    }
+    None => {}
+  }
+  None
+}
+
+fn ends_at_line_start(tail: Str) -> Bool {
+  let bs = tail.bytes()
+  if bs.is_empty() {
+    return true
+  }
+  var i = bs.len()
+  while i > 0 && (bs[i - 1] == 32 || bs[i - 1] == 9) {
+    i = i - 1
+  }
+  if i == 0 {
+    return true
+  }
+  if bs[i - 1] == 10 {
+    return true
+  }
+  // Also recognize JSON-escaped `\n` inside tool Edit/Write strings.
+  if i >= 2 && bs[i - 2] == 92 && bs[i - 1] == 110 {
+    return true
+  }
+  false
+}
+
+fn ends_with_let_space(tail: Str) -> Bool {
+  if !tail.ends_with("let ") {
+    return false
+  }
+  let n = tail.len()
+  if n == 4 {
+    return true
+  }
+  let prev = tail.bytes()[n - 5]
+  is_ws_byte(prev) || prev == 123 || prev == 40 || prev == 59 || prev == 110
+}
+
+// ---- Built-in Plugin 3: XoSyntaxStdlibPlugin ----
+
+struct XoSyntaxState {
+  in_think: Bool
+}
+
+/// Trigger-point Xo syntax & stdlib sampler guard:
+/// - After `use std/`: allows only real Xo `std/` package continuations
+/// - After `uses ` / `uses (`: allows only valid Xo effect names
+/// - At syntactic boundaries: bans `let mut`, `#[`, `def `, `func `, `-> Result/Option`,
+///   and `assert(` inside `test "` blocks
+/// Stays completely idle (Pass, ~200ns) on normal tokens and inside `<think>`.
+pub struct XoSyntaxStdlibPlugin {
+  tk: Tokenizer
+  open_ids: List[Int]
+  close_ids: List[Int]
+  ban_line_start: List[Int]
+  ban_after_let: List[Int]
+  ban_after_arrow: List[Int]
+  ban_assert: List[Int]
+  state: Mutex[XoSyntaxState]
+}
+
+pub fn new_xo_syntax_stdlib_plugin(model_id: Str, tk: Tokenizer, prompt: Str) -> XoSyntaxStdlibPlugin {
+  let (open_ids, close_ids, _force_ids, in_think) = detect_think_markers(model_id, tk, prompt)
+  var ban_line: List[Int] = []
+  for s in ["#[", "def ", "func "] {
+    push_first_tok(ban_line, tk, s)
+  }
+  var ban_let: List[Int] = []
+  for s in ["mut", "mut "] {
+    push_first_tok(ban_let, tk, s)
+  }
+  var ban_arrow: List[Int] = []
+  for s in ["Result", "Result<", "Option", "Option<"] {
+    push_first_tok(ban_arrow, tk, s)
+  }
+  var ban_asrt: List[Int] = []
+  for s in ["assert(", "assert "] {
+    push_first_tok(ban_asrt, tk, s)
+  }
+  XoSyntaxStdlibPlugin{
+    tk: tk,
+    open_ids: open_ids,
+    close_ids: close_ids,
+    ban_line_start: ban_line,
+    ban_after_let: ban_let,
+    ban_after_arrow: ban_arrow,
+    ban_assert: ban_asrt,
+    state: Mutex.new(XoSyntaxState{in_think: in_think}),
+  }
+}
+
+pub fn (p: XoSyntaxStdlibPlugin) name() -> Str {
+  "xo_syntax_guard"
+}
+
+pub fn (p: XoSyntaxStdlibPlugin) is_active() -> Bool {
+  true
+}
+
+pub fn (p: XoSyntaxStdlibPlugin) on_token(_tok: Int, all_out: List[Int]) -> SamplerAction {
+  let in_th = p.state.with(fn(var s) {
+    if !s.in_think && ends_with_ids(all_out, p.open_ids) {
+      s.in_think = true
+    } else if s.in_think && ends_with_ids(all_out, p.close_ids) {
+      s.in_think = false
+    }
+    s.in_think
+  })
+  if in_th {
+    return SamplerAction.Pass
+  }
+  // Decode only a short trailing token window for O(1) trigger inspection.
+  let win_start = if all_out.len() > 36 { all_out.len() - 36 } else { 0 }
+  let tail = p.tk.decode_bytes(all_out[win_start..all_out.len()]).to_str() ?? ""
+  if tail.is_empty() {
+    return SamplerAction.Pass
+  }
+
+  // Trigger 1: `use std/<prefix>` -> allow only real stdlib modules.
+  match match_use_std_prefix(tail) {
+    Some(pref) => {
+      let allowed = next_tokens_for_strings(p.tk, XO_STD_MODULES, pref, ["\n", " ", "\\n", "\""])
+      if !allowed.is_empty() {
+        return SamplerAction.Allow(ids: allowed)
+      }
+    }
+    None => {}
+  }
+
+  // Trigger 2: `uses <prefix>` / `uses (..., <prefix>` -> allow only real Xo effects.
+  match match_uses_effect_prefix(tail) {
+    Some((pref, allow_paren)) => {
+      var allowed = next_tokens_for_strings(p.tk, XO_EFFECTS, pref, [" ", "{", ",", ")", "\n", "\\n"])
+      if allow_paren {
+        push_first_tok(allowed, p.tk, "(")
+      }
+      if !allowed.is_empty() {
+        return SamplerAction.Allow(ids: allowed)
+      }
+    }
+    None => {}
+  }
+
+  // Trigger 3: Non-Xo syntax traps at unambiguous boundaries.
+  if ends_with_let_space(tail) && !p.ban_after_let.is_empty() {
+    return SamplerAction.Ban(ids: p.ban_after_let)
+  }
+  if tail.ends_with("-> ") && !p.ban_after_arrow.is_empty() {
+    return SamplerAction.Ban(ids: p.ban_after_arrow)
+  }
+  if ends_at_line_start(tail) {
+    var bans: List[Int] = []
+    for id in p.ban_line_start {
+      push_unique_id(bans, id)
+    }
+    if tail.contains("test \"") {
+      for id in p.ban_assert {
+        push_unique_id(bans, id)
+      }
+    }
+    if !bans.is_empty() {
+      return SamplerAction.Ban(ids: bans)
+    }
+  }
+  SamplerAction.Pass
+}
+
+// ---- Built-in Plugin 4: VerbatimEditPlugin ----
+
+/// Look up a file's contents in `edit_files` by exact key or basename/suffix match.
+pub fn lookup_edit_file(files: Map[Str, Str], target: Str) -> Str? {
+  let clean = if target.starts_with("./") { target[2..target.len()] } else { target }
+  match files.get(clean) {
+    Some(c) => return Some(c)
+    None => {}
+  }
+  match files.get(target) {
+    Some(c) => return Some(c)
+    None => {}
+  }
+  for (k, v) in files {
+    if k.ends_with("/${clean}") || k.ends_with("\\${clean}") || clean.ends_with("/${k}") || clean.ends_with("\\${k}") {
+      return Some(v)
+    }
+  }
+  None
+}
+
+/// Unescape the interior of an in-progress JSON string.
+/// Returns `(decoded_text, ended_with_dangling_backslash, closed_by_unescaped_quote)`.
+pub fn json_unescape_partial(raw: Str) -> (Str, Bool, Bool) {
+  let bs = raw.bytes()
+  var out = BytesBuilder.with_capacity(bs.len())
+  var i = 0
+  while i < bs.len() {
+    let b = bs[i]
+    if b == 34 {
+      return (out.freeze().to_str_lossy(), false, true)
+    }
+    if b == 92 {
+      if i + 1 >= bs.len() {
+        return (out.freeze().to_str_lossy(), true, false)
+      }
+      let nx = bs[i + 1]
+      if nx == 110 {
+        out.write_byte(10)
+      } else if nx == 114 {
+        out.write_byte(13)
+      } else if nx == 116 {
+        out.write_byte(9)
+      } else if nx == 34 {
+        out.write_byte(34)
+      } else if nx == 92 {
+        out.write_byte(92)
+      } else if nx == 47 {
+        out.write_byte(47)
+      } else {
+        out.write_byte(nx)
+      }
+      i = i + 2
+      continue
+    }
+    out.write_byte(b)
+    i = i + 1
+  }
+  (out.freeze().to_str_lossy(), false, false)
+}
+
+/// JSON-escape a short file slice so it matches the wire encoding inside `"old_string": "..."`.
+pub fn json_escape_slice(s: Str) -> Str {
+  let bs = s.bytes()
+  var out = BytesBuilder.with_capacity(bs.len() + 8)
+  for b in bs {
+    if b == 10 {
+      out.write_byte(92)
+      out.write_byte(110)
+    } else if b == 13 {
+      out.write_byte(92)
+      out.write_byte(114)
+    } else if b == 9 {
+      out.write_byte(92)
+      out.write_byte(116)
+    } else if b == 34 {
+      out.write_byte(92)
+      out.write_byte(34)
+    } else if b == 92 {
+      out.write_byte(92)
+      out.write_byte(92)
+    } else {
+      out.write_byte(b)
+    }
+  }
+  out.freeze().to_str_lossy()
+}
+
+/// Extract the latest `"file_path": "..."` value from `s` (JSON or Qwen-coder XML).
+fn extract_last_file_path(s: Str) -> Str {
+  var fp = ""
+  // JSON form: "file_path":"..." or "file_path": "..."
+  let k1 = last_substr_pos(s, "\"file_path\"")
+  if k1 >= 0 {
+    let rest = s[k1 + 11..s.len()]
+    match rest.find("\"") {
+      Some(q0) => {
+        let after = rest[q0 + 1..rest.len()]
+        let (dec, _bs, closed) = json_unescape_partial(after)
+        if closed && dec != "" {
+          fp = dec
+        }
+      }
+      None => {}
+    }
+  }
+  // XML form: <parameter=file_path>...</parameter>
+  let k2 = last_substr_pos(s, "<parameter=file_path>")
+  if k2 > k1 {
+    let rest = s[k2 + 21..s.len()]
+    match rest.find("</parameter>") {
+      Some(end_i) => {
+        let dec = rest[0..end_i].trim()
+        if dec != "" {
+          fp = dec
+        }
+      }
+      None => {}
+    }
+  }
+  fp
+}
+
+/// Detect whether `s` is currently inside an unclosed `"old_string": "..."` value.
+/// Returns `Some((raw_inner, is_xml))` when inside `old_string`, else `None`.
+fn active_old_string_raw(s: Str) -> (Str, Bool)? {
+  let jpos = last_substr_pos(s, "\"old_string\"")
+  let xpos = last_substr_pos(s, "<parameter=old_string>")
+  if jpos < 0 && xpos < 0 {
+    return None
+  }
+  if xpos > jpos {
+    var rest = s[xpos + 22..s.len()]
+    if rest.starts_with("\n") {
+      rest = rest[1..rest.len()]
+    }
+    if rest.contains("</parameter>") {
+      return None
+    }
+    return Some((rest, true))
+  }
+  let after_key = s[jpos + 12..s.len()]
+  // Expect `:` followed by optional spaces and opening `"`
+  match after_key.find(":") {
+    Some(cidx) => {
+      let after_col = after_key[cidx + 1..after_key.len()].trim_start()
+      if !after_col.starts_with("\"") {
+        return None
+      }
+      let raw_inner = after_col[1..after_col.len()]
+      let (_dec, _bs, closed) = json_unescape_partial(raw_inner)
+      if closed {
+        return None
+      }
+      return Some((raw_inner, false))
+    }
+    None => None
+  }
+}
+
+/// Find up to `limit` byte offsets where `file_content` contains `needle`.
+/// When `needle` is empty, returns up to `limit` line-start byte offsets.
+fn find_file_match_positions(file_content: Str, needle: Str, limit: Int) -> List[Int] {
+  var pos_list: List[Int] = []
+  if needle.is_empty() {
+    pos_list.push(0)
+    let bs = file_content.bytes()
+    var i = 0
+    while i + 1 < bs.len() && pos_list.len() < limit {
+      if bs[i] == 10 {
+        pos_list.push(i + 1)
+      }
+      i = i + 1
+    }
+    return pos_list
+  }
+  var from = 0
+  while from + needle.len() <= file_content.len() && pos_list.len() < limit {
+    match file_content[from..file_content.len()].find(needle) {
+      Some(rel) => {
+        let hit = from + rel
+        pos_list.push(hit)
+        from = hit + 1
+      }
+      None => break
+    }
+  }
+  pos_list
+}
+
+struct VerbatimEditState {
+  in_think: Bool
+}
+
+/// Constrains `Edit.old_string` generation to exact verbatim substrings of the
+/// target file provided in `edit_files`, eliminating failed Edit mismatches.
+pub struct VerbatimEditPlugin {
+  tk: Tokenizer
+  edit_files: Map[Str, Str]
+  open_ids: List[Int]
+  close_ids: List[Int]
+  state: Mutex[VerbatimEditState]
+}
+
+pub fn new_verbatim_edit_plugin(model_id: Str, tk: Tokenizer, prompt: Str, edit_files: Map[Str, Str]) -> VerbatimEditPlugin {
+  let (open_ids, close_ids, _force_ids, in_think) = detect_think_markers(model_id, tk, prompt)
+  VerbatimEditPlugin{
+    tk: tk,
+    edit_files: edit_files,
+    open_ids: open_ids,
+    close_ids: close_ids,
+    state: Mutex.new(VerbatimEditState{in_think: in_think}),
+  }
+}
+
+pub fn (p: VerbatimEditPlugin) name() -> Str {
+  "verbatim_edit"
+}
+
+pub fn (p: VerbatimEditPlugin) is_active() -> Bool {
+  !p.edit_files.is_empty()
+}
+
+pub fn (p: VerbatimEditPlugin) on_token(_tok: Int, all_out: List[Int]) -> SamplerAction {
+  let in_th = p.state.with(fn(var s) {
+    if !s.in_think && ends_with_ids(all_out, p.open_ids) {
+      s.in_think = true
+    } else if s.in_think && ends_with_ids(all_out, p.close_ids) {
+      s.in_think = false
+    }
+    s.in_think
+  })
+  if in_th || p.edit_files.is_empty() {
+    return SamplerAction.Pass
+  }
+  // Inspect recent tool-call window (last 256 tokens covers Edit header + old_string).
+  let win_start = if all_out.len() > 256 { all_out.len() - 256 } else { 0 }
+  let tail = p.tk.decode_bytes(all_out[win_start..all_out.len()]).to_str() ?? ""
+  if !tail.contains("old_string") {
+    return SamplerAction.Pass
+  }
+  let (raw_inner, is_xml) = match active_old_string_raw(tail) {
+    Some(pair) => pair
+    None => return SamplerAction.Pass
+  }
+  let fp = extract_last_file_path(tail)
+  let file_content = match lookup_edit_file(p.edit_files, fp) {
+    Some(fc) => fc
+    None => {
+      // If only 1 file was supplied in edit_files, use it even if file_path comes after old_string.
+      if p.edit_files.len() == 1 {
+        var only = ""
+        for (_k, v) in p.edit_files { only = v }
+        only
+      } else {
+        return SamplerAction.Pass
+      }
+    }
+  }
+  let (cur_text, pending_bs) = if is_xml {
+    (raw_inner, false)
+  } else {
+    let (dec, bs, closed) = json_unescape_partial(raw_inner)
+    if closed {
+      return SamplerAction.Pass
+    }
+    (dec, bs)
+  }
+  let hits = find_file_match_positions(file_content, cur_text, 32)
+  if hits.is_empty() {
+    return SamplerAction.Pass
+  }
+  var allowed: List[Int] = []
+  for pos in hits {
+    let after_idx = pos + cur_text.len()
+    if after_idx < file_content.len() {
+      let end_idx = if after_idx + 24 < file_content.len() { after_idx + 24 } else { file_content.len() }
+      let raw_rem = file_content[after_idx..end_idx]
+      let wire = if is_xml { raw_rem } else { json_escape_slice(raw_rem) }
+      if pending_bs {
+        if wire.starts_with("\\") && wire.len() >= 2 {
+          push_first_tok(allowed, p.tk, wire[1..wire.len()])
+          push_first_tok(allowed, p.tk, wire[1..2])
+        }
+      } else if !wire.is_empty() {
+        push_first_tok(allowed, p.tk, wire)
+        push_first_tok(allowed, p.tk, wire[0..1])
+        if wire.len() >= 2 {
+          push_first_tok(allowed, p.tk, wire[0..2])
+        }
+      }
+    }
+  }
+  if !cur_text.is_empty() && !pending_bs {
+    if is_xml {
+      push_first_tok(allowed, p.tk, "</parameter>")
+      push_first_tok(allowed, p.tk, "\n</parameter>")
+    } else {
+      push_first_tok(allowed, p.tk, "\"")
+    }
+  }
+  if allowed.is_empty() {
+    return SamplerAction.Pass
+  }
+  SamplerAction.Allow(ids: allowed)
+}

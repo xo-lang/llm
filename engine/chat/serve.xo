@@ -257,10 +257,11 @@ struct Shared {
   q: Mutex[Queue]
   work: Chan[Int]
   gpu: Mutex[Int]
-  // Server-wide sampler plugin defaults (XO_THINKING_BUDGET, XO_REPEAT_BREAKER);
+  // Server-wide sampler plugin defaults (XO_THINKING_BUDGET, XO_REPEAT_BREAKER, XO_SYNTAX_GUARD);
   // per-request JSON fields override these, and `no_plugins: true` disables all.
   default_thinking_budget: Int = 0
   default_repeat_breaker: Bool = false
+  default_xo_syntax_guard: Bool = false
 }
 
 // One token after cache, in a batch with whatever other generations
@@ -606,6 +607,8 @@ struct Pick {
   seed: Int
   thinking_budget: Int = 0
   repeat_breaker: Bool = false
+  xo_syntax_guard: Bool = false
+  edit_files: Map[Str, Str] = {}
   no_plugins: Bool = false
 }
 
@@ -615,7 +618,7 @@ struct Pick {
 // with the noise from seed (a number in [0, 2^31), the request's) and step (the index of the draw in the reply: 0
 // for its first token; the noise is a function of the two, so a backend that has the next draws sampled before
 // the server asks, as a step in flight does, draws the same tokens as one that waits).
-// Optional `banned` masks disallowed token IDs out of the logits draw (even at temp 0).
+// Optional `banned` excludes token IDs; optional `allowed` restricts sampling to only those token IDs.
 pub struct SampleOpts {
   pub temp: Float
   pub top_p: Float
@@ -623,6 +626,7 @@ pub struct SampleOpts {
   pub seed: Int
   pub step: Int
   pub banned: List[Int] = []
+  pub allowed: List[Int] = []
 }
 
 // The opts of a request's draw number `step`: its pick, and u in [0, 1) as the seed.
@@ -630,8 +634,8 @@ fn opts_of(pick: Pick, u: Float, step: Int) -> SampleOpts {
   SampleOpts{temp: pick.temp, top_p: pick.top_p, min_p: pick.min_p, seed: Int(u * 2147483648.0) % 2147483648, step: step}
 }
 
-fn opts_of_banned(pick: Pick, u: Float, step: Int, banned: List[Int]) -> SampleOpts {
-  SampleOpts{temp: pick.temp, top_p: pick.top_p, min_p: pick.min_p, seed: Int(u * 2147483648.0) % 2147483648, step: step, banned: banned}
+fn opts_of_masked(pick: Pick, u: Float, step: Int, banned: List[Int], allowed: List[Int]) -> SampleOpts {
+  SampleOpts{temp: pick.temp, top_p: pick.top_p, min_p: pick.min_p, seed: Int(u * 2147483648.0) % 2147483648, step: step, banned: banned, allowed: allowed}
 }
 
 fn int_opt(v: json.Value, key: Str) -> Int {
@@ -684,7 +688,24 @@ fn pick_of(v: json.Value) -> Pick {
     }
   }
   let repeat_breaker = bool_opt(v, "repeat_breaker") || bool_opt(v, "xo_repeat_breaker")
+  let xo_syntax_guard = bool_opt(v, "xo_syntax_guard") || bool_opt(v, "xo_guard")
   let no_plugins = bool_opt(v, "no_plugins") || bool_opt(v, "xo_no_plugins")
+  var edit_files: Map[Str, Str] = {}
+  match v.get("edit_files") {
+    Some(json.Value.Object(fs_fields)) => {
+      for (k, fv) in fs_fields {
+        match fv {
+          json.Value.Str(content) => {
+            if k != "" && content != "" {
+              edit_files.put(k, content)
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
   Pick{
     temp: if temp < 0.0 { 0.0 } else if temp > 2.0 { 2.0 } else { temp },
     top_p: top_p,
@@ -692,6 +713,8 @@ fn pick_of(v: json.Value) -> Pick {
     seed: seed,
     thinking_budget: if thinking_budget < 0 { 0 } else { thinking_budget },
     repeat_breaker: repeat_breaker,
+    xo_syntax_guard: xo_syntax_guard,
+    edit_files: edit_files,
     no_plugins: no_plugins,
   }
 }
@@ -1044,6 +1067,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     }
     fed.push(tok)
     var ban_next: List[Int] = []
+    var allow_next: List[Int] = []
     if plugins.has_active() {
       let (pname, pact) = plugins.observe(tok, out)
       match pact {
@@ -1108,12 +1132,17 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
           ban_next = bids
           plugin_notes.push("${pname}:ban(${bids.len()})")
         }
+        SamplerAction.Allow(aids) => {
+          ready = []
+          allow_next = aids
+          plugin_notes.push("${pname}:allow(${aids.len()})")
+        }
       }
     }
-    if !ban_next.is_empty() {
+    if !ban_next.is_empty() || !allow_next.is_empty() {
       let one = [tok]
       let base_len = fed.len() - 1
-      let dopts = opts_of_banned(pick, u0, ns, ban_next)
+      let dopts = opts_of_masked(pick, u0, ns, ban_next, allow_next)
       ns = ns + 1
       (tok, cache) = sh.gpu.with(fn(var n) {
         n = n + 1
@@ -1680,7 +1709,8 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
   }
   let tb_env = Int.parse(os.env.get("XO_THINKING_BUDGET") ?? "") ?? 0
   let rb_env = (os.env.get("XO_REPEAT_BREAKER") ?? "") == "1"
-  let sh = Shared{guess: os.env.get("XO_CHAT_NO_GUESS").is_none(), times: os.env.get("XO_CHAT_TIMES").is_some(), piece: if piece > 0 { piece } else { 256 }, fs: os.fs, kvdir: kvdir, gate: gate, q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}), work: Chan.new(4096), gpu: Mutex.new(0), default_thinking_budget: if tb_env > 0 { tb_env } else { 0 }, default_repeat_breaker: rb_env}
+  let sg_env = (os.env.get("XO_SYNTAX_GUARD") ?? "") == "1"
+  let sh = Shared{guess: os.env.get("XO_CHAT_NO_GUESS").is_none(), times: os.env.get("XO_CHAT_TIMES").is_some(), piece: if piece > 0 { piece } else { 256 }, fs: os.fs, kvdir: kvdir, gate: gate, q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}), work: Chan.new(4096), gpu: Mutex.new(0), default_thinking_budget: if tb_env > 0 { tb_env } else { 0 }, default_repeat_breaker: rb_env, default_xo_syntax_guard: sg_env}
   let cap0 = Int.parse(os.env.get("XO_CHAT_MAX_REPLY") ?? "") ?? MAX_REPLY
   let reply_cap = if cap0 < 1 { MAX_REPLY } else { cap0 }
   let be = EngineBackend{m: m, tk: tk, sh: sh, clock: os.clock}

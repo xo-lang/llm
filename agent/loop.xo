@@ -101,6 +101,8 @@ pub fn run_session_turn(
     bash_max_bytes: base_cfg.bash_max_bytes,
     thinking_budget: base_cfg.thinking_budget,
     repeat_breaker: base_cfg.repeat_breaker,
+    xo_syntax_guard: base_cfg.xo_syntax_guard,
+    verbatim_edit: base_cfg.verbatim_edit,
   }
   let pol = load_policy(os.fs, s.workspace, st.state_dir)
   let skills = discover_skills(os.fs, s.workspace, st.state_dir, base_cfg.skills_dir)
@@ -157,6 +159,8 @@ pub fn run_session_turn(
   var last_verify_ok = false
   var escalated_next = false
   var force_fast_next = false
+  var tracked_files: Map[Str, Str] = {}
+  var tracked_order: List[Str] = []
 
   while turn_i < cfg.max_turns {
     if s.cancel_flag.get() {
@@ -229,12 +233,18 @@ pub fn run_session_turn(
         read_max_bytes: cfg.read_max_bytes,
         grep_max_bytes: cfg.grep_max_bytes,
         bash_max_bytes: cfg.bash_max_bytes,
+        thinking_budget: cfg.thinking_budget,
+        repeat_breaker: cfg.repeat_breaker,
+        xo_syntax_guard: cfg.xo_syntax_guard,
+        verbatim_edit: cfg.verbatim_edit,
       }
     } else {
       cfg
     }
 
-    let reply = match call_llm(os.net, call_cfg, dyn_sys, reminder, s.messages, cfg.seed + s.turns, mcp_schemas) {
+    let empty_ef: Map[Str, Str] = {}
+    let req_ef = if call_cfg.verbatim_edit { tracked_files } else { empty_ef }
+    let reply = match call_llm(os.net, call_cfg, dyn_sys, reminder, s.messages, cfg.seed + s.turns, mcp_schemas, req_ef) {
       Ok(r) => r
       Err(e) => {
         run_err = e
@@ -392,6 +402,39 @@ pub fn run_session_turn(
             test_edits_made = test_edits_made + 1
           }
           last_verify_ok = false
+        }
+
+        // Keep up to 4 most-recently read/edited files fresh for VerbatimEditPlugin.
+        if cfg.verbatim_edit && (c.name == "Read" || c.name == "Edit" || c.name == "Write") {
+          let rel_p = get_str(c.input, "file_path").trim()
+          if rel_p != "" {
+            match resolve_workspace_path(os.fs, s.workspace, rel_p) {
+              Ok(abs_p) => {
+                match os.fs.read_text(abs_p) {
+                  Ok(fc) => {
+                    if fc.len() > 0 && fc.len() <= 49152 {
+                      tracked_files.put(rel_p, fc)
+                      var next_ord: List[Str] = []
+                      for op in tracked_order {
+                        if op != rel_p {
+                          next_ord.push(op)
+                        }
+                      }
+                      next_ord.push(rel_p)
+                      while next_ord.len() > 4 {
+                        let evict = next_ord[0]
+                        next_ord = next_ord[1..next_ord.len()]
+                        let _ = tracked_files.remove(evict)
+                      }
+                      tracked_order = next_ord
+                    }
+                  }
+                  Err(_) => {}
+                }
+              }
+              Err(_) => {}
+            }
+          }
         }
 
         // Optional post_edit_cmd hook from policy.json (e.g. `xo fmt .` or custom linter).
