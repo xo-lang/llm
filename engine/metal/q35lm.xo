@@ -7,6 +7,7 @@
 // again.
 
 use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
 
 // The tokens before a prompt's end that the states' copy is taken at.
 const Q35_BACK = 8
@@ -58,6 +59,11 @@ fn load_q35lm(os: Os, dir: Str) -> Q35Lm ! Str {
   if m.is_dense && !mtp_path.is_empty() && mtp_path != "0" {
     let mtp = load_q35_mtp(os.fs, m, mtp_path)?
     m.mtp.push(mtp)
+  }
+  let lora_dir = os.env.get("XO_Q35_LORA") ?? ""
+  if !lora_dir.is_empty() {
+    let n_pairs = m.load_lora(os.fs, lora_dir)?
+    os.stdio.eprintln("q35: loaded dynamic LoRA from ${lora_dir} (rank=${m.lora_rank}, scale=${m.lora_scale}, ${n_pairs} pairs)")
   }
   let c0 = Int.parse(os.env.get("XO_QWEN_BATCH") ?? "") ?? 4096
   let chunk = if c0 < 64 { 64 } else { (c0 / 64) * 64 }
@@ -128,7 +134,9 @@ fn (n: Q35Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
         mg.xg_note("prompt batch: ${first} tokens, the GPU ${(r.m.b_gpu_us - g0) / 1000} ms in ${r.m.b_runs - r0} runs, reads ${(mg.xg_fread_us() - f0) / 1000} ms (${r.m.bread - e0} experts read, ${r.m.bskipped - s0} picks skipped)${if r.m.bprof { "; the GPU by part so far (attention or delta net, shared expert and router, -, experts): ${r.m.bpart}" } else { "" }}")
       }
       if t >= 0 {
-        r.m.save_mark(start + first)
+        if ids.len() > 1 {
+          r.m.save_mark(start + first)
+        }
         r.m.soft = n.soft
         if r.m.is_dense && ids.len() - first >= 2 && ids.len() - first <= 16 {
           if !r.m.mtp.is_empty() && start + first > 0 {
@@ -435,25 +443,31 @@ fn (n: Q35Lm) sample_last(opts: SampleOpts) -> Int {
     if r.pend_ready >= 0 {
       let tk = r.pend_ready
       r.pend_ready = -1
-      return (tk, 0, 0)
+      if opts.banned.is_empty() || !opts.banned.contains(tk) {
+        return (tk, 0, 0)
+      }
     }
     (-1, r.m.logits, r.m.vocab)
   })
   if ready >= 0 {
     return ready
   }
-  sample_buf(buf, vocab, 0.0, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0)
+  sample_buf(buf, vocab, 0.0, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0, opts.banned)
 }
 
 // The conversation cut to its first k positions: the states' copy put
 // back when the cut is at or after its mark, the start otherwise, and
 // the tokens from there to k read again.
 fn (n: Q35Lm) truncate(cache: Cache, k: Int) -> Cache {
-  if cache.keys.is_empty() || k >= cache.len {
+  if cache.keys.is_empty() {
     return cache
   }
   let ok = n.cell.with(fn(var r) {
     if k >= r.held.len() {
+      r.pend_pos = 0
+      r.pend_in = []
+      r.pend_out = []
+      r.pend_ready = -1
       return true
     }
     var from = 0
@@ -527,8 +541,40 @@ fn (n: Q35Lm) is_gemma() -> Bool { false }
 
 fn (n: Q35Lm) last_error() -> Str { mg.xg_last_error() }
 
-fn (n: Q35Lm) stats() -> Str { "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576}" }
+fn (n: Q35Lm) stats() -> Str {
+  let (lr, ldir) = n.cell.with(fn(var r) {
+    (r.m.lora_rank, r.m.lora_dir)
+  })
+  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)}"
+}
 
 fn (n: Q35Lm) id() -> Str { n.name }
 
 fn (n: Q35Lm) room() -> Int { n.cap }
+
+fn (n: Q35Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str {
+  let (ok, msg) = n.cell.with(fn(var r) {
+    let res = r.m.load_lora(fs, dir)
+    r.held = []
+    r.taken = false
+    r.pend_pos = 0
+    r.pend_in = []
+    r.pend_out = []
+    r.pend_ready = -1
+    r.samp_temp = 0.0
+    r.copier = spec_copy_new()
+    r.m.reset()
+    r.m.mark = -1
+    match res {
+      Err(e) => (false, e)
+      Ok(loaded) => {
+        if loaded == 0 {
+          (true, "unloaded LoRA adapter")
+        } else {
+          (true, "loaded rank=${r.m.lora_rank} scale=${r.m.lora_scale} pairs=${loaded}")
+        }
+      }
+    }
+  })
+  if ok { Ok(msg) } else { Err(msg) }
+}

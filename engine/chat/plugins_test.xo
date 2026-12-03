@@ -1,0 +1,304 @@
+// Unit & integration tests for the composable sampler plugin system:
+//   - per-request option parsing (thinking_budget, reasoning_budget, Anthropic
+//     thinking.budget_tokens, repeat_breaker, no_plugins)
+//   - ThinkingBudgetPlugin forcing </think> at exact budget
+//   - RepeatBreakerPlugin rescuing thinking loops via Force and non-thinking
+//     loops via Ban logit-masking (then Stop if repetition persists)
+//   - End-to-end generate() execution with a scripted FakePluginEngine
+use std/json
+
+fn qwen_test_tokenizer() -> Tokenizer {
+  let byte_rune = byte_table()
+  var vocab: Map[Str, Int] = {}
+  var tokens: List[Str] = []
+  var rune_byte: Map[Int, Int] = {}
+  for (b, r) in byte_rune.indexed() {
+    let s = span([r], 0, 1)
+    vocab.put(s, b)
+    tokens.push(s)
+    rune_byte.put(Int(r), b)
+  }
+  var specials: List[(Str, Int)] = []
+  for name in ["<think>", "</think>", "<|im_end|>"] {
+    let id = tokens.len()
+    specials.push((name, id))
+    vocab.put(name, id)
+    tokens.push(name)
+  }
+  Tokenizer{vocab: vocab, tokens: tokens, ranks: {}, specials: specials, byte_rune: byte_rune, rune_byte: rune_byte}
+}
+
+struct PluginEngineState {
+  held: List[Int]
+  banned_seen: List[List[Int]]
+  saw_close: Bool
+  after_close_idx: Int
+}
+
+// Scripted Engine that emits `loop_pat` forever until either `close_tok` appears
+// in the fed token history (after which it emits `after_close` + `eos_tok`),
+// or `sample_last` receives a banned token (returning `rescue_tok` instead).
+struct PluginTestEngine {
+  cell: Mutex[PluginEngineState]
+  loop_pat: List[Int]
+  close_tok: Int
+  after_close: List[Int]
+  rescue_tok: Int
+  eos_tok: Int
+}
+
+fn (e: PluginTestEngine) next_tok(var st: PluginEngineState) -> Int {
+  if st.saw_close {
+    if st.after_close_idx < e.after_close.len() {
+      let t = e.after_close[st.after_close_idx]
+      st.after_close_idx = st.after_close_idx + 1
+      return t
+    }
+    return e.eos_tok
+  }
+  e.loop_pat[st.held.len() % e.loop_pat.len()]
+}
+
+fn (e: PluginTestEngine) read(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  let tok = e.cell.with(fn(var st) {
+    for id in ids {
+      st.held.push(id)
+      if id == e.close_tok {
+        st.saw_close = true
+      }
+    }
+    e.next_tok(st)
+  })
+  (tok, Cache{keys: [0], values: [], len: cache.len + ids.len()})
+}
+
+fn (e: PluginTestEngine) step(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  e.read(ids, cache)
+}
+
+fn (e: PluginTestEngine) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) {
+  let (t, c) = e.read(ids, cache)
+  (t >= 0, c)
+}
+
+fn (e: PluginTestEngine) snapshot(_ids: List[Int], _cache: Cache, _part: Int) -> Bytes { BytesBuilder.with_capacity(0).freeze() }
+fn (e: PluginTestEngine) key() -> Int { 0 }
+fn (e: PluginTestEngine) load(_fs: Fs, _path: Str) -> (List[Int], Cache) { ([], Cache{keys: [], values: [], len: 0}) }
+fn (e: PluginTestEngine) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cache]) {
+  var outs: List[Int] = []
+  var cs: List[Cache] = []
+  for (i, t) in toks.indexed() {
+    let (nt, nc) = e.step([t], caches[i])
+    outs.push(nt)
+    cs.push(nc)
+  }
+  (outs, cs)
+}
+fn (e: PluginTestEngine) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
+  let (t, c) = e.step([toks[0]], cache)
+  ([t], c)
+}
+fn (e: PluginTestEngine) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) {
+  var outs: List[List[Int]] = []
+  var cs: List[Cache] = []
+  for (i, ts) in toks.indexed() {
+    let (nt, nc) = e.ahead(ts, caches[i])
+    outs.push(nt)
+    cs.push(nc)
+  }
+  (outs, cs)
+}
+fn (e: PluginTestEngine) sample_last(opts: SampleOpts) -> Int {
+  if opts.banned.is_empty() {
+    return -1
+  }
+  e.cell.with(fn(var st) {
+    st.banned_seen.push(opts.banned)
+    if !opts.banned.contains(e.rescue_tok) {
+      e.rescue_tok
+    } else {
+      e.eos_tok
+    }
+  })
+}
+fn (e: PluginTestEngine) truncate(cache: Cache, n: Int) -> Cache {
+  e.cell.with(fn(var st) {
+    if n < st.held.len() {
+      st.held = st.held[0..n]
+    }
+    0
+  })
+  Cache{keys: cache.keys, values: [], len: n}
+}
+fn (e: PluginTestEngine) fork(cache: Cache, _n: Int) -> Cache { cache }
+fn (e: PluginTestEngine) free(_cache: Cache) {}
+fn (e: PluginTestEngine) mark(_cache: Cache) {}
+fn (e: PluginTestEngine) resume(_ids: List[Int], _marks: List[Int], _cache: Cache) -> (Cache, Int) { (Cache{keys: [], values: [], len: 0}, -1) }
+fn (e: PluginTestEngine) is_eos(tok: Int) -> Bool { tok == e.eos_tok }
+fn (e: PluginTestEngine) is_gemma() -> Bool { false }
+fn (e: PluginTestEngine) last_error() -> Str { "" }
+fn (e: PluginTestEngine) stats() -> Str { "" }
+fn (e: PluginTestEngine) id() -> Str { "qwen3-think" }
+fn (e: PluginTestEngine) room() -> Int { 4096 }
+fn (e: PluginTestEngine) set_lora(_fs: Fs, _dir: Str) -> Str ! Str { Err("not supported") }
+
+test "pick_of parses thinking_budget, reasoning_budget, Anthropic thinking, repeat_breaker, and no_plugins" {
+  let v1 = json.parse_value("{\"temperature\":0.6,\"thinking_budget\":2048,\"repeat_breaker\":true}") ?? _ => jobj([])
+  let p1 = pick_of(v1)
+  expect(p1.thinking_budget) == 2048
+  expect(p1.repeat_breaker) == true
+  expect(p1.no_plugins) == false
+
+  let v2 = json.parse_value("{\"reasoning_budget\":1024,\"xo_repeat_breaker\":true}") ?? _ => jobj([])
+  let p2 = pick_of(v2)
+  expect(p2.thinking_budget) == 1024
+  expect(p2.repeat_breaker) == true
+
+  let v3 = json.parse_value("{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":512},\"no_plugins\":true}") ?? _ => jobj([])
+  let p3 = pick_of(v3)
+  expect(p3.thinking_budget) == 512
+  expect(p3.no_plugins) == true
+
+  let v4 = json.parse_value("{\"thinking\":{\"type\":\"disabled\",\"budget_tokens\":512}}") ?? _ => jobj([])
+  let p4 = pick_of(v4)
+  expect(p4.thinking_budget) == 0
+}
+
+test "find_suffix_repeat detects exact repeating periods cleanly" {
+  let pat = [10, 20, 30, 40]
+  var seq: List[Int] = [1, 2, 3]
+  for _r in 0..3 {
+    for x in pat {
+      seq.push(x)
+    }
+  }
+  expect(find_suffix_repeat(seq, 4, 32, 3)) == 4
+  expect(find_suffix_repeat([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 4, 32, 3)) == 0
+}
+
+test "ThinkingBudgetPlugin forces </think> at budget and rescues answer inside generate()" {
+  let tk = qwen_test_tokenizer()
+  let close_tok = tk.encode("</think>")[0]
+  let eos_tok = tk.encode("<|im_end|>")[0]
+  let eng = PluginTestEngine{
+    cell: Mutex.new(PluginEngineState{held: [], banned_seen: [], saw_close: false, after_close_idx: 0}),
+    loop_pat: tk.encode("step "),
+    close_tok: close_tok,
+    after_close: tk.encode("OK"),
+    rescue_tok: eos_tok,
+    eos_tok: eos_tok,
+  }
+  let sh = Shared{
+    guess: false,
+    times: false,
+    piece: 64,
+    fs: os.fs,
+    kvdir: "",
+    gate: Mutex.new(Store{sessions: [], max: 0, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0}),
+    q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}),
+    work: Chan.new(64),
+    gpu: Mutex.new(0),
+  }
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1, thinking_budget: 6}
+  var gen_out = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "", prefill_us: 0, how: "", emitted: false, err: ""}
+  scope s {
+    s.spawn_background(fn() { drive(eng, sh, os.clock) })
+    gen_out = generate(eng, tk, sh, os.clock, "user\n<think>\n", [], 64, pick, fn(_p, _f) { true })
+  }
+  expect(gen_out.finish) == "stop"
+  expect(gen_out.text.contains("</think>")) == true
+  expect(gen_out.text.ends_with("OK")) == true
+  expect(gen_out.how.contains("thinking_budget:force")) == true
+}
+
+test "RepeatBreakerPlugin bans repeating token via sample_last and no_plugins disables it" {
+  let tk = qwen_test_tokenizer()
+  let close_tok = tk.encode("</think>")[0]
+  let eos_tok = tk.encode("<|im_end|>")[0]
+  let loop_ids = tk.encode("abcd")
+  let eng = PluginTestEngine{
+    cell: Mutex.new(PluginEngineState{held: [], banned_seen: [], saw_close: false, after_close_idx: 0}),
+    loop_pat: loop_ids,
+    close_tok: close_tok,
+    after_close: [],
+    rescue_tok: eos_tok,
+    eos_tok: eos_tok,
+  }
+  let sh = Shared{
+    guess: false,
+    times: false,
+    piece: 64,
+    fs: os.fs,
+    kvdir: "",
+    gate: Mutex.new(Store{sessions: [], max: 0, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0}),
+    q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}),
+    work: Chan.new(64),
+    gpu: Mutex.new(0),
+    default_repeat_breaker: true,
+  }
+  // With repeat_breaker active (from server default), loop is caught at 48 tokens and banned!
+  let pick_on = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
+  var g1 = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "", prefill_us: 0, how: "", emitted: false, err: ""}
+  scope s {
+    s.spawn_background(fn() { drive(eng, sh, os.clock) })
+    g1 = generate(eng, tk, sh, os.clock, "plain prompt", [], 80, pick_on, fn(_p, _f) { true })
+  }
+  expect(g1.finish) == "stop"
+  expect(g1.how.contains("repeat_breaker:ban")) == true
+  let nbanned = eng.cell.with(fn(var st) { st.banned_seen.len() })
+  expect(nbanned) == 1
+
+  // With no_plugins: true, server default is bypassed and generation runs straight to max_tokens.
+  let eng2 = PluginTestEngine{
+    cell: Mutex.new(PluginEngineState{held: [], banned_seen: [], saw_close: false, after_close_idx: 0}),
+    loop_pat: loop_ids,
+    close_tok: close_tok,
+    after_close: [],
+    rescue_tok: eos_tok,
+    eos_tok: eos_tok,
+  }
+  let pick_off = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1, no_plugins: true}
+  var g2 = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "", prefill_us: 0, how: "", emitted: false, err: ""}
+  scope s {
+    s.spawn_background(fn() { drive(eng2, sh, os.clock) })
+    g2 = generate(eng2, tk, sh, os.clock, "plain prompt", [], 60, pick_off, fn(_p, _f) { true })
+  }
+  expect(g2.finish) == "length"
+  expect(g2.tokens) == 60
+  expect(g2.how.contains("repeat_breaker")) == false
+}
+
+test "RepeatBreakerPlugin rescues thinking loop via Force(</think>) and recovers final answer" {
+  let tk = qwen_test_tokenizer()
+  let close_tok = tk.encode("</think>")[0]
+  let eos_tok = tk.encode("<|im_end|>")[0]
+  let eng = PluginTestEngine{
+    cell: Mutex.new(PluginEngineState{held: [], banned_seen: [], saw_close: false, after_close_idx: 0}),
+    loop_pat: tk.encode("loop"),
+    close_tok: close_tok,
+    after_close: tk.encode("FIXED"),
+    rescue_tok: eos_tok,
+    eos_tok: eos_tok,
+  }
+  let sh = Shared{
+    guess: false,
+    times: false,
+    piece: 64,
+    fs: os.fs,
+    kvdir: "",
+    gate: Mutex.new(Store{sessions: [], max: 0, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0}),
+    q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}),
+    work: Chan.new(64),
+    gpu: Mutex.new(0),
+  }
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1, repeat_breaker: true}
+  var g = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "", prefill_us: 0, how: "", emitted: false, err: ""}
+  scope s {
+    s.spawn_background(fn() { drive(eng, sh, os.clock) })
+    g = generate(eng, tk, sh, os.clock, "user\n<think>\n", [], 80, pick, fn(_p, _f) { true })
+  }
+  expect(g.finish) == "stop"
+  expect(g.text.contains("</think>")) == true
+  expect(g.text.ends_with("FIXED")) == true
+  expect(g.how.contains("repeat_breaker:force")) == true
+}

@@ -58,6 +58,31 @@ struct Q35Layer {
   // where the files hold the layer's nine expert tensors, and an expert's bytes in each
   xfile: List[Int]
   xoff: List[Int]
+  // Optional dynamic LoRA adapter buffers (F32, 0 when unloaded)
+  la_qkv: Int = 0
+  lb_qkv: Int = 0
+  la_z: Int = 0
+  lb_z: Int = 0
+  la_a: Int = 0
+  lb_a: Int = 0
+  la_b: Int = 0
+  lb_b: Int = 0
+  la_outp: Int = 0
+  lb_outp: Int = 0
+  la_q: Int = 0
+  lb_q: Int = 0
+  la_k: Int = 0
+  lb_k: Int = 0
+  la_v: Int = 0
+  lb_v: Int = 0
+  la_o: Int = 0
+  lb_o: Int = 0
+  la_sgp: Int = 0
+  lb_sgp: Int = 0
+  la_sup: Int = 0
+  lb_sup: Int = 0
+  la_sdp: Int = 0
+  lb_sdp: Int = 0
 }
 
 /// @kernel_source: K_Q35, K_QWEN, K_GEMMA
@@ -239,6 +264,17 @@ struct Q35 {
   mtp_rounds: Int
   mtp_drafted: Int
   mtp_accepted: Int
+  // Dynamic LoRA hot-loading state (XO_Q35_LORA / POST /v1/lora)
+  k_lora_a: Int
+  k_lora_ah: Int
+  k_lora_b: Int
+  lora_rank: Int = 0
+  lora_scale: Float = 0.0
+  lora_t: Int = 0
+  lora_t_cap: Int = 0
+  lora_dir: Str = ""
+  la_head: Int = 0
+  lb_head: Int = 0
 }
 
 /// @kernel_source: K_Q35, K_QWEN, K_GEMMA
@@ -782,7 +818,267 @@ fn load_q35(fs: Fs, dir: Str, max_pos: Int, pool_mb: Int, marks: Bool) -> Q35 ! 
     mtp_rounds: 0,
     mtp_drafted: 0,
     mtp_accepted: 0,
+    k_lora_a: mk_kernel(src, "q35lora_a")?,
+    k_lora_ah: mk_kernel(src, "q35lora_ah")?,
+    k_lora_b: mk_kernel(src, "q35lora_b")?,
   })
+}
+
+fn q35_free_buf(h: Int) {
+  if h != 0 {
+    mg.xg_free(h)
+  }
+}
+
+fn q35_lora_buf(fs: Fs, lf: safetensors.File, name: Str) -> Int ! Str {
+  match lf.get(name) {
+    None => Ok(0)
+    Some(t) => {
+      let raw = lf.mapped(fs, t) ?? e => return Err("${name}: ${e}")
+      if t.dtype == "F32" {
+        let hb = mg.xg_alloc(raw.len())
+        if hb == 0 {
+          return Err("${name}: ${mg.xg_last_error()}")
+        }
+        mg.xg_write_at(hb, 0, raw)
+        return Ok(hb)
+      }
+      if t.dtype == "BF16" {
+        let n = raw.len() / 2
+        let u16v = raw.view[UInt16]()
+        var bb = BytesBuilder.with_capacity(n * 4)
+        var i = 0
+        while i < n {
+          bb.write_le(Int(u16v[i]) << 16, 4)
+          i = i + 1
+        }
+        let f32b = bb.freeze()
+        let hb = mg.xg_alloc(f32b.len())
+        if hb == 0 {
+          return Err("${name}: ${mg.xg_last_error()}")
+        }
+        mg.xg_write_at(hb, 0, f32b)
+        return Ok(hb)
+      }
+      Err("${name} is ${t.dtype}, expected F32 or BF16")
+    }
+  }
+}
+
+fn q35_lora_pair(fs: Fs, lf: safetensors.File, p1: Str, p2: Str, key: Str) -> (Int, Int) ! Str {
+  var la = q35_lora_buf(fs, lf, "${p1}${key}.lora_a")?
+  var lb = q35_lora_buf(fs, lf, "${p1}${key}.lora_b")?
+  if la == 0 && lb == 0 {
+    la = q35_lora_buf(fs, lf, "${p2}${key}.lora_a")?
+    lb = q35_lora_buf(fs, lf, "${p2}${key}.lora_b")?
+  }
+  if (la == 0) != (lb == 0) {
+    q35_free_buf(la)
+    q35_free_buf(lb)
+    return Err("incomplete LoRA pair for ${key}")
+  }
+  Ok((la, lb))
+}
+
+// Unload any active dynamic LoRA adapter and release all its GPU buffers.
+fn (var m: Q35) unload_lora() {
+  for il in 0..m.layers.len() {
+    q35_free_buf(m.layers[il].la_qkv)
+    q35_free_buf(m.layers[il].lb_qkv)
+    q35_free_buf(m.layers[il].la_z)
+    q35_free_buf(m.layers[il].lb_z)
+    q35_free_buf(m.layers[il].la_a)
+    q35_free_buf(m.layers[il].lb_a)
+    q35_free_buf(m.layers[il].la_b)
+    q35_free_buf(m.layers[il].lb_b)
+    q35_free_buf(m.layers[il].la_outp)
+    q35_free_buf(m.layers[il].lb_outp)
+    q35_free_buf(m.layers[il].la_q)
+    q35_free_buf(m.layers[il].lb_q)
+    q35_free_buf(m.layers[il].la_k)
+    q35_free_buf(m.layers[il].lb_k)
+    q35_free_buf(m.layers[il].la_v)
+    q35_free_buf(m.layers[il].lb_v)
+    q35_free_buf(m.layers[il].la_o)
+    q35_free_buf(m.layers[il].lb_o)
+    q35_free_buf(m.layers[il].la_sgp)
+    q35_free_buf(m.layers[il].lb_sgp)
+    q35_free_buf(m.layers[il].la_sup)
+    q35_free_buf(m.layers[il].lb_sup)
+    q35_free_buf(m.layers[il].la_sdp)
+    q35_free_buf(m.layers[il].lb_sdp)
+    m.layers[il].la_qkv = 0
+    m.layers[il].lb_qkv = 0
+    m.layers[il].la_z = 0
+    m.layers[il].lb_z = 0
+    m.layers[il].la_a = 0
+    m.layers[il].lb_a = 0
+    m.layers[il].la_b = 0
+    m.layers[il].lb_b = 0
+    m.layers[il].la_outp = 0
+    m.layers[il].lb_outp = 0
+    m.layers[il].la_q = 0
+    m.layers[il].lb_q = 0
+    m.layers[il].la_k = 0
+    m.layers[il].lb_k = 0
+    m.layers[il].la_v = 0
+    m.layers[il].lb_v = 0
+    m.layers[il].la_o = 0
+    m.layers[il].lb_o = 0
+    m.layers[il].la_sgp = 0
+    m.layers[il].lb_sgp = 0
+    m.layers[il].la_sup = 0
+    m.layers[il].lb_sup = 0
+    m.layers[il].la_sdp = 0
+    m.layers[il].lb_sdp = 0
+  }
+  q35_free_buf(m.la_head)
+  q35_free_buf(m.lb_head)
+  q35_free_buf(m.lora_t)
+  m.la_head = 0
+  m.lb_head = 0
+  m.lora_t = 0
+  m.lora_t_cap = 0
+  m.lora_rank = 0
+  m.lora_scale = 0.0
+  m.lora_dir = ""
+}
+
+// Hot-load (or unload when dir == "") an MLX-format LoRA adapter directory
+// (`adapter_config.json` + `adapters.safetensors`, F32 or BF16) onto Qwen3.5/3.8.
+// Returns the number of loaded projection adapter pairs.
+fn (var m: Q35) load_lora(fs: Fs, dir: Str) -> Int ! Str {
+  m.unload_lora()
+  let trimmed = dir.trim()
+  if trimmed == "" {
+    return Ok(0)
+  }
+  let ltext = fs.read_text("${trimmed}/adapter_config.json") ?? e => return Err("adapter_config.json: ${e}")
+  let lc = json.parse_value(ltext) ?? e => return Err("adapter_config.json: ${e}")
+  let lp = lc.get("lora_parameters") ?? return Err("adapter_config.json: no lora_parameters")
+  let rank = Int(num(lp, "rank")?)
+  let scale = num(lp, "scale")?
+  if rank < 1 {
+    return Err("adapter_config.json: invalid rank ${rank}")
+  }
+  let lf = match safetensors.load(fs, "${trimmed}/adapters-aligned.safetensors").ok() {
+    Some(f) => f
+    None => safetensors.load(fs, "${trimmed}/adapters.safetensors") ?? e => return Err("adapters.safetensors: ${e}")
+  }
+  var loaded = 0
+  for il in 0..m.layers.len() {
+    let p1 = "language_model.model.layers.${il}."
+    let p2 = "model.layers.${il}."
+    if m.layers[il].linear {
+      let (la_qkv, lb_qkv) = q35_lora_pair(fs, lf, p1, p2, "linear_attn.in_proj_qkv")?
+      let (la_z, lb_z) = q35_lora_pair(fs, lf, p1, p2, "linear_attn.in_proj_z")?
+      let (la_a, lb_a) = q35_lora_pair(fs, lf, p1, p2, "linear_attn.in_proj_a")?
+      let (la_b, lb_b) = q35_lora_pair(fs, lf, p1, p2, "linear_attn.in_proj_b")?
+      let (la_outp, lb_outp) = q35_lora_pair(fs, lf, p1, p2, "linear_attn.out_proj")?
+      if la_qkv != 0 { loaded = loaded + 1 }
+      if la_z != 0 { loaded = loaded + 1 }
+      if la_a != 0 { loaded = loaded + 1 }
+      if la_b != 0 { loaded = loaded + 1 }
+      if la_outp != 0 { loaded = loaded + 1 }
+      m.layers[il].la_qkv = la_qkv
+      m.layers[il].lb_qkv = lb_qkv
+      m.layers[il].la_z = la_z
+      m.layers[il].lb_z = lb_z
+      m.layers[il].la_a = la_a
+      m.layers[il].lb_a = lb_a
+      m.layers[il].la_b = la_b
+      m.layers[il].lb_b = lb_b
+      m.layers[il].la_outp = la_outp
+      m.layers[il].lb_outp = lb_outp
+    } else {
+      let (la_q, lb_q) = q35_lora_pair(fs, lf, p1, p2, "self_attn.q_proj")?
+      let (la_k, lb_k) = q35_lora_pair(fs, lf, p1, p2, "self_attn.k_proj")?
+      let (la_v, lb_v) = q35_lora_pair(fs, lf, p1, p2, "self_attn.v_proj")?
+      let (la_o, lb_o) = q35_lora_pair(fs, lf, p1, p2, "self_attn.o_proj")?
+      if la_q != 0 { loaded = loaded + 1 }
+      if la_k != 0 { loaded = loaded + 1 }
+      if la_v != 0 { loaded = loaded + 1 }
+      if la_o != 0 { loaded = loaded + 1 }
+      m.layers[il].la_q = la_q
+      m.layers[il].lb_q = lb_q
+      m.layers[il].la_k = la_k
+      m.layers[il].lb_k = lb_k
+      m.layers[il].la_v = la_v
+      m.layers[il].lb_v = lb_v
+      m.layers[il].la_o = la_o
+      m.layers[il].lb_o = lb_o
+    }
+    let (la_sgp, lb_sgp) = q35_lora_pair(fs, lf, p1, p2, "mlp.gate_proj")?
+    let (la_sup, lb_sup) = q35_lora_pair(fs, lf, p1, p2, "mlp.up_proj")?
+    let (la_sdp, lb_sdp) = q35_lora_pair(fs, lf, p1, p2, "mlp.down_proj")?
+    if la_sgp != 0 { loaded = loaded + 1 }
+    if la_sup != 0 { loaded = loaded + 1 }
+    if la_sdp != 0 { loaded = loaded + 1 }
+    m.layers[il].la_sgp = la_sgp
+    m.layers[il].lb_sgp = lb_sgp
+    m.layers[il].la_sup = la_sup
+    m.layers[il].lb_sup = lb_sup
+    m.layers[il].la_sdp = la_sdp
+    m.layers[il].lb_sdp = lb_sdp
+  }
+  let (la_head, lb_head) = q35_lora_pair(fs, lf, "language_model.", "", "lm_head")?
+  if la_head != 0 {
+    loaded = loaded + 1
+  }
+  m.la_head = la_head
+  m.lb_head = lb_head
+  if loaded == 0 {
+    m.unload_lora()
+    return Err("no matching Qwen3.5/3.8 LoRA tensors found in ${trimmed}")
+  }
+  let init_cap = 4096
+  let tb = mg.xg_alloc(init_cap * rank * 4)
+  if tb == 0 {
+    m.unload_lora()
+    return Err("lora scratch alloc: ${mg.xg_last_error()}")
+  }
+  m.lora_t = tb
+  m.lora_t_cap = init_cap
+  m.lora_rank = rank
+  m.lora_scale = scale
+  m.lora_dir = trimmed
+  Ok(loaded)
+}
+
+fn (var m: Q35) ensure_lora_t(nb: Int) -> Bool {
+  if m.lora_rank == 0 || nb <= m.lora_t_cap {
+    return true
+  }
+  var cap = if m.lora_t_cap > 0 { m.lora_t_cap } else { 64 }
+  while cap < nb {
+    cap = cap * 2
+  }
+  let tb = mg.xg_alloc(cap * m.lora_rank * 4)
+  if tb == 0 {
+    return false
+  }
+  q35_free_buf(m.lora_t)
+  m.lora_t = tb
+  m.lora_t_cap = cap
+  true
+}
+
+fn (m: Q35) lora(nb: Int, xs: Int, k: Int, la: Int, lb: Int, out: Int, rows: Int) {
+  if m.lora_rank == 0 || la == 0 || lb == 0 {
+    return
+  }
+  run(m.k_lora_a, [xs, la, m.lora_t], nb * m.lora_rank, [u(k), u(m.lora_rank)])
+  let tot = nb * rows
+  run_plain(m.k_lora_b, [m.lora_t, lb, out], tot, [u(rows), u(m.lora_rank), fbits(m.lora_scale), u(tot)])
+}
+
+fn (m: Q35) lora_h(nb: Int, xs: Int, k: Int, la: Int, lb: Int, out: Int, rows: Int) {
+  if m.lora_rank == 0 || la == 0 || lb == 0 {
+    return
+  }
+  run(m.k_lora_ah, [xs, la, m.lora_t], nb * m.lora_rank, [u(k), u(m.lora_rank)])
+  let tot = nb * rows
+  run_plain(m.k_lora_b, [m.lora_t, lb, out], tot, [u(rows), u(m.lora_rank), fbits(m.lora_scale), u(tot)])
 }
 
 fn (m: Q35) rms(x: Int, w: Int, out: Int) {
@@ -875,6 +1171,10 @@ fn (var m: Q35) step(id: Int, pos: Int) -> Int {
   let none: List[UInt32] = []
   let nl = m.layers.len()
   let soft = u(if m.soft { 1 } else { 0 })
+  let fused = m.fuse && m.lora_rank == 0
+  if !m.ensure_lora_t(1) {
+    return -1
+  }
   var from = 0
   var mid = 0
   var fresh = true
@@ -892,34 +1192,42 @@ fn (var m: Q35) step(id: Int, pos: Int) -> Int {
       let ly = m.layers[li]
       let at = u(li * m.top_k)
       if !(mid != 0 && li == from) {
-        if !m.fuse {
+        if !fused {
           m.rms(m.x, ly.n1, m.xn)
         }
         if ly.linear {
-          if m.fuse {
+          if fused {
             run(m.k_lin4n, [ly.qkv.w, ly.qkv.s, ly.qkv.b, ly.z.w, ly.z.s, ly.z.b, ly.a.w, ly.a.s, ly.a.b, ly.b.w, ly.b.s, ly.b.b, m.x, m.qkvb, m.zb, m.ab, m.bb, m.miss, ly.n1], cdim + m.hv * m.dv + 2 * m.hv, [u(h), u(cdim), u(m.hv * m.dv), u(m.hv), fbits(m.eps)])
           } else {
             m.lin(ly.qkv, m.xn, m.qkvb, cdim, h)
+            m.lora(1, m.xn, h, ly.la_qkv, ly.lb_qkv, m.qkvb, cdim)
             m.lin(ly.z, m.xn, m.zb, m.hv * m.dv, h)
+            m.lora(1, m.xn, h, ly.la_z, ly.lb_z, m.zb, m.hv * m.dv)
             m.lin(ly.a, m.xn, m.ab, m.hv, h)
+            m.lora(1, m.xn, h, ly.la_a, ly.lb_a, m.ab, m.hv)
             m.lin(ly.b, m.xn, m.bb, m.hv, h)
+            m.lora(1, m.xn, h, ly.la_b, ly.lb_b, m.bb, m.hv)
           }
           run_plain(m.k_conv, [m.qkvb, ly.cst, ly.conv, m.cb, m.miss], cdim, [u(cdim)])
           run(m.k_qk, [m.cb, m.qnb, m.knb], 2 * m.hk, [u(m.dk), u(m.hk), fbits(0.000001)])
           run(m.k_delta, [m.qnb, m.knb, m.cb, m.ab, m.bb, ly.alog, ly.dtb, ly.state, m.yb, m.miss], m.hv * m.dv, [u(m.dk), u(m.hk), u(m.hv), u(m.dv), u(2 * m.hk * m.dk)])
           run(m.k_gnorm, [m.yb, m.zb, ly.gn, m.gb], m.hv, [u(m.dv), fbits(m.eps)])
-          if m.fuse {
+          if fused {
             run(m.k_linadd, [ly.outp.w, ly.outp.s, ly.outp.b, m.gb, m.x, m.h, m.miss], h, [u(m.hv * m.dv)])
           } else {
             m.lin(ly.outp, m.gb, m.o, h, m.hv * m.dv)
+            m.lora(1, m.gb, m.hv * m.dv, ly.la_outp, ly.lb_outp, m.o, h)
           }
         } else {
-          if m.fuse {
+          if fused {
             run(m.k_lin3n, [ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, m.x, m.qraw, m.kraw, m.vraw, m.miss, ly.n1], 2 * qw + 2 * m.kvh * hd, [u(h), u(2 * qw), u(m.kvh * hd), fbits(m.eps)])
           } else {
             m.lin(ly.q, m.xn, m.qraw, 2 * qw, h)
+            m.lora(1, m.xn, h, ly.la_q, ly.lb_q, m.qraw, 2 * qw)
             m.lin(ly.k, m.xn, m.kraw, m.kvh * hd, h)
+            m.lora(1, m.xn, h, ly.la_k, ly.lb_k, m.kraw, m.kvh * hd)
             m.lin(ly.v, m.xn, m.vraw, m.kvh * hd, h)
+            m.lora(1, m.xn, h, ly.la_v, ly.lb_v, m.vraw, m.kvh * hd)
           }
           run(m.k_qkv, [m.qraw, m.kraw, m.vraw, ly.qn, ly.kn, m.qb, m.gatev, ly.k16, ly.v16], m.heads + 2 * m.kvh, [u(hd), u(m.heads), u(m.kvh), fbits(m.eps), u(pos), fbits(m.theta), u(m.kv_cap), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
           let hpg = m.heads / m.kvh
@@ -929,13 +1237,14 @@ fn (var m: Q35) step(id: Int, pos: Int) -> Int {
           let _f = kadd(m.k_flseg, [m.qh, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 128 * segs, m.kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(m.kv_cap * hd), u(segs)])
           run_plain(m.k_flmerge, [m.fpo, m.fpm, m.fps, m.att], qw / 4, [u(m.heads), u(hd), u(hpg), u(segs)])
           run_plain(m.k_agate, [m.att, m.gatev], qw, none)
-          if m.fuse {
+          if fused {
             run(m.k_linadd, [ly.o.w, ly.o.s, ly.o.b, m.att, m.x, m.h, m.miss], h, [u(qw)])
           } else {
             m.lin(ly.o, m.att, m.o, h, qw)
+            m.lora(1, m.att, qw, ly.la_o, ly.lb_o, m.o, h)
           }
         }
-        if !m.fuse {
+        if !fused {
           run_plain(m.k_add, [m.x, m.o, m.h, m.miss], h, none)
         }
         m.rms(m.h, ly.n2, m.hn)
@@ -944,14 +1253,17 @@ fn (var m: Q35) step(id: Int, pos: Int) -> Int {
         }
       }
       if m.is_dense {
-        if m.fuse {
+        if fused {
           let _sm = kadd(m.k_shmlpf, [ly.sgp.w, ly.sgp.s, ly.sgp.b, ly.sup.w, ly.sup.s, ly.sup.b, m.hn, m.sff], 128, (m.sinter + 3) / 4, 128, [u(h), u(m.sinter)])
           run(m.k_linadd, [ly.sdp.w, ly.sdp.s, ly.sdp.b, m.sff, m.h, m.x, m.miss], h, [u(m.sinter)])
         } else {
           m.lin(ly.sgp, m.hn, m.sgg, m.sinter, h)
+          m.lora(1, m.hn, h, ly.la_sgp, ly.lb_sgp, m.sgg, m.sinter)
           m.lin(ly.sup, m.hn, m.sgu, m.sinter, h)
+          m.lora(1, m.hn, h, ly.la_sup, ly.lb_sup, m.sgu, m.sinter)
           run_plain(m.k_act, [m.sgg, m.sgu, m.sff], m.sinter, none)
           m.lin(ly.sdp, m.sff, m.sdd, h, m.sinter)
+          m.lora(1, m.sff, m.sinter, ly.la_sdp, ly.lb_sdp, m.sdd, h)
           run_plain(m.k_add, [m.h, m.sdd, m.x, m.miss], h, none)
         }
       } else {
@@ -968,15 +1280,18 @@ fn (var m: Q35) step(id: Int, pos: Int) -> Int {
         let xb = if m.pooled { m.pool24 } else { ly.xpool }
         run(m.k_xmlp, xb + [m.tab, m.sel_i, m.hn, m.ff, m.miss], m.top_k * m.inter, [u(m.inter), u(h), at, u(li * m.experts), u(xper), u(xb4)])
         run(m.k_xdown, xb + [m.tab, m.sel_i, m.ff, m.sel_w, m.h, m.x, m.miss], h, [u(h), u(m.inter), at, u(li * m.experts), u(xper), u(xb4), u(li), u(if m.soft { 0 } else { 1 }), u(m.top_k), u(if m.soft && m.miss_mode != 0 { 1 } else { 0 })])
-        if m.fuse {
+        if fused {
           run(m.k_shmlp, [ly.sgp.w, ly.sgp.s, ly.sgp.b, ly.sup.w, ly.sup.s, ly.sup.b, m.hn, m.sff, m.miss], m.sinter, [u(h)])
           m.lin(ly.sg, m.hn, m.sg1, 1, h)
           run(m.k_shdown, [ly.sdp.w, ly.sdp.s, ly.sdp.b, m.sff, m.sg1, m.x, m.miss], h, [u(m.sinter)])
         } else {
           m.lin(ly.sgp, m.hn, m.sgg, m.sinter, h)
+          m.lora(1, m.hn, h, ly.la_sgp, ly.lb_sgp, m.sgg, m.sinter)
           m.lin(ly.sup, m.hn, m.sgu, m.sinter, h)
+          m.lora(1, m.hn, h, ly.la_sup, ly.lb_sup, m.sgu, m.sinter)
           run_plain(m.k_act, [m.sgg, m.sgu, m.sff], m.sinter, none)
           m.lin(ly.sdp, m.sff, m.sdd, h, m.sinter)
+          m.lora(1, m.sff, m.sinter, ly.la_sdp, ly.lb_sdp, m.sdd, h)
           m.lin(ly.sg, m.hn, m.sg1, 1, h)
           run_plain(m.k_shadd, [m.sdd, m.sg1, m.x], h, none)
         }
@@ -984,6 +1299,7 @@ fn (var m: Q35) step(id: Int, pos: Int) -> Int {
     }
     m.rms(m.x, m.norm, m.xn)
     m.lin(m.head, m.xn, m.logits, m.vocab, h)
+    m.lora(1, m.xn, h, m.la_head, m.lb_head, m.logits, m.vocab)
     let gpu_pick = m.forced < 0 && !m.want_margin
     if gpu_pick {
       let _ap = kadd(m.k_argp, [m.logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(64)])
@@ -1360,7 +1676,7 @@ fn q35_reject_or_accept(ids: List[Int], ps: List[Float], mass: Float, draft: Int
 
 fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool, temp: Float = 0.0, top_p: Float = 1.0, seed: Int = 1) -> List[Int] {
   let nb = ids.len()
-  if !m.is_dense || nb < 2 || nb > 16 || pos + nb > m.max_pos || !m.ensure_kv(pos + nb) {
+  if !m.is_dense || nb < 2 || nb > 16 || pos + nb > m.max_pos || !m.ensure_kv(pos + nb) || !m.ensure_lora_t(nb) {
     return []
   }
   if pos + nb > m.kv_used {
@@ -1401,9 +1717,13 @@ fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool, temp:
     }
     if ly.linear {
       m.vmm(v, v.bxn, v.xh, ly.qkv, v.vqkv[li], cdim, h, nb)
+      m.lora(nb, v.bxn, h, ly.la_qkv, ly.lb_qkv, v.vqkv[li], cdim)
       m.vmm(v, v.bxn, v.xh, ly.z, v.bz, vd, h, nb)
+      m.lora(nb, v.bxn, h, ly.la_z, ly.lb_z, v.bz, vd)
       run(v.k_linb, [ly.a.w, ly.a.s, ly.a.b, v.bxn, v.va[li]], nb * m.hv, [u(h), u(m.hv)])
+      m.lora(nb, v.bxn, h, ly.la_a, ly.lb_a, v.va[li], m.hv)
       run(v.k_linb, [ly.b.w, ly.b.s, ly.b.b, v.bxn, v.vb[li]], nb * m.hv, [u(h), u(m.hv)])
+      m.lora(nb, v.bxn, h, ly.la_b, ly.lb_b, v.vb[li], m.hv)
       run_plain(v.k_convb, [v.vqkv[li], ly.cst, ly.conv, v.vc], nb * cdim, [u(cdim), u(nb)])
       run_plain(v.k_convst, [v.vqkv[li], ly.cst, v.vcst[li]], 3 * cdim, [u(cdim), u(nb)])
       run(v.k_qkb, [v.vc, v.bqn, v.bkn], nb * 2 * m.hk, [u(m.dk), u(m.hk), fbits(0.000001), u(cdim)])
@@ -1413,10 +1733,14 @@ fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool, temp:
         run_plain(m.k_toh, [v.vg, v.xh], nb * vd / 4, none)
       }
       m.vmm_add(v, v.vg, v.xh, ly.outp, v.bx, v.bh, h, vd, nb)
+      m.lora(nb, v.vg, vd, ly.la_outp, ly.lb_outp, v.bh, h)
     } else {
       m.vmm(v, v.bxn, v.xh, ly.q, v.vqraw, 2 * qw, h, nb)
+      m.lora(nb, v.bxn, h, ly.la_q, ly.lb_q, v.vqraw, 2 * qw)
       m.vmm(v, v.bxn, v.xh, ly.k, v.vkraw, kw, h, nb)
+      m.lora(nb, v.bxn, h, ly.la_k, ly.lb_k, v.vkraw, kw)
       m.vmm(v, v.bxn, v.xh, ly.v, v.vvraw, kw, h, nb)
+      m.lora(nb, v.bxn, h, ly.la_v, ly.lb_v, v.vvraw, kw)
       run(v.k_qkvb, [v.vqraw, v.vkraw, v.vvraw, ly.qn, ly.kn, v.bq, v.bgate, ly.k16, ly.v16], nb * (m.heads + 2 * m.kvh), [u(hd), u(m.heads), u(m.kvh), eps, u(pos), fbits(m.theta), u(m.kv_cap), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
       let blk = nb * hpg
       let ta = (blk + 31) / 32
@@ -1428,25 +1752,34 @@ fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool, temp:
         run_plain(m.k_toh, [v.batt, v.xh], nb * qw / 4, none)
       }
       m.vmm_add(v, v.batt, v.xh, ly.o, v.bx, v.bh, h, qw, nb)
+      m.lora(nb, v.batt, qw, ly.la_o, ly.lb_o, v.bh, h)
     }
     run(v.k_rmsb, [v.bh, ly.n2, v.bhn, m.miss], nb, [u(h), eps])
     if use_h4 {
       run_plain(m.k_toh, [v.bhn, v.xh], nb * h / 4, none)
     }
     m.vmm(v, v.bhn, v.xh, ly.sgp, v.sgg, m.sinter, h, nb)
+    m.lora(nb, v.bhn, h, ly.la_sgp, ly.lb_sgp, v.sgg, m.sinter)
     m.vmm(v, v.bhn, v.xh, ly.sup, v.sgu, m.sinter, h, nb)
+    m.lora(nb, v.bhn, h, ly.la_sup, ly.lb_sup, v.sgu, m.sinter)
     if use_h4 {
       run_plain(v.k_actbh, [v.sgg, v.sgu, v.sffh], nb * m.sinter, none)
     } else {
       run_plain(m.k_act, [v.sgg, v.sgu, v.sff], nb * m.sinter, none)
     }
     m.vmm_add(v, v.sff, v.sffh, ly.sdp, v.bh, v.bx, h, m.sinter, nb)
+    if use_h4 {
+      m.lora_h(nb, v.sffh, m.sinter, ly.la_sdp, ly.lb_sdp, v.bx, h)
+    } else {
+      m.lora(nb, v.sff, m.sinter, ly.la_sdp, ly.lb_sdp, v.bx, h)
+    }
   }
   run(v.k_rmsb, [v.bx, m.norm, v.bxn, m.miss], nb, [u(h), eps])
   if use_h4 {
     run_plain(m.k_toh, [v.bxn, v.xh], nb * h / 4, none)
   }
   m.vmm(v, v.bxn, v.xh, m.head, v.logits, m.vocab, h, nb)
+  m.lora(nb, v.bxn, h, m.la_head, m.lb_head, v.logits, m.vocab)
   let _ap = kadd(m.k_argp, [v.logits, v.arg_part], 256, nb * 64, 256, [u(m.vocab), u(64)])
   let _ar = kadd(m.k_argr, [v.arg_part, v.arg_pick], 32, nb, 32, [u(64)])
   if mg.xg_commit() < 0 {
@@ -2551,6 +2884,9 @@ fn (var m: Q35) run_many(ids: List[Int], pos0: Int, chunk: Int) -> Int {
       ib.write_le(ids[at0 + i], 4)
     }
     mg.xg_write_at(b.ids, 0, ib.freeze())
+    if !m.ensure_lora_t(n) {
+      return -1
+    }
     m.tick = m.tick + 1
     mg.xg_begin()
     run_plain(b.k_embb, [m.emb.w, m.emb.s, m.emb.b, b.bx, b.ids], h * n, [u(h)])
@@ -2560,9 +2896,13 @@ fn (var m: Q35) run_many(ids: List[Int], pos0: Int, chunk: Int) -> Int {
       run_plain(b.k_toh, [b.bxn, b.xh], n * h / 4, none)
       if ly.linear {
         m.dense(b, ly.qkv, b.xh, b.wide, cdim, h, n)
+        m.lora(n, b.bxn, h, ly.la_qkv, ly.lb_qkv, b.wide, cdim)
         m.dense(b, ly.z, b.xh, b.bz, vd, h, n)
+        m.lora(n, b.bxn, h, ly.la_z, ly.lb_z, b.bz, vd)
         run(b.k_linb, [ly.a.w, ly.a.s, ly.a.b, b.bxn, b.ba], m.hv * n, [u(h), u(m.hv)])
+        m.lora(n, b.bxn, h, ly.la_a, ly.lb_a, b.ba, m.hv)
         run(b.k_linb, [ly.b.w, ly.b.s, ly.b.b, b.bxn, b.bb], m.hv * n, [u(h), u(m.hv)])
+        m.lora(n, b.bxn, h, ly.la_b, ly.lb_b, b.bb, m.hv)
         run_plain(b.k_convb, [b.wide, ly.cst, ly.conv, b.wide2], n * cdim, [u(cdim), u(n)])
         run_plain(b.k_convst, [b.wide, ly.cst, b.ctmp], 3 * cdim, [u(cdim), u(n)])
         run_plain(b.k_copy, [b.ctmp, ly.cst], 3 * cdim, none)
@@ -2571,10 +2911,14 @@ fn (var m: Q35) run_many(ids: List[Int], pos0: Int, chunk: Int) -> Int {
         run(m.k_gnorm, [b.by, b.bz, ly.gn, b.wide], n * m.hv, [u(m.dv), eps])
         run_plain(b.k_toh, [b.wide, b.xh], n * vd / 4, none)
         m.dense(b, ly.outp, b.xh, b.bo, h, vd, n)
+        m.lora(n, b.wide, vd, ly.la_outp, ly.lb_outp, b.bo, h)
       } else {
         m.dense(b, ly.q, b.xh, b.wide, 2 * qw, h, n)
+        m.lora(n, b.bxn, h, ly.la_q, ly.lb_q, b.wide, 2 * qw)
         m.dense(b, ly.k, b.xh, b.bkraw, kw, h, n)
+        m.lora(n, b.bxn, h, ly.la_k, ly.lb_k, b.bkraw, kw)
         m.dense(b, ly.v, b.xh, b.bvraw, kw, h, n)
+        m.lora(n, b.bxn, h, ly.la_v, ly.lb_v, b.bvraw, kw)
         run(b.k_qkvb, [b.wide, b.bkraw, b.bvraw, ly.qn, ly.kn, b.bq, b.bgate, ly.k16, ly.v16], n * (m.heads + 2 * m.kvh), [u(hd), u(m.heads), u(m.kvh), eps, u(p0), fbits(m.theta), u(m.kv_cap), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
         let blk = n * hpg
         let ta = (blk + 31) / 32
@@ -2584,6 +2928,7 @@ fn (var m: Q35) run_many(ids: List[Int], pos0: Int, chunk: Int) -> Int {
         run_plain(m.k_agate, [b.batt, b.bgate], n * qw, none)
         run_plain(b.k_toh, [b.batt, b.xh], n * qw / 4, none)
         m.dense(b, ly.o, b.xh, b.bo, h, qw, n)
+        m.lora(n, b.batt, qw, ly.la_o, ly.lb_o, b.bo, h)
       }
       run_plain(m.k_add, [b.bx, b.bo, b.bh, m.miss], h * n, none)
       run(b.k_rmsb, [b.bh, ly.n2, b.bhn, m.miss], n, [u(h), eps])
@@ -2594,9 +2939,12 @@ fn (var m: Q35) run_many(ids: List[Int], pos0: Int, chunk: Int) -> Int {
       // Dense SwiGLU MLP (Qwen3.8-27B / Qwen3.5 dense): no router or experts
       if m.is_dense {
         m.dense(b, ly.sgp, b.xh, b.sgg, m.sinter, h, n)
+        m.lora(n, b.bhn, h, ly.la_sgp, ly.lb_sgp, b.sgg, m.sinter)
         m.dense(b, ly.sup, b.xh, b.sgu, m.sinter, h, n)
+        m.lora(n, b.bhn, h, ly.la_sup, ly.lb_sup, b.sgu, m.sinter)
         run_plain(b.k_actbh, [b.sgg, b.sgu, b.sff], n * m.sinter, none)
         m.dense(b, ly.sdp, b.sff, b.sdd, h, m.sinter, n)
+        m.lora_h(n, b.sff, m.sinter, ly.la_sdp, ly.lb_sdp, b.sdd, h)
         run_plain(m.k_add, [b.bh, b.sdd, b.bx, m.miss], h * n, none)
         if !m.bcut(3) {
           return -1
@@ -2605,9 +2953,12 @@ fn (var m: Q35) run_many(ids: List[Int], pos0: Int, chunk: Int) -> Int {
       }
       // the shared expert (it reads what the experts' scatter writes over)
       m.dense(b, ly.sgp, b.xh, b.sgg, m.sinter, h, n)
+      m.lora(n, b.bhn, h, ly.la_sgp, ly.lb_sgp, b.sgg, m.sinter)
       m.dense(b, ly.sup, b.xh, b.sgu, m.sinter, h, n)
+      m.lora(n, b.bhn, h, ly.la_sup, ly.lb_sup, b.sgu, m.sinter)
       run_plain(b.k_actbh, [b.sgg, b.sgu, b.sff], n * m.sinter, none)
       m.dense(b, ly.sdp, b.sff, b.sdd, h, m.sinter, n)
+      m.lora_h(n, b.sff, m.sinter, ly.la_sdp, ly.lb_sdp, b.sdd, h)
       run(b.k_linb, [ly.sg.w, ly.sg.s, ly.sg.b, b.bhn, b.sg1], n, [u(h), u(1)])
       // the router and the picked experts, a product an expert
       m.dense(b, ly.gate, b.xh, b.brsc, m.experts, h, n)
@@ -2752,6 +3103,7 @@ fn (var m: Q35) run_many(ids: List[Int], pos0: Int, chunk: Int) -> Int {
       run_plain(b.k_pick, [b.bx, m.x], h, [u((n - 1) * h)])
       m.rms(m.x, m.norm, m.xn)
       m.lin(m.head, m.xn, m.logits, m.vocab, h)
+      m.lora(1, m.xn, h, m.la_head, m.lb_head, m.logits, m.vocab)
       if m.forced < 0 && !m.want_margin {
         let _ap = kadd(m.k_argp, [m.logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(64)])
         let _ar = kadd(m.k_argr, [m.arg_part, m.arg_pick], 32, 1, 32, [u(64)])

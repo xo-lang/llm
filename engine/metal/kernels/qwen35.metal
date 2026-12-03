@@ -871,3 +871,41 @@ kernel void q35deltab_v(device const float *qn [[buffer(0)]], device const float
   }
   *(device packed_float4 *)(state_out + off) = packed_float4(s);
 }
+
+// Dynamic LoRA (FP32 input): tv[t, j] = sum_i xs[t * k + i] * a[i * r + j].
+// Grid: 32 x (nb * r), TG: 32. p: k, r
+kernel void q35lora_a(device const float *xs [[buffer(0)]], device const float *a [[buffer(1)]],
+                      device float *tv [[buffer(2)]], constant uint *p [[buffer(30)]],
+                      uint2 t [[thread_position_in_grid]]) {
+  uint k = p[0], r = p[1], tt = t.y / r, j = t.y % r;
+  const device float *x = xs + ulong(tt) * k;
+  float acc = 0.0f;
+  for (uint i = t.x; i < k; i += 32u) acc += x[i] * a[ulong(i) * r + j];
+  acc = simd_sum(acc);
+  if (t.x == 0u) tv[t.y] = acc;
+}
+
+// Dynamic LoRA (FP16 input): tv[t, j] = sum_i float(xs[t * k + i]) * a[i * r + j].
+// Grid: 32 x (nb * r), TG: 32. p: k, r
+kernel void q35lora_ah(device const half *xs [[buffer(0)]], device const float *a [[buffer(1)]],
+                       device float *tv [[buffer(2)]], constant uint *p [[buffer(30)]],
+                       uint2 t [[thread_position_in_grid]]) {
+  uint k = p[0], r = p[1], tt = t.y / r, j = t.y % r;
+  const device half *x = xs + ulong(tt) * k;
+  float acc = 0.0f;
+  for (uint i = t.x; i < k; i += 32u) acc += float(x[i]) * a[ulong(i) * r + j];
+  acc = simd_sum(acc);
+  if (t.x == 0u) tv[t.y] = acc;
+}
+
+// Dynamic LoRA output add: out[t * rows + row] += scale * sum_j tv[t * r + j] * b[j * rows + row].
+// Grid: nb * rows. p: rows, r, scale_bits, total
+kernel void q35lora_b(device const float *tv [[buffer(0)]], device const float *b [[buffer(1)]],
+                      device float *out [[buffer(2)]], constant uint *p [[buffer(30)]],
+                      uint g [[thread_position_in_grid]]) {
+  if (g >= p[3]) return;
+  uint rows = p[0], r = p[1], tt = g / rows, row = g % rows;
+  float s = 0.0f;
+  for (uint j = 0u; j < r; j++) s += tv[ulong(tt) * r + j] * b[ulong(j) * rows + row];
+  out[ulong(tt) * rows + row] += as_type<float>(p[2]) * s;
+}

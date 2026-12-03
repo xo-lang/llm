@@ -1,0 +1,336 @@
+// Composable sampler plugin framework for generation-time control.
+//
+// Plugins observe generated tokens and stay zero-overhead when inactive
+// (`is_active() == false`), letting speculative decoding and GPU argmax run
+// untouched on normal tokens. When triggered, a plugin can:
+//   - Force(ids): inject exact token IDs (e.g. `</think>` at thinking budget)
+//   - Ban(ids): mask specific token IDs out of the next logits draw
+//   - Stop(reason): terminate generation cleanly with a finish reason
+
+pub enum SamplerAction {
+  Pass
+  Force(ids: List[Int])
+  Ban(ids: List[Int])
+  Stop(reason: Str)
+}
+
+pub interface SamplerPlugin {
+  fn name(self) -> Str
+  fn is_active(self) -> Bool
+  fn on_token(self, tok: Int, all_out: List[Int]) -> SamplerAction
+}
+
+pub struct SamplerChain {
+  pub plugins: List[SamplerPlugin]
+}
+
+pub fn empty_sampler_chain() -> SamplerChain {
+  SamplerChain{plugins: []}
+}
+
+pub fn (c: SamplerChain) has_active() -> Bool {
+  for p in c.plugins {
+    if p.is_active() {
+      return true
+    }
+  }
+  false
+}
+
+/// Run all active plugins on the newly emitted token.
+/// `Force` and `Stop` take immediate precedence; `Ban` sets are merged.
+pub fn (c: SamplerChain) observe(tok: Int, all_out: List[Int]) -> (Str, SamplerAction) {
+  var ban_name = ""
+  var banned: List[Int] = []
+  for p in c.plugins {
+    if !p.is_active() {
+      continue
+    }
+    match p.on_token(tok, all_out) {
+      SamplerAction.Pass => {}
+      SamplerAction.Force(ids) => return (p.name(), SamplerAction.Force(ids: ids))
+      SamplerAction.Stop(reason) => return (p.name(), SamplerAction.Stop(reason: reason))
+      SamplerAction.Ban(ids) => {
+        if ban_name == "" {
+          ban_name = p.name()
+        }
+        for id in ids {
+          if !banned.contains(id) {
+            banned.push(id)
+          }
+        }
+      }
+    }
+  }
+  if !banned.is_empty() {
+    return (ban_name, SamplerAction.Ban(ids: banned))
+  }
+  ("", SamplerAction.Pass)
+}
+
+/// Return true if `hay` ends with exact token sequence `needle`.
+pub fn ends_with_ids(hay: List[Int], needle: List[Int]) -> Bool {
+  let n = needle.len()
+  if n == 0 || hay.len() < n {
+    return false
+  }
+  let base = hay.len() - n
+  var i = 0
+  while i < n {
+    if hay[base + i] != needle[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Return the byte offset of the last occurrence of `sub` in `s`, or -1.
+fn last_substr_pos(s: Str, sub: Str) -> Int {
+  if sub.is_empty() || s.len() < sub.len() {
+    return -1
+  }
+  var pos = -1
+  var from = 0
+  while from <= s.len() - sub.len() {
+    match s[from..s.len()].find(sub) {
+      Some(rel) => {
+        pos = from + rel
+        from = pos + 1
+      }
+      None => break
+    }
+  }
+  pos
+}
+
+/// Resolve thinking open/close/force token IDs for a model family and whether
+/// `prompt` ends inside an unclosed thinking block.
+pub fn detect_think_markers(model_id: Str, tk: Tokenizer, prompt: Str) -> (List[Int], List[Int], List[Int], Bool) {
+  var open_s = "<think>"
+  var close_s = "</think>"
+  var force_s = "\n</think>\n"
+  if model_id.contains("gemma") || prompt.contains("<|channel>") {
+    open_s = "<|channel>"
+    close_s = "<channel|>"
+    force_s = "<channel|>"
+  } else if model_id.starts_with("ink") || prompt.contains("<|content_thinking|>") {
+    open_s = "<|content_thinking|>"
+    close_s = "<|end_message|>"
+    force_s = "<|end_message|><|message_model|><|content_text|>"
+  }
+  let last_open = last_substr_pos(prompt, open_s)
+  let last_close = last_substr_pos(prompt, close_s)
+  let in_think = last_open >= 0 && last_open > last_close
+  (tk.encode(open_s), tk.encode(close_s), tk.encode(force_s), in_think)
+}
+
+/// Fast suffix-repetition detector: returns period `p` in `[min_p, max_p]` if
+/// the last `p * reps` tokens of `out` are `reps` identical consecutive copies.
+pub fn find_suffix_repeat(out: List[Int], min_p: Int, max_p: Int, reps: Int) -> Int {
+  let n = out.len()
+  if reps < 2 || min_p < 1 || n < min_p * reps {
+    return 0
+  }
+  let last = out[n - 1]
+  var p = min_p
+  while p <= max_p && p * reps <= n {
+    // O(1) rejection filter on the final token of each period.
+    if out[n - 1 - p] == last {
+      var same = true
+      var r = 1
+      while r < reps && same {
+        let off = n - (r + 1) * p
+        var i = 0
+        while i < p {
+          if out[off + i] != out[n - p + i] {
+            same = false
+            break
+          }
+          i = i + 1
+        }
+        r = r + 1
+      }
+      if same {
+        return p
+      }
+    }
+    p = p + 1
+  }
+  0
+}
+
+// ---- Built-in Plugin 1: ThinkingBudgetPlugin ----
+
+struct ThinkingBudgetState {
+  in_think: Bool
+  think_tokens: Int
+  done: Bool
+}
+
+/// Counts tokens emitted inside a thinking block and forces the closing marker
+/// (e.g. `\n</think>\n`) once `budget` thinking tokens are reached, preventing
+/// runaway thinking from consuming `max_tokens` with zero final answer/tool call.
+pub struct ThinkingBudgetPlugin {
+  budget: Int
+  open_ids: List[Int]
+  close_ids: List[Int]
+  force_ids: List[Int]
+  state: Mutex[ThinkingBudgetState]
+}
+
+pub fn new_thinking_budget_plugin(budget: Int, model_id: Str, tk: Tokenizer, prompt: Str) -> ThinkingBudgetPlugin {
+  let (open_ids, close_ids, force_ids, in_think) = detect_think_markers(model_id, tk, prompt)
+  ThinkingBudgetPlugin{
+    budget: budget,
+    open_ids: open_ids,
+    close_ids: close_ids,
+    force_ids: force_ids,
+    state: Mutex.new(ThinkingBudgetState{in_think: in_think, think_tokens: 0, done: budget <= 0 || force_ids.is_empty()}),
+  }
+}
+
+pub fn (p: ThinkingBudgetPlugin) name() -> Str {
+  "thinking_budget"
+}
+
+pub fn (p: ThinkingBudgetPlugin) is_active() -> Bool {
+  p.state.with(fn(var s) {
+    !s.done
+  })
+}
+
+pub fn (p: ThinkingBudgetPlugin) on_token(_tok: Int, all_out: List[Int]) -> SamplerAction {
+  p.state.with(fn(var s) {
+    if s.done {
+      return SamplerAction.Pass
+    }
+    if !s.in_think {
+      if ends_with_ids(all_out, p.open_ids) {
+        s.in_think = true
+        s.think_tokens = 0
+      }
+      return SamplerAction.Pass
+    }
+    if ends_with_ids(all_out, p.close_ids) {
+      s.in_think = false
+      s.done = true
+      return SamplerAction.Pass
+    }
+    s.think_tokens = s.think_tokens + 1
+    if s.think_tokens >= p.budget {
+      s.in_think = false
+      s.done = true
+      return SamplerAction.Force(ids: p.force_ids)
+    }
+    SamplerAction.Pass
+  })
+}
+
+// ---- Built-in Plugin 2: RepeatBreakerPlugin ----
+
+struct RepeatBreakerState {
+  in_think: Bool
+  think_rescued: Bool
+  bans_used: Int
+  done: Bool
+}
+
+/// Detects degenerate n-gram repetition loops mid-generation.
+/// - Inside a thinking block: forces closing tag once so the model exits the
+///   thinking loop and still produces its answer or tool call.
+/// - Outside thinking: bans the next repeating token (up to `max_bans` times)
+///   via logit masking; stops cleanly if repetition persists.
+pub struct RepeatBreakerPlugin {
+  min_len: Int
+  min_period: Int
+  max_period: Int
+  repeats: Int
+  max_bans: Int
+  open_ids: List[Int]
+  close_ids: List[Int]
+  force_ids: List[Int]
+  state: Mutex[RepeatBreakerState]
+}
+
+pub fn new_repeat_breaker_plugin(
+  model_id: Str,
+  tk: Tokenizer,
+  prompt: Str,
+  min_len: Int = 48,
+  min_period: Int = 4,
+  max_period: Int = 128,
+  repeats: Int = 3,
+  max_bans: Int = 3,
+) -> RepeatBreakerPlugin {
+  let (open_ids, close_ids, force_ids, in_think) = detect_think_markers(model_id, tk, prompt)
+  RepeatBreakerPlugin{
+    min_len: min_len,
+    min_period: min_period,
+    max_period: max_period,
+    repeats: repeats,
+    max_bans: max_bans,
+    open_ids: open_ids,
+    close_ids: close_ids,
+    force_ids: force_ids,
+    state: Mutex.new(RepeatBreakerState{in_think: in_think, think_rescued: false, bans_used: 0, done: false}),
+  }
+}
+
+pub fn (p: RepeatBreakerPlugin) name() -> Str {
+  "repeat_breaker"
+}
+
+pub fn (p: RepeatBreakerPlugin) is_active() -> Bool {
+  p.state.with(fn(var s) {
+    !s.done
+  })
+}
+
+pub fn (p: RepeatBreakerPlugin) on_token(_tok: Int, all_out: List[Int]) -> SamplerAction {
+  p.state.with(fn(var s) {
+    if s.done {
+      return SamplerAction.Pass
+    }
+    if !s.in_think && ends_with_ids(all_out, p.open_ids) {
+      s.in_think = true
+    } else if s.in_think && ends_with_ids(all_out, p.close_ids) {
+      s.in_think = false
+    }
+    if all_out.len() < p.min_len {
+      return SamplerAction.Pass
+    }
+    let per = find_suffix_repeat(all_out, p.min_period, p.max_period, p.repeats)
+    if per == 0 {
+      return SamplerAction.Pass
+    }
+    if s.in_think && !s.think_rescued && !p.force_ids.is_empty() {
+      s.in_think = false
+      s.think_rescued = true
+      return SamplerAction.Force(ids: p.force_ids)
+    }
+    if s.bans_used < p.max_bans {
+      s.bans_used = s.bans_used + 1
+      let next_loop_tok = all_out[all_out.len() - per]
+      return SamplerAction.Ban(ids: [next_loop_tok])
+    }
+    s.done = true
+    SamplerAction.Stop(reason: "length")
+  })
+}
+
+/// Construct the active sampler plugin chain for one request.
+fn build_sampler_chain(pick: Pick, sh: Shared, prompt: Str, model_id: Str, tk: Tokenizer) -> SamplerChain {
+  if pick.no_plugins {
+    return empty_sampler_chain()
+  }
+  var plugins: List[SamplerPlugin] = []
+  let budget = if pick.thinking_budget > 0 { pick.thinking_budget } else { sh.default_thinking_budget }
+  if budget > 0 {
+    plugins.push(new_thinking_budget_plugin(budget, model_id, tk, prompt))
+  }
+  if pick.repeat_breaker || sh.default_repeat_breaker {
+    plugins.push(new_repeat_breaker_plugin(model_id, tk, prompt))
+  }
+  SamplerChain{plugins: plugins}
+}

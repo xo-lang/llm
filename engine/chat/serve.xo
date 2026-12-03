@@ -88,6 +88,9 @@ pub interface Engine {
   // the most positions a conversation holds (0: not known): a prompt
   // over it is refused before any of it is read
   fn room(self) -> Int
+  // hot-load a LoRA adapter directory (or unload when dir == ""); returns a
+  // short status message or Err if unsupported/invalid.
+  fn set_lora(self, fs: Fs, dir: Str) -> Str ! Str uses (ffi, fs.read)
 }
 const DEFAULT_SYSTEM = "You are a helpful AI assistant named SmolLM, trained by Hugging Face"
 
@@ -254,6 +257,10 @@ struct Shared {
   q: Mutex[Queue]
   work: Chan[Int]
   gpu: Mutex[Int]
+  // Server-wide sampler plugin defaults (XO_THINKING_BUDGET, XO_REPEAT_BREAKER);
+  // per-request JSON fields override these, and `no_plugins: true` disables all.
+  default_thinking_budget: Int = 0
+  default_repeat_breaker: Bool = false
 }
 
 // One token after cache, in a batch with whatever other generations
@@ -597,6 +604,9 @@ struct Pick {
   top_p: Float
   min_p: Float
   seed: Int
+  thinking_budget: Int = 0
+  repeat_breaker: Bool = false
+  no_plugins: Bool = false
 }
 
 // How one token is drawn from the logits (Engine.sample_last): at the
@@ -605,17 +615,37 @@ struct Pick {
 // with the noise from seed (a number in [0, 2^31), the request's) and step (the index of the draw in the reply: 0
 // for its first token; the noise is a function of the two, so a backend that has the next draws sampled before
 // the server asks, as a step in flight does, draws the same tokens as one that waits).
+// Optional `banned` masks disallowed token IDs out of the logits draw (even at temp 0).
 pub struct SampleOpts {
   pub temp: Float
   pub top_p: Float
   pub min_p: Float
   pub seed: Int
   pub step: Int
+  pub banned: List[Int] = []
 }
 
 // The opts of a request's draw number `step`: its pick, and u in [0, 1) as the seed.
 fn opts_of(pick: Pick, u: Float, step: Int) -> SampleOpts {
   SampleOpts{temp: pick.temp, top_p: pick.top_p, min_p: pick.min_p, seed: Int(u * 2147483648.0) % 2147483648, step: step}
+}
+
+fn opts_of_banned(pick: Pick, u: Float, step: Int, banned: List[Int]) -> SampleOpts {
+  SampleOpts{temp: pick.temp, top_p: pick.top_p, min_p: pick.min_p, seed: Int(u * 2147483648.0) % 2147483648, step: step, banned: banned}
+}
+
+fn int_opt(v: json.Value, key: Str) -> Int {
+  match v.get(key) {
+    Some(json.Value.Int(n)) => n
+    _ => 0
+  }
+}
+
+fn bool_opt(v: json.Value, key: Str) -> Bool {
+  match v.get(key) {
+    Some(json.Value.Bool(b)) => b
+    _ => false
+  }
 }
 
 // The pick a request's JSON asks for.
@@ -639,7 +669,31 @@ fn pick_of(v: json.Value) -> Pick {
     Some(json.Value.Int(n)) => n
     _ => 0
   }
-  Pick{temp: if temp < 0.0 { 0.0 } else if temp > 2.0 { 2.0 } else { temp }, top_p: top_p, min_p: if min_p < 0.0 { 0.0 } else if min_p > 1.0 { 1.0 } else { min_p }, seed: seed}
+  var thinking_budget = int_opt(v, "thinking_budget")
+  if thinking_budget <= 0 {
+    thinking_budget = int_opt(v, "reasoning_budget")
+  }
+  if thinking_budget <= 0 {
+    match v.get("thinking") {
+      Some(th) => {
+        if str_field(th, "type") != "disabled" {
+          thinking_budget = int_opt(th, "budget_tokens")
+        }
+      }
+      None => {}
+    }
+  }
+  let repeat_breaker = bool_opt(v, "repeat_breaker") || bool_opt(v, "xo_repeat_breaker")
+  let no_plugins = bool_opt(v, "no_plugins") || bool_opt(v, "xo_no_plugins")
+  Pick{
+    temp: if temp < 0.0 { 0.0 } else if temp > 2.0 { 2.0 } else { temp },
+    top_p: top_p,
+    min_p: if min_p < 0.0 { 0.0 } else if min_p > 1.0 { 1.0 } else { min_p },
+    seed: seed,
+    thinking_budget: if thinking_budget < 0 { 0 } else { thinking_budget },
+    repeat_breaker: repeat_breaker,
+    no_plugins: no_plugins,
+  }
 }
 
 // The next of a request's draws: a Lehmer generator's state, and the
@@ -902,6 +956,8 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   })
   var out: List[Int] = []
   var ready: List[Int] = []
+  let plugins = build_sampler_chain(pick, sh, prompt, m.id(), tk)
+  var plugin_notes: List[Str] = []
   var streak = 0
   var cur = -1
   var near = false
@@ -987,6 +1043,90 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
       break
     }
     fed.push(tok)
+    var ban_next: List[Int] = []
+    if plugins.has_active() {
+      let (pname, pact) = plugins.observe(tok, out)
+      match pact {
+        SamplerAction.Pass => {}
+        SamplerAction.Stop(reason) => {
+          finish = reason
+          plugin_notes.push("${pname}:stop")
+          break
+        }
+        SamplerAction.Force(fids) => {
+          ready = []
+          let base_len = fed.len() - 1
+          var step_ids: List[Int] = [tok]
+          for fid in fids {
+            if out.len() >= max_tokens {
+              break
+            }
+            out.push(fid)
+            fed.push(fid)
+            step_ids.push(fid)
+          }
+          match tk.decode_bytes(out).to_str() {
+            Some(s) => {
+              text = s
+              if s.len() > sent && s.find("<|tool_call>").is_none() && s.find("<tool_call>").is_none() && !s.contains("<|channel>") {
+                let pending = s[sent..s.len()]
+                if emitted || pending.trim() != "" {
+                  let _go2 = emit(pending, !emitted)
+                  emitted = true
+                  sent = s.len()
+                }
+              }
+            }
+            None => {}
+          }
+          plugin_notes.push("${pname}:force(${step_ids.len() - 1})")
+          if out.len() >= max_tokens {
+            finish = "length"
+            break
+          }
+          let dopts = opts_of(pick, u0, ns)
+          if drawn {
+            ns = ns + 1
+          }
+          (tok, cache) = sh.gpu.with(fn(var n) {
+            n = n + 1
+            let c0 = m.truncate(cache, base_len)
+            let (t, c) = m.step(step_ids, c0)
+            var t2 = t
+            if drawn && t >= 0 {
+              let d = m.sample_last(dopts)
+              if d >= 0 {
+                t2 = d
+              }
+            }
+            (t2, c)
+          })
+          continue
+        }
+        SamplerAction.Ban(bids) => {
+          ready = []
+          ban_next = bids
+          plugin_notes.push("${pname}:ban(${bids.len()})")
+        }
+      }
+    }
+    if !ban_next.is_empty() {
+      let one = [tok]
+      let base_len = fed.len() - 1
+      let dopts = opts_of_banned(pick, u0, ns, ban_next)
+      ns = ns + 1
+      (tok, cache) = sh.gpu.with(fn(var n) {
+        n = n + 1
+        let c0 = m.truncate(cache, base_len)
+        let (t, c) = m.read(one, c0)
+        if t < 0 {
+          return (t, c)
+        }
+        let d = m.sample_last(dopts)
+        (if d >= 0 { d } else { t }, c)
+      })
+      continue
+    }
     if !ready.is_empty() {
       // a pick the last batch of guesses already made
       tok = ready[0]
@@ -1099,6 +1239,9 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   }
   if rounds > 0 {
     how = "${how}, ${held} of ${guessed} guesses held in ${rounds} batches"
+  }
+  if !plugin_notes.is_empty() {
+    how = "${how}, plugins [${plugin_notes.join(", ")}]"
   }
   sh.q.with(fn(var s) {
     s.active = s.active - 1
@@ -1535,7 +1678,9 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
       }
     }
   }
-  let sh = Shared{guess: os.env.get("XO_CHAT_NO_GUESS").is_none(), times: os.env.get("XO_CHAT_TIMES").is_some(), piece: if piece > 0 { piece } else { 256 }, fs: os.fs, kvdir: kvdir, gate: gate, q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}), work: Chan.new(4096), gpu: Mutex.new(0)}
+  let tb_env = Int.parse(os.env.get("XO_THINKING_BUDGET") ?? "") ?? 0
+  let rb_env = (os.env.get("XO_REPEAT_BREAKER") ?? "") == "1"
+  let sh = Shared{guess: os.env.get("XO_CHAT_NO_GUESS").is_none(), times: os.env.get("XO_CHAT_TIMES").is_some(), piece: if piece > 0 { piece } else { 256 }, fs: os.fs, kvdir: kvdir, gate: gate, q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}), work: Chan.new(4096), gpu: Mutex.new(0), default_thinking_budget: if tb_env > 0 { tb_env } else { 0 }, default_repeat_breaker: rb_env}
   let cap0 = Int.parse(os.env.get("XO_CHAT_MAX_REPLY") ?? "") ?? MAX_REPLY
   let reply_cap = if cap0 < 1 { MAX_REPLY } else { cap0 }
   let be = EngineBackend{m: m, tk: tk, sh: sh, clock: os.clock}
@@ -1604,6 +1749,32 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
     })
   })
   messages_routes(os.env, os.clock, os.stdio, r, be, reply_cap)
+  r.handle("POST /v1/lora", fn(req) {
+    let raw_v = match json.parse_value(req.body.to_str_lossy()) {
+      Ok(v) => v
+      Err(e) => return api_error(400, "invalid JSON: ${e}")
+    }
+    let dir = str_field(raw_v, "dir")
+    let (ok, info) = sh.gpu.with(fn(var n) {
+      n = n + 1
+      sh.gate.with(fn(var store) {
+        for sess in store.sessions {
+          m.free(sess.cache)
+        }
+        store.sessions = []
+      })
+      match m.set_lora(os.fs, dir) {
+        Ok(msg) => (true, msg)
+        Err(e) => (false, e)
+      }
+    })
+    if ok {
+      os.stdio.eprintln("lora: ${info}")
+      http.text(200, "{\"status\":\"ok\",\"dir\":${json.encode_str(dir)},\"detail\":${json.encode_str(info)}}").with_header("Content-Type", "application/json")
+    } else {
+      api_error(400, info)
+    }
+  })
   r.handle("GET /stats", fn(_req) {
     let bq = sh.q.with(fn(var s) {
       s.steps = s.steps + 0
