@@ -20,6 +20,7 @@ fn cmd_info(os: Os) {
   os.stdio.println("max_buffer:   ${vk.xv_max_buffer()} bytes")
   os.stdio.println("fp16:         ${vk.xv_has_fp16() != 0}")
   os.stdio.println("int8:         ${vk.xv_has_int8() != 0}")
+  os.stdio.println("int_dot:      ${vk.xv_has_int_dot() != 0}")
   os.stdio.println("coop_matrix:  ${vk.xv_has_coop_matrix() != 0}")
 }
 
@@ -42,17 +43,19 @@ fn cmd_kcheck(os: Os) {
     }
   }
   let us = os.clock.since(t0).micros()
-  let n_opt = (if ks.core.matvec_f16 != 0 { 1 } else { 0 }) + (if ks.core.gemm_q4_k_f16 != 0 { 4 } else { 0 }) + (if ks.core.gemm_q4_k_coop != 0 { 4 } else { 0 })
-  os.stdio.println("kcheck OK: loaded ${35 + n_opt} SPIR-V pipelines on ${vk.xv_device()} in ${us} us (fp16=${ks.core.matvec_f16 != 0}, f16_gemm=${ks.core.gemm_q4_k_f16 != 0}, coop_gemm=${ks.core.gemm_q4_k_coop != 0})")
+  let n_opt = (if ks.core.matvec_f16 != 0 { 1 } else { 0 }) + (if ks.core.matvec_q4_k_f16 != 0 { 4 } else { 0 }) + (if ks.core.fused_ffn_q4_k_f16 != 0 { 1 } else { 0 }) + (if ks.core.quant_q8_1 != 0 { 10 } else { 0 }) + (if ks.core.attention_f16 != 0 { 2 } else { 0 }) + (if ks.qkv_prep_f16 != 0 { 1 } else { 0 }) + (if gks.qkv_prep_f16 != 0 { 1 } else { 0 }) + (if ks.core.gemm_q4_k_f16 != 0 { 4 } else { 0 }) + (if ks.core.gemm_q4_k_coop != 0 { 4 } else { 0 })
+  os.stdio.println("kcheck OK: loaded ${35 + n_opt} SPIR-V pipelines on ${vk.xv_device()} in ${us} us (fp16=${ks.core.matvec_f16 != 0}, int_dot=${ks.core.quant_q8_1 != 0}, f16_kv=${ks.core.attention_f16 != 0}, f16_gemm=${ks.core.gemm_q4_k_f16 != 0}, coop_gemm=${ks.core.gemm_q4_k_coop != 0})")
   free_core_kernels(ks.core)
   vk.xv_free(ks.conv)
   vk.xv_free(ks.qk_norm)
   vk.xv_free(ks.delta)
   vk.xv_free(ks.gnorm)
   vk.xv_free(ks.qkv_prep)
+  if ks.qkv_prep_f16 != 0 { vk.xv_free(ks.qkv_prep_f16) }
   vk.xv_free(ks.agate)
   free_core_kernels(gks.core)
   vk.xv_free(gks.qkv_prep)
+  if gks.qkv_prep_f16 != 0 { vk.xv_free(gks.qkv_prep_f16) }
   vk.xv_free(gks.post_add)
   vk.xv_free(gks.geglu)
 }
@@ -102,11 +105,44 @@ fn cmd_bench(os: Os) {
   bench_mat(os, "q5_k ", ks, GGML_Q5_K, 4096, 4096, (4096 / 256) * 176, 1, 5)
   bench_mat(os, "q6_k ", ks, GGML_Q6_K, 4096, 4096, (4096 / 256) * 210, 1, 5)
   bench_mat(os, "q6_k ", ks, GGML_Q6_K, 12288, 4096, (4096 / 256) * 210, 1, 5)
+  if ks.fused_ffn_q4_k_dp4a != 0 || ks.fused_ffn_q4_k_f16 != 0 {
+    let w_bytes = 12288 * (4096 / 256) * 144
+    let bwg = vk.xv_alloc(w_bytes)
+    let bwu = vk.xv_alloc(w_bytes)
+    let bx = vk.xv_alloc(4096 * 4)
+    let by = vk.xv_alloc(12288 * 4)
+    let qwg = QWeight{handle: bwg, kind: GGML_Q4_K, rows: 12288, cols: 4096}
+    let qwu = QWeight{handle: bwu, kind: GGML_Q4_K, rows: 12288, cols: 4096}
+    let _ = vk.xv_begin()
+    let _ = dispatch_fused_ffn_q4k(ks, qwg, qwu, bx, by, 1, 0)
+    let _ = vk.xv_commit()
+    var tot = 0
+    for _ in 0..5 {
+      let _ = vk.xv_begin()
+      let _ = dispatch_fused_ffn_q4k(ks, qwg, qwu, bx, by, 1, 0)
+      tot += vk.xv_commit()
+    }
+    let avg = Float(tot) / 5.0
+    let gbps = Float(2 * w_bytes) / (avg * 1000.0)
+    os.stdio.println("  fused_ffn_q4k [12288x4096x2 n=1]: ${avg.to_fixed(0)} us | ${gbps.to_fixed(1)} GB/s")
+    vk.xv_free(bwg)
+    vk.xv_free(bwu)
+    vk.xv_free(bx)
+    vk.xv_free(by)
+  }
   os.stdio.println("--- prefill n=64 (FP32 tiled) ---")
   var ks_f32 = ks
   ks_f32.prefill_mode = 1
   bench_mat(os, "q4_k ", ks_f32, GGML_Q4_K, 12288, 4096, (4096 / 256) * 144, 64, 3)
   bench_mat(os, "q4_k ", ks_f32, GGML_Q4_K, 4096, 12288, (12288 / 256) * 144, 64, 3)
+  if ks.gemm_q4_k_dp4a != 0 {
+    os.stdio.println("--- prefill n=64 (DP4A Q8_1 tiled) ---")
+    bench_mat(os, "q4_k ", ks, GGML_Q4_K, 12288, 4096, (4096 / 256) * 144, 64, 3)
+    bench_mat(os, "q4_k ", ks, GGML_Q4_K, 4096, 12288, (12288 / 256) * 144, 64, 3)
+    bench_mat(os, "q5_k ", ks, GGML_Q5_K, 12288, 4096, (4096 / 256) * 176, 64, 3)
+    bench_mat(os, "q6_k ", ks, GGML_Q6_K, 12288, 4096, (4096 / 256) * 210, 64, 3)
+    bench_mat(os, "q8_0 ", ks, GGML_Q8_0, 4096, 4096, (4096 / 32) * 34, 64, 3)
+  }
   if ks.gemm_q4_k_f16 != 0 {
     os.stdio.println("--- prefill n=64 (FP16 packed tiled) ---")
     var ks_f16 = ks
@@ -337,6 +373,24 @@ fn main(os: Os) {
     cmd_kcheck(os)
   } else if cmd == "bench" {
     cmd_bench(os)
+  } else if cmd == "profile" {
+    let path = args.get(1) ?? ""
+    match cmd_profile(os, path) {
+      Ok(_) => {}
+      Err(e) => {
+        os.stdio.println("profile: ${e}")
+        os.proc.exit(1)
+      }
+    }
+  } else if cmd == "abbench" {
+    let path = args.get(1) ?? ""
+    match cmd_abbench(os, path) {
+      Ok(_) => {}
+      Err(e) => {
+        os.stdio.println("abbench: ${e}")
+        os.proc.exit(1)
+      }
+    }
   } else if cmd == "gen" {
     let dir = args.get(1) ?? "."
     let prompt = args.get(2) ?? "What is the capital of France? Answer in one sentence."

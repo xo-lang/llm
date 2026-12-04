@@ -92,29 +92,34 @@ fn (n: Lm) max_pos() -> Int {
   }
 }
 
-fn (n: Lm) kv_slots() -> (List[Int], List[Int], List[Int]) {
-  var w: List[Int] = []
+// Returns per-layer (row_bytes, cap_rows, key_alias, val_alias) for KV slot binding and forking.
+fn (n: Lm) kv_slots() -> (List[Int], List[Int], List[Int], List[Int]) {
+  var rb: List[Int] = []
+  var cap: List[Int] = []
   var ka: List[Int] = []
   var va: List[Int] = []
   match n {
     Lm.Llama(m) => {
       let kvw = m.cfg.kv_heads * (m.cfg.hidden / m.cfg.heads)
       for ly in m.layers {
-        w.push(kvw)
+        rb.push(kvw * 4)
+        cap.push(MAX_POS)
         ka.push(ly.keys)
         va.push(ly.values)
       }
     }
     Lm.Gemma4(m, _) => {
+      let eb = if m.fp16_kv { 2 } else { 4 }
       for ly in m.layers {
-        w.push(ly.kvh * ly.hd)
+        rb.push(ly.kvh * ly.hd * eb)
+        cap.push(ly.kv_cap)
         ka.push(ly.keys)
         va.push(ly.values)
       }
     }
     Lm.Qwen35(_, _, _) => {}
   }
-  (w, ka, va)
+  (rb, cap, ka, va)
 }
 
 fn (n: Lm) take_slot() -> Int {
@@ -147,14 +152,14 @@ fn (n: Lm) ensure(c: Cache) -> Cache {
 }
 
 fn (n: Lm) bind(slot: Int) uses ffi {
-  let (w, ka, va) = n.kv_slots()
+  let (rb, cap, ka, va) = n.kv_slots()
   if ka.is_empty() {
     return
   }
-  let rows = slot * n.max_pos()
   for (i, a) in ka.indexed() {
-    vk.xv_point_at(a, vk.xv_target(a), rows * w[i] * 4)
-    vk.xv_point_at(va[i], vk.xv_target(va[i]), rows * w[i] * 4)
+    let off = slot * cap[i] * rb[i]
+    vk.xv_point_at(a, vk.xv_target(a), off)
+    vk.xv_point_at(va[i], vk.xv_target(va[i]), off)
   }
 }
 
@@ -569,14 +574,16 @@ fn (n: Lm) fork(cache: Cache, k: Int) -> Cache uses ffi {
       if s < 0 || cache.keys.is_empty() {
         return Cache{keys: if s < 0 { [] } else { [s] }, values: [], len: 0}
       }
-      let (w, ka, va) = n.kv_slots()
-      let from = cache.keys[0] * n.max_pos()
-      let to = s * n.max_pos()
+      let (rb, cap, ka, va) = n.kv_slots()
+      let from_slot = cache.keys[0]
       for (i, a) in ka.indexed() {
         let kb = vk.xv_target(a)
         let vb = vk.xv_target(va[i])
-        vk.xv_copy_at(kb, to * w[i] * 4, kb, from * w[i] * 4, k * w[i] * 4)
-        vk.xv_copy_at(vb, to * w[i] * 4, vb, from * w[i] * 4, k * w[i] * 4)
+        let slot_bytes = cap[i] * rb[i]
+        let copy_rows = if k < cap[i] { k } else { cap[i] }
+        let copy_bytes = copy_rows * rb[i]
+        vk.xv_copy_at(kb, s * slot_bytes, kb, from_slot * slot_bytes, copy_bytes)
+        vk.xv_copy_at(vb, s * slot_bytes, vb, from_slot * slot_bytes, copy_bytes)
       }
       Cache{keys: [s], values: [], len: k}
     }

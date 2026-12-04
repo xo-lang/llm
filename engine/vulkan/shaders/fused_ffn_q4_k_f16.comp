@@ -1,0 +1,182 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Fused FFN decode kernel for Q4_K gate_proj + Q4_K up_proj + SiLU/GeGLU activation:
+//   flags == 0 (SwiGLU): y[t*M + r] = silu(dot(W_gate[r], x[t])) * dot(W_up[r], x[t])
+//   flags == 1 (GeGLU):  y[t*M + r] = gelu_tanh(dot(W_gate[r], x[t])) * dot(W_up[r], x[t])
+// Reads x once for both gate and up projections (2 rows/WG => 4 dot products sharing 8 f16vec2 regs),
+// eliminating intermediate fg/fu VRAM traffic and 2 dispatches + 2 pipeline barriers per layer.
+// Dispatch: gx = (M + 1) / 2, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufWG { uint wg[]; };
+layout(set = 0, binding = 1) readonly buffer BufWU { uint wu[]; };
+layout(set = 0, binding = 2) readonly buffer BufX  { vec4 x4[]; };
+layout(set = 0, binding = 3) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags; // 0 = SiLU (SwiGLU), 1 = GeGLU-tanh (Gemma 4)
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+float q4k_dot_g(uint base, uint l, uint chunk,
+                f16vec2 xl0, f16vec2 xl1, f16vec2 xl2, f16vec2 xl3,
+                f16vec2 xh0, f16vec2 xh1, f16vec2 xh2, f16vec2 xh3,
+                float sum_lo, float sum_hi) {
+  vec2 dm = unpackHalf2x16(wg[base]);
+  uint s0 = wg[base + 1u];
+  uint s1 = wg[base + 2u];
+  uint s2 = wg[base + 3u];
+  uint sc_lo, mn_lo, sc_hi, mn_hi;
+  if (chunk < 2u) {
+    uint sh = chunk << 4u;
+    sc_lo = (s0 >> sh) & 63u; mn_lo = (s1 >> sh) & 63u;
+    sc_hi = (s0 >> (sh + 8u)) & 63u; mn_hi = (s1 >> (sh + 8u)) & 63u;
+  } else {
+    uint sh = (chunk - 2u) << 4u;
+    uint b0 = (s2 >> sh) & 0xFFu; uint b1 = (s2 >> (sh + 8u)) & 0xFFu;
+    sc_lo = (b0 & 0x0Fu) | (((s0 >> (sh + 6u)) & 3u) << 4u);
+    mn_lo = (b0 >> 4u)   | (((s1 >> (sh + 6u)) & 3u) << 4u);
+    sc_hi = (b1 & 0x0Fu) | (((s0 >> (sh + 14u)) & 3u) << 4u);
+    mn_hi = (b1 >> 4u)   | (((s1 >> (sh + 14u)) & 3u) << 4u);
+  }
+  uint qbase = base + 4u + (l << 1u);
+  uint qw0 = wg[qbase];
+  uint qw1 = wg[qbase + 1u];
+  f16vec2 plo = f16vec2(float16_t(qw0 & 0xFu), float16_t((qw0 >> 8u) & 0xFu)) * xl0;
+  plo = fma(f16vec2(float16_t((qw0 >> 16u) & 0xFu), float16_t((qw0 >> 24u) & 0xFu)), xl1, plo);
+  plo = fma(f16vec2(float16_t(qw1 & 0xFu),         float16_t((qw1 >> 8u) & 0xFu)),  xl2, plo);
+  plo = fma(f16vec2(float16_t((qw1 >> 16u) & 0xFu), float16_t((qw1 >> 24u) & 0xFu)), xl3, plo);
+  f16vec2 phi = f16vec2(float16_t((qw0 >> 4u) & 0xFu), float16_t((qw0 >> 12u) & 0xFu)) * xh0;
+  phi = fma(f16vec2(float16_t((qw0 >> 20u) & 0xFu), float16_t(qw0 >> 28u)),          xh1, phi);
+  phi = fma(f16vec2(float16_t((qw1 >> 4u) & 0xFu),  float16_t((qw1 >> 12u) & 0xFu)), xh2, phi);
+  phi = fma(f16vec2(float16_t((qw1 >> 20u) & 0xFu), float16_t(qw1 >> 28u)),          xh3, phi);
+  return (dm.x * float(sc_lo) * (float(plo.x) + float(plo.y)) - dm.y * float(mn_lo) * sum_lo)
+       + (dm.x * float(sc_hi) * (float(phi.x) + float(phi.y)) - dm.y * float(mn_hi) * sum_hi);
+}
+
+float q4k_dot_u(uint base, uint l, uint chunk,
+                f16vec2 xl0, f16vec2 xl1, f16vec2 xl2, f16vec2 xl3,
+                f16vec2 xh0, f16vec2 xh1, f16vec2 xh2, f16vec2 xh3,
+                float sum_lo, float sum_hi) {
+  vec2 dm = unpackHalf2x16(wu[base]);
+  uint s0 = wu[base + 1u];
+  uint s1 = wu[base + 2u];
+  uint s2 = wu[base + 3u];
+  uint sc_lo, mn_lo, sc_hi, mn_hi;
+  if (chunk < 2u) {
+    uint sh = chunk << 4u;
+    sc_lo = (s0 >> sh) & 63u; mn_lo = (s1 >> sh) & 63u;
+    sc_hi = (s0 >> (sh + 8u)) & 63u; mn_hi = (s1 >> (sh + 8u)) & 63u;
+  } else {
+    uint sh = (chunk - 2u) << 4u;
+    uint b0 = (s2 >> sh) & 0xFFu; uint b1 = (s2 >> (sh + 8u)) & 0xFFu;
+    sc_lo = (b0 & 0x0Fu) | (((s0 >> (sh + 6u)) & 3u) << 4u);
+    mn_lo = (b0 >> 4u)   | (((s1 >> (sh + 6u)) & 3u) << 4u);
+    sc_hi = (b1 & 0x0Fu) | (((s0 >> (sh + 14u)) & 3u) << 4u);
+    mn_hi = (b1 >> 4u)   | (((s1 >> (sh + 14u)) & 3u) << 4u);
+  }
+  uint qbase = base + 4u + (l << 1u);
+  uint qw0 = wu[qbase];
+  uint qw1 = wu[qbase + 1u];
+  f16vec2 plo = f16vec2(float16_t(qw0 & 0xFu), float16_t((qw0 >> 8u) & 0xFu)) * xl0;
+  plo = fma(f16vec2(float16_t((qw0 >> 16u) & 0xFu), float16_t((qw0 >> 24u) & 0xFu)), xl1, plo);
+  plo = fma(f16vec2(float16_t(qw1 & 0xFu),         float16_t((qw1 >> 8u) & 0xFu)),  xl2, plo);
+  plo = fma(f16vec2(float16_t((qw1 >> 16u) & 0xFu), float16_t((qw1 >> 24u) & 0xFu)), xl3, plo);
+  f16vec2 phi = f16vec2(float16_t((qw0 >> 4u) & 0xFu), float16_t((qw0 >> 12u) & 0xFu)) * xh0;
+  phi = fma(f16vec2(float16_t((qw0 >> 20u) & 0xFu), float16_t(qw0 >> 28u)),          xh1, phi);
+  phi = fma(f16vec2(float16_t((qw1 >> 4u) & 0xFu),  float16_t((qw1 >> 12u) & 0xFu)), xh2, phi);
+  phi = fma(f16vec2(float16_t((qw1 >> 20u) & 0xFu), float16_t(qw1 >> 28u)),          xh3, phi);
+  return (dm.x * float(sc_lo) * (float(plo.x) + float(plo.y)) - dm.y * float(mn_lo) * sum_lo)
+       + (dm.x * float(sc_hi) * (float(phi.x) + float(phi.y)) - dm.y * float(mn_hi) * sum_hi);
+}
+
+float apply_act(float g, float u) {
+  if (p.flags == 0u) {
+    return (g / (1.0 + exp(-g))) * u;
+  }
+  float vc = clamp(g, -12.0, 12.0);
+  float inner = clamp(0.7978845608028654 * (vc + 0.044715 * vc * vc * vc), -10.0, 10.0);
+  return 0.5 * g * (1.0 + tanh(inner)) * u;
+}
+
+void main() {
+  uint row0 = gl_WorkGroupID.x << 1u;
+  uint t = gl_WorkGroupID.y;
+  if (row0 >= p.M) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint sb_id = tid >> 4u;
+  uint l = tid & 15u;
+  uint chunk = l >> 2u;
+  uint q4 = l & 3u;
+
+  uint nb = p.K >> 8u;
+  uint stride = nb * 36u;
+  uint b0 = row0 * stride;
+  bool v1 = (row0 + 1u) < p.M;
+
+  uint x4_base = (p.x_off + t * p.K) >> 2u;
+  uint x4_rel = (chunk << 4u) + (q4 << 1u);
+
+  float g0 = 0.0, u0 = 0.0, g1 = 0.0, u1 = 0.0;
+  for (uint b = sb_id; b < nb; b += 4u) {
+    uint xb = x4_base + (b << 6u) + x4_rel;
+    vec4 vl0 = x4[xb];
+    vec4 vl1 = x4[xb + 1u];
+    vec4 vh0 = x4[xb + 8u];
+    vec4 vh1 = x4[xb + 9u];
+
+    vec4 sl = vl0 + vl1;
+    vec4 sh = vh0 + vh1;
+    float sum_lo = (sl.x + sl.y) + (sl.z + sl.w);
+    float sum_hi = (sh.x + sh.y) + (sh.z + sh.w);
+
+    f16vec2 xl0 = f16vec2(vl0.xy), xl1 = f16vec2(vl0.zw);
+    f16vec2 xl2 = f16vec2(vl1.xy), xl3 = f16vec2(vl1.zw);
+    f16vec2 xh0 = f16vec2(vh0.xy), xh1 = f16vec2(vh0.zw);
+    f16vec2 xh2 = f16vec2(vh1.xy), xh3 = f16vec2(vh1.zw);
+
+    uint bo = b * 36u;
+    g0 += q4k_dot_g(b0 + bo, l, chunk, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, sum_lo, sum_hi);
+    u0 += q4k_dot_u(b0 + bo, l, chunk, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, sum_lo, sum_hi);
+    if (v1) {
+      g1 += q4k_dot_g(b0 + stride + bo, l, chunk, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, sum_lo, sum_hi);
+      u1 += q4k_dot_u(b0 + stride + bo, l, chunk, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, sum_lo, sum_hi);
+    }
+  }
+
+  float sg0 = wg_sum(g0);
+  float su0 = wg_sum(u0);
+  uint dst0 = p.out_off + t * p.M + row0;
+  if (tid == 0u) {
+    y[dst0] = apply_act(sg0, su0);
+  }
+  if (v1) {
+    float sg1 = wg_sum(g1);
+    float su1 = wg_sum(u1);
+    if (tid == 0u) {
+      y[dst0 + 1u] = apply_act(sg1, su1);
+    }
+  }
+}

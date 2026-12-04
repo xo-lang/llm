@@ -1,0 +1,206 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Bank-conflict-free FP16-KV Flash Attention 2 (Br=8 queries x Bc=32 keys, Bd=64 head-dim chunks)
+// with packed f16vec2 LDS tiles, online softmax, GQA, causal masking, sliding window, and ring-buffer KV cap.
+// Supports even head_dim up to 512 (64, 128, 256, 512).
+// Dispatch: gx = n_heads, gy = (n_toks + 7) / 8, gz = 1.
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { f16vec2 k2[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { f16vec2 v2[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float out_buf[]; };
+
+layout(push_constant) uniform Params {
+  uint n_heads;
+  uint n_kv_heads;
+  uint head_dim;
+  uint pos;
+  uint scale_bits;
+  uint n_toks;
+  uint window;
+  uint kv_cap; // 0 = linear [k_pos], >0 = ring [k_pos % kv_cap]
+} p;
+
+// +1 padding eliminates 32-way LDS bank conflicts on AMD/NVIDIA!
+shared f16vec2 sKV[32][33];  // 4.2 KiB: K or V tile (32 rows x 64 fp16 values)
+shared f16vec2 sQ[8][33];    // 1.0 KiB: Q tile (8 queries x 64 fp16 values)
+shared float   sS[8][33];    // 1.0 KiB: 8 x 32 score / probability tile
+shared float   sO[8][512];   // 16 KiB: FP32 output accumulator (zero precision loss up to hd=512)
+shared float   sM[8];
+shared float   sL[8];
+shared float   sAlpha[8];
+
+const float NEG_INF = -1.0e38;
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint q0 = gl_WorkGroupID.y << 3u;
+  if (h >= p.n_heads || q0 >= p.n_toks) return;
+
+  uint tid = gl_LocalInvocationID.x; // 0..63
+  uint wy = gl_LocalInvocationID.y;  // 0..3
+  uint lin = (wy << 6u) | tid;       // 0..255
+
+  uint hd = p.head_dim;
+  uint hd2 = hd >> 1u;
+  uint chunks = (hd + 63u) >> 6u;
+  uint kv_h = h / (p.n_heads / p.n_kv_heads);
+  uint kv_stride2 = p.n_kv_heads * hd2;
+  float scale = uintBitsToFloat(p.scale_bits);
+
+  for (uint c = 0u; c < chunks; c++) {
+    uint d = (c << 6u) + tid;
+    if (d < hd) {
+      sO[wy][d] = 0.0;
+      sO[wy + 4u][d] = 0.0;
+    }
+  }
+  if (lin < 8u) {
+    sM[lin] = NEG_INF;
+    sL[lin] = 0.0;
+    sAlpha[lin] = 1.0;
+  }
+  barrier();
+
+  uint min_start = (p.window > 0u && (p.pos + q0 + 1u) > p.window) ? (p.pos + q0 + 1u - p.window) : 0u;
+  uint last_q = min(q0 + 7u, p.n_toks - 1u);
+  uint max_keys = p.pos + last_q + 1u;
+
+  uint sq = lin >> 5u;  // 0..7
+  uint sk = lin & 31u;  // 0..31
+
+  // Thread mapping for loading 32 x 32 f16vec2s (1024 pairs / 256 threads = 4 pairs/thread)
+  uint ld_k = lin >> 5u;   // 0..7
+  uint ld_d2 = lin & 31u;  // 0..31
+
+  // Thread mapping for PV: 8 queries x 32 f16vec2 pairs = 256 threads!
+  uint pv_q = lin >> 5u;   // 0..7
+  uint pv_d2 = lin & 31u;  // 0..31
+
+  for (uint k0 = min_start; k0 < max_keys; k0 += 32u) {
+    float score = 0.0;
+
+    // 1) Tiled QK^T across head_dim in chunks of 64 (32 f16vec2s).
+    for (uint c = 0u; c < chunks; c++) {
+      uint d2 = (c << 5u) + ld_d2;
+      // Load 8 x 32 f16vec2 slice of Q (1 pair per thread in lin < 256 -> exact 1:1!)
+      {
+        uint tq = q0 + ld_k;
+        if (tq < p.n_toks && d2 < hd2) {
+          uint qb = (tq * p.n_heads + h) * hd + (d2 << 1u);
+          sQ[ld_k][ld_d2] = f16vec2(float16_t(q[qb]), float16_t(q[qb + 1u]));
+        } else {
+          sQ[ld_k][ld_d2] = f16vec2(0.0);
+        }
+      }
+      // Load 32 x 32 f16vec2 slice of K (4 rows per thread, coalesced across ld_d2)
+      for (uint r = 0u; r < 4u; r++) {
+        uint kr = (r << 3u) | ld_k;
+        uint k_pos = k0 + kr;
+        if (k_pos < max_keys && d2 < hd2) {
+          uint ks = (p.kv_cap > 0u) ? (k_pos % p.kv_cap) : k_pos;
+          sKV[kr][ld_d2] = k2[ks * kv_stride2 + kv_h * hd2 + d2];
+        } else {
+          sKV[kr][ld_d2] = f16vec2(0.0);
+        }
+      }
+      barrier();
+
+      uint d2_lim = min(32u, hd2 - (c << 5u));
+      f16vec2 p2 = f16vec2(0.0);
+      for (uint i = 0u; i < d2_lim; i++) {
+        p2 = fma(sQ[sq][i], sKV[sk][i], p2);
+      }
+      score += float(p2.x) + float(p2.y);
+      barrier();
+    }
+
+    uint tq_s = q0 + sq;
+    uint k_pos_s = k0 + sk;
+    bool valid = false;
+    if (tq_s < p.n_toks && k_pos_s < max_keys) {
+      uint q_pos = p.pos + tq_s;
+      uint q_start = (p.window > 0u && (q_pos + 1u) > p.window) ? (q_pos + 1u - p.window) : 0u;
+      valid = (k_pos_s >= q_start && k_pos_s <= q_pos);
+    }
+    sS[sq][sk] = valid ? (score * scale) : NEG_INF;
+    barrier();
+
+    // 2) Online softmax update for each of the 8 queries.
+    if (lin < 8u) {
+      float tile_m = NEG_INF;
+      for (uint j = 0u; j < 32u; j++) {
+        tile_m = max(tile_m, sS[lin][j]);
+      }
+      if (tile_m > -1.0e30) {
+        float m_old = sM[lin];
+        float m_new = max(m_old, tile_m);
+        float alpha = (m_old > -1.0e30) ? exp(m_old - m_new) : 0.0;
+        float tile_l = 0.0;
+        for (uint j = 0u; j < 32u; j++) {
+          float sv = sS[lin][j];
+          float pv = (sv > -1.0e30) ? exp(sv - m_new) : 0.0;
+          sS[lin][j] = pv;
+          tile_l += pv;
+        }
+        sL[lin] = sL[lin] * alpha + tile_l;
+        sM[lin] = m_new;
+        sAlpha[lin] = alpha;
+      } else {
+        sAlpha[lin] = 1.0;
+        for (uint j = 0u; j < 32u; j++) {
+          sS[lin][j] = 0.0;
+        }
+      }
+    }
+    barrier();
+
+    // 3) Tiled PV accumulation across head_dim in chunks of 64 (32 f16vec2s).
+    float alpha_q = sAlpha[pv_q];
+    for (uint c = 0u; c < chunks; c++) {
+      uint d2 = (c << 5u) + ld_d2;
+      for (uint r = 0u; r < 4u; r++) {
+        uint kr = (r << 3u) | ld_k;
+        uint k_pos = k0 + kr;
+        if (k_pos < max_keys && d2 < hd2) {
+          uint ks = (p.kv_cap > 0u) ? (k_pos % p.kv_cap) : k_pos;
+          sKV[kr][ld_d2] = v2[ks * kv_stride2 + kv_h * hd2 + d2];
+        } else {
+          sKV[kr][ld_d2] = f16vec2(0.0);
+        }
+      }
+      barrier();
+
+      uint d_even = ((c << 5u) + pv_d2) << 1u;
+      if (d_even < hd) {
+        vec2 acc2 = vec2(0.0);
+        for (uint j = 0u; j < 32u; j++) {
+          acc2 = fma(vec2(sS[pv_q][j]), vec2(sKV[j][pv_d2]), acc2);
+        }
+        sO[pv_q][d_even]      = sO[pv_q][d_even]      * alpha_q + acc2.x;
+        sO[pv_q][d_even + 1u] = sO[pv_q][d_even + 1u] * alpha_q + acc2.y;
+      }
+      barrier();
+    }
+  }
+
+  // 4) Final normalization & writeback.
+  for (uint c = 0u; c < chunks; c++) {
+    uint d = (c << 6u) + tid;
+    if (d < hd) {
+      uint tqa = q0 + wy;
+      if (tqa < p.n_toks) {
+        float inv_la = (sL[wy] > 0.0) ? (1.0 / sL[wy]) : 0.0;
+        out_buf[(tqa * p.n_heads + h) * hd + d] = sO[wy][d] * inv_la;
+      }
+      uint tqb = tqa + 4u;
+      if (tqb < p.n_toks) {
+        float inv_lb = (sL[wy + 4u] > 0.0) ? (1.0 / sL[wy + 4u]) : 0.0;
+        out_buf[(tqb * p.n_heads + h) * hd + d] = sO[wy + 4u][d] * inv_lb;
+      }
+    }
+  }
+}

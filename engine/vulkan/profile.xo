@@ -1,0 +1,325 @@
+// Per-operator GPU latency profiler and apples-to-apples pp128/tg32 benchmark
+// for Qwen 3.5 and Gemma 4 on Vulkan.
+use c "xovulkan.h" link "libxovulkan.a" as vk
+
+fn quant_name(k: Int) -> Str {
+  if k == GGML_F32 { return "F32" }
+  if k == GGML_F16 { return "F16" }
+  if k == GGML_Q4_0 { return "Q4_0" }
+  if k == GGML_Q8_0 { return "Q8_0" }
+  if k == GGML_Q4_K { return "Q4_K" }
+  if k == GGML_Q5_K { return "Q5_K" }
+  if k == GGML_Q6_K { return "Q6_K" }
+  if k == GGML_BF16 { return "BF16" }
+  "T${k}"
+}
+
+fn time_linear(c: CoreKernels, w: QWeight, x: Int, y: Int, n: Int, x_off: Int, add: Bool) -> Int uses ffi {
+  let _ = vk.xv_begin()
+  let _ = dispatch_linear(c, w, x, y, n, x_off, 0, add)
+  vk.xv_commit()
+}
+
+fn profile_q35(os: Os, f: GgufFile) -> () ! Str uses (ffi, stdio, clock, env) {
+  let ctx = Int.parse(os.env.get("XO_VULKAN_CTX") ?? "4096") ?? 4096
+  let t0 = os.clock.now()
+  var m = load_qwen35_gguf(f, ctx)?
+  m.ks.core.prefill_mode = parse_prefill_mode(os.env.get("XO_VULKAN_PREFILL") ?? "")
+  let load_ms = os.clock.since(t0).millis()
+  os.stdio.println("device: ${vk.xv_device()} (subgroup=${vk.xv_subgroup_size()}, fp16=${vk.xv_has_fp16()}, coop=${vk.xv_has_coop_matrix()})")
+  os.stdio.println("qwen35 loaded in ${load_ms} ms (${m.weight_bytes / 1048576} MB weights, peak ${vk.xv_peak_footprint() / 1048576} MB)")
+
+  // Print quant types of layer 0 (linear), layer 3 (GQA), emb, head
+  let l0 = m.layers[0]
+  let l3 = m.layers[3]
+  os.stdio.println("types: emb=${quant_name(m.emb.kind)} head=${quant_name(m.head.kind)}[${m.head.rows}x${m.head.cols}]")
+  os.stdio.println("  L0(deltanet): qkv=${quant_name(l0.qkv.kind)}[${l0.qkv.rows}x${l0.qkv.cols}] gate=${quant_name(l0.gate.kind)} alpha=${quant_name(l0.alpha.kind)} beta=${quant_name(l0.beta.kind)} out=${quant_name(l0.ssm_out.kind)} ffn=${quant_name(l0.ffn_gate.kind)}/${quant_name(l0.ffn_up.kind)}/${quant_name(l0.ffn_down.kind)}")
+  os.stdio.println("  L3(gqa):      wq=${quant_name(l3.wq.kind)}[${l3.wq.rows}x${l3.wq.cols}] wk=${quant_name(l3.wk.kind)} wv=${quant_name(l3.wv.kind)} wo=${quant_name(l3.wo.kind)} ffn=${quant_name(l3.ffn_gate.kind)}/${quant_name(l3.ffn_up.kind)}/${quant_name(l3.ffn_down.kind)}")
+
+  // Warmup 1 step
+  let _ = q35_step(m, [1], 0, true)
+  q35_reset_state(m)
+
+  // Apples-to-apples pp128 + tg32
+  var p128: List[Int] = []
+  for i in 0..128 {
+    p128.push(100 + (i % 500))
+  }
+  let tp0 = os.clock.now()
+  var tok = q35_read(m, p128, 0, true)
+  let pp128_us = os.clock.since(tp0).micros()
+  let pp128_tps = 128.0 * 1000000.0 / Float(pp128_us)
+
+  let td0 = os.clock.now()
+  var pos = 128
+  for _ in 0..32 {
+    let (next, _) = q35_step(m, [tok], pos, true)
+    tok = next
+    pos += 1
+  }
+  let tg32_us = os.clock.since(td0).micros()
+  let tg32_tps = 32.0 * 1000000.0 / Float(tg32_us)
+  os.stdio.println("BENCH qwen35: pp128=${pp128_tps.to_fixed(2)} tok/s (${pp128_us / 1000} ms) | tg32=${tg32_tps.to_fixed(2)} tok/s (${tg32_us / 1000} ms, ${tg32_us / 32000} ms/tok) | peak ${vk.xv_peak_footprint() / 1048576} MB")
+
+  let c = m.ks.core
+  // Diagnose per-layer variance & encode vs GPU time on 1 decode step
+  let (dtok, d_us) = q35_step(m, [tok], pos, true)
+  os.stdio.println("1-step decode: total=${d_us} us (last_encode=${vk.xv_last_encode_us()} us, last_gpu=${vk.xv_last_gpu_us()} us, tok=${dtok})")
+  for li in [0, 1, 3, 7, 15, 23, 31] {
+    let ly = m.layers[li]
+    let t1 = time_linear(c, ly.ffn_gate, m.h, m.fg, 1, 0, false)
+    let t2 = time_linear(c, ly.ffn_gate, m.h, m.fg, 1, 0, false)
+    os.stdio.println("  L${li} ffn_gate(${quant_name(ly.ffn_gate.kind)} ${ly.ffn_gate.rows}x${ly.ffn_gate.cols}): 1st=${t1} us, 2nd=${t2} us")
+  }
+  let wq1 = time_linear(c, l3.wq, m.h, m.qraw, 1, 0, false)
+  let wq2 = time_linear(c, l3.wq, m.h, m.qraw, 1, 0, false)
+  os.stdio.println("  L3 wq(${quant_name(l3.wq.kind)} ${l3.wq.rows}x${l3.wq.cols}): 1st=${wq1} us, 2nd=${wq2} us")
+  let hd1 = time_linear(c, m.head, m.h, m.logits, 1, 0, false)
+  let hd2 = time_linear(c, m.head, m.h, m.logits, 1, 0, false)
+  os.stdio.println("  head(${quant_name(m.head.kind)} ${m.head.rows}x${m.head.cols}): 1st=${hd1} us, 2nd=${hd2} us")
+
+  // Per-op breakdown for n=1 and n=64 (extrapolated across 24 deltanet + 8 gqa + 1 head)
+  let ks = m.ks
+  let eps = f32_bits(m.eps)
+  let theta = f32_bits(m.theta)
+  let scale = f32_bits(1.0 / Float(m.hd).sqrt())
+  let v_off = 2 * m.hk * m.dk
+  for n in [1, 64] {
+    let t_qkv = time_linear(c, l0.qkv, m.h, m.qkv_buf, n, 0, false)
+    let t_gate = time_linear(c, l0.gate, m.h, m.z_buf, n, 0, false)
+    let t_ab = time_linear(c, l0.alpha, m.h, m.a_buf, n, 0, false) + time_linear(c, l0.beta, m.h, m.b_buf, n, 0, false)
+    let _ = vk.xv_begin()
+    let _ = dispatch(ks.conv, [m.qkv_buf, l0.cst, l0.conv_w, m.cb_buf], div_ceil(m.cdim, 64), 1, 1, [u32(m.cdim), u32(n)])
+    let t_conv = vk.xv_commit()
+    let _ = vk.xv_begin()
+    let _ = dispatch(ks.qk_norm, [m.cb_buf, m.qn_buf, m.kn_buf], 2 * m.hk, n, 1, [u32(m.dk), u32(m.hk), u32(m.cdim), eps, u32(n)])
+    let t_qkn = vk.xv_commit()
+    let _ = vk.xv_begin()
+    let _ = dispatch(ks.delta, [m.qn_buf, m.kn_buf, m.cb_buf, m.a_buf, m.b_buf, l0.ssm_a, l0.dt_bias, l0.state, m.y_buf], m.hv * m.dv, 1, 1, [u32(m.dk), u32(m.hk), u32(m.hv), u32(m.dv), u32(v_off), u32(m.cdim), u32(n)])
+    let t_delta = vk.xv_commit()
+    let _ = vk.xv_begin()
+    let _ = dispatch(ks.gnorm, [m.y_buf, m.z_buf, l0.ssm_norm, m.gn_buf], m.hv, n, 1, [u32(m.hv), u32(m.dv), eps, u32(n)])
+    let t_gnorm = vk.xv_commit()
+    let t_sout = time_linear(c, l0.ssm_out, m.gn_buf, m.x, n, 0, true)
+
+    let t_wq = time_linear(c, l3.wq, m.h, m.qraw, n, 0, false)
+    let t_wkv = time_linear(c, l3.wk, m.h, m.kraw, n, 0, false) + time_linear(c, l3.wv, m.h, m.vraw, n, 0, false)
+    let _ = vk.xv_begin()
+    if m.fp16_kv {
+      let _ = dispatch(ks.qkv_prep_f16, [m.qraw, m.kraw, m.vraw, l3.q_norm, l3.k_norm, m.q_buf, m.agate_buf, l3.keys, l3.values], m.heads + 2 * m.kvh, n, 1, [u32(m.hd), u32(m.heads), u32(m.kvh), eps, u32(128), theta, u32(m.rot), u32(n), u32(0)])
+    } else {
+      let _ = dispatch(ks.qkv_prep, [m.qraw, m.kraw, m.vraw, l3.q_norm, l3.k_norm, m.q_buf, m.agate_buf, l3.keys, l3.values], m.heads + 2 * m.kvh, n, 1, [u32(m.hd), u32(m.heads), u32(m.kvh), eps, u32(128), theta, u32(m.rot), u32(n)])
+    }
+    let t_qkvp = vk.xv_commit()
+    let _ = vk.xv_begin()
+    let _ = dispatch_attention_kv(c, m.q_buf, l3.keys, l3.values, m.att_buf, m.heads, m.kvh, m.hd, 128, scale, n, 0, 0, m.fp16_kv)
+    let t_att = vk.xv_commit()
+    let t_wo = time_linear(c, l3.wo, m.att_buf, m.x, n, 0, true)
+
+    let t_fg = time_linear(c, l0.ffn_gate, m.h, m.fg, n, 0, false)
+    let t_fu = time_linear(c, l0.ffn_up, m.h, m.fu, n, 0, false)
+    let _ = vk.xv_begin()
+    let _ = dispatch(c.silu_mul, [m.fg, m.fu, m.ff], div_ceil(n * m.inter, 64), 1, 1, [u32(n * m.inter)])
+    let t_silu = vk.xv_commit()
+    let t_fd = time_linear(c, l0.ffn_down, m.ff, m.x, n, 0, true)
+    let _ = vk.xv_begin()
+    let _ = dispatch(c.rmsnorm, [m.x, l0.attn_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
+    let t_rms = vk.xv_commit()
+    let t_head = time_linear(c, m.head, m.h, m.logits, 1, 0, false)
+
+    let est_dn_lin = 24 * (t_qkv + t_gate + t_ab + t_sout)
+    let est_dn_op = 24 * (t_conv + t_qkn + t_delta + t_gnorm)
+    let est_gqa_lin = 8 * (t_wq + t_wkv + t_wo)
+    let est_gqa_op = 8 * (t_qkvp + t_att)
+    let est_ffn = 32 * (t_fg + t_fu + t_fd)
+    let est_misc = 32 * (2 * t_rms + t_silu)
+    let est_tot = est_dn_lin + est_dn_op + est_gqa_lin + est_gqa_op + est_ffn + est_misc + t_head
+    os.stdio.println("PROFILE qwen35 n=${n} (est total ${est_tot / 1000} ms):")
+    os.stdio.println("  24x DeltaNet linears: ${est_dn_lin / 1000} ms (qkv=${t_qkv} gate=${t_gate} ab=${t_ab} out=${t_sout} us)")
+    os.stdio.println("  24x DeltaNet ops:     ${est_dn_op / 1000} ms (conv=${t_conv} qkn=${t_qkn} delta=${t_delta} gnorm=${t_gnorm} us)")
+    os.stdio.println("   8x GQA linears:      ${est_gqa_lin / 1000} ms (wq=${t_wq} wkv=${t_wkv} wo=${t_wo} us)")
+    os.stdio.println("   8x GQA ops:          ${est_gqa_op / 1000} ms (prep=${t_qkvp} attn=${t_att} us)")
+    os.stdio.println("  32x FFN linears:      ${est_ffn / 1000} ms (gate=${t_fg} up=${t_fu} down=${t_fd} us)")
+    os.stdio.println("  32x norms+silu:       ${est_misc / 1000} ms (rms=${t_rms} silu=${t_silu} us) | head=${t_head / 1000} ms")
+  }
+  Ok(())
+}
+
+fn profile_g4(os: Os, f: GgufFile) -> () ! Str uses (ffi, stdio, clock, env) {
+  let ctx = Int.parse(os.env.get("XO_VULKAN_CTX") ?? "4096") ?? 4096
+  let t0 = os.clock.now()
+  var m = load_gemma4_gguf(f, ctx, 1)?
+  m.ks.core.prefill_mode = parse_prefill_mode(os.env.get("XO_VULKAN_PREFILL") ?? "")
+  let load_ms = os.clock.since(t0).millis()
+  os.stdio.println("gemma4 loaded in ${load_ms} ms (${m.weight_bytes / 1048576} MB weights, ctx=${ctx}, peak ${vk.xv_peak_footprint() / 1048576} MB)")
+
+  let l0 = m.layers[0]
+  let l5 = m.layers[5]
+  os.stdio.println("types: emb/head=${quant_name(m.emb.kind)}[${m.emb.rows}x${m.emb.cols}]")
+  os.stdio.println("  L0(swa):    wq=${quant_name(l0.wq.kind)}[${l0.wq.rows}x${l0.wq.cols}] wk=${quant_name(l0.wk.kind)} wv=${quant_name(l0.wv.kind)} wo=${quant_name(l0.wo.kind)} ffn=${quant_name(l0.ffn_gate.kind)}/${quant_name(l0.ffn_up.kind)}/${quant_name(l0.ffn_down.kind)}")
+  os.stdio.println("  L5(global): wq=${quant_name(l5.wq.kind)}[${l5.wq.rows}x${l5.wq.cols}] wk=${quant_name(l5.wk.kind)} wo=${quant_name(l5.wo.kind)} ffn=${quant_name(l5.ffn_gate.kind)}/${quant_name(l5.ffn_up.kind)}/${quant_name(l5.ffn_down.kind)}")
+
+  let _ = g4_step(m, [m.bos_id], 0, true)
+
+  var p128: List[Int] = []
+  for i in 0..128 {
+    p128.push(100 + (i % 500))
+  }
+  let tp0 = os.clock.now()
+  var tok = g4_read(m, p128, 0, true)
+  let pp128_us = os.clock.since(tp0).micros()
+  let pp128_tps = 128.0 * 1000000.0 / Float(pp128_us)
+
+  let td0 = os.clock.now()
+  var pos = 128
+  for _ in 0..32 {
+    let (next, _) = g4_step(m, [tok], pos, true)
+    tok = next
+    pos += 1
+  }
+  let tg32_us = os.clock.since(td0).micros()
+  let tg32_tps = 32.0 * 1000000.0 / Float(tg32_us)
+  os.stdio.println("BENCH gemma4: pp128=${pp128_tps.to_fixed(2)} tok/s (${pp128_us / 1000} ms) | tg32=${tg32_tps.to_fixed(2)} tok/s (${tg32_us / 1000} ms, ${tg32_us / 32000} ms/tok) | peak ${vk.xv_peak_footprint() / 1048576} MB")
+  Ok(())
+}
+
+fn median3(a: Float, b: Float, c: Float) -> Float {
+  if a <= b {
+    if b <= c { return b }
+    if a <= c { return c }
+    return a
+  }
+  if a <= c { return a }
+  if b <= c { return c }
+  b
+}
+
+fn make_toks(n: Int) -> List[Int] {
+  var out: List[Int] = List.with_capacity(n)
+  for i in 0..n {
+    out.push(100 + (i % 500))
+  }
+  out
+}
+
+fn abbench_q35(os: Os, f: GgufFile) -> () ! Str uses (ffi, stdio, clock, env) {
+  let ctx = Int.parse(os.env.get("XO_VULKAN_CTX") ?? "4096") ?? 4096
+  let t0 = os.clock.now()
+  var m = load_qwen35_gguf(f, ctx)?
+  m.ks.core.prefill_mode = parse_prefill_mode(os.env.get("XO_VULKAN_PREFILL") ?? "")
+  let load_ms = os.clock.since(t0).millis()
+  os.stdio.println("ABBENCH qwen35 | device=${vk.xv_device()} | ctx=${ctx} | fp16_kv=${m.fp16_kv} | load=${load_ms} ms | weights=${m.weight_bytes / 1048576} MB")
+
+  // 1 warmup pass (excluded)
+  let w128 = make_toks(128)
+  var wtok = q35_read(m, w128, 0, true)
+  for i in 0..8 {
+    let (nt, _) = q35_step(m, [wtok], 128 + i, true)
+    wtok = nt
+  }
+
+  for pp_n in [128, 512] {
+    let toks = make_toks(pp_n)
+    var r: List[Float] = []
+    for _ in 0..3 {
+      q35_reset_state(m)
+      let ts = os.clock.now()
+      let _ = q35_read(m, toks, 0, true)
+      let us = os.clock.since(ts).micros()
+      r.push(Float(pp_n) * 1000000.0 / Float(us))
+    }
+    let med = median3(r[0], r[1], r[2])
+    os.stdio.println("  pp${pp_n}: median=${med.to_fixed(2)} tok/s  (runs: ${r[0].to_fixed(2)}, ${r[1].to_fixed(2)}, ${r[2].to_fixed(2)})")
+  }
+
+  for tg_n in [32, 128] {
+    var r: List[Float] = []
+    for _ in 0..3 {
+      q35_reset_state(m)
+      var tok = 100
+      let ts = os.clock.now()
+      for p in 0..tg_n {
+        let (nt, _) = q35_step(m, [tok], p, true)
+        tok = nt
+      }
+      let us = os.clock.since(ts).micros()
+      r.push(Float(tg_n) * 1000000.0 / Float(us))
+    }
+    let med = median3(r[0], r[1], r[2])
+    os.stdio.println("  tg${tg_n}: median=${med.to_fixed(2)} tok/s  (runs: ${r[0].to_fixed(2)}, ${r[1].to_fixed(2)}, ${r[2].to_fixed(2)})")
+  }
+  os.stdio.println("  peak_vram=${vk.xv_peak_footprint() / 1048576} MB")
+  Ok(())
+}
+
+fn abbench_g4(os: Os, f: GgufFile) -> () ! Str uses (ffi, stdio, clock, env) {
+  let ctx = Int.parse(os.env.get("XO_VULKAN_CTX") ?? "4096") ?? 4096
+  let t0 = os.clock.now()
+  var m = load_gemma4_gguf(f, ctx, 1)?
+  m.ks.core.prefill_mode = parse_prefill_mode(os.env.get("XO_VULKAN_PREFILL") ?? "")
+  let load_ms = os.clock.since(t0).millis()
+  os.stdio.println("ABBENCH gemma4 | device=${vk.xv_device()} | ctx=${ctx} | fp16_kv=${m.fp16_kv} | load=${load_ms} ms | weights=${m.weight_bytes / 1048576} MB")
+
+  // 1 warmup pass (excluded)
+  let w128 = make_toks(128)
+  var wtok = g4_read(m, w128, 0, true)
+  for i in 0..8 {
+    let (nt, _) = g4_step(m, [wtok], 128 + i, true)
+    wtok = nt
+  }
+
+  for pp_n in [128, 512] {
+    let toks = make_toks(pp_n)
+    var r: List[Float] = []
+    for _ in 0..3 {
+      let ts = os.clock.now()
+      let _ = g4_read(m, toks, 0, true)
+      let us = os.clock.since(ts).micros()
+      r.push(Float(pp_n) * 1000000.0 / Float(us))
+    }
+    let med = median3(r[0], r[1], r[2])
+    os.stdio.println("  pp${pp_n}: median=${med.to_fixed(2)} tok/s  (runs: ${r[0].to_fixed(2)}, ${r[1].to_fixed(2)}, ${r[2].to_fixed(2)})")
+  }
+
+  for tg_n in [32, 128] {
+    var r: List[Float] = []
+    for _ in 0..3 {
+      var tok = m.bos_id
+      let ts = os.clock.now()
+      for p in 0..tg_n {
+        let (nt, _) = g4_step(m, [tok], p, true)
+        tok = nt
+      }
+      let us = os.clock.since(ts).micros()
+      r.push(Float(tg_n) * 1000000.0 / Float(us))
+    }
+    let med = median3(r[0], r[1], r[2])
+    os.stdio.println("  tg${tg_n}: median=${med.to_fixed(2)} tok/s  (runs: ${r[0].to_fixed(2)}, ${r[1].to_fixed(2)}, ${r[2].to_fixed(2)})")
+  }
+  os.stdio.println("  peak_vram=${vk.xv_peak_footprint() / 1048576} MB")
+  Ok(())
+}
+
+fn cmd_abbench(os: Os, path: Str) -> () ! Str {
+  let f = open_gguf(path)?
+  let arch = gguf_str(f, "general.architecture", "")
+  if arch == "qwen35" {
+    return abbench_q35(os, f)
+  }
+  if arch == "gemma4" {
+    return abbench_g4(os, f)
+  }
+  Err("abbench supports qwen35 and gemma4 GGUF files (got ${arch})")
+}
+
+fn cmd_profile(os: Os, path: Str) -> () ! Str {
+  let f = open_gguf(path)?
+  let arch = gguf_str(f, "general.architecture", "")
+  if arch == "qwen35" {
+    return profile_q35(os, f)
+  }
+  if arch == "gemma4" {
+    return profile_g4(os, f)
+  }
+  Err("profile supports qwen35 and gemma4 GGUF files (got ${arch})")
+}

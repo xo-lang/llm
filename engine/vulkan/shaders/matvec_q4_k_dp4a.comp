@@ -1,0 +1,155 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+
+// DP4A Q4_K decode matvec using Q8_1 quantized activations + dotPacked4x8EXT.
+// 4 lanes per 256-weight super-block (1 chunk = 64 weights = 2 Q8_1 blocks per lane),
+// 16 super-blocks in parallel across 64 threads, 4 rows per workgroup sharing x in VGPRs.
+// Dispatch: gx = (M + 3) / 4, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer BufQX { int qx[]; };
+layout(set = 0, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags; // bit 0: add to y
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+float q4k_row(uint base, uint chunk,
+              int xl0, int xl1, int xl2, int xl3, int xl4, int xl5, int xl6, int xl7,
+              int xh0, int xh1, int xh2, int xh3, int xh4, int xh5, int xh6, int xh7,
+              float dxl, float sxl, float dxh, float sxh) {
+  vec2 dm = unpackHalf2x16(w[base]);
+  uint s0 = w[base + 1u];
+  uint s1 = w[base + 2u];
+  uint s2 = w[base + 3u];
+  uint sc_lo, mn_lo, sc_hi, mn_hi;
+  if (chunk < 2u) {
+    uint sh = chunk << 4u;
+    sc_lo = (s0 >> sh) & 63u;
+    mn_lo = (s1 >> sh) & 63u;
+    sc_hi = (s0 >> (sh + 8u)) & 63u;
+    mn_hi = (s1 >> (sh + 8u)) & 63u;
+  } else {
+    uint sh = (chunk - 2u) << 4u;
+    uint b0 = (s2 >> sh) & 0xFFu;
+    uint b1 = (s2 >> (sh + 8u)) & 0xFFu;
+    sc_lo = (b0 & 0x0Fu) | (((s0 >> (sh + 6u)) & 3u) << 4u);
+    mn_lo = (b0 >> 4u)   | (((s1 >> (sh + 6u)) & 3u) << 4u);
+    sc_hi = (b1 & 0x0Fu) | (((s0 >> (sh + 14u)) & 3u) << 4u);
+    mn_hi = (b1 >> 4u)   | (((s1 >> (sh + 14u)) & 3u) << 4u);
+  }
+
+  uint qb = base + 4u + (chunk << 3u);
+  uint q0 = w[qb];      uint q1 = w[qb + 1u]; uint q2 = w[qb + 2u]; uint q3 = w[qb + 3u];
+  uint q4 = w[qb + 4u]; uint q5 = w[qb + 5u]; uint q6 = w[qb + 6u]; uint q7 = w[qb + 7u];
+
+  int alo = dotPacked4x8EXT(int(q0 & 0x0F0F0F0Fu), xl0);
+  alo += dotPacked4x8EXT(int(q1 & 0x0F0F0F0Fu), xl1);
+  alo += dotPacked4x8EXT(int(q2 & 0x0F0F0F0Fu), xl2);
+  alo += dotPacked4x8EXT(int(q3 & 0x0F0F0F0Fu), xl3);
+  alo += dotPacked4x8EXT(int(q4 & 0x0F0F0F0Fu), xl4);
+  alo += dotPacked4x8EXT(int(q5 & 0x0F0F0F0Fu), xl5);
+  alo += dotPacked4x8EXT(int(q6 & 0x0F0F0F0Fu), xl6);
+  alo += dotPacked4x8EXT(int(q7 & 0x0F0F0F0Fu), xl7);
+
+  int ahi = dotPacked4x8EXT(int((q0 >> 4u) & 0x0F0F0F0Fu), xh0);
+  ahi += dotPacked4x8EXT(int((q1 >> 4u) & 0x0F0F0F0Fu), xh1);
+  ahi += dotPacked4x8EXT(int((q2 >> 4u) & 0x0F0F0F0Fu), xh2);
+  ahi += dotPacked4x8EXT(int((q3 >> 4u) & 0x0F0F0F0Fu), xh3);
+  ahi += dotPacked4x8EXT(int((q4 >> 4u) & 0x0F0F0F0Fu), xh4);
+  ahi += dotPacked4x8EXT(int((q5 >> 4u) & 0x0F0F0F0Fu), xh5);
+  ahi += dotPacked4x8EXT(int((q6 >> 4u) & 0x0F0F0F0Fu), xh6);
+  ahi += dotPacked4x8EXT(int((q7 >> 4u) & 0x0F0F0F0Fu), xh7);
+
+  return (dm.x * float(sc_lo) * (dxl * float(alo)) - dm.y * float(mn_lo) * sxl)
+       + (dm.x * float(sc_hi) * (dxh * float(ahi)) - dm.y * float(mn_hi) * sxh);
+}
+
+void main() {
+  uint row0 = gl_WorkGroupID.x << 2u;
+  uint t = gl_WorkGroupID.y;
+  if (row0 >= p.M) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint sb_id = tid >> 2u;   // 0..15
+  uint chunk = tid & 3u;    // 0..3
+
+  uint nb = p.K >> 8u;
+  uint stride = nb * 36u;
+  uint b0 = row0 * stride;
+  uint b1 = b0 + stride;
+  uint b2 = b1 + stride;
+  uint b3 = b2 + stride;
+  bool v1 = (row0 + 1u) < p.M;
+  bool v2 = (row0 + 2u) < p.M;
+  bool v3 = (row0 + 3u) < p.M;
+
+  uint nb_q8 = p.K >> 5u;
+  uint qx_tok = t * nb_q8;
+
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+  for (uint b = sb_id; b < nb; b += 16u) {
+    uint ql_base = (qx_tok + (b << 3u) + (chunk << 1u)) * 12u;
+    uint qh_base = ql_base + 12u;
+
+    int xl0 = qx[ql_base];      int xl1 = qx[ql_base + 1u];
+    int xl2 = qx[ql_base + 2u]; int xl3 = qx[ql_base + 3u];
+    int xl4 = qx[ql_base + 4u]; int xl5 = qx[ql_base + 5u];
+    int xl6 = qx[ql_base + 6u]; int xl7 = qx[ql_base + 7u];
+    float dxl = intBitsToFloat(qx[ql_base + 8u]);
+    float sxl = intBitsToFloat(qx[ql_base + 11u]);
+
+    int xh0 = qx[qh_base];      int xh1 = qx[qh_base + 1u];
+    int xh2 = qx[qh_base + 2u]; int xh3 = qx[qh_base + 3u];
+    int xh4 = qx[qh_base + 4u]; int xh5 = qx[qh_base + 5u];
+    int xh6 = qx[qh_base + 6u]; int xh7 = qx[qh_base + 7u];
+    float dxh = intBitsToFloat(qx[qh_base + 8u]);
+    float sxh = intBitsToFloat(qx[qh_base + 11u]);
+
+    uint bo = b * 36u;
+    acc0 += q4k_row(b0 + bo, chunk, xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7, xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7, dxl, sxl, dxh, sxh);
+    if (v1) acc1 += q4k_row(b1 + bo, chunk, xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7, xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7, dxl, sxl, dxh, sxh);
+    if (v2) acc2 += q4k_row(b2 + bo, chunk, xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7, xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7, dxl, sxl, dxh, sxh);
+    if (v3) acc3 += q4k_row(b3 + bo, chunk, xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7, xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7, dxl, sxl, dxh, sxh);
+  }
+
+  float s0 = wg_sum(acc0);
+  uint dst0 = p.out_off + t * p.M + row0;
+  if (tid == 0u) {
+    if ((p.flags & 1u) != 0u) y[dst0] += s0; else y[dst0] = s0;
+  }
+  if (v1) {
+    float s1 = wg_sum(acc1);
+    if (tid == 0u) { if ((p.flags & 1u) != 0u) y[dst0 + 1u] += s1; else y[dst0 + 1u] = s1; }
+  }
+  if (v2) {
+    float s2 = wg_sum(acc2);
+    if (tid == 0u) { if ((p.flags & 1u) != 0u) y[dst0 + 2u] += s2; else y[dst0 + 2u] = s2; }
+  }
+  if (v3) {
+    float s3 = wg_sum(acc3);
+    if (tid == 0u) { if ((p.flags & 1u) != 0u) y[dst0 + 3u] += s3; else y[dst0 + 3u] = s3; }
+  }
+}

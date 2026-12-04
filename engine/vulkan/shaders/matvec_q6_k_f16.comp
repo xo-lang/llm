@@ -1,0 +1,151 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// GGML Q6_K ultra-fast FP16-packed 4-row decode matvec using aligned uint16_t storage loads.
+// 16 lanes per 256-weight superblock (16 weights/lane, 4 superblocks/iter per 64-lane WG),
+// eliminating byte-shift overhead and using packed f16vec2 FMAs + vec4 activation loads.
+// Dispatch: gx = (M + 3) / 4, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint16_t w16[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { vec4 x4[]; };
+layout(set = 0, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags; // bit 0: accumulate into y
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+int s8_lo(uint u) { return bitfieldExtract(int(u), 0, 8); }
+int s8_hi(uint u) { return bitfieldExtract(int(u), 8, 8); }
+
+float q6k_16_dot(uint hb, uint half_idx, uint g, uint is,
+                 f16vec2 x0a, f16vec2 x0b, f16vec2 x1a, f16vec2 x1b,
+                 f16vec2 x2a, f16vec2 x2b, f16vec2 x3a, f16vec2 x3b) {
+  float d = unpackHalf2x16(uint(w16[hb + 104u])).x;
+  uint sc_hb = hb + 96u + (half_idx << 2u);
+  uint sc01 = uint(w16[sc_hb]);
+  uint sc23 = uint(w16[sc_hb + 1u]);
+  uint sc45 = uint(w16[sc_hb + 2u]);
+  uint sc67 = uint(w16[sc_hb + 3u]);
+
+  float s0 = float(is == 0u ? s8_lo(sc01) : s8_hi(sc01));
+  float s1 = float(is == 0u ? s8_lo(sc23) : s8_hi(sc23));
+  float s2 = float(is == 0u ? s8_lo(sc45) : s8_hi(sc45));
+  float s3 = float(is == 0u ? s8_lo(sc67) : s8_hi(sc67));
+
+  uint ql_hb = hb + (half_idx << 5u) + (g << 1u);
+  uint qh_hb = hb + 64u + (half_idx << 4u) + (g << 1u);
+
+  uint ql0a = uint(w16[ql_hb]);
+  uint ql0b = uint(w16[ql_hb + 1u]);
+  uint ql1a = uint(w16[ql_hb + 16u]);
+  uint ql1b = uint(w16[ql_hb + 17u]);
+  uint qha  = uint(w16[qh_hb]);
+  uint qhb  = uint(w16[qh_hb + 1u]);
+
+  f16vec2 q0a = f16vec2(float16_t(int((ql0a & 0xFu) | ((qha & 3u) << 4u)) - 32),
+                        float16_t(int(((ql0a >> 8u) & 0xFu) | (((qha >> 8u) & 3u) << 4u)) - 32));
+  f16vec2 q0b = f16vec2(float16_t(int((ql0b & 0xFu) | ((qhb & 3u) << 4u)) - 32),
+                        float16_t(int(((ql0b >> 8u) & 0xFu) | (((qhb >> 8u) & 3u) << 4u)) - 32));
+  f16vec2 p0 = fma(q0b, x0b, q0a * x0a);
+
+  f16vec2 q1a = f16vec2(float16_t(int((ql1a & 0xFu) | (((qha >> 2u) & 3u) << 4u)) - 32),
+                        float16_t(int(((ql1a >> 8u) & 0xFu) | (((qha >> 10u) & 3u) << 4u)) - 32));
+  f16vec2 q1b = f16vec2(float16_t(int((ql1b & 0xFu) | (((qhb >> 2u) & 3u) << 4u)) - 32),
+                        float16_t(int(((ql1b >> 8u) & 0xFu) | (((qhb >> 10u) & 3u) << 4u)) - 32));
+  f16vec2 p1 = fma(q1b, x1b, q1a * x1a);
+
+  f16vec2 q2a = f16vec2(float16_t(int(((ql0a >> 4u) & 0xFu) | (((qha >> 4u) & 3u) << 4u)) - 32),
+                        float16_t(int((ql0a >> 12u) | (((qha >> 12u) & 3u) << 4u)) - 32));
+  f16vec2 q2b = f16vec2(float16_t(int(((ql0b >> 4u) & 0xFu) | (((qhb >> 4u) & 3u) << 4u)) - 32),
+                        float16_t(int((ql0b >> 12u) | (((qhb >> 12u) & 3u) << 4u)) - 32));
+  f16vec2 p2 = fma(q2b, x2b, q2a * x2a);
+
+  f16vec2 q3a = f16vec2(float16_t(int(((ql1a >> 4u) & 0xFu) | (((qha >> 6u) & 3u) << 4u)) - 32),
+                        float16_t(int((ql1a >> 12u) | (((qha >> 14u) & 3u) << 4u)) - 32));
+  f16vec2 q3b = f16vec2(float16_t(int(((ql1b >> 4u) & 0xFu) | (((qhb >> 6u) & 3u) << 4u)) - 32),
+                        float16_t(int((ql1b >> 12u) | (((qhb >> 14u) & 3u) << 4u)) - 32));
+  f16vec2 p3 = fma(q3b, x3b, q3a * x3a);
+
+  return d * (
+    s0 * (float(p0.x) + float(p0.y)) +
+    s1 * (float(p1.x) + float(p1.y)) +
+    s2 * (float(p2.x) + float(p2.y)) +
+    s3 * (float(p3.x) + float(p3.y))
+  );
+}
+
+void main() {
+  uint row0 = gl_WorkGroupID.x << 2u;
+  uint t = gl_WorkGroupID.y;
+  if (row0 >= p.M) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint sb_id = tid >> 4u;    // 0..3 (4 superblocks in parallel)
+  uint l = tid & 15u;        // 0..15
+  uint half_idx = l >> 3u;   // 0..1
+  uint g = l & 7u;           // 0..7 (4 elems per quarter => 16 weights/lane)
+  uint is = g >> 2u;         // 0..1
+
+  uint nb = p.K >> 8u;
+  uint stride = nb * 105u;   // 105 uint16_t = 210 bytes/superblock
+  uint b0 = row0 * stride;
+  bool v1 = (row0 + 1u) < p.M;
+  bool v2 = (row0 + 2u) < p.M;
+  bool v3 = (row0 + 3u) < p.M;
+
+  uint x4_base = (p.x_off + t * p.K) >> 2u;
+  uint x4_rel = (half_idx << 5u) + g; // (half_idx * 128 + g * 4) / 4
+
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  for (uint b = sb_id; b < nb; b += 4u) {
+    uint xb = x4_base + (b << 6u) + x4_rel;
+    vec4 v0 = x4[xb];
+    vec4 v1x = x4[xb + 8u];
+    vec4 v2x = x4[xb + 16u];
+    vec4 v3x = x4[xb + 24u];
+
+    f16vec2 x0a = f16vec2(v0.xy),  x0b = f16vec2(v0.zw);
+    f16vec2 x1a = f16vec2(v1x.xy), x1b = f16vec2(v1x.zw);
+    f16vec2 x2a = f16vec2(v2x.xy), x2b = f16vec2(v2x.zw);
+    f16vec2 x3a = f16vec2(v3x.xy), x3b = f16vec2(v3x.zw);
+
+    uint bo = b * 105u;
+    a0 += q6k_16_dot(b0 + bo, half_idx, g, is, x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b);
+    if (v1) a1 += q6k_16_dot(b0 + stride + bo, half_idx, g, is, x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b);
+    if (v2) a2 += q6k_16_dot(b0 + 2u * stride + bo, half_idx, g, is, x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b);
+    if (v3) a3 += q6k_16_dot(b0 + 3u * stride + bo, half_idx, g, is, x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b);
+  }
+
+  uint dst0 = p.out_off + t * p.M + row0;
+  bool acc_y = (p.flags & 1u) != 0u;
+
+  float s0 = wg_sum(a0);
+  if (tid == 0u) { if (acc_y) y[dst0] += s0; else y[dst0] = s0; }
+  if (v1) { float s1 = wg_sum(a1); if (tid == 0u) { if (acc_y) y[dst0 + 1u] += s1; else y[dst0 + 1u] = s1; } }
+  if (v2) { float s2 = wg_sum(a2); if (tid == 0u) { if (acc_y) y[dst0 + 2u] += s2; else y[dst0 + 2u] = s2; } }
+  if (v3) { float s3 = wg_sum(a3); if (tid == 0u) { if (acc_y) y[dst0 + 3u] += s3; else y[dst0 + 3u] = s3; } }
+}

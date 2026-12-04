@@ -3,7 +3,7 @@
 
 // Qwen 3.5 Gated DeltaNet state recurrence across n_toks positions.
 // Uses GGUF's pre-computed ssm_a (= -exp(A_log), negative): g = exp(ssm_a[hv] * softplus(a + dt_bias)).
-// Each workgroup owns one state row S[hv, dv, 0..Dk-1] (Dk <= 256, 64 lanes => 2 elems/lane for Dk=128).
+// Specialized zero-spill scalar-register path for Dk == 128 (Qwen 3.5), generic path up to Dk == 256.
 // Dispatch: gx = Hv * Dv, gy = 1, gz = 1.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -50,19 +50,58 @@ void main() {
 
   uint tid = gl_LocalInvocationID.x;
   uint hv = row / p.Dv;
-  uint dv = row % p.Dv;
   uint hk = hv % p.Hk;
-  uint chunks = (p.Dk + 63u) >> 6u;
   uint s_base = row * p.Dk;
+  float sa = ssm_a[hv];
+  float db = dt_bias[hv];
 
+  // Fast scalar-register path for Dk == 128 (zero local array spills)
+  if (p.Dk == 128u) {
+    float s0 = state[s_base + tid];
+    float s1 = state[s_base + tid + 64u];
+    uint qk_step = p.Hk * 128u;
+    uint qk_base = hk * 128u + tid;
+    uint v_idx = p.v_off + row;
+    uint ab_idx = hv;
+
+    for (uint t = 0u; t < p.n_toks; t++) {
+      float sp = a_buf[ab_idx] + db;
+      sp = (sp > 20.0) ? sp : log(1.0 + exp(sp));
+      float g = exp(sa * sp);
+      float beta = 1.0 / (1.0 + exp(-b_buf[ab_idx]));
+
+      float k0 = kn[qk_base];
+      float k1 = kn[qk_base + 64u];
+      s0 *= g;
+      s1 *= g;
+      float mem = wg_sum(fma(s0, k0, s1 * k1));
+      float delta = (cb[v_idx] - mem) * beta;
+
+      s0 = fma(k0, delta, s0);
+      s1 = fma(k1, delta, s1);
+      float q0 = qn[qk_base];
+      float q1 = qn[qk_base + 64u];
+      float o = wg_sum(fma(s0, q0, s1 * q1));
+      if (tid == 0u) {
+        y[t * total_rows + row] = o;
+      }
+
+      qk_base += qk_step;
+      v_idx += p.C;
+      ab_idx += p.Hv;
+    }
+
+    state[s_base + tid] = s0;
+    state[s_base + tid + 64u] = s1;
+    return;
+  }
+
+  uint chunks = (p.Dk + 63u) >> 6u;
   float s_reg[4];
   for (uint c = 0u; c < chunks; c++) {
     uint i = c * 64u + tid;
     s_reg[c] = (i < p.Dk) ? state[s_base + i] : 0.0;
   }
-
-  float sa = ssm_a[hv];
-  float db = dt_bias[hv];
 
   for (uint t = 0u; t < p.n_toks; t++) {
     float sp = a_buf[t * p.Hv + hv] + db;

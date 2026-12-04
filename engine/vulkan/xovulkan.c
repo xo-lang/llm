@@ -313,6 +313,46 @@ typedef struct {
 typedef struct {
   uint32_t sType;
   void *pNext;
+  VkBool32 shaderIntegerDotProduct;
+} VkPhysicalDeviceShaderIntegerDotProductFeatures;
+
+typedef struct {
+  uint32_t sType;
+  void *pNext;
+  VkBool32 subgroupSizeControl;
+  VkBool32 computeFullSubgroups;
+} VkPhysicalDeviceSubgroupSizeControlFeaturesEXT;
+
+typedef struct {
+  uint32_t sType;
+  void *pNext;
+  uint32_t minSubgroupSize;
+  uint32_t maxSubgroupSize;
+  uint32_t maxComputeWorkgroupSubgroups;
+  VkFlags requiredSubgroupSizeStages;
+} VkPhysicalDeviceSubgroupSizeControlPropertiesEXT;
+
+typedef struct {
+  uint32_t sType;
+  void *pNext;
+  uint32_t requiredSubgroupSize;
+} VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT;
+
+typedef struct {
+  uint32_t sType;
+  void *pNext;
+  VkBool32 integerDotProduct8BitUnsignedAccelerated;
+  VkBool32 integerDotProduct8BitSignedAccelerated;
+  VkBool32 integerDotProduct8BitMixedSignednessAccelerated;
+  VkBool32 integerDotProduct4x8BitPackedUnsignedAccelerated;
+  VkBool32 integerDotProduct4x8BitPackedSignedAccelerated;
+  VkBool32 integerDotProduct4x8BitPackedMixedSignednessAccelerated;
+  VkBool32 _rest[24];
+} VkPhysicalDeviceShaderIntegerDotProductProperties;
+
+typedef struct {
+  uint32_t sType;
+  void *pNext;
   uint32_t MSize;
   uint32_t NSize;
   uint32_t KSize;
@@ -626,6 +666,7 @@ typedef struct {
   // Buffer
   VkBuffer buf;
   VkDeviceMemory mem;
+  int slab_idx;      // >= 0 if sub-allocated from G.slabs[slab_idx], -1 if dedicated
   int64_t len;       // logical requested byte length
   int64_t alloc_len; // aligned actual Vulkan buffer length (multiple of 4)
   void *mapped;      // non-NULL only if host-visible fallback
@@ -641,10 +682,21 @@ typedef struct {
 } XvSlot;
 
 #define XV_STAGING_SIZE (32LL * 1024 * 1024)
+#define XV_SLAB_SIZE (256LL * 1024 * 1024)
+#define XV_SLAB_MAX_BUF (128LL * 1024 * 1024)
+#define XV_MAX_SLABS 128
 #define XV_POOL_MAX_SETS 4096u
 #define XV_POOL_MAX_DESC 32768u
 #define XV_MAX_POOLS 64
 #define XV_MAX_BINDINGS 16
+
+typedef struct {
+  VkDeviceMemory mem;
+  uint32_t mem_type;
+  int64_t size;
+  int64_t used;
+  int refs;
+} XvSlab;
 
 static struct {
   int initialized;
@@ -725,6 +777,8 @@ static struct {
   int has_fp16;
   int has_int8;
   int has_coop_matrix;
+  int has_int_dot;
+  int use_wave32;
 
   // Command pool, compute batch cmd/fence, transfer cmd/fence
   VkCommandPool cmd_pool;
@@ -769,6 +823,9 @@ static struct {
   int64_t live_buffers;
   int64_t cur_gpu_bytes;
   int64_t peak_gpu_bytes;
+
+  // DEVICE_LOCAL memory slab sub-allocator (huge-page friendly, cuts WDDM residency overhead)
+  XvSlab slabs[XV_MAX_SLABS];
 } G;
 
 static void set_err(const char *fmt, ...) {
@@ -1133,17 +1190,19 @@ static int xv_init(void) {
       ext_count = 0;
     }
   }
-  int ext_16bit = 0, ext_8bit = 0, ext_f16i8 = 0, ext_vmm = 0, ext_coop = 0;
+  int ext_16bit = 0, ext_8bit = 0, ext_f16i8 = 0, ext_vmm = 0, ext_coop = 0, ext_intdot = 0, ext_sgsc = 0;
   for (uint32_t i = 0; i < ext_count; i++) {
     if (strcmp(exts[i].extensionName, "VK_KHR_16bit_storage") == 0) ext_16bit = 1;
     else if (strcmp(exts[i].extensionName, "VK_KHR_8bit_storage") == 0) ext_8bit = 1;
     else if (strcmp(exts[i].extensionName, "VK_KHR_shader_float16_int8") == 0) ext_f16i8 = 1;
     else if (strcmp(exts[i].extensionName, "VK_KHR_vulkan_memory_model") == 0) ext_vmm = 1;
     else if (strcmp(exts[i].extensionName, "VK_KHR_cooperative_matrix") == 0) ext_coop = 1;
+    else if (strcmp(exts[i].extensionName, "VK_KHR_shader_integer_dot_product") == 0) ext_intdot = 1;
+    else if (strcmp(exts[i].extensionName, "VK_EXT_subgroup_size_control") == 0) ext_sgsc = 1;
   }
   free(exts);
 
-  // Query 16-bit/8-bit/float16/int8/memory-model/cooperative-matrix features and enable what's supported.
+  // Query 16-bit/8-bit/float16/int8/memory-model/cooperative-matrix/int-dot/subgroup-size features.
   VkPhysicalDevice16BitStorageFeatures f16s;
   memset(&f16s, 0, sizeof(f16s));
   f16s.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
@@ -1163,6 +1222,14 @@ static int xv_init(void) {
   VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcoop;
   memset(&fcoop, 0, sizeof(fcoop));
   fcoop.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+
+  VkPhysicalDeviceShaderIntegerDotProductFeatures fintdot;
+  memset(&fintdot, 0, sizeof(fintdot));
+  fintdot.sType = 1000280000u; // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES
+
+  VkPhysicalDeviceSubgroupSizeControlFeaturesEXT fsgsc;
+  memset(&fsgsc, 0, sizeof(fsgsc));
+  fsgsc.sType = 1000225002u; // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT
 
   VkPhysicalDeviceFeatures2 feats2;
   memset(&feats2, 0, sizeof(feats2));
@@ -1189,10 +1256,54 @@ static int xv_init(void) {
     *pnext_tail = &fcoop;
     pnext_tail = &fcoop.pNext;
   }
+  if (ext_intdot) {
+    *pnext_tail = &fintdot;
+    pnext_tail = &fintdot.pNext;
+  }
+  if (ext_sgsc) {
+    *pnext_tail = &fsgsc;
+    pnext_tail = &fsgsc.pNext;
+  }
   G.vkGetPhysicalDeviceFeatures2(G.phys, &feats2);
 
   G.has_fp16 = (f16s.storageBuffer16BitAccess && ff16i8.shaderFloat16) ? 1 : 0;
   G.has_int8 = (f8s.storageBuffer8BitAccess && ff16i8.shaderInt8) ? 1 : 0;
+
+  int int_dot_ok = 0;
+  if (ext_intdot && fintdot.shaderIntegerDotProduct) {
+    VkPhysicalDeviceShaderIntegerDotProductProperties dp_props;
+    memset(&dp_props, 0, sizeof(dp_props));
+    dp_props.sType = 1000280001u; // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES
+    VkPhysicalDeviceProperties2 dp_p2;
+    memset(&dp_p2, 0, sizeof(dp_p2));
+    dp_p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    dp_p2.pNext = &dp_props;
+    G.vkGetPhysicalDeviceProperties2(G.phys, &dp_p2);
+    if (dp_props.integerDotProduct4x8BitPackedSignedAccelerated) {
+      int_dot_ok = 1;
+    }
+  }
+  G.has_int_dot = int_dot_ok;
+
+  // On AMD RDNA (default subgroupSize=64, minSubgroupSize=32), Wave32 halves VGPR pressure
+  // and doubles wave latency hiding on SIMD32 compute units (unless XO_VULKAN_WAVE64=1).
+  int wave32_ok = 0;
+  if (ext_sgsc && fsgsc.subgroupSizeControl && G.subgroup_size == 64) {
+    VkPhysicalDeviceSubgroupSizeControlPropertiesEXT sgsc_props;
+    memset(&sgsc_props, 0, sizeof(sgsc_props));
+    sgsc_props.sType = 1000225000u; // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT
+    VkPhysicalDeviceProperties2 sg_p2;
+    memset(&sg_p2, 0, sizeof(sg_p2));
+    sg_p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    sg_p2.pNext = &sgsc_props;
+    G.vkGetPhysicalDeviceProperties2(G.phys, &sg_p2);
+    if (sgsc_props.minSubgroupSize <= 32u && sgsc_props.maxSubgroupSize >= 32u &&
+        (sgsc_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+      wave32_ok = 1;
+    }
+  }
+  const char *w32_env = getenv("XO_VULKAN_WAVE32");
+  G.use_wave32 = (wave32_ok && w32_env && w32_env[0] == '1') ? 1 : 0;
 
   // Verify 16x16x16 FP16*FP16->FP32 subgroup cooperative matrix support before enabling.
   int coop_16x16_ok = 0;
@@ -1230,7 +1341,7 @@ static int xv_init(void) {
   G.has_coop_matrix = coop_16x16_ok;
 
   // Build enabled extensions & feature pNext chain for vkCreateDevice.
-  const char *enabled_exts[8];
+  const char *enabled_exts[12];
   uint32_t enabled_ext_count = 0;
 
   VkPhysicalDevice16BitStorageFeatures en_f16s;
@@ -1252,6 +1363,14 @@ static int xv_init(void) {
   VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_fcoop;
   memset(&en_fcoop, 0, sizeof(en_fcoop));
   en_fcoop.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+
+  VkPhysicalDeviceShaderIntegerDotProductFeatures en_fintdot;
+  memset(&en_fintdot, 0, sizeof(en_fintdot));
+  en_fintdot.sType = 1000280000u;
+
+  VkPhysicalDeviceSubgroupSizeControlFeaturesEXT en_fsgsc;
+  memset(&en_fsgsc, 0, sizeof(en_fsgsc));
+  en_fsgsc.sType = 1000225002u;
 
   void *dev_pnext = NULL;
   if (f16s.storageBuffer16BitAccess) {
@@ -1296,9 +1415,24 @@ static int xv_init(void) {
     dev_pnext = &en_fcoop;
     enabled_exts[enabled_ext_count++] = "VK_KHR_cooperative_matrix";
   }
+  if (int_dot_ok) {
+    en_fintdot.shaderIntegerDotProduct = VK_TRUE;
+    en_fintdot.pNext = dev_pnext;
+    dev_pnext = &en_fintdot;
+    enabled_exts[enabled_ext_count++] = "VK_KHR_shader_integer_dot_product";
+  }
+  if (G.use_wave32) {
+    en_fsgsc.subgroupSizeControl = VK_TRUE;
+    en_fsgsc.pNext = dev_pnext;
+    dev_pnext = &en_fsgsc;
+    enabled_exts[enabled_ext_count++] = "VK_EXT_subgroup_size_control";
+  }
 
-  // Enable shaderInt16 in core features if supported (field index 49 in VkPhysicalDeviceFeatures).
-  // Keep enabled core features empty except what we explicitly query; we only need shaderFloat16/int8/16bit storage.
+  // Enable shaderInt16 (VkPhysicalDeviceFeatures field index 41) if supported.
+  VkPhysicalDeviceFeatures en_core;
+  memset(&en_core, 0, sizeof(en_core));
+  en_core._f[41] = feats2.features._f[41];
+
   float q_prio = 1.0f;
   VkDeviceQueueCreateInfo qci;
   memset(&qci, 0, sizeof(qci));
@@ -1315,6 +1449,7 @@ static int xv_init(void) {
   dci.pQueueCreateInfos = &qci;
   dci.enabledExtensionCount = enabled_ext_count;
   dci.ppEnabledExtensionNames = enabled_exts;
+  dci.pEnabledFeatures = &en_core;
 
   r = G.vkCreateDevice(G.phys, &dci, NULL, &G.dev);
   if (r != VK_SUCCESS) {
@@ -1508,6 +1643,11 @@ int64_t xv_has_coop_matrix(void) {
   return G.has_coop_matrix;
 }
 
+int64_t xv_has_int_dot(void) {
+  if (!xv_init()) return 0;
+  return G.has_int_dot;
+}
+
 int64_t xv_live(void) {
   return G.live_buffers;
 }
@@ -1639,6 +1779,11 @@ int64_t xv_load_pipeline(const unsigned char *spv, int64_t n, int64_t num_bufs, 
     return 0;
   }
 
+  VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT req_sg;
+  memset(&req_sg, 0, sizeof(req_sg));
+  req_sg.sType = 1000225001u; // VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT
+  req_sg.requiredSubgroupSize = 32u;
+
   VkComputePipelineCreateInfo cpci;
   memset(&cpci, 0, sizeof(cpci));
   cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -1646,11 +1791,19 @@ int64_t xv_load_pipeline(const unsigned char *spv, int64_t n, int64_t num_bufs, 
   cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
   cpci.stage.module = sm;
   cpci.stage.pName = "main";
+  if (G.use_wave32) {
+    cpci.stage.pNext = &req_sg;
+  }
   cpci.layout = layout;
   cpci.basePipelineIndex = -1;
 
   VkPipeline pipe = VK_NULL_HANDLE;
   r = G.vkCreateComputePipelines(G.dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe);
+  if (r != VK_SUCCESS && G.use_wave32) {
+    // Fallback to default subgroup size (e.g. cooperative matrix pipelines requiring native subgroup size).
+    cpci.stage.pNext = NULL;
+    r = G.vkCreateComputePipelines(G.dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe);
+  }
   G.vkDestroyShaderModule(G.dev, sm, NULL);
   if (r != VK_SUCCESS) {
     G.vkDestroyPipelineLayout(G.dev, layout, NULL);
@@ -1677,6 +1830,116 @@ int64_t xv_load_pipeline(const unsigned char *spv, int64_t n, int64_t num_bufs, 
   return h;
 }
 
+static int create_vk_buffer_slab(int64_t byte_size, VkFlags usage,
+                                 VkBuffer *out_buf, VkDeviceMemory *out_mem, int *out_slab) {
+  *out_slab = -1;
+  VkBufferCreateInfo bci;
+  memset(&bci, 0, sizeof(bci));
+  bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  bci.size = (VkDeviceSize)byte_size;
+  bci.usage = usage;
+  bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+  VkResult r = G.vkCreateBuffer(G.dev, &bci, NULL, out_buf);
+  if (r != VK_SUCCESS) {
+    set_err("vkCreateBuffer(%lld) failed: %d", (long long)byte_size, (int)r);
+    return 0;
+  }
+  VkMemoryRequirements req;
+  G.vkGetBufferMemoryRequirements(G.dev, *out_buf, &req);
+
+  uint32_t mem_idx = 0;
+  if (!find_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &mem_idx)) {
+    G.vkDestroyBuffer(G.dev, *out_buf, NULL);
+    *out_buf = VK_NULL_HANDLE;
+    return 0;
+  }
+
+  int64_t align = (int64_t)req.alignment;
+  if (align < 256) align = 256;
+  int64_t need = (int64_t)req.size;
+
+  // Sub-allocate buffers <= XV_SLAB_MAX_BUF from contiguous 256 MiB DEVICE_LOCAL slabs.
+  if (need <= XV_SLAB_MAX_BUF) {
+    int free_idx = -1;
+    for (int i = 0; i < XV_MAX_SLABS; i++) {
+      XvSlab *sl = &G.slabs[i];
+      if (!sl->mem) {
+        if (free_idx < 0) free_idx = i;
+        continue;
+      }
+      if (sl->mem_type != mem_idx) continue;
+      int64_t off = (sl->used + align - 1) & ~(align - 1);
+      if (off + need <= sl->size) {
+        r = G.vkBindBufferMemory(G.dev, *out_buf, sl->mem, (VkDeviceSize)off);
+        if (r != VK_SUCCESS) {
+          G.vkDestroyBuffer(G.dev, *out_buf, NULL);
+          *out_buf = VK_NULL_HANDLE;
+          set_err("vkBindBufferMemory(slab) failed: %d", (int)r);
+          return 0;
+        }
+        sl->used = off + need;
+        sl->refs++;
+        *out_mem = sl->mem;
+        *out_slab = i;
+        return 1;
+      }
+    }
+    if (free_idx >= 0) {
+      int64_t slab_sz = XV_SLAB_SIZE;
+      if (G.max_buffer > 0 && slab_sz > G.max_buffer) slab_sz = G.max_buffer;
+      if (slab_sz >= need) {
+        VkMemoryAllocateInfo mai;
+        memset(&mai, 0, sizeof(mai));
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = (VkDeviceSize)slab_sz;
+        mai.memoryTypeIndex = mem_idx;
+        VkDeviceMemory sm = VK_NULL_HANDLE;
+        if (G.vkAllocateMemory(G.dev, &mai, NULL, &sm) == VK_SUCCESS) {
+          r = G.vkBindBufferMemory(G.dev, *out_buf, sm, 0);
+          if (r == VK_SUCCESS) {
+            XvSlab *sl = &G.slabs[free_idx];
+            sl->mem = sm;
+            sl->mem_type = mem_idx;
+            sl->size = slab_sz;
+            sl->used = need;
+            sl->refs = 1;
+            *out_mem = sm;
+            *out_slab = free_idx;
+            return 1;
+          }
+          G.vkFreeMemory(G.dev, sm, NULL);
+        }
+      }
+    }
+  }
+
+  // Dedicated allocation for large buffers (> 128 MiB) or when slabs are full.
+  VkMemoryAllocateInfo mai;
+  memset(&mai, 0, sizeof(mai));
+  mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  mai.allocationSize = req.size;
+  mai.memoryTypeIndex = mem_idx;
+
+  r = G.vkAllocateMemory(G.dev, &mai, NULL, out_mem);
+  if (r != VK_SUCCESS) {
+    G.vkDestroyBuffer(G.dev, *out_buf, NULL);
+    *out_buf = VK_NULL_HANDLE;
+    set_err("vkAllocateMemory(%lld) failed: %d", (long long)req.size, (int)r);
+    return 0;
+  }
+  r = G.vkBindBufferMemory(G.dev, *out_buf, *out_mem, 0);
+  if (r != VK_SUCCESS) {
+    G.vkFreeMemory(G.dev, *out_mem, NULL);
+    G.vkDestroyBuffer(G.dev, *out_buf, NULL);
+    *out_buf = VK_NULL_HANDLE;
+    *out_mem = VK_NULL_HANDLE;
+    set_err("vkBindBufferMemory failed: %d", (int)r);
+    return 0;
+  }
+  return 1;
+}
+
 static int64_t alloc_gpu_buf(int64_t n, int zero_it) {
   if (!xv_init()) return 0;
   if (n < 0) {
@@ -1696,9 +1959,10 @@ static int64_t alloc_gpu_buf(int64_t n, int zero_it) {
   VkBuffer buf = VK_NULL_HANDLE;
   VkDeviceMemory mem = VK_NULL_HANDLE;
   void *mapped = NULL;
+  int slab_idx = -1;
 
-  // Prefer DEVICE_LOCAL (full VRAM speed on dGPU and 51 GiB UMA heap on AMD iGPU).
-  if (!create_vk_buffer(alloc_len, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &buf, &mem)) {
+  // Prefer slab-suballocated DEVICE_LOCAL (256 MiB huge-page slabs).
+  if (!create_vk_buffer_slab(alloc_len, usage, &buf, &mem, &slab_idx)) {
     // Fallback to HOST_VISIBLE | HOST_COHERENT.
     if (!create_vk_buffer(alloc_len, usage,
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -1711,14 +1975,23 @@ static int64_t alloc_gpu_buf(int64_t n, int zero_it) {
   int64_t h = alloc_slot();
   if (h == 0) {
     if (mapped) G.vkUnmapMemory(G.dev, mem);
-    G.vkFreeMemory(G.dev, mem, NULL);
     G.vkDestroyBuffer(G.dev, buf, NULL);
+    if (slab_idx >= 0) {
+      G.slabs[slab_idx].refs--;
+      if (G.slabs[slab_idx].refs <= 0) {
+        G.vkFreeMemory(G.dev, G.slabs[slab_idx].mem, NULL);
+        memset(&G.slabs[slab_idx], 0, sizeof(XvSlab));
+      }
+    } else {
+      G.vkFreeMemory(G.dev, mem, NULL);
+    }
     return 0;
   }
   XvSlot *s = &G.slots[h];
   s->kind = XV_KIND_BUFFER;
   s->buf = buf;
   s->mem = mem;
+  s->slab_idx = slab_idx;
   s->len = n;
   s->alloc_len = alloc_len;
   s->mapped = mapped;
@@ -1918,7 +2191,16 @@ void xv_free(int64_t handle) {
   if (s->kind == XV_KIND_BUFFER) {
     if (s->mapped) G.vkUnmapMemory(G.dev, s->mem);
     if (s->buf) G.vkDestroyBuffer(G.dev, s->buf, NULL);
-    if (s->mem) G.vkFreeMemory(G.dev, s->mem, NULL);
+    if (s->slab_idx >= 0 && s->slab_idx < XV_MAX_SLABS) {
+      XvSlab *sl = &G.slabs[s->slab_idx];
+      sl->refs--;
+      if (sl->refs <= 0 && sl->mem) {
+        G.vkFreeMemory(G.dev, sl->mem, NULL);
+        memset(sl, 0, sizeof(XvSlab));
+      }
+    } else if (s->mem) {
+      G.vkFreeMemory(G.dev, s->mem, NULL);
+    }
     G.live_buffers--;
     G.cur_gpu_bytes -= s->alloc_len;
   } else if (s->kind == XV_KIND_PIPELINE) {
@@ -2175,9 +2457,9 @@ static VkDescriptorSet alloc_desc_set(VkDescriptorSetLayout dsl) {
   }
 }
 
-int64_t xv_dispatch(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
-                    int64_t gx, int64_t gy, int64_t gz,
-                    const uint32_t *params, int64_t count) {
+static int64_t xv_dispatch_impl(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
+                                int64_t gx, int64_t gy, int64_t gz,
+                                const uint32_t *params, int64_t count, int with_barrier) {
   if (!G.in_batch) {
     set_err("xv_dispatch called outside xv_begin..xv_commit");
     return -1;
@@ -2196,8 +2478,8 @@ int64_t xv_dispatch(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
     return 0;
   }
 
-  // Memory barrier between consecutive compute dispatches.
-  if (G.batch_dispatches > 0) {
+  // Memory barrier between consecutive compute dispatches when requested.
+  if (with_barrier && G.batch_dispatches > 0) {
     VkMemoryBarrier mb;
     memset(&mb, 0, sizeof(mb));
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -2256,6 +2538,18 @@ int64_t xv_dispatch(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
   G.vkCmdDispatch(G.batch_cmd, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz);
   G.batch_dispatches++;
   return 0;
+}
+
+int64_t xv_dispatch(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
+                    int64_t gx, int64_t gy, int64_t gz,
+                    const uint32_t *params, int64_t count) {
+  return xv_dispatch_impl(pipeline, bufs, buf_count, gx, gy, gz, params, count, 1);
+}
+
+int64_t xv_dispatch_nb(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
+                       int64_t gx, int64_t gy, int64_t gz,
+                       const uint32_t *params, int64_t count) {
+  return xv_dispatch_impl(pipeline, bufs, buf_count, gx, gy, gz, params, count, 0);
 }
 
 int64_t xv_commit(void) {

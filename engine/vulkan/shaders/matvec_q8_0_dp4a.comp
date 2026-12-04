@@ -1,0 +1,108 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+
+// DP4A Q8_0 decode matvec using Q8_1 quantized activations + dotPacked4x8EXT.
+// 1 lane per 32-weight block, 64 blocks in parallel, 4 rows per WG.
+// Dispatch: gx = (M + 3) / 4, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint16_t w[]; };
+layout(set = 0, binding = 1) readonly buffer BufQX { int qx[]; };
+layout(set = 0, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags; // bit 0: add to y
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+int load_i32(uint off16) {
+  return int(uint(w[off16]) | (uint(w[off16 + 1u]) << 16u));
+}
+
+float q8_row(uint base,
+             int x0, int x1, int x2, int x3, int x4, int x5, int x6, int x7,
+             float dx) {
+  float d = unpackHalf2x16(uint(w[base])).x;
+  uint qb = base + 1u;
+  int acc = dotPacked4x8EXT(load_i32(qb),       x0)
+          + dotPacked4x8EXT(load_i32(qb + 2u),  x1)
+          + dotPacked4x8EXT(load_i32(qb + 4u),  x2)
+          + dotPacked4x8EXT(load_i32(qb + 6u),  x3)
+          + dotPacked4x8EXT(load_i32(qb + 8u),  x4)
+          + dotPacked4x8EXT(load_i32(qb + 10u), x5)
+          + dotPacked4x8EXT(load_i32(qb + 12u), x6)
+          + dotPacked4x8EXT(load_i32(qb + 14u), x7);
+  return (d * dx) * float(acc);
+}
+
+void main() {
+  uint row0 = gl_WorkGroupID.x << 2u;
+  uint t = gl_WorkGroupID.y;
+  if (row0 >= p.M) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint nb = p.K >> 5u;
+  uint stride = nb * 17u;
+  uint b0 = row0 * stride;
+  uint b1 = b0 + stride;
+  uint b2 = b1 + stride;
+  uint b3 = b2 + stride;
+  bool v1 = (row0 + 1u) < p.M;
+  bool v2 = (row0 + 2u) < p.M;
+  bool v3 = (row0 + 3u) < p.M;
+
+  uint qx_tok = t * nb;
+
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+  for (uint b = tid; b < nb; b += 64u) {
+    uint qb = (qx_tok + b) * 12u;
+    int x0 = qx[qb];      int x1 = qx[qb + 1u]; int x2 = qx[qb + 2u]; int x3 = qx[qb + 3u];
+    int x4 = qx[qb + 4u]; int x5 = qx[qb + 5u]; int x6 = qx[qb + 6u]; int x7 = qx[qb + 7u];
+    float dx = intBitsToFloat(qx[qb + 8u]);
+    uint bo = b * 17u;
+    acc0 += q8_row(b0 + bo, x0, x1, x2, x3, x4, x5, x6, x7, dx);
+    if (v1) acc1 += q8_row(b1 + bo, x0, x1, x2, x3, x4, x5, x6, x7, dx);
+    if (v2) acc2 += q8_row(b2 + bo, x0, x1, x2, x3, x4, x5, x6, x7, dx);
+    if (v3) acc3 += q8_row(b3 + bo, x0, x1, x2, x3, x4, x5, x6, x7, dx);
+  }
+
+  float r0 = wg_sum(acc0);
+  uint dst0 = p.out_off + t * p.M + row0;
+  if (tid == 0u) {
+    if ((p.flags & 1u) != 0u) y[dst0] += r0; else y[dst0] = r0;
+  }
+  if (v1) {
+    float r1 = wg_sum(acc1);
+    if (tid == 0u) { if ((p.flags & 1u) != 0u) y[dst0 + 1u] += r1; else y[dst0 + 1u] = r1; }
+  }
+  if (v2) {
+    float r2 = wg_sum(acc2);
+    if (tid == 0u) { if ((p.flags & 1u) != 0u) y[dst0 + 2u] += r2; else y[dst0 + 2u] = r2; }
+  }
+  if (v3) {
+    float r3 = wg_sum(acc3);
+    if (tid == 0u) { if ((p.flags & 1u) != 0u) y[dst0 + 3u] += r3; else y[dst0 + 3u] = r3; }
+  }
+}

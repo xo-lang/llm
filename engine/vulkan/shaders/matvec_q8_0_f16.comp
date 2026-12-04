@@ -1,0 +1,88 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// GGML Q8_0 ultra-fast FP16-packed 4-row decode matvec using aligned uint16_t storage loads.
+// 8 lanes per 32-weight block (4 weights/lane, 8 blocks/iter per 64-lane WG).
+// Dispatch: gx = (M + 3) / 4, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint16_t w16[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { vec4 x4[]; };
+layout(set = 0, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags; // bit 0: accumulate into y
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+float q8_4_dot(uint hb, uint l, f16vec2 xa, f16vec2 xb) {
+  float d = unpackHalf2x16(uint(w16[hb])).x;
+  uint u0 = uint(w16[hb + 1u + (l << 1u)]);
+  uint u1 = uint(w16[hb + 2u + (l << 1u)]);
+  f16vec2 qa = f16vec2(float16_t(bitfieldExtract(int(u0), 0, 8)), float16_t(bitfieldExtract(int(u0), 8, 8)));
+  f16vec2 qb = f16vec2(float16_t(bitfieldExtract(int(u1), 0, 8)), float16_t(bitfieldExtract(int(u1), 8, 8)));
+  f16vec2 p = fma(qb, xb, qa * xa);
+  return d * (float(p.x) + float(p.y));
+}
+
+void main() {
+  uint row0 = gl_WorkGroupID.x << 2u;
+  uint t = gl_WorkGroupID.y;
+  if (row0 >= p.M) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint blk_id = tid >> 3u; // 0..7 (8 blocks in parallel)
+  uint l = tid & 7u;       // 0..7 (4 weights/lane = 1 vec4)
+
+  uint nb = p.K >> 5u;
+  uint stride = nb * 17u;  // 17 uint16_t = 34 bytes/block
+  uint b0 = row0 * stride;
+  bool v1 = (row0 + 1u) < p.M;
+  bool v2 = (row0 + 2u) < p.M;
+  bool v3 = (row0 + 3u) < p.M;
+
+  uint x4_base = (p.x_off + t * p.K) >> 2u;
+
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  for (uint b = blk_id; b < nb; b += 8u) {
+    vec4 xv = x4[x4_base + (b << 3u) + l];
+    f16vec2 xa = f16vec2(xv.xy);
+    f16vec2 xb = f16vec2(xv.zw);
+    uint bo = b * 17u;
+    a0 += q8_4_dot(b0 + bo, l, xa, xb);
+    if (v1) a1 += q8_4_dot(b0 + stride + bo, l, xa, xb);
+    if (v2) a2 += q8_4_dot(b0 + 2u * stride + bo, l, xa, xb);
+    if (v3) a3 += q8_4_dot(b0 + 3u * stride + bo, l, xa, xb);
+  }
+
+  uint dst0 = p.out_off + t * p.M + row0;
+  bool acc_y = (p.flags & 1u) != 0u;
+
+  float s0 = wg_sum(a0);
+  if (tid == 0u) { if (acc_y) y[dst0] += s0; else y[dst0] = s0; }
+  if (v1) { float s1 = wg_sum(a1); if (tid == 0u) { if (acc_y) y[dst0 + 1u] += s1; else y[dst0 + 1u] = s1; } }
+  if (v2) { float s2 = wg_sum(a2); if (tid == 0u) { if (acc_y) y[dst0 + 2u] += s2; else y[dst0 + 2u] = s2; } }
+  if (v3) { float s3 = wg_sum(a3); if (tid == 0u) { if (acc_y) y[dst0 + 3u] += s3; else y[dst0 + 3u] = s3; } }
+}

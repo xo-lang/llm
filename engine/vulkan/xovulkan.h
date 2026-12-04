@@ -20,6 +20,7 @@ int64_t xv_subgroup_size(void);
 int64_t xv_has_fp16(void);
 int64_t xv_has_int8(void);
 int64_t xv_has_coop_matrix(void);
+int64_t xv_has_int_dot(void);
 int64_t xv_live(void);
 int64_t xv_peak_footprint(void);
 int64_t xv_now_us(void);
@@ -56,6 +57,9 @@ int64_t xv_begin(void);
 int64_t xv_dispatch(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
                     int64_t gx, int64_t gy, int64_t gz,
                     const uint32_t *params, int64_t count);
+int64_t xv_dispatch_nb(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
+                       int64_t gx, int64_t gy, int64_t gz,
+                       const uint32_t *params, int64_t count);
 int64_t xv_commit(void);
 int64_t xv_run(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
                int64_t gx, int64_t gy, int64_t gz,

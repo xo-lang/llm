@@ -1,0 +1,107 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Qwen 3.5 full-attention QKV preparation writing FP16 KV cache with optional ring-buffer cap.
+// Dispatch: gx = heads + 2 * kvh, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQRaw { float qraw[]; };
+layout(set = 0, binding = 1) readonly buffer BufKRaw { float kraw[]; };
+layout(set = 0, binding = 2) readonly buffer BufVRaw { float vraw[]; };
+layout(set = 0, binding = 3) readonly buffer BufWQ { float wq[]; };
+layout(set = 0, binding = 4) readonly buffer BufWK { float wk[]; };
+layout(set = 0, binding = 5) writeonly buffer BufQ { float q_out[]; };
+layout(set = 0, binding = 6) writeonly buffer BufGate { float gate_out[]; };
+layout(set = 0, binding = 7) writeonly buffer BufKeys { float16_t keys[]; };
+layout(set = 0, binding = 8) writeonly buffer BufVals { float16_t vals[]; };
+
+layout(push_constant) uniform Params {
+  uint hd;
+  uint heads;
+  uint kvh;
+  uint eps_bits;
+  uint pos;
+  uint theta_bits;
+  uint R;
+  uint n_toks;
+  uint kv_cap; // 0 = linear [pos+t], >0 = ring [(pos+t) % kv_cap]
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+void main() {
+  uint g = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (g >= p.heads + 2u * p.kvh || t >= p.n_toks) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint hd = p.hd;
+  uint at = p.pos + t;
+  uint slot = (p.kv_cap > 0u) ? (at % p.kv_cap) : at;
+
+  if (g >= p.heads + p.kvh) {
+    uint vh = g - p.heads - p.kvh;
+    uint src = (t * p.kvh + vh) * hd;
+    uint dst = (slot * p.kvh + vh) * hd;
+    for (uint i = tid; i < hd; i += 64u) {
+      vals[dst + i] = float16_t(vraw[src + i]);
+    }
+    return;
+  }
+
+  bool isq = g < p.heads;
+  uint hi = isq ? g : (g - p.heads);
+  uint src_base = isq ? ((t * p.heads + hi) * 2u * hd) : ((t * p.kvh + hi) * hd);
+
+  float ss = 0.0;
+  for (uint i = tid; i < hd; i += 64u) {
+    float v = isq ? qraw[src_base + i] : kraw[src_base + i];
+    ss += v * v;
+  }
+  float total = wg_sum(ss);
+  float r = inversesqrt(total / float(hd) + uintBitsToFloat(p.eps_bits));
+
+  uint hf = p.R >> 1u;
+  float theta = uintBitsToFloat(p.theta_bits);
+  float fpos = float(at);
+
+  for (uint i = tid; i < hd; i += 64u) {
+    float x;
+    if (i < p.R) {
+      uint lo = (i < hf) ? i : (i - hf);
+      float va = (isq ? qraw[src_base + lo] : kraw[src_base + lo]) * r * (isq ? wq[lo] : wk[lo]);
+      float vb = (isq ? qraw[src_base + lo + hf] : kraw[src_base + lo + hf]) * r * (isq ? wq[lo + hf] : wk[lo + hf]);
+      float ang = fpos * exp(-float(lo) * log(theta) / float(hf));
+      float cs = cos(ang);
+      float sn = sin(ang);
+      x = (i < hf) ? (va * cs - vb * sn) : (va * sn + vb * cs);
+    } else {
+      x = (isq ? qraw[src_base + i] : kraw[src_base + i]) * r * (isq ? wq[i] : wk[i]);
+    }
+
+    if (isq) {
+      uint qdst = (t * p.heads + hi) * hd + i;
+      q_out[qdst] = x;
+      gate_out[qdst] = qraw[src_base + hd + i];
+    } else {
+      uint kdst = (slot * p.kvh + hi) * hd + i;
+      keys[kdst] = float16_t(x);
+    }
+  }
+}

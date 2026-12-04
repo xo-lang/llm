@@ -7,9 +7,10 @@ const SPV_Q35_QK_NORM: Bytes = embed("shaders/q35_qk_norm.spv")
 const SPV_Q35_DELTA: Bytes = embed("shaders/q35_delta.spv")
 const SPV_Q35_GNORM: Bytes = embed("shaders/q35_gnorm.spv")
 const SPV_Q35_QKV_PREP: Bytes = embed("shaders/q35_qkv_prep.spv")
+const SPV_Q35_QKV_PREP_F16: Bytes = embed("shaders/q35_qkv_prep_f16.spv")
 const SPV_Q35_AGATE: Bytes = embed("shaders/q35_agate.spv")
 
-const Q35_CHUNK = 64
+const Q35_CHUNK = 128
 
 struct Q35Kernels {
   core: CoreKernels
@@ -18,6 +19,7 @@ struct Q35Kernels {
   delta: Int
   gnorm: Int
   qkv_prep: Int
+  qkv_prep_f16: Int
   agate: Int
 }
 
@@ -81,6 +83,7 @@ struct Q35Model {
   head: QWeight
   layers: List[Q35Layer]
   weight_bytes: Int
+  fp16_kv: Bool
   // Scratch buffers (sized for Q35_CHUNK tokens)
   ids_buf: Int
   x: Int
@@ -116,6 +119,7 @@ fn empty_qw() -> QWeight {
 
 fn load_q35_kernels() -> Q35Kernels ! Str uses ffi {
   let core = load_core_kernels()?
+  let qkv_f16 = if core.attention_f16 != 0 { load_pipe_opt(SPV_Q35_QKV_PREP_F16, 9, 9) } else { 0 }
   Ok(Q35Kernels{
     core: core,
     conv: load_pipe("q35_conv", SPV_Q35_CONV, 4, 2)?,
@@ -123,6 +127,7 @@ fn load_q35_kernels() -> Q35Kernels ! Str uses ffi {
     delta: load_pipe("q35_delta", SPV_Q35_DELTA, 9, 7)?,
     gnorm: load_pipe("q35_gnorm", SPV_Q35_GNORM, 4, 4)?,
     qkv_prep: load_pipe("q35_qkv_prep", SPV_Q35_QKV_PREP, 9, 8)?,
+    qkv_prep_f16: qkv_f16,
     agate: load_pipe("q35_agate", SPV_Q35_AGATE, 2, 1)?,
   })
 }
@@ -251,8 +256,8 @@ fn load_qwen35_gguf(f: GgufFile, max_pos0: Int) -> Q35Model ! Str uses ffi {
         wo: wo,
         q_norm: qn,
         k_norm: kn,
-        keys: alloc_f32(max_pos * kvw)?,
-        values: alloc_f32(max_pos * kvw)?,
+        keys: if ks.qkv_prep_f16 != 0 && ks.core.attention_f16 != 0 { alloc_f16(max_pos * kvw)? } else { alloc_f32(max_pos * kvw)? },
+        values: if ks.qkv_prep_f16 != 0 && ks.core.attention_f16 != 0 { alloc_f16(max_pos * kvw)? } else { alloc_f32(max_pos * kvw)? },
         ffn_gate: fg,
         ffn_up: fu,
         ffn_down: fd,
@@ -285,6 +290,7 @@ fn load_qwen35_gguf(f: GgufFile, max_pos0: Int) -> Q35Model ! Str uses ffi {
     head: head,
     layers: layers,
     weight_bytes: total_bytes,
+    fp16_kv: ks.qkv_prep_f16 != 0 && ks.core.attention_f16 != 0,
     ids_buf: alloc_f32(Q35_CHUNK)?,
     x: alloc_f32(Q35_CHUNK * h)?,
     h: alloc_f32(Q35_CHUNK * h)?,
@@ -382,11 +388,12 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
     let _r0 = dispatch(c.rmsnorm, [m.x, ly.attn_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
 
     if ly.linear {
-      // DeltaNet projections
-      let _r1 = dispatch_linear(c, ly.qkv, m.h, m.qkv_buf, n, 0, 0, false)
-      let _r2 = dispatch_linear(c, ly.gate, m.h, m.z_buf, n, 0, 0, false)
-      let _r3 = dispatch_linear(c, ly.alpha, m.h, m.a_buf, n, 0, 0, false)
-      let _r4 = dispatch_linear(c, ly.beta, m.h, m.b_buf, n, 0, 0, false)
+      // DeltaNet projections (quantize m.h once for DP4A; independent writes run without inter-projection barriers)
+      let pq = dispatch_quant_x(c, m.h, m.hidden, 0, n)
+      let _r1 = dispatch_linear_q8(c, ly.qkv, m.h, m.qkv_buf, n, 0, 0, false, true, pq)
+      let _r2 = dispatch_linear_q8(c, ly.gate, m.h, m.z_buf, n, 0, 0, false, false, pq)
+      let _r3 = dispatch_linear_q8(c, ly.alpha, m.h, m.a_buf, n, 0, 0, false, false, pq)
+      let _r4 = dispatch_linear_q8(c, ly.beta, m.h, m.b_buf, n, 0, 0, false, false, pq)
       if has_lora {
         let ll = lora.layers[li]
         let _la1 = dispatch_lora(c, m.h, 0, m.hidden, ll.qkv.a, ll.qkv.b, lora.tmp, m.qkv_buf, 0, ly.qkv.rows, n, lora.rank, lora.scale)
@@ -410,17 +417,22 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
       }
     } else {
       // Full GQA attention with output gate and partial RoPE
-      let _r1 = dispatch_linear(c, ly.wq, m.h, m.qraw, n, 0, 0, false)
-      let _r2 = dispatch_linear(c, ly.wk, m.h, m.kraw, n, 0, 0, false)
-      let _r3 = dispatch_linear(c, ly.wv, m.h, m.vraw, n, 0, 0, false)
+      let pq = dispatch_quant_x(c, m.h, m.hidden, 0, n)
+      let _r1 = dispatch_linear_q8(c, ly.wq, m.h, m.qraw, n, 0, 0, false, true, pq)
+      let _r2 = dispatch_linear_q8(c, ly.wk, m.h, m.kraw, n, 0, 0, false, false, pq)
+      let _r3 = dispatch_linear_q8(c, ly.wv, m.h, m.vraw, n, 0, 0, false, false, pq)
       if has_lora {
         let ll = lora.layers[li]
         let _la1 = dispatch_lora(c, m.h, 0, m.hidden, ll.q.a, ll.q.b, lora.tmp, m.qraw, 0, ly.wq.rows, n, lora.rank, lora.scale)
         let _la2 = dispatch_lora(c, m.h, 0, m.hidden, ll.k.a, ll.k.b, lora.tmp, m.kraw, 0, ly.wk.rows, n, lora.rank, lora.scale)
         let _la3 = dispatch_lora(c, m.h, 0, m.hidden, ll.v.a, ll.v.b, lora.tmp, m.vraw, 0, ly.wv.rows, n, lora.rank, lora.scale)
       }
-      let _r4 = dispatch(ks.qkv_prep, [m.qraw, m.kraw, m.vraw, ly.q_norm, ly.k_norm, m.q_buf, m.agate_buf, ly.keys, ly.values], m.heads + 2 * m.kvh, n, 1, [u32(m.hd), u32(m.heads), u32(m.kvh), eps, u32(pos), theta, u32(m.rot), u32(n)])
-      let _r5 = dispatch_attention(c, m.q_buf, ly.keys, ly.values, m.att_buf, m.heads, m.kvh, m.hd, pos, scale, n, 0)
+      if m.fp16_kv {
+        let _r4 = dispatch(ks.qkv_prep_f16, [m.qraw, m.kraw, m.vraw, ly.q_norm, ly.k_norm, m.q_buf, m.agate_buf, ly.keys, ly.values], m.heads + 2 * m.kvh, n, 1, [u32(m.hd), u32(m.heads), u32(m.kvh), eps, u32(pos), theta, u32(m.rot), u32(n), u32(0)])
+      } else {
+        let _r4 = dispatch(ks.qkv_prep, [m.qraw, m.kraw, m.vraw, ly.q_norm, ly.k_norm, m.q_buf, m.agate_buf, ly.keys, ly.values], m.heads + 2 * m.kvh, n, 1, [u32(m.hd), u32(m.heads), u32(m.kvh), eps, u32(pos), theta, u32(m.rot), u32(n)])
+      }
+      let _r5 = dispatch_attention_kv(c, m.q_buf, ly.keys, ly.values, m.att_buf, m.heads, m.kvh, m.hd, pos, scale, n, 0, 0, m.fp16_kv)
       let _r6 = dispatch(ks.agate, [m.att_buf, m.agate_buf], div_ceil(n * m.heads * m.hd, 64), 1, 1, [u32(n * m.heads * m.hd)])
       let _r7 = dispatch_linear(c, ly.wo, m.att_buf, m.x, n, 0, 0, true)
       if has_lora {
@@ -431,14 +443,19 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
 
     // Post-attention RMSNorm + Dense SwiGLU FFN + residual
     let _f0 = dispatch(c.rmsnorm, [m.x, ly.post_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
-    let _f1 = dispatch_linear(c, ly.ffn_gate, m.h, m.fg, n, 0, 0, false)
-    let _f2 = dispatch_linear(c, ly.ffn_up, m.h, m.fu, n, 0, 0, false)
-    if has_lora {
-      let ll = lora.layers[li]
-      let _lf1 = dispatch_lora(c, m.h, 0, m.hidden, ll.gate.a, ll.gate.b, lora.tmp, m.fg, 0, m.inter, n, lora.rank, lora.scale)
-      let _lf2 = dispatch_lora(c, m.h, 0, m.hidden, ll.up.a, ll.up.b, lora.tmp, m.fu, 0, m.inter, n, lora.rank, lora.scale)
+    if !has_lora && dispatch_fused_ffn_q4k(c, ly.ffn_gate, ly.ffn_up, m.h, m.ff, n, 0) {
+      // Fused Q4_K gate+up+SiLU wrote directly into m.ff
+    } else {
+      let pq_f = dispatch_quant_x(c, m.h, m.hidden, 0, n)
+      let _f1 = dispatch_linear_q8(c, ly.ffn_gate, m.h, m.fg, n, 0, 0, false, true, pq_f)
+      let _f2 = dispatch_linear_q8(c, ly.ffn_up, m.h, m.fu, n, 0, 0, false, false, pq_f)
+      if has_lora {
+        let ll = lora.layers[li]
+        let _lf1 = dispatch_lora(c, m.h, 0, m.hidden, ll.gate.a, ll.gate.b, lora.tmp, m.fg, 0, m.inter, n, lora.rank, lora.scale)
+        let _lf2 = dispatch_lora(c, m.h, 0, m.hidden, ll.up.a, ll.up.b, lora.tmp, m.fu, 0, m.inter, n, lora.rank, lora.scale)
+      }
+      let _f3 = dispatch(c.silu_mul, [m.fg, m.fu, m.ff], div_ceil(n * m.inter, 64), 1, 1, [u32(n * m.inter)])
     }
-    let _f3 = dispatch(c.silu_mul, [m.fg, m.fu, m.ff], div_ceil(n * m.inter, 64), 1, 1, [u32(n * m.inter)])
     let _f4 = dispatch_linear(c, ly.ffn_down, m.ff, m.x, n, 0, 0, true)
     if has_lora {
       let ll = lora.layers[li]
@@ -446,7 +463,7 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
     }
 
     // Flush periodically to stay well below Windows' 2s WDDM GPU TDR timeout on low-CU iGPUs.
-    let flush_every = if n > 8 { 2 } else if n > 1 { 4 } else { 16 }
+    let flush_every = if n > 8 { 2 } else if n > 1 { 4 } else { 32 }
     if (li + 1) % flush_every == 0 && (li + 1) < m.layers.len() {
       let chunk_us = vk.xv_commit()
       if chunk_us < 0 {

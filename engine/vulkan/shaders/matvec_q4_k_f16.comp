@@ -1,0 +1,139 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// GGML Q4_K low-VGPR high-occupancy FP16-packed 4-row decode matvec.
+// 16 lanes per 256-weight superblock (16 weights/lane, 4 superblocks/iter per 64-lane WG),
+// keeping only 8 f16vec2 activations live in VGPRs for maximum wave occupancy and DDR5 latency hiding.
+// Dispatch: gx = (M + 3) / 4, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { vec4 x4[]; };
+layout(set = 0, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags; // bit 0: accumulate into y
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+float q4k_16_dot(uint base, uint l, uint chunk,
+                 f16vec2 xl0, f16vec2 xl1, f16vec2 xl2, f16vec2 xl3,
+                 f16vec2 xh0, f16vec2 xh1, f16vec2 xh2, f16vec2 xh3,
+                 float sum_lo, float sum_hi) {
+  vec2 dm = unpackHalf2x16(w[base]);
+  uint s0 = w[base + 1u];
+  uint s1 = w[base + 2u];
+  uint s2 = w[base + 3u];
+
+  uint sc_lo, mn_lo, sc_hi, mn_hi;
+  if (chunk < 2u) {
+    uint sh = chunk << 4u;
+    sc_lo = (s0 >> sh) & 63u;
+    mn_lo = (s1 >> sh) & 63u;
+    sc_hi = (s0 >> (sh + 8u)) & 63u;
+    mn_hi = (s1 >> (sh + 8u)) & 63u;
+  } else {
+    uint sh = (chunk - 2u) << 4u;
+    uint b0 = (s2 >> sh) & 0xFFu;
+    uint b1 = (s2 >> (sh + 8u)) & 0xFFu;
+    sc_lo = (b0 & 0x0Fu) | (((s0 >> (sh + 6u)) & 3u) << 4u);
+    mn_lo = (b0 >> 4u)   | (((s1 >> (sh + 6u)) & 3u) << 4u);
+    sc_hi = (b1 & 0x0Fu) | (((s0 >> (sh + 14u)) & 3u) << 4u);
+    mn_hi = (b1 >> 4u)   | (((s1 >> (sh + 14u)) & 3u) << 4u);
+  }
+
+  uint qbase = base + 4u + (l << 1u);
+  uint qw0 = w[qbase];
+  uint qw1 = w[qbase + 1u];
+
+  f16vec2 plo = f16vec2(float16_t(qw0 & 0xFu), float16_t((qw0 >> 8u) & 0xFu)) * xl0;
+  plo = fma(f16vec2(float16_t((qw0 >> 16u) & 0xFu), float16_t((qw0 >> 24u) & 0xFu)), xl1, plo);
+  plo = fma(f16vec2(float16_t(qw1 & 0xFu),         float16_t((qw1 >> 8u) & 0xFu)),  xl2, plo);
+  plo = fma(f16vec2(float16_t((qw1 >> 16u) & 0xFu), float16_t((qw1 >> 24u) & 0xFu)), xl3, plo);
+
+  f16vec2 phi = f16vec2(float16_t((qw0 >> 4u) & 0xFu), float16_t((qw0 >> 12u) & 0xFu)) * xh0;
+  phi = fma(f16vec2(float16_t((qw0 >> 20u) & 0xFu), float16_t(qw0 >> 28u)),          xh1, phi);
+  phi = fma(f16vec2(float16_t((qw1 >> 4u) & 0xFu),  float16_t((qw1 >> 12u) & 0xFu)), xh2, phi);
+  phi = fma(f16vec2(float16_t((qw1 >> 20u) & 0xFu), float16_t(qw1 >> 28u)),          xh3, phi);
+
+  float dlo = float(plo.x) + float(plo.y);
+  float dhi = float(phi.x) + float(phi.y);
+  return (dm.x * float(sc_lo) * dlo - dm.y * float(mn_lo) * sum_lo)
+       + (dm.x * float(sc_hi) * dhi - dm.y * float(mn_hi) * sum_hi);
+}
+
+void main() {
+  uint row0 = gl_WorkGroupID.x << 2u;
+  uint t = gl_WorkGroupID.y;
+  if (row0 >= p.M) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint sb_id = tid >> 4u;  // 0..3 (4 superblocks in parallel)
+  uint l = tid & 15u;      // 0..15 (2 uint32s = 16 weights/lane)
+  uint chunk = l >> 2u;    // 0..3
+  uint q4 = l & 3u;        // 0..3
+
+  uint nb = p.K >> 8u;
+  uint stride = nb * 36u;
+  uint b0 = row0 * stride;
+  bool v1 = (row0 + 1u) < p.M;
+  bool v2 = (row0 + 2u) < p.M;
+  bool v3 = (row0 + 3u) < p.M;
+
+  uint x4_base = (p.x_off + t * p.K) >> 2u;
+  uint x4_rel = (chunk << 4u) + (q4 << 1u);
+
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  for (uint b = sb_id; b < nb; b += 4u) {
+    uint xb = x4_base + (b << 6u) + x4_rel;
+    vec4 vl0 = x4[xb];
+    vec4 vl1 = x4[xb + 1u];
+    vec4 vh0 = x4[xb + 8u];
+    vec4 vh1 = x4[xb + 9u];
+
+    vec4 sl = vl0 + vl1;
+    vec4 sh = vh0 + vh1;
+    float sum_lo = (sl.x + sl.y) + (sl.z + sl.w);
+    float sum_hi = (sh.x + sh.y) + (sh.z + sh.w);
+
+    f16vec2 xl0 = f16vec2(vl0.xy), xl1 = f16vec2(vl0.zw);
+    f16vec2 xl2 = f16vec2(vl1.xy), xl3 = f16vec2(vl1.zw);
+    f16vec2 xh0 = f16vec2(vh0.xy), xh1 = f16vec2(vh0.zw);
+    f16vec2 xh2 = f16vec2(vh1.xy), xh3 = f16vec2(vh1.zw);
+
+    uint bo = b * 36u;
+    a0 += q4k_16_dot(b0 + bo, l, chunk, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, sum_lo, sum_hi);
+    if (v1) a1 += q4k_16_dot(b0 + stride + bo, l, chunk, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, sum_lo, sum_hi);
+    if (v2) a2 += q4k_16_dot(b0 + 2u * stride + bo, l, chunk, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, sum_lo, sum_hi);
+    if (v3) a3 += q4k_16_dot(b0 + 3u * stride + bo, l, chunk, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, sum_lo, sum_hi);
+  }
+
+  uint dst0 = p.out_off + t * p.M + row0;
+  bool acc_y = (p.flags & 1u) != 0u;
+
+  float s0 = wg_sum(a0);
+  if (tid == 0u) { if (acc_y) y[dst0] += s0; else y[dst0] = s0; }
+  if (v1) { float s1 = wg_sum(a1); if (tid == 0u) { if (acc_y) y[dst0 + 1u] += s1; else y[dst0 + 1u] = s1; } }
+  if (v2) { float s2 = wg_sum(a2); if (tid == 0u) { if (acc_y) y[dst0 + 2u] += s2; else y[dst0 + 2u] = s2; } }
+  if (v3) { float s3 = wg_sum(a3); if (tid == 0u) { if (acc_y) y[dst0 + 3u] += s3; else y[dst0 + 3u] = s3; } }
+}

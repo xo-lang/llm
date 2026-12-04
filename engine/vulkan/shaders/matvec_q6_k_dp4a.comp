@@ -1,0 +1,165 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+
+// DP4A Q6_K decode matvec using Q8_1 quantized activations + dotPacked4x8EXT.
+// 4 lanes per 256-weight super-block (half_id = 0..1, is = 0..1 => 64 weights/lane),
+// 16 super-blocks/WG, 4 rows per WG sharing x in VGPRs.
+// Dispatch: gx = (M + 3) / 4, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint16_t w[]; };
+layout(set = 0, binding = 1) readonly buffer BufQX { int qx[]; };
+layout(set = 0, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags; // bit 0: add to y
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+uint load_u32(uint off16) {
+  return uint(w[off16]) | (uint(w[off16 + 1u]) << 16u);
+}
+
+float q6k_row(uint base, uint half_id, uint is,
+              int x00, int x01, int x02, int x03,
+              int x10, int x11, int x12, int x13,
+              int x20, int x21, int x22, int x23,
+              int x30, int x31, int x32, int x33,
+              float d0, float s0, float d1, float s1,
+              float d2, float s2, float d3, float s3) {
+  float d = unpackHalf2x16(uint(w[base + 104u])).x;
+  uint ql_h = base + (half_id << 5u) + (is << 3u);
+  uint qh_h = base + 64u + (half_id << 4u) + (is << 3u);
+  uint sc_h = base + 96u + (half_id << 2u);
+  int sh_sc = int(is << 3u);
+  int sc0 = bitfieldExtract(int(w[sc_h]),      sh_sc, 8);
+  int sc1 = bitfieldExtract(int(w[sc_h + 1u]), sh_sc, 8);
+  int sc2 = bitfieldExtract(int(w[sc_h + 2u]), sh_sc, 8);
+  int sc3 = bitfieldExtract(int(w[sc_h + 3u]), sh_sc, 8);
+
+  int a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+  {
+    uint ql0 = load_u32(ql_h);       uint ql1 = load_u32(ql_h + 16u); uint qh = load_u32(qh_h);
+    a0 += dotPacked4x8EXT(int((ql0 & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4u)), x00);
+    a1 += dotPacked4x8EXT(int((ql1 & 0x0F0F0F0Fu) | (((qh >> 2u) & 0x03030303u) << 4u)), x10);
+    a2 += dotPacked4x8EXT(int(((ql0 >> 4u) & 0x0F0F0F0Fu) | (((qh >> 4u) & 0x03030303u) << 4u)), x20);
+    a3 += dotPacked4x8EXT(int(((ql1 >> 4u) & 0x0F0F0F0Fu) | (((qh >> 6u) & 0x03030303u) << 4u)), x30);
+  }
+  {
+    uint ql0 = load_u32(ql_h + 2u);  uint ql1 = load_u32(ql_h + 18u); uint qh = load_u32(qh_h + 2u);
+    a0 += dotPacked4x8EXT(int((ql0 & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4u)), x01);
+    a1 += dotPacked4x8EXT(int((ql1 & 0x0F0F0F0Fu) | (((qh >> 2u) & 0x03030303u) << 4u)), x11);
+    a2 += dotPacked4x8EXT(int(((ql0 >> 4u) & 0x0F0F0F0Fu) | (((qh >> 4u) & 0x03030303u) << 4u)), x21);
+    a3 += dotPacked4x8EXT(int(((ql1 >> 4u) & 0x0F0F0F0Fu) | (((qh >> 6u) & 0x03030303u) << 4u)), x31);
+  }
+  {
+    uint ql0 = load_u32(ql_h + 4u);  uint ql1 = load_u32(ql_h + 20u); uint qh = load_u32(qh_h + 4u);
+    a0 += dotPacked4x8EXT(int((ql0 & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4u)), x02);
+    a1 += dotPacked4x8EXT(int((ql1 & 0x0F0F0F0Fu) | (((qh >> 2u) & 0x03030303u) << 4u)), x12);
+    a2 += dotPacked4x8EXT(int(((ql0 >> 4u) & 0x0F0F0F0Fu) | (((qh >> 4u) & 0x03030303u) << 4u)), x22);
+    a3 += dotPacked4x8EXT(int(((ql1 >> 4u) & 0x0F0F0F0Fu) | (((qh >> 6u) & 0x03030303u) << 4u)), x32);
+  }
+  {
+    uint ql0 = load_u32(ql_h + 6u);  uint ql1 = load_u32(ql_h + 22u); uint qh = load_u32(qh_h + 6u);
+    a0 += dotPacked4x8EXT(int((ql0 & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4u)), x03);
+    a1 += dotPacked4x8EXT(int((ql1 & 0x0F0F0F0Fu) | (((qh >> 2u) & 0x03030303u) << 4u)), x13);
+    a2 += dotPacked4x8EXT(int(((ql0 >> 4u) & 0x0F0F0F0Fu) | (((qh >> 4u) & 0x03030303u) << 4u)), x23);
+    a3 += dotPacked4x8EXT(int(((ql1 >> 4u) & 0x0F0F0F0Fu) | (((qh >> 6u) & 0x03030303u) << 4u)), x33);
+  }
+
+  return d * (float(sc0) * (d0 * float(a0) - 32.0 * s0)
+            + float(sc1) * (d1 * float(a1) - 32.0 * s1)
+            + float(sc2) * (d2 * float(a2) - 32.0 * s2)
+            + float(sc3) * (d3 * float(a3) - 32.0 * s3));
+}
+
+void main() {
+  uint row0 = gl_WorkGroupID.x << 2u;
+  uint t = gl_WorkGroupID.y;
+  if (row0 >= p.M) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint sb_id = tid >> 2u;
+  uint lane = tid & 3u;
+  uint half_id = lane >> 1u;
+  uint is = lane & 1u;
+
+  uint nb = p.K >> 8u;
+  uint stride = nb * 105u;
+  uint b0 = row0 * stride;
+  uint b1 = b0 + stride;
+  uint b2 = b1 + stride;
+  uint b3 = b2 + stride;
+  bool v1 = (row0 + 1u) < p.M;
+  bool v2 = (row0 + 2u) < p.M;
+  bool v3 = (row0 + 3u) < p.M;
+
+  uint nb_q8 = p.K >> 5u;
+  uint qx_tok = t * nb_q8;
+  uint q_word_off = is << 2u;   // 0 or 4
+  uint s_word_off = 9u + is;    // 9 (s_lo) or 10 (s_hi)
+
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+  for (uint b = sb_id; b < nb; b += 16u) {
+    uint blk0 = (qx_tok + (b << 3u) + (half_id << 2u)) * 12u;
+    uint blk1 = blk0 + 12u;
+    uint blk2 = blk0 + 24u;
+    uint blk3 = blk0 + 36u;
+
+    int x00 = qx[blk0 + q_word_off]; int x01 = qx[blk0 + q_word_off + 1u]; int x02 = qx[blk0 + q_word_off + 2u]; int x03 = qx[blk0 + q_word_off + 3u];
+    int x10 = qx[blk1 + q_word_off]; int x11 = qx[blk1 + q_word_off + 1u]; int x12 = qx[blk1 + q_word_off + 2u]; int x13 = qx[blk1 + q_word_off + 3u];
+    int x20 = qx[blk2 + q_word_off]; int x21 = qx[blk2 + q_word_off + 1u]; int x22 = qx[blk2 + q_word_off + 2u]; int x23 = qx[blk2 + q_word_off + 3u];
+    int x30 = qx[blk3 + q_word_off]; int x31 = qx[blk3 + q_word_off + 1u]; int x32 = qx[blk3 + q_word_off + 2u]; int x33 = qx[blk3 + q_word_off + 3u];
+
+    float d0 = intBitsToFloat(qx[blk0 + 8u]); float s0 = intBitsToFloat(qx[blk0 + s_word_off]);
+    float d1 = intBitsToFloat(qx[blk1 + 8u]); float s1 = intBitsToFloat(qx[blk1 + s_word_off]);
+    float d2 = intBitsToFloat(qx[blk2 + 8u]); float s2 = intBitsToFloat(qx[blk2 + s_word_off]);
+    float d3 = intBitsToFloat(qx[blk3 + 8u]); float s3 = intBitsToFloat(qx[blk3 + s_word_off]);
+
+    uint bo = b * 105u;
+    acc0 += q6k_row(b0 + bo, half_id, is, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33, d0, s0, d1, s1, d2, s2, d3, s3);
+    if (v1) acc1 += q6k_row(b1 + bo, half_id, is, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33, d0, s0, d1, s1, d2, s2, d3, s3);
+    if (v2) acc2 += q6k_row(b2 + bo, half_id, is, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33, d0, s0, d1, s1, d2, s2, d3, s3);
+    if (v3) acc3 += q6k_row(b3 + bo, half_id, is, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33, d0, s0, d1, s1, d2, s2, d3, s3);
+  }
+
+  float r0 = wg_sum(acc0);
+  uint dst0 = p.out_off + t * p.M + row0;
+  if (tid == 0u) {
+    if ((p.flags & 1u) != 0u) y[dst0] += r0; else y[dst0] = r0;
+  }
+  if (v1) {
+    float r1 = wg_sum(acc1);
+    if (tid == 0u) { if ((p.flags & 1u) != 0u) y[dst0 + 1u] += r1; else y[dst0 + 1u] = r1; }
+  }
+  if (v2) {
+    float r2 = wg_sum(acc2);
+    if (tid == 0u) { if ((p.flags & 1u) != 0u) y[dst0 + 2u] += r2; else y[dst0 + 2u] = r2; }
+  }
+  if (v3) {
+    float r3 = wg_sum(acc3);
+    if (tid == 0u) { if ((p.flags & 1u) != 0u) y[dst0 + 3u] += r3; else y[dst0 + 3u] = r3; }
+  }
+}

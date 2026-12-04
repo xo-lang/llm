@@ -1,0 +1,99 @@
+#version 450
+
+// Quantizes FP32 activation vector(s) x[t, 0..K-1] into Q8_1 blocks of 32 elements.
+// Each block is 12 int32 words (48 bytes):
+//   words 0..7: 32 signed int8 values q[i] = clamp(round(x[i] / d), -127, 127), packed 4/word
+//   word 8:     floatBitsToInt(d)     where d = amax / 127.0
+//   word 9:     floatBitsToInt(s_lo)  where s_lo = sum_{i=0..15} x[i]
+//   word 10:    floatBitsToInt(s_hi)  where s_hi = sum_{i=16..31} x[i]
+//   word 11:    floatBitsToInt(s_all) where s_all = s_lo + s_hi
+// Dispatch: gx = (K / 32 + 1) / 2, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer BufQ { int qx[]; };
+
+layout(push_constant) uniform Params {
+  uint K;
+  uint x_off;
+  uint n_toks;
+} p;
+
+shared float smax[64];
+shared float ssum[64];
+shared uint sq[64];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint half_wg = tid >> 5u;   // 0 or 1 (two 32-elem blocks per WG)
+  uint lane = tid & 31u;      // 0..31 within block
+  uint base = half_wg << 5u;  // 0 or 32
+
+  uint nb = p.K >> 5u;
+  uint blk = (gl_WorkGroupID.x << 1u) + half_wg;
+  uint t = gl_WorkGroupID.y;
+  bool valid = (blk < nb) && (t < p.n_toks);
+
+  float v = valid ? x[p.x_off + t * p.K + (blk << 5u) + lane] : 0.0;
+  smax[tid] = abs(v);
+  ssum[tid] = v;
+  barrier();
+
+  // Reduce amax across 32 lanes, and sum across 16-lane halves (s_lo at base+0, s_hi at base+16)
+  if (lane < 16u) {
+    smax[tid] = max(smax[tid], smax[tid + 16u]);
+  }
+  if ((lane & 15u) < 8u) {
+    ssum[tid] += ssum[tid + 8u];
+  }
+  barrier();
+  if (lane < 8u) {
+    smax[tid] = max(smax[tid], smax[tid + 8u]);
+  }
+  if ((lane & 15u) < 4u) {
+    ssum[tid] += ssum[tid + 4u];
+  }
+  barrier();
+  if (lane < 4u) {
+    smax[tid] = max(smax[tid], smax[tid + 4u]);
+  }
+  if ((lane & 15u) < 2u) {
+    ssum[tid] += ssum[tid + 2u];
+  }
+  barrier();
+  if (lane < 2u) {
+    smax[tid] = max(smax[tid], smax[tid + 2u]);
+  }
+  if ((lane & 15u) == 0u) {
+    ssum[tid] += ssum[tid + 1u];
+  }
+  barrier();
+  if (lane == 0u) {
+    smax[tid] = max(smax[tid], smax[tid + 1u]);
+  }
+  barrier();
+
+  float amax = smax[base];
+  float d = amax * (1.0 / 127.0);
+  float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+  int qi = clamp(int(round(v * inv_d)), -127, 127);
+  sq[tid] = uint(qi) & 0xFFu;
+  barrier();
+
+  if (valid && lane < 12u) {
+    uint dst = (t * nb + blk) * 12u + lane;
+    if (lane < 8u) {
+      uint s = base + (lane << 2u);
+      uint packed = sq[s] | (sq[s + 1u] << 8u) | (sq[s + 2u] << 16u) | (sq[s + 3u] << 24u);
+      qx[dst] = int(packed);
+    } else if (lane == 8u) {
+      qx[dst] = floatBitsToInt(d);
+    } else if (lane == 9u) {
+      qx[dst] = floatBitsToInt(ssum[base]);
+    } else if (lane == 10u) {
+      qx[dst] = floatBitsToInt(ssum[base + 16u]);
+    } else {
+      qx[dst] = floatBitsToInt(ssum[base] + ssum[base + 16u]);
+    }
+  }
+}
