@@ -1,0 +1,228 @@
+// chat.serve's engine over qwen4.xo (Qwen4-35B-A3B MoE): one conversation
+// with exact Gated DeltaNet + QSA + PLE mark/rewind, LLGuidance masked sampling,
+// and live POST /v1/lora dynamic LoRA hot-swapping.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+
+const Q4_BACK = 8
+
+struct Q4Run {
+  m: Q4
+  held: List[Int]
+  taken: Bool
+}
+
+struct Q4Lm {
+  cell: Mutex[Q4Run]
+  eos: List[Int]
+  cap: Int
+  chunk: Int
+  name: Str
+}
+
+fn load_q4lm(os: Os, dir: Str) -> Q4Lm ! Str {
+  if os.env.get("XO_METAL_CONC").is_none() {
+    mg.xg_conc_set(7)
+  }
+  let mp = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 16384
+  var m = load_q4(os.fs, dir, if mp < 64 { 64 } else { mp })?
+  if (os.env.get("XO_Q4_QSA") ?? "") != "1" && m.max_pos <= 32768 {
+    // Use hardware Metal 4 FlashAttention (q35flash / q35flseg) across the full <=32K window
+    m.idx_budget = m.max_pos
+  }
+  let lora_dir = os.env.get("XO_Q4_LORA") ?? (os.env.get("XO_Q35_LORA") ?? "")
+  if !lora_dir.is_empty() {
+    let np = m.load_lora(os.fs, lora_dir)?
+    os.stdio.eprintln("q4: loaded dynamic LoRA from ${lora_dir} (rank=${m.lora_rank}, scale=${m.lora_scale}, ${np} pairs)")
+  }
+  let c0 = Int.parse(os.env.get("XO_QWEN_BATCH") ?? "") ?? 512
+  let chunk = if c0 < 64 { 64 } else { (c0 / 64) * 64 }
+  // Warm up weights/pipelines on GPU
+  if m.step(0, 0) < 0 {
+    return Err("q4 first run: ${mg.xg_last_error()}")
+  }
+  m.reset()
+  let cap = m.max_pos
+  Ok(Q4Lm{
+    cell: Mutex.new(Q4Run{m: m, held: [], taken: false}),
+    eos: [248046, 248044],
+    cap: cap,
+    chunk: chunk,
+    name: "qwen4",
+  })
+}
+
+fn (n: Q4Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
+  let start = cache.len
+  let tok = n.cell.with(fn(var r) {
+    if cache.keys.is_empty() {
+      if r.taken { return -1 }
+      r.taken = true
+      r.held = []
+      r.m.reset()
+      r.m.mark = -1
+    }
+    if start != r.held.len() {
+      return -1
+    }
+    var t = -1
+    if !reply {
+      let back = if ids.len() > Q4_BACK { Q4_BACK } else { 0 }
+      let first = if ids.len() == 1 { 0 } else { ids.len() - back }
+      t = if first > 0 { r.m.run_many(ids[0..first], start, n.chunk) } else { 0 }
+      if t >= 0 {
+        if ids.len() > 1 {
+          r.m.save_mark(start + first)
+        }
+        for i in first..ids.len() {
+          t = r.m.step(ids[i], start + i)
+          if t < 0 { break }
+        }
+      }
+    } else {
+      for (i, id) in ids.indexed() {
+        t = r.m.step(id, start + i)
+        if t < 0 { break }
+      }
+    }
+    if t >= 0 {
+      for id in ids { r.held.push(id) }
+    }
+    t
+  })
+  if tok < 0 {
+    return (-1, cache)
+  }
+  let keys = if cache.keys.is_empty() { [0] } else { cache.keys }
+  (tok, Cache{keys: keys, values: [], len: start + ids.len()})
+}
+
+fn (n: Q4Lm) read(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  n.go(ids, cache, false)
+}
+
+fn (n: Q4Lm) step(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  n.go(ids, cache, true)
+}
+
+fn (n: Q4Lm) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) {
+  let (t, c) = n.step(ids, cache)
+  (t >= 0, c)
+}
+
+fn (n: Q4Lm) snapshot(ids: List[Int], cache: Cache, part: Int) -> Bytes { Bytes.zeroed(0) }
+
+fn (n: Q4Lm) key() -> Int { 0 }
+
+fn (n: Q4Lm) load(fs: Fs, path: Str) -> (List[Int], Cache) { ([], Cache{keys: [], values: [], len: 0}) }
+
+fn (n: Q4Lm) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cache]) {
+  var os: List[Int] = []
+  var cs: List[Cache] = []
+  for i in 0..toks.len() {
+    let (t, c) = n.step([toks[i]], caches[i])
+    os.push(t)
+    cs.push(c)
+  }
+  (os, cs)
+}
+
+fn (n: Q4Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
+  if toks.is_empty() { return ([], cache) }
+  let (t, c) = n.step([toks[0]], cache)
+  if t < 0 { return ([], cache) }
+  ([t], c)
+}
+
+fn (n: Q4Lm) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) {
+  var os: List[List[Int]] = []
+  var cs: List[Cache] = []
+  for i in 0..toks.len() {
+    let (ts, c) = n.ahead(toks[i], caches[i])
+    os.push(ts)
+    cs.push(c)
+  }
+  (os, cs)
+}
+
+fn (n: Q4Lm) sample_last(opts: SampleOpts) -> Int {
+  let (buf, vocab) = n.cell.with(fn(var r) { (r.m.logits, r.m.vocab) })
+  sample_buf(buf, vocab, 0.0, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0, opts.banned, opts.allowed, opts.allow_mask)
+}
+
+fn (n: Q4Lm) truncate(cache: Cache, k: Int) -> Cache {
+  if cache.keys.is_empty() { return cache }
+  let ok = n.cell.with(fn(var r) {
+    if k >= r.held.len() { return true }
+    let from = if r.m.mark >= 0 && k >= r.m.mark {
+      r.m.restore_mark()
+      r.m.mark
+    } else {
+      r.m.reset()
+      0
+    }
+    let keep = r.held[0..k]
+    var ok = true
+    if k > from {
+      ok = r.m.run_many(keep[from..k], from, n.chunk) >= 0
+    }
+    if ok {
+      r.held = keep
+    }
+    ok
+  })
+  if !ok { return cache }
+  Cache{keys: cache.keys, values: [], len: k}
+}
+
+fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache { Cache{keys: [], values: [], len: 0} }
+
+fn (n: Q4Lm) mark(cache: Cache) {}
+
+fn (n: Q4Lm) resume(ids: List[Int], marks: List[Int], cache: Cache) -> (Cache, Int) { (cache, 0) }
+
+fn (n: Q4Lm) free(cache: Cache) {
+  if cache.keys.is_empty() { return }
+  n.cell.with(fn(var r) {
+    r.taken = false
+    r.held = []
+    0
+  })
+}
+
+fn (n: Q4Lm) is_eos(tok: Int) -> Bool { n.eos.contains(tok) }
+
+fn (n: Q4Lm) is_gemma() -> Bool { false }
+
+fn (n: Q4Lm) last_error() -> Str { mg.xg_last_error() }
+
+fn (n: Q4Lm) stats() -> Str {
+  let (lr, ldir) = n.cell.with(fn(var r) { (r.m.lora_rank, r.m.lora_dir) })
+  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)}"
+}
+
+fn (n: Q4Lm) id() -> Str { n.name }
+
+fn (n: Q4Lm) room() -> Int { n.cap }
+
+fn (n: Q4Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str {
+  let (ok, msg) = n.cell.with(fn(var r) {
+    let res = r.m.load_lora(fs, dir)
+    r.held = []
+    r.taken = false
+    r.m.reset()
+    r.m.mark = -1
+    match res {
+      Err(e) => (false, e)
+      Ok(loaded) => {
+        if loaded == 0 {
+          (true, "unloaded LoRA adapter")
+        } else {
+          (true, "loaded rank=${r.m.lora_rank} scale=${r.m.lora_scale} pairs=${loaded}")
+        }
+      }
+    }
+  })
+  if ok { Ok(msg) } else { Err(msg) }
+}

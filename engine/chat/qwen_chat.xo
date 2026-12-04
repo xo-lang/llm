@@ -342,3 +342,96 @@ fn qwen_coder_reply(raw: Str) -> Reply {
   }
   Reply{text: text.freeze().replace("<tool_call>", "").replace("</tool_call>", "").trim(), calls: calls}
 }
+
+// ---- Qwen4 (Qwen4-35B-A3B MoE) ----
+// Exact match to Qwen4's chat_template.jinja:
+//   - Always opens with `<|im_start|>system\nReasoning effort is set to {effort}.` (+ XML # Tools if tools present)
+//   - `tool` messages rendered as `<|im_start|>tool\n{content}\n<|im_end|>\n`
+//   - `assistant` messages rendered as `<|im_start|>assistant\n<think>{reasoning}</think>{content}{xml_tool_calls}<|im_end|>\n`
+//   - Generation prompt: `<|im_start|>assistant\n<think>` (or `<think></think>` when effort == "off")
+const Q4_TOOLS_TAIL = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
+
+pub fn qwen4_prompt(all: List[json.Value], tools: List[json.Value], effort: Str) -> Str {
+  let eff = if effort is "off" | "none" {
+    "off"
+  } else if effort is "low" | "high" | "xhigh" {
+    effort
+  } else {
+    "high"
+  }
+  var sb = StrBuilder.new()
+  sb.write("<|im_start|>system\nReasoning effort is set to ${eff}.")
+  if tools.len() > 0 {
+    sb.write("\n\n" + QW_TOOLS_HEAD)
+    for t in tools {
+      match t.get("function") {
+        Some(f) => sb.write("\n{\"type\": \"function\", \"function\": ${f.encode()}}")
+        None => sb.write("\n" + t.encode())
+      }
+    }
+    sb.write("\n" + Q4_TOOLS_TAIL)
+  }
+  sb.write("<|im_end|>\n")
+  for m in all {
+    let role0 = str_field(m, "role")
+    let role = if role0 == "developer" { "system" } else { role0 }
+    let text = text_blocks(m.get("content"), "\n")
+    if role == "system" || role == "user" {
+      sb.write("<|im_start|>${role}\n${text}<|im_end|>\n")
+    } else if role == "tool" {
+      sb.write("<|im_start|>tool\n${text}\n<|im_end|>\n")
+    } else if role == "assistant" {
+      let rc = str_field(m, "reasoning_content").trim()
+      let reasoning = if rc != "" { rc } else { str_field(m, "reasoning").trim() }
+      sb.write("<|im_start|>assistant\n<think>${reasoning}</think>${text.trim()}")
+      match m.get("tool_calls") {
+        Some(json.Value.List(calls)) => {
+          for c in calls {
+            let f = c.get("function") ?? c
+            sb.write("<tool_call>\n<function=${str_field(f, "name")}>\n")
+            let args_v = match f.get("arguments") {
+              Some(json.Value.Str(s)) => json.parse_value(s) ?? _ => json.Value.Null
+              Some(v) => v
+              None => json.Value.Null
+            }
+            match args_v {
+              json.Value.Object(args) => {
+                for (k, x) in args {
+                  sb.write("<parameter=${k}>\n${qc_plain(x)}\n</parameter>\n")
+                }
+              }
+              _ => {}
+            }
+            sb.write("</function>\n</tool_call>")
+          }
+        }
+        _ => {}
+      }
+      sb.write("<|im_end|>\n")
+    }
+  }
+  sb.write("<|im_start|>assistant\n<think>")
+  if eff == "off" {
+    sb.write("</think>")
+  }
+  sb.freeze()
+}
+
+fn qwen4_view(raw: Str) -> InkReply {
+  var thinking = ""
+  var rest = raw
+  match rest.find("</think>") {
+    Some(at) => {
+      var th = rest[0..at]
+      match th.find("<think>") {
+        Some(ts) => th = th[ts + "<think>".len()..th.len()]
+        None => {}
+      }
+      thinking = th.trim()
+      rest = rest[at + "</think>".len()..rest.len()]
+    }
+    None => {}
+  }
+  let r = qwen_coder_reply(rest)
+  InkReply{text: r.text, thinking: thinking, calls: r.calls}
+}
