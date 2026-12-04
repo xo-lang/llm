@@ -1,0 +1,418 @@
+// Automatic LLGuidance tool-call schema constraining plugin.
+//
+// Compiles OpenAI `tools` (or Anthropic `tools` with `input_schema`) into a
+// model-format-exact LLGuidance Lark grammar:
+//   - Qwen 3 / 3.5 / 3.8 (`qwen3`, `qwen3-think`): JSON inside <tool_call>...</tool_call>
+//   - Qwen3-Coder (`qwen3-coder`): XML <function=NAME><parameter=KEY>...</parameter></function></tool_call>
+//   - Gemma 4 (`gemma`): call:NAME{key:<|"|>val<|"|>,...}<tool_call|>
+//
+// Zero overhead outside tool calls: returns SamplerAction.Pass during thinking
+// and normal assistant prose (preserving full MTP / speculative decoding speed),
+// engages on the opening tool-call tag, enforces the exact tool name + schema
+// through the closing tag, and resets so multiple parallel tool calls in one
+// turn are each constrained cleanly.
+use c "xollg.h" link "libxollg.a" as llg
+use std/json
+
+pub struct ToolSpec {
+  pub name: Str
+  pub schema: json.Value
+}
+
+/// Extract normalized (name, parameters JSON schema) pairs from either OpenAI
+/// (`{"type":"function","function":{"name":...,"parameters":{...}}}`) or
+/// Anthropic (`{"name":...,"input_schema":{...}}`) tool definitions.
+pub fn extract_tool_specs(tools: List[json.Value]) -> List[ToolSpec] {
+  let empty_schema = jobj([
+    ("type", jtext("object")),
+    ("properties", jobj([])),
+    ("additionalProperties", json.Value.Bool(b: false)),
+  ])
+  var out: List[ToolSpec] = []
+  for t in tools {
+    var name = ""
+    var schema = empty_schema
+    match t.get("function") {
+      Some(fn_obj) => {
+        name = str_field(fn_obj, "name")
+        match fn_obj.get("parameters") {
+          Some(json.Value.Object(fs)) => schema = json.Value.Object(fields: fs)
+          _ => {}
+        }
+      }
+      None => {
+        name = str_field(t, "name")
+        match t.get("input_schema") {
+          Some(json.Value.Object(fs)) => schema = json.Value.Object(fields: fs)
+          _ => {
+            match t.get("parameters") {
+              Some(json.Value.Object(fs)) => schema = json.Value.Object(fields: fs)
+              _ => {}
+            }
+          }
+        }
+      }
+    }
+    if name != "" {
+      out.push(ToolSpec{name: name, schema: schema})
+    }
+  }
+  out
+}
+
+fn has_special_tok(tk: Tokenizer, tag: Str) -> Bool {
+  for (s, _id) in tk.specials {
+    if s == tag {
+      return true
+    }
+  }
+  false
+}
+
+fn lark_escape_str(s: Str) -> Str {
+  json.encode_str(s)
+}
+
+fn lark_tok_expr(tk: Tokenizer, tag: Str) -> Str {
+  if has_special_tok(tk, tag) {
+    tag
+  } else {
+    lark_escape_str(tag)
+  }
+}
+
+/// Compile Qwen JSON tool-call body grammar (`{"name": ..., "arguments": ...}</tool_call>`).
+pub fn compile_qwen_tools_lark(specs: List[ToolSpec], close_expr: Str) -> Str {
+  var sb = StrBuilder.new()
+  var alts: List[Str] = []
+  for (i, _sp) in specs.indexed() {
+    alts.push("call_${i}")
+  }
+  sb.write("start: /\\s*/ (${alts.join(" | ")}) /\\s*/ ${close_expr}\n")
+  for (i, sp) in specs.indexed() {
+    let call_schema = jobj([
+      ("type", jtext("object")),
+      (
+        "properties",
+        jobj([
+          ("name", jobj([("const", jtext(sp.name))])),
+          ("arguments", sp.schema),
+        ]),
+      ),
+      ("required", json.Value.List(items: [jtext("name"), jtext("arguments")])),
+      ("additionalProperties", json.Value.Bool(b: false)),
+    ])
+    sb.write("call_${i}: %json ${call_schema.encode()}\n")
+  }
+  sb.freeze()
+}
+
+fn prop_type_str(prop: json.Value) -> Str {
+  match prop.get("type") {
+    Some(json.Value.Str(s)) => s.to_lower()
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Str(s) => {
+            if s.to_lower() != "null" {
+              return s.to_lower()
+            }
+          }
+          _ => {}
+        }
+      }
+      ""
+    }
+    _ => ""
+  }
+}
+
+/// Compile Qwen3-Coder XML tool-call body grammar
+/// (`<function=NAME><parameter=KEY>...</parameter></function></tool_call>`).
+pub fn compile_qwen_coder_tools_lark(specs: List[ToolSpec], close_expr: Str) -> Str {
+  var sb = StrBuilder.new()
+  var alts: List[Str] = []
+  for (i, _sp) in specs.indexed() {
+    alts.push("fn_${i}")
+  }
+  sb.write("start: /\\s*/ (${alts.join(" | ")}) /\\s*/ ${close_expr}\n")
+  for (i, sp) in specs.indexed() {
+    var param_alts: List[Str] = []
+    match sp.schema.get("properties") {
+      Some(json.Value.Object(props)) => {
+        for (k, pv) in props {
+          let t = prop_type_str(pv)
+          let val_rule = if t == "integer" {
+            "/\\s*/ QC_INT /\\s*/ \"</parameter>\""
+          } else if t == "boolean" {
+            "/\\s*/ QC_BOOL /\\s*/ \"</parameter>\""
+          } else {
+            "qc_val"
+          }
+          param_alts.push("${lark_escape_str("<parameter=${k}>")} ${val_rule}")
+        }
+      }
+      _ => {}
+    }
+    if param_alts.is_empty() {
+      sb.write("fn_${i}: ${lark_escape_str("<function=${sp.name}>")} /\\s*/ \"</function>\"\n")
+    } else {
+      sb.write("fn_${i}: ${lark_escape_str("<function=${sp.name}>")} (/\\s*/ fn_${i}_p)* /\\s*/ \"</function>\"\n")
+      sb.write("fn_${i}_p: ${param_alts.join(" | ")}\n")
+    }
+  }
+  sb.write("qc_val[suffix=\"</parameter>\"]: /(.|\\n)*/\n")
+  sb.write("QC_INT: /-?(0|[1-9][0-9]*)/\n")
+  sb.write("QC_BOOL: \"true\" | \"false\"\n")
+  sb.freeze()
+}
+
+/// Compile Gemma 4 tool-call body grammar
+/// (`call:NAME{key:<|"|>val<|"|>,num:123}<tool_call|>`).
+pub fn compile_gemma4_tools_lark(specs: List[ToolSpec], q_expr: Str, close_expr: Str, q_is_special: Bool = true) -> Str {
+  var sb = StrBuilder.new()
+  var alts: List[Str] = []
+  for (i, _sp) in specs.indexed() {
+    alts.push("gcall_${i}")
+  }
+  sb.write("start: (${alts.join(" | ")}) ${close_expr}\n")
+  for (i, sp) in specs.indexed() {
+    var kv_alts: List[Str] = []
+    match sp.schema.get("properties") {
+      Some(json.Value.Object(props)) => {
+        for (k, pv) in props {
+          let t = prop_type_str(pv)
+          let vr = if t == "string" {
+            "g4_str"
+          } else if t == "integer" {
+            "G4_INT"
+          } else if t == "number" {
+            "G4_NUM"
+          } else if t == "boolean" {
+            "G4_BOOL"
+          } else if t == "array" {
+            "g4_arr"
+          } else if t == "object" {
+            "g4_obj"
+          } else {
+            "g4_val"
+          }
+          kv_alts.push("${lark_escape_str("${k}:")} ${vr}")
+        }
+      }
+      _ => {}
+    }
+    if kv_alts.is_empty() {
+      sb.write("gcall_${i}: ${lark_escape_str("call:${sp.name}{")}\"}\"\n")
+    } else {
+      sb.write("gcall_${i}: ${lark_escape_str("call:${sp.name}{")} gcall_${i}_args? \"}\"\n")
+      sb.write("gcall_${i}_args: gcall_${i}_kv (\",\" gcall_${i}_kv)*\n")
+      sb.write("gcall_${i}_kv: ${kv_alts.join(" | ")}\n")
+    }
+  }
+  if q_is_special {
+    sb.write("g4_str: ${q_expr} G4_STR_BODY ${q_expr}\n")
+    sb.write("G4_STR_BODY: /(.|\\n)*/\n")
+  } else {
+    sb.write("g4_str: ${q_expr} g4_str_end\n")
+    sb.write("g4_str_end[suffix=${q_expr}]: /(.|\\n)*/\n")
+  }
+  sb.write("G4_INT: /-?(0|[1-9][0-9]*)/\n")
+  sb.write("G4_NUM: /-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?/\n")
+  sb.write("G4_BOOL: \"true\" | \"false\"\n")
+  sb.write("G4_KEY: /[A-Za-z_][A-Za-z0-9_]*/\n")
+  sb.write("g4_arr: \"[\" (g4_val (\",\" g4_val)*)? \"]\"\n")
+  sb.write("g4_obj: \"{\" (G4_KEY \":\" g4_val (\",\" G4_KEY \":\" g4_val)*)? \"}\"\n")
+  sb.write("g4_val: g4_str | G4_NUM | G4_BOOL | \"null\" | \"None\" | g4_arr | g4_obj\n")
+  sb.freeze()
+}
+
+struct ToolCallLLGState {
+  matcher: Int
+  in_think: Bool
+  in_call: Bool
+  calls_constrained: Int
+  done: Bool
+}
+
+/// Scoped LLGuidance SamplerPlugin that stays zero-overhead outside tool calls
+/// and enforces exact tool names + parameter schemas inside every tool-call span.
+pub struct ToolCallLLGPlugin {
+  format: Str
+  think_open_ids: List[Int]
+  think_close_ids: List[Int]
+  call_open_ids: List[Int]
+  state: Mutex[ToolCallLLGState]
+}
+
+fn tool_format_for(m: Engine) -> Str {
+  if m.is_gemma() {
+    return "gemma"
+  }
+  let id = m.id()
+  if id == "qwen3-coder" {
+    return "qwen3-coder"
+  }
+  if id.starts_with("qwen3") {
+    return "qwen3"
+  }
+  ""
+}
+
+/// Construct a validated ToolCallLLGPlugin for the given model format and tools.
+pub fn new_tool_call_llg_plugin(tools: List[json.Value], tk: Tokenizer, eos_id: Int, format: Str, model_id: Str, prompt: Str) -> ToolCallLLGPlugin ! Str uses ffi {
+  let specs = extract_tool_specs(tools)
+  if specs.is_empty() {
+    return Err("llguidance: no valid tools provided")
+  }
+  let (open_tag, lark) = if format == "gemma" {
+    let q_is_sp = has_special_tok(tk, "<|\"|>")
+    let q_expr = lark_tok_expr(tk, "<|\"|>")
+    let close_expr = lark_tok_expr(tk, "<tool_call|>")
+    ("<|tool_call>", compile_gemma4_tools_lark(specs, q_expr, close_expr, q_is_sp))
+  } else if format == "qwen3-coder" {
+    let close_expr = lark_tok_expr(tk, "</tool_call>")
+    ("<tool_call>", compile_qwen_coder_tools_lark(specs, close_expr))
+  } else if format == "qwen3" || format == "qwen3-think" {
+    let close_expr = lark_tok_expr(tk, "</tool_call>")
+    ("<tool_call>", compile_qwen_tools_lark(specs, close_expr))
+  } else {
+    return Err("llguidance: unsupported tool-call format '${format}'")
+  }
+  let call_open_ids = tk.encode(open_tag)
+  if call_open_ids.is_empty() {
+    return Err("llguidance: tokenizer could not encode '${open_tag}'")
+  }
+  let tok_h = llg_tokenizer_for(tk, eos_id)?
+  let m_h = llg.xollg_matcher_new(tok_h, "lark", lark)
+  if m_h <= 0 {
+    let e = llg.xollg_last_error()
+    return Err(if e != "" { "llguidance: ${e}" } else { "llguidance: failed to compile tool-call grammar" })
+  }
+  let (think_open_ids, think_close_ids, _force_ids, starts_in_think) = detect_think_markers(model_id, tk, prompt)
+  Ok(ToolCallLLGPlugin{
+    format: format,
+    think_open_ids: think_open_ids,
+    think_close_ids: think_close_ids,
+    call_open_ids: call_open_ids,
+    state: Mutex.new(ToolCallLLGState{
+      matcher: m_h,
+      in_think: starts_in_think,
+      in_call: false,
+      calls_constrained: 0,
+      done: false,
+    }),
+  })
+}
+
+pub fn (p: ToolCallLLGPlugin) name() -> Str {
+  "llg_tools"
+}
+
+pub fn (p: ToolCallLLGPlugin) is_active() -> Bool {
+  p.state.with(fn(var s) { !s.done && s.matcher > 0 })
+}
+
+pub fn (p: ToolCallLLGPlugin) initial_action() -> SamplerAction {
+  SamplerAction.Pass
+}
+
+pub fn (p: ToolCallLLGPlugin) on_token(tok: Int, all_out: List[Int]) -> SamplerAction uses ffi {
+  let (m_h, mode) = p.state.with(fn(var s) {
+    if s.done || s.matcher <= 0 {
+      return (0, 0)
+    }
+    if !s.in_call {
+      if !s.in_think && ends_with_ids(all_out, p.think_open_ids) {
+        s.in_think = true
+        return (0, 0)
+      }
+      if s.in_think {
+        if ends_with_ids(all_out, p.think_close_ids) {
+          s.in_think = false
+        }
+        return (0, 0)
+      }
+      if ends_with_ids(all_out, p.call_open_ids) {
+        s.in_call = true
+        s.calls_constrained = s.calls_constrained + 1
+        return (s.matcher, 1)
+      }
+      return (0, 0)
+    }
+    (s.matcher, 2)
+  })
+  if mode == 0 || m_h <= 0 {
+    return SamplerAction.Pass
+  }
+  if mode == 2 {
+    let rc = llg.xollg_matcher_consume(m_h, tok)
+    if rc != 0 || llg.xollg_matcher_is_stopped(m_h) == 1 {
+      // Closing tag completed (or grammar exhausted): reset matcher cleanly so
+      // additional parallel tool calls in the same turn are also constrained.
+      let rrc = llg.xollg_matcher_reset(m_h)
+      p.state.with(fn(var s) {
+        s.in_call = false
+        if rrc != 0 {
+          s.done = true
+        }
+      })
+      return SamplerAction.Pass
+    }
+  }
+  let mask = llg.xollg_matcher_mask(m_h)
+  if mask.len() == 0 {
+    p.state.with(fn(var s) {
+      s.in_call = false
+      s.done = true
+    })
+    return SamplerAction.Pass
+  }
+  SamplerAction.AllowMask(mask: mask)
+}
+
+pub fn (p: ToolCallLLGPlugin) on_forced(fids: List[Int], all_out: List[Int]) -> SamplerAction uses ffi {
+  p.state.with(fn(var s) {
+    if s.done || s.matcher <= 0 {
+      return SamplerAction.Pass
+    }
+    if s.in_think {
+      if find_subseq_end(fids, p.think_close_ids) >= 0 || ends_with_ids(all_out, p.think_close_ids) {
+        s.in_think = false
+      }
+      return SamplerAction.Pass
+    }
+    if !s.in_call {
+      return SamplerAction.Pass
+    }
+    for fid in fids {
+      let rc = llg.xollg_matcher_consume(s.matcher, fid)
+      if rc != 0 || llg.xollg_matcher_is_stopped(s.matcher) == 1 {
+        let rrc = llg.xollg_matcher_reset(s.matcher)
+        s.in_call = false
+        if rrc != 0 {
+          s.done = true
+        }
+        return SamplerAction.Pass
+      }
+    }
+    let mask = llg.xollg_matcher_mask(s.matcher)
+    if mask.len() == 0 {
+      return SamplerAction.Pass
+    }
+    SamplerAction.AllowMask(mask: mask)
+  })
+}
+
+pub fn (p: ToolCallLLGPlugin) close() uses ffi {
+  let m_h = p.state.with(fn(var s) {
+    let h = s.matcher
+    s.matcher = 0
+    s.in_call = false
+    s.done = true
+    h
+  })
+  if m_h > 0 {
+    llg.xollg_matcher_free(m_h)
+  }
+}

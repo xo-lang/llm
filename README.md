@@ -145,6 +145,13 @@ On thinking models, LLGuidance stays inactive during `<think>...</think>` and
 engages automatically on the first post-thinking token (pass
 `"grammar_in_thinking": true` to constrain inside thinking as well).
 
+When `libllguidance` is loaded, requests with `tools` also automatically get
+zero-overhead scoped tool-call schema constraining on Qwen 3/3.5/3.8 (JSON),
+Qwen3-Coder (XML), and Gemma 4 (`call:NAME{...}`), activating only inside
+`<tool_call>` / `<|tool_call>` spans (disable with `XO_LLG_TOOLS=0` or
+`"strict_tools": false`, or require strictly with `"strict_tools": true` /
+`xo-agent --strict-tools`).
+
 ### Coding Agent (`agent/`)
 
 Run the native Xo agent against either `metal serve`, `vulkan serve`, or any

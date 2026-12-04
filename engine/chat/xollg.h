@@ -36,6 +36,7 @@ int64_t xollg_matcher_is_stopped(int64_t m_h);
 int64_t xollg_matcher_is_accepting(int64_t m_h);
 xollg_bytes xollg_matcher_ff_tokens(int64_t m_h);
 int64_t xollg_matcher_rollback(int64_t m_h, int64_t n);
+int64_t xollg_matcher_reset(int64_t m_h);
 void xollg_matcher_free(int64_t m_h);
 
 // Diagnostic counter of live (unfreed) matchers.

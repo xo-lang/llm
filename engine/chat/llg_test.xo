@@ -295,3 +295,166 @@ test "LLGuidancePlugin live JSON Schema, Lark, regex, thinking deferral, and zer
   expect(bad_res.is_err()) == true
   expect(llg_live_matchers()) == live_before
 }
+
+fn llg_tool_test_tokenizer() -> Tokenizer {
+  let byte_rune = byte_table()
+  var vocab: Map[Str, Int] = {}
+  var tokens: List[Str] = []
+  var rune_byte: Map[Int, Int] = {}
+  for (b, r) in byte_rune.indexed() {
+    let s = span([r], 0, 1)
+    vocab.put(s, b)
+    tokens.push(s)
+    rune_byte.put(Int(r), b)
+  }
+  var specials: List[(Str, Int)] = []
+  for name in ["<think>", "</think>", "<tool_call>", "</tool_call>", "<|tool_call>", "<tool_call|>", "<|\"|>", "<|im_end|>"] {
+    let id = tokens.len()
+    specials.push((name, id))
+    vocab.put(name, id)
+    tokens.push(name)
+  }
+  Tokenizer{vocab: vocab, tokens: tokens, ranks: {}, specials: specials, byte_rune: byte_rune, rune_byte: rune_byte}
+}
+
+test "extract_tool_specs and pick_of support OpenAI and Anthropic tools + strict_tools" {
+  let req_oa = json.parse_value("{\"strict_tools\":true,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"Read\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}]}").or_fault("valid json")
+  let p_oa = pick_of(req_oa)
+  expect(p_oa.strict_tools) == 1
+  expect(p_oa.tools.len()) == 1
+  let specs_oa = extract_tool_specs(p_oa.tools)
+  expect(specs_oa.len()) == 1
+  expect(specs_oa[0].name) == "Read"
+
+  let req_anth = json.parse_value("{\"strict_tools\":false,\"tools\":[{\"name\":\"Bash\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}]}").or_fault("valid json")
+  let p_anth = pick_of(req_anth)
+  expect(p_anth.strict_tools) == -1
+  let specs_anth = extract_tool_specs(p_anth.tools)
+  expect(specs_anth.len()) == 1
+  expect(specs_anth[0].name) == "Bash"
+  expect(specs_anth[0].schema.encode().contains("\"command\"")) == true
+}
+
+test "ToolCallLLGPlugin live Qwen JSON (multi-call + think ignore), Gemma 4, and Qwen3-Coder" {
+  if os.env.get("XO_LLGUIDANCE_LIB").is_some() {
+    expect(llg_available()) == true
+  }
+  if !llg_available() {
+    return
+  }
+  let tk = llg_tool_test_tokenizer()
+  let eos_tok = tk.encode("<|im_end|>")[0]
+  let live_before = llg_live_matchers()
+  let tools_json = json.parse_value("[{\"type\":\"function\",\"function\":{\"name\":\"Read\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"],\"additionalProperties\":false}}},{\"type\":\"function\",\"function\":{\"name\":\"Bash\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"additionalProperties\":false}}}]").or_fault("valid tools")
+  let tools = match tools_json {
+    json.Value.List(items) => items
+    _ => []
+  }
+
+  // 1. Qwen JSON tool calls inside full generate():
+  //    - Free thinking mentioning <tool_call> (must NOT falsely activate inside <think>!)
+  //    - Prose outside thinking (zero-overhead Pass!)
+  //    - 1st <tool_call> tries 'X' on first body token -> overridden to '{' by LLGuidance!
+  //    - Completes </tool_call>, resets matcher automatically
+  //    - 2nd parallel <tool_call> also constrained and completes cleanly before <|im_end|>!
+  let think_part = "plan about <tool_call> stuff</think>Checking.\n<tool_call>"
+  let call1_body = "{\"name\":\"Read\",\"arguments\":{\"path\":\"a.xo\"}}</tool_call>"
+  let between = "\n<tool_call>"
+  let call2_body = "{\"name\":\"Bash\",\"arguments\":{\"command\":\"xo test\"}}</tool_call>"
+  var pref: List[Int] = []
+  for id in tk.encode(think_part) { pref.push(id) }
+  let c1_ids = tk.encode(call1_body)
+  pref.push(tk.encode("X")[0]) // invalid first byte after <tool_call> -> forced to '{'
+  var i = 1
+  while i < c1_ids.len() {
+    pref.push(c1_ids[i])
+    i = i + 1
+  }
+  for id in tk.encode(between) { pref.push(id) }
+  let c2_ids = tk.encode(call2_body)
+  pref.push(tk.encode("Z")[0]) // invalid first byte on 2nd parallel call -> forced to '{'
+  i = 1
+  while i < c2_ids.len() {
+    pref.push(c2_ids[i])
+    i = i + 1
+  }
+  let eng = MaskScriptEngine{
+    cell: Mutex.new(MaskScriptState{step: 0, masks_seen: 0}),
+    preferred: pref,
+    fallback_order: [tk.encode("{")[0], eos_tok],
+    eos_tok: eos_tok,
+  }
+  let sh = Shared{
+    guess: false,
+    times: false,
+    piece: 64,
+    fs: os.fs,
+    kvdir: "",
+    gate: Mutex.new(Store{sessions: [], max: 0, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0}),
+    q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}),
+    work: Chan.new(64),
+    gpu: Mutex.new(0),
+  }
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1, tools: tools, strict_tools: 1}
+  var g = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "", prefill_us: 0, how: "", emitted: false, err: ""}
+  scope s {
+    s.spawn_background(fn() { drive(eng, sh, os.clock) })
+    g = generate(eng, tk, sh, os.clock, "user\n<think>\n", [], 256, pick, fn(_p, _f) { true })
+  }
+  expect(g.err) == ""
+  expect(g.finish) == "stop"
+  expect(g.text) == "${think_part}${call1_body}${between}${call2_body}"
+  let parsed = qwen_view(g.text)
+  expect(parsed.calls.len()) == 2
+  expect(parsed.calls[0].name) == "Read"
+  expect(parsed.calls[1].name) == "Bash"
+  expect(llg_live_matchers()) == live_before
+
+  // 2. Gemma 4 tool call grammar (`call:Read{path:<|"|>main.xo<|"|>}<tool_call|>`):
+  let gp = new_tool_call_llg_plugin(tools, tk, eos_tok, "gemma", "gemma4", "user").or_fault("valid gemma4 tools")
+  let g_open = tk.encode("<|tool_call>")
+  match gp.on_token(g_open[0], g_open) {
+    SamplerAction.AllowMask(gm0) => {
+      expect(mask_allows(gm0, tk.encode("c")[0])) == true
+      expect(mask_allows(gm0, tk.encode("x")[0])) == false
+    }
+    SamplerAction.Pass | SamplerAction.Force(_) | SamplerAction.Ban(_) | SamplerAction.Allow(_) | SamplerAction.Stop(_) => expect("expected AllowMask on <|tool_call>") == ""
+  }
+  var g_out = g_open
+  let g_seq = tk.encode("call:Read{path:<|\"|>main.xo<|\"|>}<tool_call|>")
+  for (gi, gid) in g_seq.indexed() {
+    g_out.push(gid)
+    let act = gp.on_token(gid, g_out)
+    if gi + 1 == g_seq.len() {
+      expect(is_pass_action(act)) == true
+    } else {
+      expect(is_pass_action(act)) == false
+    }
+  }
+  gp.close()
+  expect(llg_live_matchers()) == live_before
+
+  // 3. Qwen3-Coder XML tool call grammar (`<function=Read><parameter=path>main.xo</parameter></function></tool_call>`):
+  let cp = new_tool_call_llg_plugin(tools, tk, eos_tok, "qwen3-coder", "qwen3-coder", "user").or_fault("valid qwen3-coder tools")
+  let c_open = tk.encode("<tool_call>")
+  match cp.on_token(c_open[0], c_open) {
+    SamplerAction.AllowMask(cm0) => {
+      expect(mask_allows(cm0, tk.encode("<")[0])) == true
+      expect(mask_allows(cm0, tk.encode("{")[0])) == false
+    }
+    SamplerAction.Pass | SamplerAction.Force(_) | SamplerAction.Ban(_) | SamplerAction.Allow(_) | SamplerAction.Stop(_) => expect("expected AllowMask on qwen3-coder <tool_call>") == ""
+  }
+  var c_out = c_open
+  let c_seq = tk.encode("<function=Read><parameter=path>main.xo</parameter></function></tool_call>")
+  for (ci, cid) in c_seq.indexed() {
+    c_out.push(cid)
+    let act = cp.on_token(cid, c_out)
+    if ci + 1 == c_seq.len() {
+      expect(is_pass_action(act)) == true
+    } else {
+      expect(is_pass_action(act)) == false
+    }
+  }
+  cp.close()
+  expect(llg_live_matchers()) == live_before
+}

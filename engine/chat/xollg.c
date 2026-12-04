@@ -104,6 +104,7 @@ typedef bool (*fn_matcher_is_stopped)(const LlgMatcher *);
 typedef bool (*fn_matcher_is_accepting)(LlgMatcher *);
 typedef int32_t (*fn_matcher_compute_ff_tokens)(LlgMatcher *, uint32_t *, size_t);
 typedef int32_t (*fn_matcher_rollback)(LlgMatcher *, size_t);
+typedef int32_t (*fn_matcher_reset)(LlgMatcher *);
 typedef void (*fn_free_matcher)(LlgMatcher *);
 
 typedef struct {
@@ -123,6 +124,7 @@ typedef struct {
   fn_matcher_is_accepting matcher_is_accepting;
   fn_matcher_compute_ff_tokens matcher_compute_ff_tokens;
   fn_matcher_rollback matcher_rollback;
+  fn_matcher_reset matcher_reset;
   fn_free_matcher free_matcher;
 } LlgApi;
 
@@ -167,6 +169,7 @@ static int bind_symbols(llg_lib_t lib) {
   LOAD_SYM(matcher_is_accepting, "llg_matcher_is_accepting");
   LOAD_SYM(matcher_compute_ff_tokens, "llg_matcher_compute_ff_tokens");
   LOAD_SYM(matcher_rollback, "llg_matcher_rollback");
+  LOAD_SYM(matcher_reset, "llg_matcher_reset");
   LOAD_SYM(free_matcher, "llg_free_matcher");
 #undef LOAD_SYM
   return 1;
@@ -607,6 +610,18 @@ int64_t xollg_matcher_rollback(int64_t m_h, int64_t n) {
   LlgMatcher *m = s->m;
   mu_unlock();
   return G.matcher_rollback(m, (size_t)n) == 0 ? 0 : -1;
+}
+
+int64_t xollg_matcher_reset(int64_t m_h) {
+  mu_lock();
+  MatcherSlot *s = get_matcher_locked(m_h);
+  if (!s) {
+    mu_unlock();
+    return -1;
+  }
+  LlgMatcher *m = s->m;
+  mu_unlock();
+  return G.matcher_reset(m) == 0 ? 0 : -1;
 }
 
 void xollg_matcher_free(int64_t m_h) {
