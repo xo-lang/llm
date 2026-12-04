@@ -752,19 +752,21 @@ fn (n: Lm) sample_last(opts: SampleOpts) -> Int {
     Lm.Llama(m) => (m.logits, m.cfg.vocab, 0.0)
     Lm.Gemma(g) => (g.logits, g.vocab, 30.0)
   }
-  sample_buf(buf, vocab, cap, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0, opts.banned, opts.allowed)
+  sample_buf(buf, vocab, cap, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0, opts.banned, opts.allowed, opts.allow_mask)
 }
 
 // A token drawn from a buffer of scores (vocab float32 values) at a
 // temperature, among the most likely making up top_p; `cap` is the
 // model's soft cap on its scores (cap * tanh(x / cap); 0 for none).
 // When `allowed` is non-empty, only those token IDs are considered (O(|allowed|)).
+// When `allow_mask` is non-empty, only token IDs whose bit is set are considered.
 // When `banned` is non-empty, those token IDs are excluded even at temp 0.
 // -1 for the unmasked greedy pick (temp 0 and no mask, or no scores).
-fn sample_buf(buf: Int, vocab: Int, cap: Float, temp: Float, top_p: Float, u: Float, banned: List[Int] = [], allowed: List[Int] = []) -> Int {
+fn sample_buf(buf: Int, vocab: Int, cap: Float, temp: Float, top_p: Float, u: Float, banned: List[Int] = [], allowed: List[Int] = [], allow_mask: Bytes = "".bytes()) -> Int {
   let has_ban = !banned.is_empty()
   let has_allow = !allowed.is_empty()
-  if temp <= 0.0 && !has_ban && !has_allow {
+  let has_mask = allow_mask.len() > 0
+  if temp <= 0.0 && !has_ban && !has_allow && !has_mask {
     return -1
   }
   let lv = mg.xg_read(buf).view[Float32]()
@@ -776,7 +778,7 @@ fn sample_buf(buf: Int, vocab: Int, cap: Float, temp: Float, top_p: Float, u: Fl
       var best_id = -1
       var best_v = Float32(-1000000000.0)
       for id in allowed {
-        if id >= 0 && id < vocab && (!has_ban || !banned.contains(id)) {
+        if id >= 0 && id < vocab && (!has_ban || !banned.contains(id)) && (!has_mask || chat.mask_allows(allow_mask, id)) {
           let v = lv[id]
           if best_id < 0 || v > best_v {
             best_id = id
@@ -791,7 +793,7 @@ fn sample_buf(buf: Int, vocab: Int, cap: Float, temp: Float, top_p: Float, u: Fl
     var ids: List[Int] = []
     var ps: List[Float] = []
     for id in allowed {
-      if id >= 0 && id < vocab && (!has_ban || !banned.contains(id)) {
+      if id >= 0 && id < vocab && (!has_ban || !banned.contains(id)) && (!has_mask || chat.mask_allows(allow_mask, id)) {
         let v = lv[id]
         if !has_top || v > top32 {
           top32 = v
@@ -839,6 +841,32 @@ fn sample_buf(buf: Int, vocab: Int, cap: Float, temp: Float, top_p: Float, u: Fl
   if temp <= 0.0 {
     var best_id = -1
     var best_v = Float32(-1000000000.0)
+    if has_mask {
+      let mlen = allow_mask.len()
+      var bi = 0
+      while bi < mlen {
+        let mb = Int(allow_mask[bi])
+        if mb != 0 {
+          var bit = 0
+          let base = bi * 8
+          while bit < 8 {
+            if (mb & (1 << bit)) != 0 {
+              let id = base + bit
+              if id < vocab && (!has_ban || !banned.contains(id)) {
+                let v = lv[id]
+                if best_id < 0 || v > best_v {
+                  best_id = id
+                  best_v = v
+                }
+              }
+            }
+            bit += 1
+          }
+        }
+        bi += 1
+      }
+      return best_id
+    }
     var i = 0
     while i < vocab {
       if !banned.contains(i) {
@@ -854,16 +882,42 @@ fn sample_buf(buf: Int, vocab: Int, cap: Float, temp: Float, top_p: Float, u: Fl
   }
   var top32 = Float32(-1000000000.0)
   var has_top = false
-  var i = 0
-  while i < vocab {
-    if !has_ban || !banned.contains(i) {
-      let v = lv[i]
-      if !has_top || v > top32 {
-        top32 = v
-        has_top = true
+  if has_mask {
+    let mlen = allow_mask.len()
+    var bi = 0
+    while bi < mlen {
+      let mb = Int(allow_mask[bi])
+      if mb != 0 {
+        var bit = 0
+        let base = bi * 8
+        while bit < 8 {
+          if (mb & (1 << bit)) != 0 {
+            let id = base + bit
+            if id < vocab && (!has_ban || !banned.contains(id)) {
+              let v = lv[id]
+              if !has_top || v > top32 {
+                top32 = v
+                has_top = true
+              }
+            }
+          }
+          bit += 1
+        }
       }
+      bi += 1
     }
-    i += 1
+  } else {
+    var i = 0
+    while i < vocab {
+      if !has_ban || !banned.contains(i) {
+        let v = lv[i]
+        if !has_top || v > top32 {
+          top32 = v
+          has_top = true
+        }
+      }
+      i += 1
+    }
   }
   if !has_top {
     return -1
@@ -876,16 +930,42 @@ fn sample_buf(buf: Int, vocab: Int, cap: Float, temp: Float, top_p: Float, u: Fl
     ids = []
     ps = []
     let low = Float32(top - span)
-    i = 0
-    while i < vocab {
-      if !has_ban || !banned.contains(i) {
-        let x = lv[i]
-        if x >= low {
-          ids.push(i)
-          ps.push(Float(x))
+    if has_mask {
+      let mlen = allow_mask.len()
+      var bi = 0
+      while bi < mlen {
+        let mb = Int(allow_mask[bi])
+        if mb != 0 {
+          var bit = 0
+          let base = bi * 8
+          while bit < 8 {
+            if (mb & (1 << bit)) != 0 {
+              let id = base + bit
+              if id < vocab && (!has_ban || !banned.contains(id)) {
+                let x = lv[id]
+                if x >= low {
+                  ids.push(id)
+                  ps.push(Float(x))
+                }
+              }
+            }
+            bit += 1
+          }
         }
+        bi += 1
       }
-      i += 1
+    } else {
+      var i = 0
+      while i < vocab {
+        if !has_ban || !banned.contains(i) {
+          let x = lv[i]
+          if x >= low {
+            ids.push(i)
+            ps.push(Float(x))
+          }
+        }
+        i += 1
+      }
     }
     if ids.len() <= 2048 || span < 0.5 {
       break

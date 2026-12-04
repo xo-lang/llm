@@ -610,6 +610,9 @@ struct Pick {
   xo_syntax_guard: Bool = false
   edit_files: Map[Str, Str] = {}
   no_plugins: Bool = false
+  llg_kind: Str = ""
+  llg_data: Str = ""
+  grammar_in_thinking: Bool = false
 }
 
 // How one token is drawn from the logits (Engine.sample_last): at the
@@ -618,7 +621,8 @@ struct Pick {
 // with the noise from seed (a number in [0, 2^31), the request's) and step (the index of the draw in the reply: 0
 // for its first token; the noise is a function of the two, so a backend that has the next draws sampled before
 // the server asks, as a step in flight does, draws the same tokens as one that waits).
-// Optional `banned` excludes token IDs; optional `allowed` restricts sampling to only those token IDs.
+// Optional `banned` excludes token IDs; optional `allowed` restricts sampling to only those token IDs;
+// optional `allow_mask` is a little-endian bitmask over vocab IDs (1 bit per token, e.g. from LLGuidance).
 pub struct SampleOpts {
   pub temp: Float
   pub top_p: Float
@@ -627,6 +631,7 @@ pub struct SampleOpts {
   pub step: Int
   pub banned: List[Int] = []
   pub allowed: List[Int] = []
+  pub allow_mask: Bytes = "".bytes()
 }
 
 // The opts of a request's draw number `step`: its pick, and u in [0, 1) as the seed.
@@ -634,8 +639,8 @@ fn opts_of(pick: Pick, u: Float, step: Int) -> SampleOpts {
   SampleOpts{temp: pick.temp, top_p: pick.top_p, min_p: pick.min_p, seed: Int(u * 2147483648.0) % 2147483648, step: step}
 }
 
-fn opts_of_masked(pick: Pick, u: Float, step: Int, banned: List[Int], allowed: List[Int]) -> SampleOpts {
-  SampleOpts{temp: pick.temp, top_p: pick.top_p, min_p: pick.min_p, seed: Int(u * 2147483648.0) % 2147483648, step: step, banned: banned, allowed: allowed}
+fn opts_of_masked(pick: Pick, u: Float, step: Int, banned: List[Int], allowed: List[Int], allow_mask: Bytes = "".bytes()) -> SampleOpts {
+  SampleOpts{temp: pick.temp, top_p: pick.top_p, min_p: pick.min_p, seed: Int(u * 2147483648.0) % 2147483648, step: step, banned: banned, allowed: allowed, allow_mask: allow_mask}
 }
 
 fn int_opt(v: json.Value, key: Str) -> Int {
@@ -690,6 +695,79 @@ fn pick_of(v: json.Value) -> Pick {
   let repeat_breaker = bool_opt(v, "repeat_breaker") || bool_opt(v, "xo_repeat_breaker")
   let xo_syntax_guard = bool_opt(v, "xo_syntax_guard") || bool_opt(v, "xo_guard")
   let no_plugins = bool_opt(v, "no_plugins") || bool_opt(v, "xo_no_plugins")
+  let grammar_in_thinking = bool_opt(v, "grammar_in_thinking")
+  var llg_kind = ""
+  var llg_data = ""
+  match v.get("response_format") {
+    Some(rf) => {
+      let rtype = str_field(rf, "type")
+      if rtype == "json_object" {
+        llg_kind = "json_object"
+        llg_data = ""
+      } else if rtype == "json_schema" {
+        match rf.get("json_schema") {
+          Some(js) => {
+            match js.get("schema") {
+              Some(sc) => {
+                llg_kind = "json_schema"
+                llg_data = sc.encode()
+              }
+              None => {
+                llg_kind = "json_schema"
+                llg_data = js.encode()
+              }
+            }
+          }
+          None => {
+            match rf.get("schema") {
+              Some(sc) => {
+                llg_kind = "json_schema"
+                llg_data = sc.encode()
+              }
+              None => {}
+            }
+          }
+        }
+      }
+    }
+    None => {}
+  }
+  if llg_kind == "" {
+    match v.get("json_schema") {
+      Some(json.Value.Str(s)) => {
+        if s != "" {
+          llg_kind = "json_schema"
+          llg_data = s
+        }
+      }
+      Some(sc) => {
+        llg_kind = "json_schema"
+        llg_data = sc.encode()
+      }
+      None => {}
+    }
+  }
+  if llg_kind == "" {
+    let g_lark = str_field(v, "lark_grammar")
+    if g_lark != "" {
+      llg_kind = "lark"
+      llg_data = g_lark
+    }
+  }
+  if llg_kind == "" {
+    let g_rx = str_field(v, "regex")
+    if g_rx != "" {
+      llg_kind = "regex"
+      llg_data = g_rx
+    }
+  }
+  if llg_kind == "" {
+    let g_raw = str_field(v, "grammar")
+    if g_raw != "" {
+      llg_kind = "lark"
+      llg_data = g_raw
+    }
+  }
   var edit_files: Map[Str, Str] = {}
   match v.get("edit_files") {
     Some(json.Value.Object(fs_fields)) => {
@@ -716,6 +794,9 @@ fn pick_of(v: json.Value) -> Pick {
     xo_syntax_guard: xo_syntax_guard,
     edit_files: edit_files,
     no_plugins: no_plugins,
+    llg_kind: llg_kind,
+    llg_data: llg_data,
+    grammar_in_thinking: grammar_in_thinking,
   }
 }
 
@@ -816,6 +897,39 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     // answered with nothing)
     return Gen{text: "", prompt_tokens: ids.len(), cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "length", prefill_us: 0, how: "refused", emitted: false, err: "the prompt is ${ids.len()} tokens and the model holds ${m.room()} positions"}
   }
+  let plugins = match build_sampler_chain(pick, sh, prompt, m, tk) {
+    Ok(pc) => pc
+    Err(e) => return Gen{text: "", prompt_tokens: ids.len(), cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "stop", prefill_us: 0, how: "refused", emitted: false, err: e}
+  }
+  var init_ban: List[Int] = []
+  var init_allow: List[Int] = []
+  var init_mask = "".bytes()
+  var init_stop = ""
+  var plugin_notes: List[Str] = []
+  if plugins.has_active() {
+    let (iname, iact) = plugins.initial()
+    match iact {
+      SamplerAction.Pass => {}
+      SamplerAction.Stop(reason) => {
+        init_stop = reason
+        plugin_notes.push("${iname}:stop")
+      }
+      SamplerAction.Ban(bids) => {
+        init_ban = bids
+        plugin_notes.push("${iname}:ban(${bids.len()})")
+      }
+      SamplerAction.Allow(aids) => {
+        init_allow = aids
+        plugin_notes.push("${iname}:allow(${aids.len()})")
+      }
+      SamplerAction.AllowMask(imask) => {
+        init_mask = imask
+        plugin_notes.push("${iname}:mask")
+      }
+      SamplerAction.Force(_fids) => {}
+    }
+  }
+  let init_masked = !init_ban.is_empty() || !init_allow.is_empty() || init_mask.len() > 0
   // every call into the model happens in the model's turn (taking a
   // conversation may fork or cut one)
   var (cache, p, how) = sh.gpu.with(fn(var n) {
@@ -912,8 +1026,8 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
         let t1 = clock.now()
         let (t, c) = m.read(last, cache)
         var t2 = t
-        if drawn && t >= 0 {
-          let d = m.sample_last(opts_of(pick, u0, 0))
+        if (drawn || init_masked) && t >= 0 {
+          let d = m.sample_last(opts_of_masked(pick, u0, 0, init_ban, init_allow, init_mask))
           if d >= 0 {
             t2 = d
           }
@@ -979,8 +1093,6 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   })
   var out: List[Int] = []
   var ready: List[Int] = []
-  let plugins = build_sampler_chain(pick, sh, prompt, m.id(), tk)
-  var plugin_notes: List[Str] = []
   var streak = 0
   var cur = -1
   var near = false
@@ -991,9 +1103,9 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   var sent = 0
   var tail = 0
   var text = ""
-  var finish = "length"
+  var finish = if init_stop != "" { init_stop } else { "length" }
   var emitted = false
-  while tok >= 0 && out.len() < max_tokens {
+  while init_stop == "" && tok >= 0 && out.len() < max_tokens {
     if m.is_eos(tok) {
       finish = "stop"
       break
@@ -1068,6 +1180,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     fed.push(tok)
     var ban_next: List[Int] = []
     var allow_next: List[Int] = []
+    var mask_next = "".bytes()
     if plugins.has_active() {
       let (pname, pact) = plugins.observe(tok, out)
       match pact {
@@ -1108,8 +1221,29 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
             finish = "length"
             break
           }
-          let dopts = opts_of(pick, u0, ns)
-          if drawn {
+          var fban: List[Int] = []
+          var fallow: List[Int] = []
+          var fmask = "".bytes()
+          var fstop = ""
+          let (fname, fact) = plugins.on_forced(fids, out)
+          match fact {
+            SamplerAction.Pass => {}
+            SamplerAction.Stop(reason) => {
+              fstop = reason
+              plugin_notes.push("${fname}:stop")
+            }
+            SamplerAction.Ban(bids) => fban = bids
+            SamplerAction.Allow(aids) => fallow = aids
+            SamplerAction.AllowMask(imask) => fmask = imask
+            SamplerAction.Force(_more) => {}
+          }
+          if fstop != "" {
+            finish = fstop
+            break
+          }
+          let fmasked = !fban.is_empty() || !fallow.is_empty() || fmask.len() > 0
+          let dopts = opts_of_masked(pick, u0, ns, fban, fallow, fmask)
+          if drawn || fmasked {
             ns = ns + 1
           }
           (tok, cache) = sh.gpu.with(fn(var n) {
@@ -1117,7 +1251,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
             let c0 = m.truncate(cache, base_len)
             let (t, c) = m.step(step_ids, c0)
             var t2 = t
-            if drawn && t >= 0 {
+            if (drawn || fmasked) && t >= 0 {
               let d = m.sample_last(dopts)
               if d >= 0 {
                 t2 = d
@@ -1137,12 +1271,16 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
           allow_next = aids
           plugin_notes.push("${pname}:allow(${aids.len()})")
         }
+        SamplerAction.AllowMask(imask) => {
+          ready = []
+          mask_next = imask
+        }
       }
     }
-    if !ban_next.is_empty() || !allow_next.is_empty() {
+    if !ban_next.is_empty() || !allow_next.is_empty() || mask_next.len() > 0 {
       let one = [tok]
       let base_len = fed.len() - 1
-      let dopts = opts_of_masked(pick, u0, ns, ban_next, allow_next)
+      let dopts = opts_of_masked(pick, u0, ns, ban_next, allow_next, mask_next)
       ns = ns + 1
       (tok, cache) = sh.gpu.with(fn(var n) {
         n = n + 1
@@ -1257,6 +1395,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
       cache = c1
     }
   }
+  plugins.close()
   if tail > 0 && sent < text.len() && text.find("<function=").is_none() && text.find("<tool_call>").is_none() {
     // (what was held as a call's possible start, and no call came)
     let _go = emit(text[sent..text.len()], !emitted)
@@ -1746,7 +1885,8 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
     let g = generate(m, tk, sh, os.clock, prompt, [], inp.max_tokens, inp.pick, fn(_piece, _first) { true })
     report(os, g)
     if g.err != "" {
-      return api_error(500, g.err)
+      let code = if g.err.starts_with("llguidance:") { 400 } else { 500 }
+      return api_error(code, g.err)
     }
     let resp_json = encode_openai_chat_resp("chatcmpl-${created}", created, mid, be.format(), g)
     http.text(200, resp_json).with_header("Content-Type", "application/json")

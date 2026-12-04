@@ -12,6 +12,7 @@ step() {
   echo "== $name: $*"
   if "$@"; then echo "ok $name"; else echo "FAIL $name"; rc=1; fi
 }
+step chat-lib sh "$LLM/engine/chat/build.sh"
 step metal-lib sh "$LLM/engine/metal/build.sh"
 step mlx-lib sh "$LLM/engine/mlx/build.sh"
 step vulkan-lib sh "$LLM/engine/vulkan/build.sh"

@@ -1,0 +1,297 @@
+// Unit & live integration tests for LLGuidance constrained decoding
+// (JSON Schema, Lark CFG, regex, bitmask logit masking, thinking-aware deferral,
+// and composition with ThinkingBudgetPlugin).
+//
+// Pure tests always run. Real libllguidance tests run automatically whenever
+// libllguidance.{dylib,so}/llguidance.dll is available (e.g. via XO_LLGUIDANCE_LIB).
+use std/json
+
+fn llg_test_tokenizer() -> Tokenizer {
+  let byte_rune = byte_table()
+  var vocab: Map[Str, Int] = {}
+  var tokens: List[Str] = []
+  var rune_byte: Map[Int, Int] = {}
+  for (b, r) in byte_rune.indexed() {
+    let s = span([r], 0, 1)
+    vocab.put(s, b)
+    tokens.push(s)
+    rune_byte.put(Int(r), b)
+  }
+  var specials: List[(Str, Int)] = []
+  for name in ["<think>", "</think>", "<|im_end|>"] {
+    let id = tokens.len()
+    specials.push((name, id))
+    vocab.put(name, id)
+    tokens.push(name)
+  }
+  Tokenizer{vocab: vocab, tokens: tokens, ranks: {}, specials: specials, byte_rune: byte_rune, rune_byte: rune_byte}
+}
+
+struct MaskScriptState {
+  step: Int
+  masks_seen: Int
+}
+
+// Scripted engine that prefers `preferred[step]` when allowed by `opts.allow_mask`,
+// otherwise picks the first allowed token from `fallback_order` (simulating a model
+// constrained by LLGuidance bitmask sampling).
+struct MaskScriptEngine {
+  cell: Mutex[MaskScriptState]
+  preferred: List[Int]
+  fallback_order: List[Int]
+  eos_tok: Int
+}
+
+fn (e: MaskScriptEngine) id() -> Str { "qwen3.5-test" }
+fn (e: MaskScriptEngine) is_eos(tok: Int) -> Bool { tok == e.eos_tok }
+fn (e: MaskScriptEngine) is_gemma() -> Bool { false }
+fn (e: MaskScriptEngine) room() -> Int { 4096 }
+fn (e: MaskScriptEngine) last_error() -> Str { "" }
+fn (e: MaskScriptEngine) stats() -> Str { "" }
+fn (e: MaskScriptEngine) key() -> Int { 0 }
+fn (e: MaskScriptEngine) set_lora(_fs: Fs, _dir: Str) -> Str ! Str { Err("none") }
+fn (e: MaskScriptEngine) free(_cache: Cache) {}
+fn (e: MaskScriptEngine) mark(_cache: Cache) {}
+fn (e: MaskScriptEngine) fork(cache: Cache, n: Int) -> Cache { Cache{keys: cache.keys, values: [], len: n} }
+fn (e: MaskScriptEngine) truncate(cache: Cache, k: Int) -> Cache { Cache{keys: cache.keys, values: [], len: k} }
+fn (e: MaskScriptEngine) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) { (true, Cache{keys: [1], values: [], len: cache.len + ids.len()}) }
+fn (e: MaskScriptEngine) load(_fs: Fs, _path: Str) -> (List[Int], Cache) { ([], Cache{keys: [], values: [], len: 0}) }
+fn (e: MaskScriptEngine) snapshot(_ids: List[Int], _cache: Cache, _part: Int) -> Bytes { BytesBuilder.with_capacity(0).freeze() }
+fn (e: MaskScriptEngine) resume(_ids: List[Int], _marks: List[Int], cache: Cache) -> (Cache, Int) { (cache, 0) }
+fn (e: MaskScriptEngine) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cache]) {
+  var outs: List[Int] = []
+  var nexts: List[Cache] = []
+  for (i, t) in toks.indexed() {
+    let (nt, nc) = e.step([t], caches[i])
+    outs.push(nt)
+    nexts.push(nc)
+  }
+  (outs, nexts)
+}
+fn (e: MaskScriptEngine) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
+  let (t, c) = e.step(toks, cache)
+  ([t], c)
+}
+fn (e: MaskScriptEngine) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) {
+  var outs: List[List[Int]] = []
+  var nexts: List[Cache] = []
+  for (i, ts) in toks.indexed() {
+    let (t, c) = e.step(ts, caches[i])
+    outs.push([t])
+    nexts.push(c)
+  }
+  (outs, nexts)
+}
+
+fn (e: MaskScriptEngine) next_raw() -> Int {
+  e.cell.with(fn(var st) {
+    let idx = st.step
+    st.step = st.step + 1
+    if idx < e.preferred.len() { e.preferred[idx] } else { e.eos_tok }
+  })
+}
+
+fn (e: MaskScriptEngine) read(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  let t = e.next_raw()
+  (t, Cache{keys: [1], values: [], len: cache.len + ids.len()})
+}
+
+fn (e: MaskScriptEngine) step(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  e.read(ids, cache)
+}
+
+fn (e: MaskScriptEngine) sample_last(opts: SampleOpts) -> Int {
+  if opts.allow_mask.len() == 0 {
+    return -1
+  }
+  let idx = e.cell.with(fn(var st) {
+    st.masks_seen = st.masks_seen + 1
+    st.step - 1
+  })
+  if idx >= 0 && idx < e.preferred.len() {
+    let p = e.preferred[idx]
+    if mask_allows(opts.allow_mask, p) {
+      return p
+    }
+  }
+  for cand in e.fallback_order {
+    if mask_allows(opts.allow_mask, cand) {
+      return cand
+    }
+  }
+  e.eos_tok
+}
+
+test "pick_of parses OpenAI response_format and llama.cpp grammar fields" {
+  let v1 = json.parse_value("{\"response_format\":{\"type\":\"json_object\"}}").or_fault("valid json")
+  let p1 = pick_of(v1)
+  expect(p1.llg_kind) == "json_object"
+
+  let v2 = json.parse_value("{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"person\",\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}}}}").or_fault("valid json")
+  let p2 = pick_of(v2)
+  expect(p2.llg_kind) == "json_schema"
+  expect(p2.llg_data.contains("\"required\"")) == true
+
+  let v3 = json.parse_value("{\"grammar\":\"%llguidance {}\\nstart: \\\"ok\\\"\"}").or_fault("valid json")
+  let p3 = pick_of(v3)
+  expect(p3.llg_kind) == "lark"
+  expect(p3.llg_data.contains("start:")) == true
+
+  let v4 = json.parse_value("{\"regex\":\"[0-9]{4}-[0-9]{2}-[0-9]{2}\",\"grammar_in_thinking\":true}").or_fault("valid json")
+  let p4 = pick_of(v4)
+  expect(p4.llg_kind) == "regex"
+  expect(p4.llg_data) == "[0-9]{4}-[0-9]{2}-[0-9]{2}"
+  expect(p4.grammar_in_thinking) == true
+}
+
+test "mask_allows, mask_without_banned, and intersect_masks work accurately" {
+  var b1 = BytesBuilder.with_capacity(2)
+  b1.write_byte(UInt8(0b00101010)) // bits 1, 3, 5
+  b1.write_byte(UInt8(0b00000101)) // bits 8, 10
+  let m1 = b1.freeze()
+  expect(mask_allows(m1, 0)) == false
+  expect(mask_allows(m1, 1)) == true
+  expect(mask_allows(m1, 3)) == true
+  expect(mask_allows(m1, 5)) == true
+  expect(mask_allows(m1, 8)) == true
+  expect(mask_allows(m1, 10)) == true
+  expect(mask_allows(m1, 16)) == false
+
+  let m2 = mask_without_banned(m1, [3, 10])
+  expect(mask_allows(m2, 1)) == true
+  expect(mask_allows(m2, 3)) == false
+  expect(mask_allows(m2, 5)) == true
+  expect(mask_allows(m2, 8)) == true
+  expect(mask_allows(m2, 10)) == false
+
+  var b3 = BytesBuilder.with_capacity(2)
+  b3.write_byte(UInt8(0b00100010)) // bits 1, 5
+  b3.write_byte(UInt8(0b00000001)) // bit 8
+  let mi = intersect_masks(m1, b3.freeze())
+  expect(mask_allows(mi, 1)) == true
+  expect(mask_allows(mi, 3)) == false
+  expect(mask_allows(mi, 5)) == true
+  expect(mask_allows(mi, 8)) == true
+  expect(mask_allows(mi, 10)) == false
+}
+
+test "LLGuidancePlugin live JSON Schema, Lark, regex, thinking deferral, and zero leaks" {
+  if os.env.get("XO_LLGUIDANCE_LIB").is_some() {
+    expect(llg_available()) == true
+  }
+  if !llg_available() {
+    // Gracefully skip live Rust engine assertions when libllguidance is not installed.
+    return
+  }
+  let tk = llg_test_tokenizer()
+  let eos_tok = tk.encode("<|im_end|>")[0]
+  let live_before = llg_live_matchers()
+
+  // 1. JSON Schema constraint inside full generate() loop:
+  // Engine wants to emit "bad" then `{"name":"Ada","age":36}`;
+  // LLGuidance must constrain token 0 to '{' and finish cleanly at '}'.
+  let schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"age\":{\"type\":\"integer\"}},\"required\":[\"name\",\"age\"],\"additionalProperties\":false}"
+  let target = "{\"name\":\"Ada\",\"age\":36}"
+  let target_ids = tk.encode(target)
+  let bad_id = tk.encode("X")[0]
+  var pref: List[Int] = []
+  pref.push(bad_id) // token 0 tries 'X', must be overridden to '{' by LLGuidance!
+  var i = 1
+  while i < target_ids.len() {
+    pref.push(target_ids[i])
+    i = i + 1
+  }
+  let eng = MaskScriptEngine{
+    cell: Mutex.new(MaskScriptState{step: 0, masks_seen: 0}),
+    preferred: pref,
+    fallback_order: [tk.encode("{")[0], eos_tok],
+    eos_tok: eos_tok,
+  }
+  let sh = Shared{
+    guess: false,
+    times: false,
+    piece: 64,
+    fs: os.fs,
+    kvdir: "",
+    gate: Mutex.new(Store{sessions: [], max: 0, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0}),
+    q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}),
+    work: Chan.new(64),
+    gpu: Mutex.new(0),
+  }
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1, llg_kind: "json_schema", llg_data: schema}
+  var g = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "", prefill_us: 0, how: "", emitted: false, err: ""}
+  scope s {
+    s.spawn_background(fn() { drive(eng, sh, os.clock) })
+    g = generate(eng, tk, sh, os.clock, "Return user JSON:", [], 64, pick, fn(_p, _f) { true })
+  }
+  expect(g.err) == ""
+  expect(g.text) == target
+  expect(g.finish) == "stop"
+  expect(eng.cell.with(fn(var st) { st.masks_seen }) > 0) == true
+  expect(llg_live_matchers()) == live_before
+
+  // 2. Lark CFG grammar: `start: "pub fn " /[a-z_]+/ "() -> Int"`
+  let lp = new_llguidance_plugin("lark", "start: \"pub fn \" /[a-z_]+/ \"() -> Int\"", tk, eos_tok, "qwen3.5", "Write Xo:").or_fault("valid lark")
+  match lp.initial_action() {
+    SamplerAction.AllowMask(m0) => {
+      expect(mask_allows(m0, tk.encode("p")[0])) == true
+      expect(mask_allows(m0, tk.encode("x")[0])) == false
+    }
+    SamplerAction.Pass | SamplerAction.Force(_) | SamplerAction.Ban(_) | SamplerAction.Allow(_) | SamplerAction.Stop(_) => expect("expected AllowMask") == ""
+  }
+  lp.close()
+  expect(llg_live_matchers()) == live_before
+
+  // 3. Regex grammar: `[0-9]{4}-[0-9]{2}-[0-9]{2}`
+  let rp = new_llguidance_plugin("regex", "[0-9]{4}-[0-9]{2}-[0-9]{2}", tk, eos_tok, "qwen3.5", "Date:").or_fault("valid regex")
+  match rp.initial_action() {
+    SamplerAction.AllowMask(m0) => {
+      expect(mask_allows(m0, tk.encode("2")[0])) == true
+      expect(mask_allows(m0, tk.encode("a")[0])) == false
+    }
+    SamplerAction.Pass | SamplerAction.Force(_) | SamplerAction.Ban(_) | SamplerAction.Allow(_) | SamplerAction.Stop(_) => expect("expected AllowMask") == ""
+  }
+  rp.close()
+  expect(llg_live_matchers()) == live_before
+
+  // 4. Thinking-aware deferral: prompt ends with <think>\n -> Pass during thinking,
+  // then immediately constrains to '{' right after </think> is emitted!
+  let tp = new_llguidance_plugin("json_object", "", tk, eos_tok, "qwen3.5", "User:\n<think>\n").or_fault("valid json_object")
+  expect(is_pass_action(tp.initial_action())) == true
+  var th_out: List[Int] = []
+  for id in tk.encode("plan") {
+    th_out.push(id)
+    expect(is_pass_action(tp.on_token(id, th_out))) == true
+  }
+  let close_id = tk.encode("</think>")[0]
+  th_out.push(close_id)
+  match tp.on_token(close_id, th_out) {
+    SamplerAction.AllowMask(m_after) => {
+      expect(mask_allows(m_after, tk.encode("{")[0])) == true
+      expect(mask_allows(m_after, tk.encode("a")[0])) == false
+    }
+    SamplerAction.Pass | SamplerAction.Force(_) | SamplerAction.Ban(_) | SamplerAction.Allow(_) | SamplerAction.Stop(_) => expect("expected AllowMask right after </think>") == ""
+  }
+  tp.close()
+  expect(llg_live_matchers()) == live_before
+
+  // 5. Composition with ThinkingBudgetPlugin via on_forced:
+  // ThinkingBudget forces "\n</think>\n" mid-thought; LLGuidancePlugin.on_forced
+  // immediately engages and constrains the very next token to '{' (or JSON whitespace).
+  let cp = new_llguidance_plugin("json_object", "", tk, eos_tok, "qwen3.5", "User:\n<think>\n").or_fault("valid json_object")
+  let fids = tk.encode("\n</think>\n")
+  match cp.on_forced(fids, fids) {
+    SamplerAction.AllowMask(m_forced) => {
+      expect(mask_allows(m_forced, tk.encode("{")[0])) == true
+      expect(mask_allows(m_forced, tk.encode("z")[0])) == false
+    }
+    SamplerAction.Pass | SamplerAction.Force(_) | SamplerAction.Ban(_) | SamplerAction.Allow(_) | SamplerAction.Stop(_) => expect("expected AllowMask after forced </think>") == ""
+  }
+  cp.close()
+  expect(llg_live_matchers()) == live_before
+
+  // 6. Invalid schema returns Err immediately with 0 leaked matchers.
+  let bad_res = new_llguidance_plugin("json_schema", "{not valid json", tk, eos_tok, "qwen3.5", "hi")
+  expect(bad_res.is_err()) == true
+  expect(llg_live_matchers()) == live_before
+}

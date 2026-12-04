@@ -1,0 +1,353 @@
+// Optional LLGuidance constrained decoding plugin (JSON Schema, Lark CFG, regex).
+//
+// Uses libxollg.a (xollg.c) which dynamically loads libllguidance.{dylib,so} or
+// llguidance.dll at runtime via XO_LLGUIDANCE_LIB or standard library search
+// paths — zero Rust or external library dependencies at build time.
+// Works identically across both Metal and Vulkan engines via SamplerPlugin.
+use c "xollg.h" link "libxollg.a" as llg
+
+/// True if libllguidance was successfully loaded at runtime.
+pub fn llg_available() -> Bool uses ffi {
+  llg.xollg_available() == 1
+}
+
+/// Explicitly load libllguidance from a shared library path.
+pub fn llg_load(path: Str) -> Bool uses ffi {
+  llg.xollg_load(path) == 1
+}
+
+/// Number of currently live (unfreed) LLGuidance matchers (for leak checks).
+pub fn llg_live_matchers() -> Int uses ffi {
+  llg.xollg_live_matchers()
+}
+
+/// Last thread-local error reported by libxollg.
+pub fn llg_last_error() -> Str uses ffi {
+  llg.xollg_last_error()
+}
+
+/// Check whether bit `id` is set in a little-endian uint32 LLGuidance token mask.
+pub fn mask_allows(mask: Bytes, id: Int) -> Bool {
+  if id < 0 {
+    return false
+  }
+  let byte_idx = id / 8
+  if byte_idx >= mask.len() {
+    return false
+  }
+  let bit = 1 << (id % 8)
+  (Int(mask[byte_idx]) & bit) != 0
+}
+
+/// Return a copy of `mask` with every ID in `banned` cleared.
+fn mask_without_banned(mask: Bytes, banned: List[Int]) -> Bytes {
+  if mask.len() == 0 || banned.is_empty() {
+    return mask
+  }
+  var ban_bytes: Map[Int, Int] = {}
+  for id in banned {
+    if id >= 0 && id / 8 < mask.len() {
+      let bi = id / 8
+      let prev = ban_bytes.get(bi) ?? 0
+      ban_bytes.put(bi, prev | (1 << (id % 8)))
+    }
+  }
+  if ban_bytes.is_empty() {
+    return mask
+  }
+  var bb = BytesBuilder.with_capacity(mask.len())
+  var i = 0
+  while i < mask.len() {
+    let b = Int(mask[i])
+    match ban_bytes.get(i) {
+      Some(clr) => bb.write_byte(UInt8(b & (255 ^ clr)))
+      None => bb.write_byte(mask[i])
+    }
+    i = i + 1
+  }
+  bb.freeze()
+}
+
+/// Find the preferred end-of-turn / EOS token ID for `m` in `tk`.
+fn llg_find_eos(m: Engine, tk: Tokenizer) -> Int {
+  let preferred = ["<|im_end|>", "<turn|>", "<|eot_id|>", "<|end_of_turn|>", "<|end|>"]
+  for want in preferred {
+    for (s, id) in tk.specials {
+      if s == want && m.is_eos(id) {
+        return id
+      }
+    }
+  }
+  for (_, id) in tk.specials {
+    if m.is_eos(id) {
+      return id
+    }
+  }
+  var i = 0
+  while i < tk.tokens.len() {
+    if m.is_eos(i) {
+      return i
+    }
+    i = i + 1
+  }
+  0
+}
+
+/// Build or retrieve the cached LlgTokenizer handle for `tk` + `eos_id`.
+pub fn llg_tokenizer_for(tk: Tokenizer, eos_id: Int) -> Int ! Str uses ffi {
+  let vocab = tk.tokens.len()
+  if vocab <= 0 {
+    return Err("llguidance: empty tokenizer vocabulary")
+  }
+  var special_ids: Set[Int] = #{}
+  for (_, id) in tk.specials {
+    special_ids.add(id)
+  }
+  var lens_bb = BytesBuilder.with_capacity(vocab * 4)
+  var bytes_bb = BytesBuilder.with_capacity(vocab * 8)
+  var id = 0
+  while id < vocab {
+    var piece_len = 0
+    if special_ids.contains(id) {
+      let s = tk.tokens[id]
+      if s.len() > 0 {
+        let sb = s.bytes()
+        bytes_bb.write_byte(UInt8(255))
+        var bi = 0
+        while bi < sb.len() {
+          bytes_bb.write_byte(sb[bi])
+          bi = bi + 1
+        }
+        piece_len = sb.len() + 1
+      }
+    } else {
+      let pb = tk.decode_bytes([id])
+      if pb.len() > 0 {
+        var bi = 0
+        while bi < pb.len() {
+          bytes_bb.write_byte(pb[bi])
+          bi = bi + 1
+        }
+        piece_len = pb.len()
+      }
+    }
+    lens_bb.write_byte(UInt8(piece_len & 255))
+    lens_bb.write_byte(UInt8((piece_len >> 8) & 255))
+    lens_bb.write_byte(UInt8((piece_len >> 16) & 255))
+    lens_bb.write_byte(UInt8((piece_len >> 24) & 255))
+    id = id + 1
+  }
+  let lens_b = lens_bb.freeze()
+  let tok_b = bytes_bb.freeze()
+  var packed_bb = BytesBuilder.with_capacity(lens_b.len() + tok_b.len())
+  var pi = 0
+  while pi < lens_b.len() {
+    packed_bb.write_byte(lens_b[pi])
+    pi = pi + 1
+  }
+  var ti = 0
+  while ti < tok_b.len() {
+    packed_bb.write_byte(tok_b[ti])
+    ti = ti + 1
+  }
+  let h = llg.xollg_tokenizer_get(vocab, eos_id, packed_bb.freeze())
+  if h <= 0 {
+    let e = llg.xollg_last_error()
+    return Err(if e != "" { "llguidance: ${e}" } else { "llguidance: failed to initialize tokenizer" })
+  }
+  Ok(h)
+}
+
+struct LLGState {
+  matcher: Int
+  waiting_think: Bool
+  engaged: Bool
+  done: Bool
+}
+
+/// SamplerPlugin backed by LLGuidance (JSON Schema, Lark CFG, regex, guidance JSON).
+/// Automatically defers activation until after `</think>` / `<thought|>` when the
+/// prompt opens a thinking block (unless `grammar_in_thinking` is true).
+pub struct LLGuidancePlugin {
+  kind: Str
+  tk: Tokenizer
+  close_ids: List[Int]
+  state: Mutex[LLGState]
+}
+
+/// Construct a validated LLGuidancePlugin for a grammar/schema constraint.
+/// Validates the grammar immediately before GPU prefill begins.
+pub fn new_llguidance_plugin(kind: Str, data: Str, tk: Tokenizer, eos_id: Int, model_id: Str, prompt: Str, grammar_in_thinking: Bool = false) -> LLGuidancePlugin ! Str uses ffi {
+  let tok_h = llg_tokenizer_for(tk, eos_id)?
+  let m_h = llg.xollg_matcher_new(tok_h, kind, data)
+  if m_h <= 0 {
+    let e = llg.xollg_last_error()
+    return Err(if e != "" { "llguidance: ${e}" } else { "llguidance: invalid ${kind} grammar" })
+  }
+  let (_open_ids, close_ids, _force_ids, starts_in_think) = detect_think_markers(model_id, tk, prompt)
+  let in_think = !grammar_in_thinking && starts_in_think
+  Ok(LLGuidancePlugin{
+    kind: kind,
+    tk: tk,
+    close_ids: close_ids,
+    state: Mutex.new(LLGState{
+      matcher: m_h,
+      waiting_think: in_think,
+      engaged: !in_think,
+      done: false,
+    }),
+  })
+}
+
+fn find_subseq_end(hay: List[Int], pat: List[Int]) -> Int {
+  if pat.is_empty() || hay.len() < pat.len() {
+    return -1
+  }
+  var i = 0
+  while i + pat.len() <= hay.len() {
+    var ok = true
+    var j = 0
+    while j < pat.len() {
+      if hay[i + j] != pat[j] {
+        ok = false
+        break
+      }
+      j = j + 1
+    }
+    if ok {
+      return i + pat.len()
+    }
+    i = i + 1
+  }
+  -1
+}
+
+pub fn (p: LLGuidancePlugin) name() -> Str {
+  "llguidance"
+}
+
+pub fn (p: LLGuidancePlugin) is_active() -> Bool {
+  p.state.with(fn(var s) { !s.done && s.matcher > 0 })
+}
+
+pub fn (p: LLGuidancePlugin) initial_action() -> SamplerAction uses ffi {
+  let (m_h, active_now) = p.state.with(fn(var s) {
+    if s.done || s.matcher <= 0 || s.waiting_think {
+      return (0, false)
+    }
+    (s.matcher, true)
+  })
+  if !active_now {
+    return SamplerAction.Pass
+  }
+  if llg.xollg_matcher_is_stopped(m_h) == 1 {
+    p.state.with(fn(var s) { s.done = true })
+    return SamplerAction.Stop(reason: "stop")
+  }
+  let mask = llg.xollg_matcher_mask(m_h)
+  if mask.len() == 0 {
+    p.state.with(fn(var s) { s.done = true })
+    return SamplerAction.Pass
+  }
+  SamplerAction.AllowMask(mask: mask)
+}
+
+pub fn (p: LLGuidancePlugin) on_token(tok: Int, all_out: List[Int]) -> SamplerAction uses ffi {
+  let (m_h, mode) = p.state.with(fn(var s) {
+    if s.done || s.matcher <= 0 {
+      return (0, 0)
+    }
+    if s.waiting_think {
+      if ends_with_ids(all_out, p.close_ids) {
+        s.waiting_think = false
+        s.engaged = true
+        return (s.matcher, 1)
+      }
+      return (0, 0)
+    }
+    (s.matcher, 2)
+  })
+  if mode == 0 || m_h <= 0 {
+    return SamplerAction.Pass
+  }
+  if mode == 2 {
+    let rc = llg.xollg_matcher_consume(m_h, tok)
+    if rc != 0 {
+      p.state.with(fn(var s) { s.done = true })
+      return SamplerAction.Stop(reason: "stop")
+    }
+  }
+  if llg.xollg_matcher_is_stopped(m_h) == 1 {
+    p.state.with(fn(var s) { s.done = true })
+    return SamplerAction.Stop(reason: "stop")
+  }
+  let mask = llg.xollg_matcher_mask(m_h)
+  if mask.len() == 0 {
+    p.state.with(fn(var s) { s.done = true })
+    return SamplerAction.Pass
+  }
+  SamplerAction.AllowMask(mask: mask)
+}
+
+pub fn (p: LLGuidancePlugin) on_forced(fids: List[Int], all_out: List[Int]) -> SamplerAction uses ffi {
+  let empty_ids: List[Int] = []
+  let (m_h, to_consume, just_exited_think, engage_now) = p.state.with(fn(var s) {
+    if s.done || s.matcher <= 0 {
+      return (0, empty_ids, false, false)
+    }
+    if s.waiting_think {
+      let after = find_subseq_end(fids, p.close_ids)
+      if after >= 0 {
+        s.waiting_think = false
+        s.engaged = true
+        return (s.matcher, fids[after..fids.len()], true, true)
+      }
+      if ends_with_ids(all_out, p.close_ids) {
+        s.waiting_think = false
+        s.engaged = true
+        return (s.matcher, empty_ids, true, true)
+      }
+      return (0, empty_ids, false, false)
+    }
+    (s.matcher, fids, false, true)
+  })
+  if !engage_now || m_h <= 0 {
+    return SamplerAction.Pass
+  }
+  var skipping_sep = just_exited_think
+  for fid in to_consume {
+    if skipping_sep {
+      if p.tk.decode([fid]).trim() == "" {
+        continue
+      }
+      skipping_sep = false
+    }
+    let rc = llg.xollg_matcher_consume(m_h, fid)
+    if rc != 0 {
+      p.state.with(fn(var s) { s.done = true })
+      return SamplerAction.Stop(reason: "stop")
+    }
+  }
+  if llg.xollg_matcher_is_stopped(m_h) == 1 {
+    p.state.with(fn(var s) { s.done = true })
+    return SamplerAction.Stop(reason: "stop")
+  }
+  let mask = llg.xollg_matcher_mask(m_h)
+  if mask.len() == 0 {
+    p.state.with(fn(var s) { s.done = true })
+    return SamplerAction.Pass
+  }
+  SamplerAction.AllowMask(mask: mask)
+}
+
+pub fn (p: LLGuidancePlugin) close() uses ffi {
+  let m_h = p.state.with(fn(var s) {
+    let h = s.matcher
+    s.matcher = 0
+    s.done = true
+    h
+  })
+  if m_h > 0 {
+    llg.xollg_matcher_free(m_h)
+  }
+}

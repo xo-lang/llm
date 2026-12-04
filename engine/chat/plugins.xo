@@ -12,13 +12,17 @@ pub enum SamplerAction {
   Force(ids: List[Int])
   Ban(ids: List[Int])
   Allow(ids: List[Int])
+  AllowMask(mask: Bytes)
   Stop(reason: Str)
 }
 
 pub interface SamplerPlugin {
   fn name(self) -> Str
   fn is_active(self) -> Bool
-  fn on_token(self, tok: Int, all_out: List[Int]) -> SamplerAction
+  fn initial_action(self) -> SamplerAction uses ffi
+  fn on_token(self, tok: Int, all_out: List[Int]) -> SamplerAction uses ffi
+  fn on_forced(self, fids: List[Int], all_out: List[Int]) -> SamplerAction uses ffi
+  fn close(self) uses ffi
 }
 
 pub struct SamplerChain {
@@ -38,26 +42,41 @@ pub fn (c: SamplerChain) has_active() -> Bool {
   false
 }
 
-/// Run all active plugins on the newly emitted token.
-/// `Force` and `Stop` take immediate precedence; `Allow` sets are intersected
-/// and `Ban` sets are subtracted/merged across active plugins.
-pub fn (c: SamplerChain) observe(tok: Int, all_out: List[Int]) -> (Str, SamplerAction) {
+/// Free any native resources held by plugins (e.g. LLGuidance matchers).
+pub fn (c: SamplerChain) close() uses ffi {
+  for p in c.plugins {
+    p.close()
+  }
+}
+
+fn intersect_masks(a: Bytes, b: Bytes) -> Bytes {
+  let n = if a.len() < b.len() { a.len() } else { b.len() }
+  var bb = BytesBuilder.with_capacity(n)
+  var i = 0
+  while i < n {
+    bb.write_byte(UInt8(Int(a[i]) & Int(b[i])))
+    i = i + 1
+  }
+  bb.freeze()
+}
+
+fn combine_actions(actions: List[(Str, SamplerAction)]) -> (Str, SamplerAction) {
   var ban_name = ""
   var banned: List[Int] = []
   var allow_name = ""
   var has_allow = false
   var allowed: List[Int] = []
-  for p in c.plugins {
-    if !p.is_active() {
-      continue
-    }
-    match p.on_token(tok, all_out) {
+  var mask_name = ""
+  var has_mask = false
+  var mask = BytesBuilder.with_capacity(0).freeze()
+  for (pname, act) in actions {
+    match act {
       SamplerAction.Pass => {}
-      SamplerAction.Force(ids) => return (p.name(), SamplerAction.Force(ids: ids))
-      SamplerAction.Stop(reason) => return (p.name(), SamplerAction.Stop(reason: reason))
+      SamplerAction.Force(ids) => return (pname, SamplerAction.Force(ids: ids))
+      SamplerAction.Stop(reason) => return (pname, SamplerAction.Stop(reason: reason))
       SamplerAction.Ban(ids) => {
         if ban_name == "" {
-          ban_name = p.name()
+          ban_name = pname
         }
         for id in ids {
           if !banned.contains(id) {
@@ -70,7 +89,7 @@ pub fn (c: SamplerChain) observe(tok: Int, all_out: List[Int]) -> (Str, SamplerA
           continue
         }
         if !has_allow {
-          allow_name = p.name()
+          allow_name = pname
           has_allow = true
           for id in ids {
             if !allowed.contains(id) {
@@ -89,28 +108,84 @@ pub fn (c: SamplerChain) observe(tok: Int, all_out: List[Int]) -> (Str, SamplerA
           }
         }
       }
+      SamplerAction.AllowMask(m) => {
+        if m.len() == 0 {
+          continue
+        }
+        if !has_mask {
+          mask_name = pname
+          has_mask = true
+          mask = m
+        } else {
+          mask = intersect_masks(mask, m)
+        }
+      }
     }
   }
   if has_allow {
-    if !banned.is_empty() {
-      var filtered: List[Int] = []
-      for id in allowed {
-        if !banned.contains(id) {
-          filtered.push(id)
-        }
+    var filtered: List[Int] = []
+    for id in allowed {
+      let ok_ban = banned.is_empty() || !banned.contains(id)
+      let ok_mask = !has_mask || mask_allows(mask, id)
+      if ok_ban && ok_mask {
+        filtered.push(id)
       }
-      if !filtered.is_empty() {
-        allowed = filtered
-      }
+    }
+    if !filtered.is_empty() {
+      return (allow_name, SamplerAction.Allow(ids: filtered))
+    }
+    if has_mask {
+      return (mask_name, SamplerAction.AllowMask(mask: mask_without_banned(mask, banned)))
     }
     if !allowed.is_empty() {
       return (allow_name, SamplerAction.Allow(ids: allowed))
     }
   }
+  if has_mask {
+    return (mask_name, SamplerAction.AllowMask(mask: mask_without_banned(mask, banned)))
+  }
   if !banned.is_empty() {
     return (ban_name, SamplerAction.Ban(ids: banned))
   }
   ("", SamplerAction.Pass)
+}
+
+/// Evaluate initial constraints before token 0 is sampled.
+pub fn (c: SamplerChain) initial() -> (Str, SamplerAction) uses ffi {
+  var actions: List[(Str, SamplerAction)] = []
+  for p in c.plugins {
+    if !p.is_active() {
+      continue
+    }
+    actions.push((p.name(), p.initial_action()))
+  }
+  combine_actions(actions)
+}
+
+/// Notify all active plugins of forced tokens injected by another plugin.
+pub fn (c: SamplerChain) on_forced(fids: List[Int], all_out: List[Int]) -> (Str, SamplerAction) uses ffi {
+  var actions: List[(Str, SamplerAction)] = []
+  for p in c.plugins {
+    if !p.is_active() {
+      continue
+    }
+    actions.push((p.name(), p.on_forced(fids, all_out)))
+  }
+  combine_actions(actions)
+}
+
+/// Run all active plugins on the newly emitted token.
+/// `Force` and `Stop` take immediate precedence; `Allow` sets and `AllowMask`
+/// bitmasks are intersected, and `Ban` sets are subtracted/merged across active plugins.
+pub fn (c: SamplerChain) observe(tok: Int, all_out: List[Int]) -> (Str, SamplerAction) uses ffi {
+  var actions: List[(Str, SamplerAction)] = []
+  for p in c.plugins {
+    if !p.is_active() {
+      continue
+    }
+    actions.push((p.name(), p.on_token(tok, all_out)))
+  }
+  combine_actions(actions)
 }
 
 /// Return true if `hay` ends with exact token sequence `needle`.
@@ -245,6 +320,16 @@ pub fn (p: ThinkingBudgetPlugin) is_active() -> Bool {
   })
 }
 
+pub fn (p: ThinkingBudgetPlugin) initial_action() -> SamplerAction {
+  SamplerAction.Pass
+}
+
+pub fn (p: ThinkingBudgetPlugin) on_forced(_fids: List[Int], _all_out: List[Int]) -> SamplerAction {
+  SamplerAction.Pass
+}
+
+pub fn (p: ThinkingBudgetPlugin) close() {}
+
 pub fn (p: ThinkingBudgetPlugin) on_token(_tok: Int, all_out: List[Int]) -> SamplerAction {
   p.state.with(fn(var s) {
     if s.done {
@@ -332,6 +417,16 @@ pub fn (p: RepeatBreakerPlugin) is_active() -> Bool {
   })
 }
 
+pub fn (p: RepeatBreakerPlugin) initial_action() -> SamplerAction {
+  SamplerAction.Pass
+}
+
+pub fn (p: RepeatBreakerPlugin) on_forced(_fids: List[Int], _all_out: List[Int]) -> SamplerAction {
+  SamplerAction.Pass
+}
+
+pub fn (p: RepeatBreakerPlugin) close() {}
+
 pub fn (p: RepeatBreakerPlugin) on_token(_tok: Int, all_out: List[Int]) -> SamplerAction {
   p.state.with(fn(var s) {
     if s.done {
@@ -365,23 +460,29 @@ pub fn (p: RepeatBreakerPlugin) on_token(_tok: Int, all_out: List[Int]) -> Sampl
 }
 
 /// Construct the active sampler plugin chain for one request.
-fn build_sampler_chain(pick: Pick, sh: Shared, prompt: Str, model_id: Str, tk: Tokenizer) -> SamplerChain {
-  if pick.no_plugins {
-    return empty_sampler_chain()
-  }
+/// Validates any requested LLGuidance grammar/schema up front.
+fn build_sampler_chain(pick: Pick, sh: Shared, prompt: Str, m: Engine, tk: Tokenizer) -> SamplerChain ! Str uses ffi {
+  let model_id = m.id()
   var plugins: List[SamplerPlugin] = []
-  let budget = if pick.thinking_budget > 0 { pick.thinking_budget } else { sh.default_thinking_budget }
-  if budget > 0 {
-    plugins.push(new_thinking_budget_plugin(budget, model_id, tk, prompt))
+  if !pick.no_plugins {
+    let budget = if pick.thinking_budget > 0 { pick.thinking_budget } else { sh.default_thinking_budget }
+    if budget > 0 {
+      plugins.push(new_thinking_budget_plugin(budget, model_id, tk, prompt))
+    }
+    if pick.repeat_breaker || sh.default_repeat_breaker {
+      plugins.push(new_repeat_breaker_plugin(model_id, tk, prompt))
+    }
+    if pick.xo_syntax_guard || sh.default_xo_syntax_guard {
+      plugins.push(new_xo_syntax_stdlib_plugin(model_id, tk, prompt))
+    }
+    if !pick.edit_files.is_empty() {
+      plugins.push(new_verbatim_edit_plugin(model_id, tk, prompt, pick.edit_files))
+    }
   }
-  if pick.repeat_breaker || sh.default_repeat_breaker {
-    plugins.push(new_repeat_breaker_plugin(model_id, tk, prompt))
+  if pick.llg_kind != "" {
+    let eos_id = llg_find_eos(m, tk)
+    let lp = new_llguidance_plugin(pick.llg_kind, pick.llg_data, tk, eos_id, model_id, prompt, pick.grammar_in_thinking)?
+    plugins.push(lp)
   }
-  if pick.xo_syntax_guard || sh.default_xo_syntax_guard {
-    plugins.push(new_xo_syntax_stdlib_plugin(model_id, tk, prompt))
-  }
-  if !pick.edit_files.is_empty() {
-    plugins.push(new_verbatim_edit_plugin(model_id, tk, prompt, pick.edit_files))
-  }
-  SamplerChain{plugins: plugins}
+  Ok(SamplerChain{plugins: plugins})
 }
