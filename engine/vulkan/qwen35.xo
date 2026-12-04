@@ -6,9 +6,11 @@ const SPV_Q35_CONV: Bytes = embed("shaders/q35_conv.spv")
 const SPV_Q35_QK_NORM: Bytes = embed("shaders/q35_qk_norm.spv")
 const SPV_Q35_DELTA: Bytes = embed("shaders/q35_delta.spv")
 const SPV_Q35_GNORM: Bytes = embed("shaders/q35_gnorm.spv")
+const SPV_Q35_GNORM_Q8_1: Bytes = embed("shaders/q35_gnorm_q8_1.spv")
 const SPV_Q35_QKV_PREP: Bytes = embed("shaders/q35_qkv_prep.spv")
 const SPV_Q35_QKV_PREP_F16: Bytes = embed("shaders/q35_qkv_prep_f16.spv")
 const SPV_Q35_AGATE: Bytes = embed("shaders/q35_agate.spv")
+const SPV_Q35_AGATE_Q8_1: Bytes = embed("shaders/q35_agate_q8_1.spv")
 
 const Q35_CHUNK = 128
 
@@ -18,9 +20,11 @@ struct Q35Kernels {
   qk_norm: Int
   delta: Int
   gnorm: Int
+  gnorm_q8_1: Int
   qkv_prep: Int
   qkv_prep_f16: Int
   agate: Int
+  agate_q8_1: Int
 }
 
 struct Q35Layer {
@@ -120,15 +124,19 @@ fn empty_qw() -> QWeight {
 fn load_q35_kernels() -> Q35Kernels ! Str uses ffi {
   let core = load_core_kernels()?
   let qkv_f16 = if core.attention_f16 != 0 { load_pipe_opt(SPV_Q35_QKV_PREP_F16, 9, 9) } else { 0 }
+  let gnorm_q8 = if core.quant_q8_1 != 0 { load_pipe_opt(SPV_Q35_GNORM_Q8_1, 4, 4) } else { 0 }
+  let agate_q8 = if core.quant_q8_1 != 0 { load_pipe_opt(SPV_Q35_AGATE_Q8_1, 3, 2) } else { 0 }
   Ok(Q35Kernels{
     core: core,
     conv: load_pipe("q35_conv", SPV_Q35_CONV, 4, 2)?,
     qk_norm: load_pipe("q35_qk_norm", SPV_Q35_QK_NORM, 3, 5)?,
     delta: load_pipe("q35_delta", SPV_Q35_DELTA, 9, 7)?,
     gnorm: load_pipe("q35_gnorm", SPV_Q35_GNORM, 4, 4)?,
+    gnorm_q8_1: gnorm_q8,
     qkv_prep: load_pipe("q35_qkv_prep", SPV_Q35_QKV_PREP, 9, 8)?,
     qkv_prep_f16: qkv_f16,
     agate: load_pipe("q35_agate", SPV_Q35_AGATE, 2, 1)?,
+    agate_q8_1: agate_q8,
   })
 }
 
@@ -321,33 +329,45 @@ fn load_qwen35_gguf(f: GgufFile, max_pos0: Int) -> Q35Model ! Str uses ffi {
 }
 
 fn q35_reset_state(m: Q35Model) uses ffi {
+  let batched = vk.xv_begin() >= 0
   for ly in m.layers {
     if ly.linear {
       vk.xv_zero(ly.state)
       vk.xv_zero(ly.cst)
     }
   }
+  if batched {
+    let _ = vk.xv_commit()
+  }
 }
 
 fn q35_save_checkpoint(m: Q35Model) uses ffi {
   let s_bytes = m.hv * m.dv * m.dk * 4
   let c_bytes = 3 * m.cdim * 4
+  let batched = vk.xv_begin() >= 0
   for ly in m.layers {
     if ly.linear {
       vk.xv_copy(ly.sstate, ly.state, s_bytes)
       vk.xv_copy(ly.scst, ly.cst, c_bytes)
     }
   }
+  if batched {
+    let _ = vk.xv_commit()
+  }
 }
 
 fn q35_restore_checkpoint(m: Q35Model) uses ffi {
   let s_bytes = m.hv * m.dv * m.dk * 4
   let c_bytes = 3 * m.cdim * 4
+  let batched = vk.xv_begin() >= 0
   for ly in m.layers {
     if ly.linear {
       vk.xv_copy(ly.state, ly.sstate, s_bytes)
       vk.xv_copy(ly.cst, ly.scst, c_bytes)
     }
+  }
+  if batched {
+    let _ = vk.xv_commit()
   }
 }
 
@@ -384,12 +404,10 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
 
   var total_us = 0
   for (li, ly) in m.layers.indexed() {
-    // Pre-attention RMSNorm
-    let _r0 = dispatch(c.rmsnorm, [m.x, ly.attn_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
-
     if ly.linear {
-      // DeltaNet projections (quantize m.h once for DP4A; independent writes run without inter-projection barriers)
-      let pq = dispatch_quant_x(c, m.h, m.hidden, 0, n)
+      // Pre-attention RMSNorm (+ fused Q8_1 quant when all projections use DP4A)
+      let can_fuse_a = !has_lora && has_dp4a_weight(c, ly.qkv, n) && has_dp4a_weight(c, ly.gate, n) && has_dp4a_weight(c, ly.alpha, n) && has_dp4a_weight(c, ly.beta, n)
+      let pq = dispatch_rmsnorm_q8(c, m.x, ly.attn_norm, m.h, m.hidden, eps, n, can_fuse_a)
       let _r1 = dispatch_linear_q8(c, ly.qkv, m.h, m.qkv_buf, n, 0, 0, false, true, pq)
       let _r2 = dispatch_linear_q8(c, ly.gate, m.h, m.z_buf, n, 0, 0, false, false, pq)
       let _r3 = dispatch_linear_q8(c, ly.alpha, m.h, m.a_buf, n, 0, 0, false, false, pq)
@@ -405,19 +423,25 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
       let _r5 = dispatch(ks.conv, [m.qkv_buf, ly.cst, ly.conv_w, m.cb_buf], div_ceil(m.cdim, 64), 1, 1, [u32(m.cdim), u32(n)])
       // Q/K L2 normalization (Q scaled by 1/sqrt(Dk))
       let _r6 = dispatch(ks.qk_norm, [m.cb_buf, m.qn_buf, m.kn_buf], 2 * m.hk, n, 1, [u32(m.dk), u32(m.hk), u32(m.cdim), eps, u32(n)])
-      // Gated DeltaNet state recurrence
-      let _r7 = dispatch(ks.delta, [m.qn_buf, m.kn_buf, m.cb_buf, m.a_buf, m.b_buf, ly.ssm_a, ly.dt_bias, ly.state, m.y_buf], m.hv * m.dv, 1, 1, [u32(m.dk), u32(m.hk), u32(m.hv), u32(m.dv), u32(v_off), u32(m.cdim), u32(n)])
-      // Per-head gated RMSNorm: gn = rmsnorm(y) * ssm_norm * silu(z)
-      let _r8 = dispatch(ks.gnorm, [m.y_buf, m.z_buf, ly.ssm_norm, m.gn_buf], m.hv, n, 1, [u32(m.hv), u32(m.dv), eps, u32(n)])
-      // Output projection + residual add into x
-      let _r9 = dispatch_linear(c, ly.ssm_out, m.gn_buf, m.x, n, 0, 0, true)
+      // Gated DeltaNet state recurrence (8 dv rows per WG)
+      let _r7 = dispatch(ks.delta, [m.qn_buf, m.kn_buf, m.cb_buf, m.a_buf, m.b_buf, ly.ssm_a, ly.dt_bias, ly.state, m.y_buf], m.hv * div_ceil(m.dv, 8), 1, 1, [u32(m.dk), u32(m.hk), u32(m.hv), u32(m.dv), u32(v_off), u32(m.cdim), u32(n)])
+      // Per-head gated RMSNorm + fused Q8_1 quant when ssm_out uses DP4A
+      let can_fuse_o = !has_lora && ks.gnorm_q8_1 != 0 && (m.dv % 32) == 0 && has_dp4a_weight(c, ly.ssm_out, n)
+      if can_fuse_o {
+        let _r8 = dispatch(ks.gnorm_q8_1, [m.y_buf, m.z_buf, ly.ssm_norm, c.qx_buf], m.hv, n, 1, [u32(m.hv), u32(m.dv), eps, u32(n)])
+        let _r9 = dispatch_linear_q8(c, ly.ssm_out, m.gn_buf, m.x, n, 0, 0, true, true, true)
+      } else {
+        let _r8 = dispatch(ks.gnorm, [m.y_buf, m.z_buf, ly.ssm_norm, m.gn_buf], m.hv, n, 1, [u32(m.hv), u32(m.dv), eps, u32(n)])
+        let _r9 = dispatch_linear(c, ly.ssm_out, m.gn_buf, m.x, n, 0, 0, true)
+      }
       if has_lora {
         let ll = lora.layers[li]
         let _la5 = dispatch_lora(c, m.gn_buf, 0, ly.ssm_out.cols, ll.outp.a, ll.outp.b, lora.tmp, m.x, 0, ly.ssm_out.rows, n, lora.rank, lora.scale)
       }
     } else {
       // Full GQA attention with output gate and partial RoPE
-      let pq = dispatch_quant_x(c, m.h, m.hidden, 0, n)
+      let can_fuse_a = !has_lora && has_dp4a_weight(c, ly.wq, n) && has_dp4a_weight(c, ly.wk, n) && has_dp4a_weight(c, ly.wv, n)
+      let pq = dispatch_rmsnorm_q8(c, m.x, ly.attn_norm, m.h, m.hidden, eps, n, can_fuse_a)
       let _r1 = dispatch_linear_q8(c, ly.wq, m.h, m.qraw, n, 0, 0, false, true, pq)
       let _r2 = dispatch_linear_q8(c, ly.wk, m.h, m.kraw, n, 0, 0, false, false, pq)
       let _r3 = dispatch_linear_q8(c, ly.wv, m.h, m.vraw, n, 0, 0, false, false, pq)
@@ -433,8 +457,15 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
         let _r4 = dispatch(ks.qkv_prep, [m.qraw, m.kraw, m.vraw, ly.q_norm, ly.k_norm, m.q_buf, m.agate_buf, ly.keys, ly.values], m.heads + 2 * m.kvh, n, 1, [u32(m.hd), u32(m.heads), u32(m.kvh), eps, u32(pos), theta, u32(m.rot), u32(n)])
       }
       let _r5 = dispatch_attention_kv(c, m.q_buf, ly.keys, ly.values, m.att_buf, m.heads, m.kvh, m.hd, pos, scale, n, 0, 0, m.fp16_kv)
-      let _r6 = dispatch(ks.agate, [m.att_buf, m.agate_buf], div_ceil(n * m.heads * m.hd, 64), 1, 1, [u32(n * m.heads * m.hd)])
-      let _r7 = dispatch_linear(c, ly.wo, m.att_buf, m.x, n, 0, 0, true)
+      let att_dim = m.heads * m.hd
+      let can_fuse_ag = !has_lora && ks.agate_q8_1 != 0 && (att_dim % 32) == 0 && has_dp4a_weight(c, ly.wo, n)
+      if can_fuse_ag {
+        let _r6 = dispatch(ks.agate_q8_1, [m.att_buf, m.agate_buf, c.qx_buf], div_ceil(att_dim / 32, 2), n, 1, [u32(att_dim), u32(n)])
+        let _r7 = dispatch_linear_q8(c, ly.wo, m.att_buf, m.x, n, 0, 0, true, true, true)
+      } else {
+        let _r6 = dispatch(ks.agate, [m.att_buf, m.agate_buf], div_ceil(n * att_dim, 64), 1, 1, [u32(n * att_dim)])
+        let _r7 = dispatch_linear(c, ly.wo, m.att_buf, m.x, n, 0, 0, true)
+      }
       if has_lora {
         let ll = lora.layers[li]
         let _la4 = dispatch_lora(c, m.att_buf, 0, ly.wo.cols, ll.o.a, ll.o.b, lora.tmp, m.x, 0, ly.wo.rows, n, lora.rank, lora.scale)
@@ -442,11 +473,18 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
     }
 
     // Post-attention RMSNorm + Dense SwiGLU FFN + residual
-    let _f0 = dispatch(c.rmsnorm, [m.x, ly.post_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
-    if !has_lora && dispatch_fused_ffn_q4k(c, ly.ffn_gate, ly.ffn_up, m.h, m.ff, n, 0) {
-      // Fused Q4_K gate+up+SiLU wrote directly into m.ff
+    let can_fuse_f = !has_lora && has_dp4a_weight(c, ly.ffn_gate, n) && has_dp4a_weight(c, ly.ffn_up, n)
+    let pq_f = dispatch_rmsnorm_q8(c, m.x, ly.post_norm, m.h, m.hidden, eps, n, can_fuse_f)
+    let can_fuse_d = !has_lora && has_dp4a_weight(c, ly.ffn_down, n)
+    var pq_d = false
+    var qx_d = c.qx_buf
+    if !has_lora && dispatch_fused_ffn_q4k_q8(c, ly.ffn_gate, ly.ffn_up, m.h, m.ff, n, 0, pq_f) {
+      // Decode fused Q4_K gate+up+SiLU wrote directly into m.ff
+    } else if can_fuse_d && dispatch_fused_ffn_prefill_q8(c, ly.ffn_gate, ly.ffn_up, n, 0, pq_f) {
+      // Prefill fused Q4_K gate+up+SiLU+Q8_1 wrote directly into c.qx_buf2
+      pq_d = true
+      qx_d = c.qx_buf2
     } else {
-      let pq_f = dispatch_quant_x(c, m.h, m.hidden, 0, n)
       let _f1 = dispatch_linear_q8(c, ly.ffn_gate, m.h, m.fg, n, 0, 0, false, true, pq_f)
       let _f2 = dispatch_linear_q8(c, ly.ffn_up, m.h, m.fu, n, 0, 0, false, false, pq_f)
       if has_lora {
@@ -454,16 +492,16 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
         let _lf1 = dispatch_lora(c, m.h, 0, m.hidden, ll.gate.a, ll.gate.b, lora.tmp, m.fg, 0, m.inter, n, lora.rank, lora.scale)
         let _lf2 = dispatch_lora(c, m.h, 0, m.hidden, ll.up.a, ll.up.b, lora.tmp, m.fu, 0, m.inter, n, lora.rank, lora.scale)
       }
-      let _f3 = dispatch(c.silu_mul, [m.fg, m.fu, m.ff], div_ceil(n * m.inter, 64), 1, 1, [u32(n * m.inter)])
+      pq_d = dispatch_act_q8(c, m.fg, m.fu, m.ff, m.inter, n, 0, c.silu_mul, can_fuse_d)
     }
-    let _f4 = dispatch_linear(c, ly.ffn_down, m.ff, m.x, n, 0, 0, true)
+    let _f4 = dispatch_linear_q8_src(c, ly.ffn_down, m.ff, qx_d, m.x, n, 0, 0, true, true, pq_d)
     if has_lora {
       let ll = lora.layers[li]
       let _lf3 = dispatch_lora(c, m.ff, 0, m.inter, ll.down.a, ll.down.b, lora.tmp, m.x, 0, m.hidden, n, lora.rank, lora.scale)
     }
 
     // Flush periodically to stay well below Windows' 2s WDDM GPU TDR timeout on low-CU iGPUs.
-    let flush_every = if n > 8 { 2 } else if n > 1 { 4 } else { 32 }
+    let flush_every = if n > 8 { 4 } else if n > 1 { 8 } else { 32 }
     if (li + 1) % flush_every == 0 && (li + 1) < m.layers.len() {
       let chunk_us = vk.xv_commit()
       if chunk_us < 0 {
@@ -478,10 +516,15 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
 
   var last_i = m.ai
   if want {
-    let _rn = dispatch(c.rmsnorm, [m.x, m.out_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
-    let _rh = dispatch_linear(c, m.head, m.h, m.logits, 1, (n - 1) * m.hidden, 0, false)
-    if has_lora {
-      let _lh = dispatch_lora(c, m.h, (n - 1) * m.hidden, m.hidden, lora.head.a, lora.head.b, lora.tmp, m.logits, 0, m.vocab, 1, lora.rank, lora.scale)
+    if n == 1 && !has_lora && has_dp4a_weight(c, m.head, 1) {
+      let pq_h = dispatch_rmsnorm_q8(c, m.x, m.out_norm, m.h, m.hidden, eps, 1, true)
+      let _rh = dispatch_linear_q8(c, m.head, m.h, m.logits, 1, 0, 0, false, true, pq_h)
+    } else {
+      let _rn = dispatch(c.rmsnorm, [m.x, m.out_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
+      let _rh = dispatch_linear(c, m.head, m.h, m.logits, 1, (n - 1) * m.hidden, 0, false)
+      if has_lora {
+        let _lh = dispatch_lora(c, m.h, (n - 1) * m.hidden, m.hidden, lora.head.a, lora.head.b, lora.tmp, m.logits, 0, m.vocab, 1, lora.rank, lora.scale)
+      }
     }
 
     var cnt = m.vocab

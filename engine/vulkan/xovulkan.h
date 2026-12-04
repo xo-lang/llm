@@ -29,6 +29,7 @@ int64_t xv_now_us(void);
 // `num_bufs` storage buffers are bound at set 0, bindings 0..num_bufs-1.
 // `push_bytes` is the push constant range size in bytes (0..128; rounded up to 4).
 int64_t xv_load_pipeline(const unsigned char *spv, int64_t n, int64_t num_bufs, int64_t push_bytes);
+int64_t xv_load_pipeline_w32(const unsigned char *spv, int64_t n, int64_t num_bufs, int64_t push_bytes);
 
 // Buffer allocation, upload, readback, copy, zero, and free.
 int64_t xv_alloc(int64_t n);

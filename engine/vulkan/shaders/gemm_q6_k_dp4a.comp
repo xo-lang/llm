@@ -4,8 +4,7 @@
 #extension GL_EXT_integer_dot_product : require
 
 // Tiled 64x64x64 DP4A GEMM for Q6_K weights x Q8_1 activations (zero-spill 4x4 micro-tile).
-// Pairs (quad 0, quad 2) and (quad 1, quad 3) per iteration so ql and qh are read ONCE for
-// both quadrants (2x fewer global weight loads and 2x fewer barriers).
+// Pre-scaled -32*s bias hoisted out of inner accumulation loop.
 // Dispatch: gx = (M + 63) / 64, gy = (N + 63) / 64, gz = 1.
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -24,10 +23,10 @@ layout(push_constant) uniform Params {
 
 shared int  sA[16][65];
 shared int  sB[16][65];
-shared vec2 sW0[64]; // (d * sc_lo, d * sc_hi) for quadA (0 or 1)
-shared vec2 sW1[64]; // (d * sc_lo, d * sc_hi) for quadB (2 or 3)
-shared vec3 sX0[64]; // (d_x, s_lo, s_hi) for quadA
-shared vec3 sX1[64]; // (d_x, s_lo, s_hi) for quadB
+shared vec2 sW0[64];
+shared vec2 sW1[64];
+shared vec3 sX0[64]; // (d_x, -32 * s_lo, -32 * s_hi)
+shared vec3 sX1[64]; // (d_x, -32 * s_lo, -32 * s_hi)
 
 uint load_u32(uint off16) {
   return uint(w[off16]) | (uint(w[off16 + 1u]) << 16u);
@@ -43,7 +42,7 @@ void main() {
 
   uint nb_sb = p.K >> 8u;
   uint nb_q8 = p.K >> 5u;
-  uint n_pairs = p.K >> 6u; // 4 pairs per 256-weight super-block
+  uint n_pairs = p.K >> 6u;
   uint stride = nb_sb * 105u;
 
   float c00 = 0.0, c01 = 0.0, c02 = 0.0, c03 = 0.0;
@@ -63,7 +62,7 @@ void main() {
   for (uint pr = 0u; pr < n_pairs; pr++) {
     uint sb = pr >> 2u;
     uint half_id = (pr >> 1u) & 1u;
-    uint qp = pr & 1u; // 0 => (quad 0, quad 2), 1 => (quad 1, quad 3)
+    uint qp = pr & 1u;
     uint subA = (half_id << 2u) + qp;
     uint subB = subA + 2u;
 
@@ -71,8 +70,8 @@ void main() {
       uint base = row_base + sb * 105u;
       uint ql_off = base + (half_id << 5u) + (qp << 4u) + (kw << 1u);
       uint qh_off = base + 64u + (half_id << 4u) + (kw << 1u);
-      uint qh_shA = qp << 1u;       // 0 or 2
-      uint qh_shB = qh_shA + 4u;    // 4 or 6
+      uint qh_shA = qp << 1u;
+      uint qh_shB = qh_shA + 4u;
       uint ql0 = load_u32(ql_off);
       uint qh0 = load_u32(qh_off);
       uint ql1 = load_u32(ql_off + 2u);
@@ -94,17 +93,15 @@ void main() {
     }
 
     if (tok_ok) {
-      uint blkA = (sb << 3u) + subA;
-      uint blkB = (sb << 3u) + subB;
-      uint xbA = (tok_base + blkA) * 12u;
-      uint xbB = (tok_base + blkB) * 12u;
+      uint xbA = (tok_base + (sb << 3u) + subA) * 12u;
+      uint xbB = (tok_base + (sb << 3u) + subB) * 12u;
       sB[kw][rm]      = qx[xbA + kw];
       sB[kw + 1u][rm] = qx[xbA + kw + 1u];
       sB[kw + 8u][rm] = qx[xbB + kw];
       sB[kw + 9u][rm] = qx[xbB + kw + 1u];
       if (kw == 0u) {
-        sX0[rm] = vec3(intBitsToFloat(qx[xbA + 8u]), intBitsToFloat(qx[xbA + 9u]), intBitsToFloat(qx[xbA + 10u]));
-        sX1[rm] = vec3(intBitsToFloat(qx[xbB + 8u]), intBitsToFloat(qx[xbB + 9u]), intBitsToFloat(qx[xbB + 10u]));
+        sX0[rm] = vec3(intBitsToFloat(qx[xbA + 8u]), -32.0 * intBitsToFloat(qx[xbA + 9u]), -32.0 * intBitsToFloat(qx[xbA + 10u]));
+        sX1[rm] = vec3(intBitsToFloat(qx[xbB + 8u]), -32.0 * intBitsToFloat(qx[xbB + 9u]), -32.0 * intBitsToFloat(qx[xbB + 10u]));
       }
     } else {
       sB[kw][rm] = 0; sB[kw + 1u][rm] = 0; sB[kw + 8u][rm] = 0; sB[kw + 9u][rm] = 0;
@@ -113,7 +110,6 @@ void main() {
 
     barrier();
 
-    // Quad A (k = 0..3 -> sc_lo, k = 4..7 -> sc_hi)
     {
       vec2 w0 = sW0[ty]; vec2 w1 = sW0[ty + 16u]; vec2 w2 = sW0[ty + 32u]; vec2 w3 = sW0[ty + 48u];
       vec3 x0 = sX0[tx]; vec3 x1 = sX0[tx + 16u]; vec3 x2 = sX0[tx + 32u]; vec3 x3 = sX0[tx + 48u];
@@ -127,14 +123,14 @@ void main() {
         i20 += dotPacked4x8EXT(a2, b0); i21 += dotPacked4x8EXT(a2, b1); i22 += dotPacked4x8EXT(a2, b2); i23 += dotPacked4x8EXT(a2, b3);
         i30 += dotPacked4x8EXT(a3, b0); i31 += dotPacked4x8EXT(a3, b1); i32 += dotPacked4x8EXT(a3, b2); i33 += dotPacked4x8EXT(a3, b3);
       }
-      c00 += w0.x * (x0.x * float(i00) - 32.0 * x0.y); c01 += w0.x * (x1.x * float(i01) - 32.0 * x1.y);
-      c02 += w0.x * (x2.x * float(i02) - 32.0 * x2.y); c03 += w0.x * (x3.x * float(i03) - 32.0 * x3.y);
-      c10 += w1.x * (x0.x * float(i10) - 32.0 * x0.y); c11 += w1.x * (x1.x * float(i11) - 32.0 * x1.y);
-      c12 += w1.x * (x2.x * float(i12) - 32.0 * x2.y); c13 += w1.x * (x3.x * float(i13) - 32.0 * x3.y);
-      c20 += w2.x * (x0.x * float(i20) - 32.0 * x0.y); c21 += w2.x * (x1.x * float(i21) - 32.0 * x1.y);
-      c22 += w2.x * (x2.x * float(i22) - 32.0 * x2.y); c23 += w2.x * (x3.x * float(i23) - 32.0 * x3.y);
-      c30 += w3.x * (x0.x * float(i30) - 32.0 * x0.y); c31 += w3.x * (x1.x * float(i31) - 32.0 * x1.y);
-      c32 += w3.x * (x2.x * float(i32) - 32.0 * x2.y); c33 += w3.x * (x3.x * float(i33) - 32.0 * x3.y);
+      c00 += w0.x * (x0.x * float(i00) + x0.y); c01 += w0.x * (x1.x * float(i01) + x1.y);
+      c02 += w0.x * (x2.x * float(i02) + x2.y); c03 += w0.x * (x3.x * float(i03) + x3.y);
+      c10 += w1.x * (x0.x * float(i10) + x0.y); c11 += w1.x * (x1.x * float(i11) + x1.y);
+      c12 += w1.x * (x2.x * float(i12) + x2.y); c13 += w1.x * (x3.x * float(i13) + x3.y);
+      c20 += w2.x * (x0.x * float(i20) + x0.y); c21 += w2.x * (x1.x * float(i21) + x1.y);
+      c22 += w2.x * (x2.x * float(i22) + x2.y); c23 += w2.x * (x3.x * float(i23) + x3.y);
+      c30 += w3.x * (x0.x * float(i30) + x0.y); c31 += w3.x * (x1.x * float(i31) + x1.y);
+      c32 += w3.x * (x2.x * float(i32) + x2.y); c33 += w3.x * (x3.x * float(i33) + x3.y);
 
       i00 = 0; i01 = 0; i02 = 0; i03 = 0; i10 = 0; i11 = 0; i12 = 0; i13 = 0;
       i20 = 0; i21 = 0; i22 = 0; i23 = 0; i30 = 0; i31 = 0; i32 = 0; i33 = 0;
@@ -146,17 +142,16 @@ void main() {
         i20 += dotPacked4x8EXT(a2, b0); i21 += dotPacked4x8EXT(a2, b1); i22 += dotPacked4x8EXT(a2, b2); i23 += dotPacked4x8EXT(a2, b3);
         i30 += dotPacked4x8EXT(a3, b0); i31 += dotPacked4x8EXT(a3, b1); i32 += dotPacked4x8EXT(a3, b2); i33 += dotPacked4x8EXT(a3, b3);
       }
-      c00 += w0.y * (x0.x * float(i00) - 32.0 * x0.z); c01 += w0.y * (x1.x * float(i01) - 32.0 * x1.z);
-      c02 += w0.y * (x2.x * float(i02) - 32.0 * x2.z); c03 += w0.y * (x3.x * float(i03) - 32.0 * x3.z);
-      c10 += w1.y * (x0.x * float(i10) - 32.0 * x0.z); c11 += w1.y * (x1.x * float(i11) - 32.0 * x1.z);
-      c12 += w1.y * (x2.x * float(i12) - 32.0 * x2.z); c13 += w1.y * (x3.x * float(i13) - 32.0 * x3.z);
-      c20 += w2.y * (x0.x * float(i20) - 32.0 * x0.z); c21 += w2.y * (x1.x * float(i21) - 32.0 * x1.z);
-      c22 += w2.y * (x2.x * float(i22) - 32.0 * x2.z); c23 += w2.y * (x3.x * float(i23) - 32.0 * x3.z);
-      c30 += w3.y * (x0.x * float(i30) - 32.0 * x0.z); c31 += w3.y * (x1.x * float(i31) - 32.0 * x1.z);
-      c32 += w3.y * (x2.x * float(i32) - 32.0 * x2.z); c33 += w3.y * (x3.x * float(i33) - 32.0 * x3.z);
+      c00 += w0.y * (x0.x * float(i00) + x0.z); c01 += w0.y * (x1.x * float(i01) + x1.z);
+      c02 += w0.y * (x2.x * float(i02) + x2.z); c03 += w0.y * (x3.x * float(i03) + x3.z);
+      c10 += w1.y * (x0.x * float(i10) + x0.z); c11 += w1.y * (x1.x * float(i11) + x1.z);
+      c12 += w1.y * (x2.x * float(i12) + x2.z); c13 += w1.y * (x3.x * float(i13) + x3.z);
+      c20 += w2.y * (x0.x * float(i20) + x0.z); c21 += w2.y * (x1.x * float(i21) + x1.z);
+      c22 += w2.y * (x2.x * float(i22) + x2.z); c23 += w2.y * (x3.x * float(i23) + x3.z);
+      c30 += w3.y * (x0.x * float(i30) + x0.z); c31 += w3.y * (x1.x * float(i31) + x1.z);
+      c32 += w3.y * (x2.x * float(i32) + x2.z); c33 += w3.y * (x3.x * float(i33) + x3.z);
     }
 
-    // Quad B (k = 8..11 -> sc_lo, k = 12..15 -> sc_hi)
     {
       vec2 w0 = sW1[ty]; vec2 w1 = sW1[ty + 16u]; vec2 w2 = sW1[ty + 32u]; vec2 w3 = sW1[ty + 48u];
       vec3 x0 = sX1[tx]; vec3 x1 = sX1[tx + 16u]; vec3 x2 = sX1[tx + 32u]; vec3 x3 = sX1[tx + 48u];
@@ -170,14 +165,14 @@ void main() {
         i20 += dotPacked4x8EXT(a2, b0); i21 += dotPacked4x8EXT(a2, b1); i22 += dotPacked4x8EXT(a2, b2); i23 += dotPacked4x8EXT(a2, b3);
         i30 += dotPacked4x8EXT(a3, b0); i31 += dotPacked4x8EXT(a3, b1); i32 += dotPacked4x8EXT(a3, b2); i33 += dotPacked4x8EXT(a3, b3);
       }
-      c00 += w0.x * (x0.x * float(i00) - 32.0 * x0.y); c01 += w0.x * (x1.x * float(i01) - 32.0 * x1.y);
-      c02 += w0.x * (x2.x * float(i02) - 32.0 * x2.y); c03 += w0.x * (x3.x * float(i03) - 32.0 * x3.y);
-      c10 += w1.x * (x0.x * float(i10) - 32.0 * x0.y); c11 += w1.x * (x1.x * float(i11) - 32.0 * x1.y);
-      c12 += w1.x * (x2.x * float(i12) - 32.0 * x2.y); c13 += w1.x * (x3.x * float(i13) - 32.0 * x3.y);
-      c20 += w2.x * (x0.x * float(i20) - 32.0 * x0.y); c21 += w2.x * (x1.x * float(i21) - 32.0 * x1.y);
-      c22 += w2.x * (x2.x * float(i22) - 32.0 * x2.y); c23 += w2.x * (x3.x * float(i23) - 32.0 * x3.y);
-      c30 += w3.x * (x0.x * float(i30) - 32.0 * x0.y); c31 += w3.x * (x1.x * float(i31) - 32.0 * x1.y);
-      c32 += w3.x * (x2.x * float(i32) - 32.0 * x2.y); c33 += w3.x * (x3.x * float(i33) - 32.0 * x3.y);
+      c00 += w0.x * (x0.x * float(i00) + x0.y); c01 += w0.x * (x1.x * float(i01) + x1.y);
+      c02 += w0.x * (x2.x * float(i02) + x2.y); c03 += w0.x * (x3.x * float(i03) + x3.y);
+      c10 += w1.x * (x0.x * float(i10) + x0.y); c11 += w1.x * (x1.x * float(i11) + x1.y);
+      c12 += w1.x * (x2.x * float(i12) + x2.y); c13 += w1.x * (x3.x * float(i13) + x3.y);
+      c20 += w2.x * (x0.x * float(i20) + x0.y); c21 += w2.x * (x1.x * float(i21) + x1.y);
+      c22 += w2.x * (x2.x * float(i22) + x2.y); c23 += w2.x * (x3.x * float(i23) + x3.y);
+      c30 += w3.x * (x0.x * float(i30) + x0.y); c31 += w3.x * (x1.x * float(i31) + x1.y);
+      c32 += w3.x * (x2.x * float(i32) + x2.y); c33 += w3.x * (x3.x * float(i33) + x3.y);
 
       i00 = 0; i01 = 0; i02 = 0; i03 = 0; i10 = 0; i11 = 0; i12 = 0; i13 = 0;
       i20 = 0; i21 = 0; i22 = 0; i23 = 0; i30 = 0; i31 = 0; i32 = 0; i33 = 0;
@@ -189,14 +184,14 @@ void main() {
         i20 += dotPacked4x8EXT(a2, b0); i21 += dotPacked4x8EXT(a2, b1); i22 += dotPacked4x8EXT(a2, b2); i23 += dotPacked4x8EXT(a2, b3);
         i30 += dotPacked4x8EXT(a3, b0); i31 += dotPacked4x8EXT(a3, b1); i32 += dotPacked4x8EXT(a3, b2); i33 += dotPacked4x8EXT(a3, b3);
       }
-      c00 += w0.y * (x0.x * float(i00) - 32.0 * x0.z); c01 += w0.y * (x1.x * float(i01) - 32.0 * x1.z);
-      c02 += w0.y * (x2.x * float(i02) - 32.0 * x2.z); c03 += w0.y * (x3.x * float(i03) - 32.0 * x3.z);
-      c10 += w1.y * (x0.x * float(i10) - 32.0 * x0.z); c11 += w1.y * (x1.x * float(i11) - 32.0 * x1.z);
-      c12 += w1.y * (x2.x * float(i12) - 32.0 * x2.z); c13 += w1.y * (x3.x * float(i13) - 32.0 * x3.z);
-      c20 += w2.y * (x0.x * float(i20) - 32.0 * x0.z); c21 += w2.y * (x1.x * float(i21) - 32.0 * x1.z);
-      c22 += w2.y * (x2.x * float(i22) - 32.0 * x2.z); c23 += w2.y * (x3.x * float(i23) - 32.0 * x3.z);
-      c30 += w3.y * (x0.x * float(i30) - 32.0 * x0.z); c31 += w3.y * (x1.x * float(i31) - 32.0 * x1.z);
-      c32 += w3.y * (x2.x * float(i32) - 32.0 * x2.z); c33 += w3.y * (x3.x * float(i33) - 32.0 * x3.z);
+      c00 += w0.y * (x0.x * float(i00) + x0.z); c01 += w0.y * (x1.x * float(i01) + x1.z);
+      c02 += w0.y * (x2.x * float(i02) + x2.z); c03 += w0.y * (x3.x * float(i03) + x3.z);
+      c10 += w1.y * (x0.x * float(i10) + x0.z); c11 += w1.y * (x1.x * float(i11) + x1.z);
+      c12 += w1.y * (x2.x * float(i12) + x2.z); c13 += w1.y * (x3.x * float(i13) + x3.z);
+      c20 += w2.y * (x0.x * float(i20) + x0.z); c21 += w2.y * (x1.x * float(i21) + x1.z);
+      c22 += w2.y * (x2.x * float(i22) + x2.z); c23 += w2.y * (x3.x * float(i23) + x3.z);
+      c30 += w3.y * (x0.x * float(i30) + x0.z); c31 += w3.y * (x1.x * float(i31) + x1.z);
+      c32 += w3.y * (x2.x * float(i32) + x2.z); c33 += w3.y * (x3.x * float(i33) + x3.z);
     }
 
     barrier();

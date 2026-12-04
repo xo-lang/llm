@@ -1,0 +1,139 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+
+// Small-M (M <= 64) 1-Wave64 16x16x64 DP4A GEMM for Q8_0 weights x Q8_1 activations.
+// Eliminates severe GPU under-utilization on small-row projections (e.g. Qwen 3.5 alpha/beta [32x4096]):
+// launches 16 full 1-Wave64 WGs at N=128 instead of 2 half-empty 64x64 WGs, with 2.2 KiB LDS and zero s_barrier.
+// Dispatch: gx = (M + 15) / 16, gy = (N + 15) / 16, gz = 1.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW  { uint16_t w[]; };
+layout(set = 0, binding = 1) readonly buffer BufQX { int qx[]; };
+layout(set = 0, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint x_off;
+  uint out_off;
+  uint flags;
+  uint N;
+} p;
+
+shared int   sA[16][17];
+shared int   sB[16][17];
+shared float sW0[16];
+shared float sW1[16];
+shared float sX0[16];
+shared float sX1[16];
+
+int load_i32(uint off16) {
+  return int(uint(w[off16]) | (uint(w[off16 + 1u]) << 16u));
+}
+
+void main() {
+  uint tx = gl_LocalInvocationID.x; // 0..7
+  uint ty = gl_LocalInvocationID.y; // 0..7
+  uint tid = (ty << 3u) | tx;       // 0..63
+
+  uint m0 = gl_WorkGroupID.x << 4u;
+  uint n0 = gl_WorkGroupID.y << 4u;
+
+  uint nb_q8 = p.K >> 5u;
+  uint n_pairs = nb_q8 >> 1u;
+  uint stride = nb_q8 * 17u;
+
+  float c00 = 0.0, c01 = 0.0;
+  float c10 = 0.0, c11 = 0.0;
+
+  uint rm = tid >> 2u;          // 0..15
+  uint kw = (tid & 3u) << 1u;   // 0, 2, 4, 6
+  uint row_g = m0 + rm;
+  uint tok_g = n0 + rm;
+  bool row_ok = row_g < p.M;
+  bool tok_ok = tok_g < p.N;
+  uint row_base = row_g * stride;
+  uint tok_base = tok_g * nb_q8;
+
+  for (uint pr = 0u; pr < n_pairs; pr++) {
+    uint blk0 = pr << 1u;
+    if (row_ok) {
+      uint base0 = row_base + blk0 * 17u;
+      uint base1 = base0 + 17u;
+      sA[kw][rm]      = load_i32(base0 + 1u + (kw << 1u));
+      sA[kw + 1u][rm] = load_i32(base0 + 3u + (kw << 1u));
+      sA[kw + 8u][rm] = load_i32(base1 + 1u + (kw << 1u));
+      sA[kw + 9u][rm] = load_i32(base1 + 3u + (kw << 1u));
+      if (kw == 0u) {
+        sW0[rm] = unpackHalf2x16(uint(w[base0])).x;
+        sW1[rm] = unpackHalf2x16(uint(w[base1])).x;
+      }
+    } else {
+      sA[kw][rm] = 0; sA[kw + 1u][rm] = 0; sA[kw + 8u][rm] = 0; sA[kw + 9u][rm] = 0;
+      if (kw == 0u) { sW0[rm] = 0.0; sW1[rm] = 0.0; }
+    }
+
+    if (tok_ok) {
+      uint xb0 = (tok_base + blk0) * 12u;
+      uint xb1 = xb0 + 12u;
+      sB[kw][rm]      = qx[xb0 + kw];
+      sB[kw + 1u][rm] = qx[xb0 + kw + 1u];
+      sB[kw + 8u][rm] = qx[xb1 + kw];
+      sB[kw + 9u][rm] = qx[xb1 + kw + 1u];
+      if (kw == 0u) {
+        sX0[rm] = intBitsToFloat(qx[xb0 + 8u]);
+        sX1[rm] = intBitsToFloat(qx[xb1 + 8u]);
+      }
+    } else {
+      sB[kw][rm] = 0; sB[kw + 1u][rm] = 0; sB[kw + 8u][rm] = 0; sB[kw + 9u][rm] = 0;
+      if (kw == 0u) { sX0[rm] = 0.0; sX1[rm] = 0.0; }
+    }
+
+    barrier();
+
+    {
+      int i00 = 0, i01 = 0, i10 = 0, i11 = 0;
+      for (uint k = 0u; k < 8u; k++) {
+        int a0 = sA[k][ty]; int a1 = sA[k][ty + 8u];
+        int b0 = sB[k][tx]; int b1 = sB[k][tx + 8u];
+        i00 += dotPacked4x8EXT(a0, b0); i01 += dotPacked4x8EXT(a0, b1);
+        i10 += dotPacked4x8EXT(a1, b0); i11 += dotPacked4x8EXT(a1, b1);
+      }
+      float w0 = sW0[ty]; float w1 = sW0[ty + 8u];
+      float x0 = sX0[tx]; float x1 = sX0[tx + 8u];
+      c00 += (w0 * x0) * float(i00); c01 += (w0 * x1) * float(i01);
+      c10 += (w1 * x0) * float(i10); c11 += (w1 * x1) * float(i11);
+    }
+
+    {
+      int i00 = 0, i01 = 0, i10 = 0, i11 = 0;
+      for (uint k = 8u; k < 16u; k++) {
+        int a0 = sA[k][ty]; int a1 = sA[k][ty + 8u];
+        int b0 = sB[k][tx]; int b1 = sB[k][tx + 8u];
+        i00 += dotPacked4x8EXT(a0, b0); i01 += dotPacked4x8EXT(a0, b1);
+        i10 += dotPacked4x8EXT(a1, b0); i11 += dotPacked4x8EXT(a1, b1);
+      }
+      float w0 = sW1[ty]; float w1 = sW1[ty + 8u];
+      float x0 = sX1[tx]; float x1 = sX1[tx + 8u];
+      c00 += (w0 * x0) * float(i00); c01 += (w0 * x1) * float(i01);
+      c10 += (w1 * x0) * float(i10); c11 += (w1 * x1) * float(i11);
+    }
+
+    barrier();
+  }
+
+  bool add_y = (p.flags & 1u) != 0u;
+  uint r0 = m0 + ty, r1 = r0 + 8u;
+  uint t0 = n0 + tx, t1 = t0 + 8u;
+
+  if (r0 < p.M) {
+    if (t0 < p.N) { uint d = p.out_off + t0 * p.M + r0; if (add_y) y[d] += c00; else y[d] = c00; }
+    if (t1 < p.N) { uint d = p.out_off + t1 * p.M + r0; if (add_y) y[d] += c01; else y[d] = c01; }
+  }
+  if (r1 < p.M) {
+    if (t0 < p.N) { uint d = p.out_off + t0 * p.M + r1; if (add_y) y[d] += c10; else y[d] = c10; }
+    if (t1 < p.N) { uint d = p.out_off + t1 * p.M + r1; if (add_y) y[d] += c11; else y[d] = c11; }
+  }
+}

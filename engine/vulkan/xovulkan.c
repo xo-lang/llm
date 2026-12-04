@@ -778,6 +778,7 @@ static struct {
   int has_int8;
   int has_coop_matrix;
   int has_int_dot;
+  int has_wave32;
   int use_wave32;
 
   // Command pool, compute batch cmd/fence, transfer cmd/fence
@@ -1303,7 +1304,9 @@ static int xv_init(void) {
     }
   }
   const char *w32_env = getenv("XO_VULKAN_WAVE32");
-  G.use_wave32 = (wave32_ok && w32_env && w32_env[0] == '1') ? 1 : 0;
+  const char *w64_env = getenv("XO_VULKAN_WAVE64");
+  G.has_wave32 = (wave32_ok && !(w64_env && w64_env[0] == '1')) ? 1 : 0;
+  G.use_wave32 = (G.has_wave32 && w32_env && w32_env[0] == '1') ? 1 : 0;
 
   // Verify 16x16x16 FP16*FP16->FP32 subgroup cooperative matrix support before enabling.
   int coop_16x16_ok = 0;
@@ -1421,7 +1424,7 @@ static int xv_init(void) {
     dev_pnext = &en_fintdot;
     enabled_exts[enabled_ext_count++] = "VK_KHR_shader_integer_dot_product";
   }
-  if (G.use_wave32) {
+  if (G.has_wave32) {
     en_fsgsc.subgroupSizeControl = VK_TRUE;
     en_fsgsc.pNext = dev_pnext;
     dev_pnext = &en_fsgsc;
@@ -1692,7 +1695,7 @@ int64_t xv_peak_footprint(void) {
 #endif
 }
 
-int64_t xv_load_pipeline(const unsigned char *spv, int64_t n, int64_t num_bufs, int64_t push_bytes) {
+static int64_t load_pipeline_impl(const unsigned char *spv, int64_t n, int64_t num_bufs, int64_t push_bytes, int req_w32) {
   if (!xv_init()) return 0;
   if (!spv || n <= 0 || (n & 3) != 0) {
     set_err("invalid SPIR-V bytecode length: %lld", (long long)n);
@@ -1791,7 +1794,8 @@ int64_t xv_load_pipeline(const unsigned char *spv, int64_t n, int64_t num_bufs, 
   cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
   cpci.stage.module = sm;
   cpci.stage.pName = "main";
-  if (G.use_wave32) {
+  int want_w32 = (G.has_wave32 && (req_w32 || G.use_wave32)) ? 1 : 0;
+  if (want_w32) {
     cpci.stage.pNext = &req_sg;
   }
   cpci.layout = layout;
@@ -1799,7 +1803,7 @@ int64_t xv_load_pipeline(const unsigned char *spv, int64_t n, int64_t num_bufs, 
 
   VkPipeline pipe = VK_NULL_HANDLE;
   r = G.vkCreateComputePipelines(G.dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe);
-  if (r != VK_SUCCESS && G.use_wave32) {
+  if (r != VK_SUCCESS && want_w32) {
     // Fallback to default subgroup size (e.g. cooperative matrix pipelines requiring native subgroup size).
     cpci.stage.pNext = NULL;
     r = G.vkCreateComputePipelines(G.dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe);
@@ -1828,6 +1832,14 @@ int64_t xv_load_pipeline(const unsigned char *spv, int64_t n, int64_t num_bufs, 
   s->push_bytes = push_bytes;
   clear_err();
   return h;
+}
+
+int64_t xv_load_pipeline(const unsigned char *spv, int64_t n, int64_t num_bufs, int64_t push_bytes) {
+  return load_pipeline_impl(spv, n, num_bufs, push_bytes, 0);
+}
+
+int64_t xv_load_pipeline_w32(const unsigned char *spv, int64_t n, int64_t num_bufs, int64_t push_bytes) {
+  return load_pipeline_impl(spv, n, num_bufs, push_bytes, 1);
 }
 
 static int create_vk_buffer_slab(int64_t byte_size, VkFlags usage,
@@ -2337,11 +2349,16 @@ void xv_copy_at(int64_t dst, int64_t doff, int64_t src, int64_t soff, int64_t n)
     set_err("xv_copy_at: invalid buffer handle");
     return;
   }
-  if (!run_xfer_begin()) return;
   VkBufferCopy region;
   region.srcOffset = (VkDeviceSize)(sb + soff);
   region.dstOffset = (VkDeviceSize)(db + doff);
   region.size = (VkDeviceSize)n;
+  if (G.in_batch) {
+    G.vkCmdCopyBuffer(G.batch_cmd, ss->buf, ds->buf, 1, &region);
+    clear_err();
+    return;
+  }
+  if (!run_xfer_begin()) return;
   G.vkCmdCopyBuffer(G.xfer_cmd, ss->buf, ds->buf, 1, &region);
   if (!run_xfer_end()) return;
   clear_err();
@@ -2358,8 +2375,12 @@ void xv_zero(int64_t buffer) {
   if (!s) return;
   int64_t size = s->alloc_len - off;
   if (size <= 0) return;
-  if (s->mapped) {
+  if (s->mapped && !G.in_batch) {
     memset((unsigned char *)s->mapped + off, 0, (size_t)size);
+    return;
+  }
+  if (G.in_batch) {
+    G.vkCmdFillBuffer(G.batch_cmd, s->buf, (VkDeviceSize)off, (VkDeviceSize)size, 0);
     return;
   }
   if (!run_xfer_begin()) return;

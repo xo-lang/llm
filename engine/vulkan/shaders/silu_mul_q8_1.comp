@@ -1,0 +1,79 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fused gated activation (SwiGLU or Gemma 4 GeGLU) + Q8_1 quantization using subgroupShuffleXor.
+// Eliminates intermediate m.ff DRAM write/readback and separate quant_q8_1 dispatch + barrier.
+// act_kind == 0: silu(a) * b (Qwen 3.5 SwiGLU)
+// act_kind == 1: gelu_tanh(a) * b (Gemma 4 GeGLU)
+// Dispatch: gx = (K / 32 + 1) / 2, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { float a[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float b[]; };
+layout(set = 0, binding = 2) writeonly buffer BufQ { int qx[]; };
+
+layout(push_constant) uniform Params {
+  uint K;
+  uint n_toks;
+  uint act_kind;
+} p;
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint half_wg = tid >> 5u;
+  uint lane = tid & 31u;
+
+  uint nb = p.K >> 5u;
+  uint blk = (gl_WorkGroupID.x << 1u) + half_wg;
+  uint t = gl_WorkGroupID.y;
+  bool valid = (blk < nb) && (t < p.n_toks);
+
+  float v = 0.0;
+  if (valid) {
+    uint idx = t * p.K + (blk << 5u) + lane;
+    float g = a[idx];
+    float u = b[idx];
+    if (p.act_kind == 0u) {
+      v = (g / (1.0 + exp(-g))) * u;
+    } else {
+      float vc = clamp(g, -12.0, 12.0);
+      float inner = clamp(0.7978845608028654 * (vc + 0.044715 * vc * vc * vc), -10.0, 10.0);
+      v = 0.5 * g * (1.0 + tanh(inner)) * u;
+    }
+  }
+
+  float s16 = v;
+  s16 += subgroupShuffleXor(s16, 1u);
+  s16 += subgroupShuffleXor(s16, 2u);
+  s16 += subgroupShuffleXor(s16, 4u);
+  s16 += subgroupShuffleXor(s16, 8u);
+  float s_other = subgroupShuffleXor(s16, 16u);
+
+  float amax = abs(v);
+  amax = max(amax, subgroupShuffleXor(amax, 1u));
+  amax = max(amax, subgroupShuffleXor(amax, 2u));
+  amax = max(amax, subgroupShuffleXor(amax, 4u));
+  amax = max(amax, subgroupShuffleXor(amax, 8u));
+  amax = max(amax, subgroupShuffleXor(amax, 16u));
+
+  float d = amax * (1.0 / 127.0);
+  float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+  uint q0 = uint(clamp(int(round(v * inv_d)), -127, 127)) & 0xFFu;
+  uint q1 = subgroupShuffleXor(q0, 1u);
+  uint q2 = subgroupShuffleXor(q0, 2u);
+  uint q3 = subgroupShuffleXor(q1, 2u);
+
+  if (!valid) return;
+  uint dst = (t * nb + blk) * 12u;
+  if ((lane & 3u) == 0u) {
+    qx[dst + (lane >> 2u)] = int(q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u));
+  } else if (lane == 1u) {
+    qx[dst + 8u] = floatBitsToInt(d);
+  } else if (lane == 2u) {
+    qx[dst + 9u] = floatBitsToInt(s16);
+  } else if (lane == 3u) {
+    qx[dst + 10u] = floatBitsToInt(s_other);
+  } else if (lane == 5u) {
+    qx[dst + 11u] = floatBitsToInt(s16 + s_other);
+  }
+}

@@ -3,8 +3,9 @@
 
 // Qwen 3.5 Gated DeltaNet state recurrence across n_toks positions.
 // Uses GGUF's pre-computed ssm_a (= -exp(A_log), negative): g = exp(ssm_a[hv] * softplus(a + dt_bias)).
-// Specialized zero-spill scalar-register path for Dk == 128 (Qwen 3.5), generic path up to Dk == 256.
-// Dispatch: gx = Hv * Dv, gy = 1, gz = 1.
+// Specialized 8-row-per-WG scalar-register path for Dk == 128 (loads kn/qn/g/beta ONCE per 8 dv rows ->
+// 8x fewer kn/qn memory reads and 8x fewer exp/log ops, zero local array spills).
+// Dispatch: gx = Hv * ((Dv + 7) / 8), gy = 1, gz = 1.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufQN { float qn[]; };
@@ -44,25 +45,36 @@ float wg_sum(float v) {
 }
 
 void main() {
-  uint row = gl_WorkGroupID.x;
-  uint total_rows = p.Hv * p.Dv;
-  if (row >= total_rows) return;
+  uint dv_groups = (p.Dv + 7u) >> 3u;
+  uint wg = gl_WorkGroupID.x;
+  uint hv = wg / dv_groups;
+  uint dv0 = (wg % dv_groups) << 3u;
+  if (hv >= p.Hv || dv0 >= p.Dv) return;
 
   uint tid = gl_LocalInvocationID.x;
-  uint hv = row / p.Dv;
   uint hk = hv % p.Hk;
-  uint s_base = row * p.Dk;
+  uint total_rows = p.Hv * p.Dv;
+  uint row0 = hv * p.Dv + dv0;
   float sa = ssm_a[hv];
   float db = dt_bias[hv];
 
-  // Fast scalar-register path for Dk == 128 (zero local array spills)
-  if (p.Dk == 128u) {
-    float s0 = state[s_base + tid];
-    float s1 = state[s_base + tid + 64u];
+  // Fast 8-row scalar-register path for Dk == 128 when all 8 rows are in bounds (Qwen 3.5 Dv=128)
+  if (p.Dk == 128u && dv0 + 7u < p.Dv) {
+    uint sb0 = row0 * 128u + tid;
+    float s00 = state[sb0],           s01 = state[sb0 + 64u];
+    float s10 = state[sb0 + 128u],    s11 = state[sb0 + 192u];
+    float s20 = state[sb0 + 256u],    s21 = state[sb0 + 320u];
+    float s30 = state[sb0 + 384u],    s31 = state[sb0 + 448u];
+    float s40 = state[sb0 + 512u],    s41 = state[sb0 + 576u];
+    float s50 = state[sb0 + 640u],    s51 = state[sb0 + 704u];
+    float s60 = state[sb0 + 768u],    s61 = state[sb0 + 832u];
+    float s70 = state[sb0 + 896u],    s71 = state[sb0 + 960u];
+
     uint qk_step = p.Hk * 128u;
     uint qk_base = hk * 128u + tid;
-    uint v_idx = p.v_off + row;
+    uint v_idx = p.v_off + row0;
     uint ab_idx = hv;
+    uint y_idx = row0;
 
     for (uint t = 0u; t < p.n_toks; t++) {
       float sp = a_buf[ab_idx] + db;
@@ -72,74 +84,93 @@ void main() {
 
       float k0 = kn[qk_base];
       float k1 = kn[qk_base + 64u];
-      s0 *= g;
-      s1 *= g;
-      float mem = wg_sum(fma(s0, k0, s1 * k1));
-      float delta = (cb[v_idx] - mem) * beta;
-
-      s0 = fma(k0, delta, s0);
-      s1 = fma(k1, delta, s1);
       float q0 = qn[qk_base];
       float q1 = qn[qk_base + 64u];
-      float o = wg_sum(fma(s0, q0, s1 * q1));
+
+      float v0 = cb[v_idx];      float v1 = cb[v_idx + 1u];
+      float v2 = cb[v_idx + 2u]; float v3 = cb[v_idx + 3u];
+      float v4 = cb[v_idx + 4u]; float v5 = cb[v_idx + 5u];
+      float v6 = cb[v_idx + 6u]; float v7 = cb[v_idx + 7u];
+
+      s00 *= g; s01 *= g; float d0 = (v0 - wg_sum(s00 * k0 + s01 * k1)) * beta; s00 += k0 * d0; s01 += k1 * d0; float o0 = wg_sum(s00 * q0 + s01 * q1);
+      s10 *= g; s11 *= g; float d1 = (v1 - wg_sum(s10 * k0 + s11 * k1)) * beta; s10 += k0 * d1; s11 += k1 * d1; float o1 = wg_sum(s10 * q0 + s11 * q1);
+      s20 *= g; s21 *= g; float d2 = (v2 - wg_sum(s20 * k0 + s21 * k1)) * beta; s20 += k0 * d2; s21 += k1 * d2; float o2 = wg_sum(s20 * q0 + s21 * q1);
+      s30 *= g; s31 *= g; float d3 = (v3 - wg_sum(s30 * k0 + s31 * k1)) * beta; s30 += k0 * d3; s31 += k1 * d3; float o3 = wg_sum(s30 * q0 + s31 * q1);
+      s40 *= g; s41 *= g; float d4 = (v4 - wg_sum(s40 * k0 + s41 * k1)) * beta; s40 += k0 * d4; s41 += k1 * d4; float o4 = wg_sum(s40 * q0 + s41 * q1);
+      s50 *= g; s51 *= g; float d5 = (v5 - wg_sum(s50 * k0 + s51 * k1)) * beta; s50 += k0 * d5; s51 += k1 * d5; float o5 = wg_sum(s50 * q0 + s51 * q1);
+      s60 *= g; s61 *= g; float d6 = (v6 - wg_sum(s60 * k0 + s61 * k1)) * beta; s60 += k0 * d6; s61 += k1 * d6; float o6 = wg_sum(s60 * q0 + s61 * q1);
+      s70 *= g; s71 *= g; float d7 = (v7 - wg_sum(s70 * k0 + s71 * k1)) * beta; s70 += k0 * d7; s71 += k1 * d7; float o7 = wg_sum(s70 * q0 + s71 * q1);
+
       if (tid == 0u) {
-        y[t * total_rows + row] = o;
+        y[y_idx]      = o0; y[y_idx + 1u] = o1; y[y_idx + 2u] = o2; y[y_idx + 3u] = o3;
+        y[y_idx + 4u] = o4; y[y_idx + 5u] = o5; y[y_idx + 6u] = o6; y[y_idx + 7u] = o7;
       }
 
       qk_base += qk_step;
       v_idx += p.C;
       ab_idx += p.Hv;
+      y_idx += total_rows;
     }
 
-    state[s_base + tid] = s0;
-    state[s_base + tid + 64u] = s1;
+    state[sb0]        = s00; state[sb0 + 64u]  = s01;
+    state[sb0 + 128u] = s10; state[sb0 + 192u] = s11;
+    state[sb0 + 256u] = s20; state[sb0 + 320u] = s21;
+    state[sb0 + 384u] = s30; state[sb0 + 448u] = s31;
+    state[sb0 + 512u] = s40; state[sb0 + 576u] = s41;
+    state[sb0 + 640u] = s50; state[sb0 + 704u] = s51;
+    state[sb0 + 768u] = s60; state[sb0 + 832u] = s61;
+    state[sb0 + 896u] = s70; state[sb0 + 960u] = s71;
     return;
   }
 
+  // Generic fallback for any Dk <= 256 or tail dv rows
   uint chunks = (p.Dk + 63u) >> 6u;
-  float s_reg[4];
-  for (uint c = 0u; c < chunks; c++) {
-    uint i = c * 64u + tid;
-    s_reg[c] = (i < p.Dk) ? state[s_base + i] : 0.0;
-  }
-
-  for (uint t = 0u; t < p.n_toks; t++) {
-    float sp = a_buf[t * p.Hv + hv] + db;
-    sp = (sp > 20.0) ? sp : log(1.0 + exp(sp));
-    float g = exp(sa * sp);
-    float beta = 1.0 / (1.0 + exp(-b_buf[t * p.Hv + hv]));
-
-    uint qk_base = (t * p.Hk + hk) * p.Dk;
-    float mem_part = 0.0;
-    float k_reg[4];
+  uint n_rows = min(8u, p.Dv - dv0);
+  for (uint r = 0u; r < n_rows; r++) {
+    uint row = row0 + r;
+    uint s_base = row * p.Dk;
+    float s_reg[4];
     for (uint c = 0u; c < chunks; c++) {
       uint i = c * 64u + tid;
-      float kv = (i < p.Dk) ? kn[qk_base + i] : 0.0;
-      k_reg[c] = kv;
-      s_reg[c] *= g;
-      mem_part += s_reg[c] * kv;
+      s_reg[c] = (i < p.Dk) ? state[s_base + i] : 0.0;
     }
-    float mem = wg_sum(mem_part);
-    float v_val = cb[t * p.C + p.v_off + row];
-    float delta = (v_val - mem) * beta;
+    for (uint t = 0u; t < p.n_toks; t++) {
+      float sp = a_buf[t * p.Hv + hv] + db;
+      sp = (sp > 20.0) ? sp : log(1.0 + exp(sp));
+      float g = exp(sa * sp);
+      float beta = 1.0 / (1.0 + exp(-b_buf[t * p.Hv + hv]));
 
-    float o_part = 0.0;
+      uint qk_base = (t * p.Hk + hk) * p.Dk;
+      float mem_part = 0.0;
+      float k_reg[4];
+      for (uint c = 0u; c < chunks; c++) {
+        uint i = c * 64u + tid;
+        float kv = (i < p.Dk) ? kn[qk_base + i] : 0.0;
+        k_reg[c] = kv;
+        s_reg[c] *= g;
+        mem_part += s_reg[c] * kv;
+      }
+      float mem = wg_sum(mem_part);
+      float v_val = cb[t * p.C + p.v_off + row];
+      float delta = (v_val - mem) * beta;
+
+      float o_part = 0.0;
+      for (uint c = 0u; c < chunks; c++) {
+        uint i = c * 64u + tid;
+        s_reg[c] += k_reg[c] * delta;
+        float qv = (i < p.Dk) ? qn[qk_base + i] : 0.0;
+        o_part += s_reg[c] * qv;
+      }
+      float o = wg_sum(o_part);
+      if (tid == 0u) {
+        y[t * total_rows + row] = o;
+      }
+    }
     for (uint c = 0u; c < chunks; c++) {
       uint i = c * 64u + tid;
-      s_reg[c] += k_reg[c] * delta;
-      float qv = (i < p.Dk) ? qn[qk_base + i] : 0.0;
-      o_part += s_reg[c] * qv;
-    }
-    float o = wg_sum(o_part);
-    if (tid == 0u) {
-      y[t * total_rows + row] = o;
-    }
-  }
-
-  for (uint c = 0u; c < chunks; c++) {
-    uint i = c * 64u + tid;
-    if (i < p.Dk) {
-      state[s_base + i] = s_reg[c];
+      if (i < p.Dk) {
+        state[s_base + i] = s_reg[c];
+      }
     }
   }
 }

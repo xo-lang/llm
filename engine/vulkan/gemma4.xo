@@ -305,12 +305,12 @@ fn g4_step_lora(m: G4Model, lora: G4Lora, ids: List[Int], pos: Int, want: Bool) 
   }
 
   var total_us = 0
-  let flush_every = if n > 8 { 2 } else if n > 1 { 4 } else { 48 }
+  let flush_every = if n > 8 { 4 } else if n > 1 { 8 } else { 48 }
   for (li, ly) in m.layers.indexed() {
-    // Pre-attention RMSNorm
-    let _r0 = dispatch(c.rmsnorm, [m.x, ly.attn_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
-    // Q, K, (V or k_eq_v) — quantize m.h once for DP4A; independent writes run without inter-projection barriers
-    let pq = dispatch_quant_x(c, m.h, m.hidden, 0, n)
+    // Pre-attention RMSNorm (+ fused Q8_1 quant when all projections use DP4A)
+    let can_fuse_a = !has_lora && has_dp4a_weight(c, ly.wq, n) && has_dp4a_weight(c, ly.wk, n) && (ly.k_eq_v || has_dp4a_weight(c, ly.wv, n))
+    let pq = dispatch_rmsnorm_q8(c, m.x, ly.attn_norm, m.h, m.hidden, eps, n, can_fuse_a)
+    // Q, K, (V or k_eq_v) — independent writes run without inter-projection barriers
     let _r1 = dispatch_linear_q8(c, ly.wq, m.h, m.qraw, n, 0, 0, false, true, pq)
     let _r2 = dispatch_linear_q8(c, ly.wk, m.h, m.kraw, n, 0, 0, false, false, pq)
     let v_src = if ly.k_eq_v {
@@ -344,11 +344,18 @@ fn g4_step_lora(m: G4Model, lora: G4Lora, ids: List[Int], pos: Int, want: Bool) 
     }
     let _r7 = dispatch(ks.post_add, [m.o_buf, ly.post_attn_norm, m.x, ly.out_scale], 1, n, 1, [u32(m.hidden), eps, u32(n), u32(0)])
     // Pre-FFN RMSNorm + GeGLU + FFN down -> post-FFN RMSNorm + residual + layer_output_scale
-    let _f0 = dispatch(c.rmsnorm, [m.x, ly.ffn_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
-    if !has_lora && dispatch_fused_ffn_q4k(c, ly.ffn_gate, ly.ffn_up, m.h, m.ff, n, 1) {
-      // Fused Q4_K gate+up+GeGLU wrote directly into m.ff
+    let can_fuse_f = !has_lora && has_dp4a_weight(c, ly.ffn_gate, n) && has_dp4a_weight(c, ly.ffn_up, n)
+    let pq_f = dispatch_rmsnorm_q8(c, m.x, ly.ffn_norm, m.h, m.hidden, eps, n, can_fuse_f)
+    let can_fuse_d = !has_lora && has_dp4a_weight(c, ly.ffn_down, n)
+    var pq_d = false
+    var qx_d = c.qx_buf
+    if !has_lora && dispatch_fused_ffn_q4k_q8(c, ly.ffn_gate, ly.ffn_up, m.h, m.ff, n, 1, pq_f) {
+      // Decode fused Q4_K gate+up+GeGLU wrote directly into m.ff
+    } else if can_fuse_d && dispatch_fused_ffn_prefill_q8(c, ly.ffn_gate, ly.ffn_up, n, 1, pq_f) {
+      // Prefill fused Q4_K gate+up+GeGLU+Q8_1 wrote directly into c.qx_buf2
+      pq_d = true
+      qx_d = c.qx_buf2
     } else {
-      let pq_f = dispatch_quant_x(c, m.h, m.hidden, 0, n)
       let _f1 = dispatch_linear_q8(c, ly.ffn_gate, m.h, m.fg, n, 0, 0, false, true, pq_f)
       let _f2 = dispatch_linear_q8(c, ly.ffn_up, m.h, m.fu, n, 0, 0, false, false, pq_f)
       if has_lora {
@@ -356,9 +363,9 @@ fn g4_step_lora(m: G4Model, lora: G4Lora, ids: List[Int], pos: Int, want: Bool) 
         let _lf1 = dispatch_lora(c, m.h, 0, m.hidden, ll.gate.a, ll.gate.b, lora.tmp, m.fg, 0, m.inter, n, lora.rank, lora.scale)
         let _lf2 = dispatch_lora(c, m.h, 0, m.hidden, ll.up.a, ll.up.b, lora.tmp, m.fu, 0, m.inter, n, lora.rank, lora.scale)
       }
-      let _f3 = dispatch(ks.geglu, [m.fg, m.fu, m.ff], div_ceil(n * m.inter, 64), 1, 1, [u32(n * m.inter)])
+      pq_d = dispatch_act_q8(c, m.fg, m.fu, m.ff, m.inter, n, 1, ks.geglu, can_fuse_d)
     }
-    let _f4 = dispatch_linear(c, ly.ffn_down, m.ff, m.o_buf, n, 0, 0, false)
+    let _f4 = dispatch_linear_q8_src(c, ly.ffn_down, m.ff, qx_d, m.o_buf, n, 0, 0, false, true, pq_d)
     if has_lora {
       let ll = lora.layers[li]
       let _lf3 = dispatch_lora(c, m.ff, 0, m.inter, ll.down.a, ll.down.b, lora.tmp, m.o_buf, 0, m.hidden, n, lora.rank, lora.scale)
@@ -380,10 +387,15 @@ fn g4_step_lora(m: G4Model, lora: G4Lora, ids: List[Int], pos: Int, want: Bool) 
 
   var last_i = m.ai
   if want {
-    let _rn = dispatch(c.rmsnorm, [m.x, m.out_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
-    let _rh = dispatch_linear(c, m.head, m.h, m.logits, 1, (n - 1) * m.hidden, 0, false)
-    if has_lora {
-      let _lh = dispatch_lora(c, m.h, (n - 1) * m.hidden, m.hidden, lora.head.a, lora.head.b, lora.tmp, m.logits, 0, m.vocab, 1, lora.rank, lora.scale)
+    if n == 1 && !has_lora && has_dp4a_weight(c, m.head, 1) {
+      let pq_h = dispatch_rmsnorm_q8(c, m.x, m.out_norm, m.h, m.hidden, eps, 1, true)
+      let _rh = dispatch_linear_q8(c, m.head, m.h, m.logits, 1, 0, 0, false, true, pq_h)
+    } else {
+      let _rn = dispatch(c.rmsnorm, [m.x, m.out_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
+      let _rh = dispatch_linear(c, m.head, m.h, m.logits, 1, (n - 1) * m.hidden, 0, false)
+      if has_lora {
+        let _lh = dispatch_lora(c, m.h, (n - 1) * m.hidden, m.hidden, lora.head.a, lora.head.b, lora.tmp, m.logits, 0, m.vocab, 1, lora.rank, lora.scale)
+      }
     }
 
     var cnt = m.vocab

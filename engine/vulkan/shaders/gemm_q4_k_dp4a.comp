@@ -2,8 +2,7 @@
 #extension GL_EXT_integer_dot_product : require
 
 // Tiled 64x64x64 DP4A GEMM for Q4_K weights x Q8_1 activations (zero-spill 4x4 micro-tile).
-// Processes 1 full Q4_K chunk (64 K-elements = lo + hi nibbles) per loop iteration:
-// 2x fewer global weight loads, 2x fewer barriers, 2x fewer scale unpacks, 10.2 KiB LDS.
+// Pre-negated -dmin*mn hoisted out of inner accumulation loop.
 // Dispatch: gx = (M + 63) / 64, gy = (N + 63) / 64, gz = 1.
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -45,7 +44,6 @@ void main() {
   float c20 = 0.0, c21 = 0.0, c22 = 0.0, c23 = 0.0;
   float c30 = 0.0, c31 = 0.0, c32 = 0.0, c33 = 0.0;
 
-  // 256 threads => 4 threads per row/tok (rm = 0..63, kw = 0, 2, 4, 6)
   uint rm = tid >> 2u;
   uint kw = (tid & 3u) << 1u;
   uint row_g = m0 + rm;
@@ -83,8 +81,8 @@ void main() {
           sc_hi = (b1 & 0x0Fu) | (((s0 >> (sh + 14u)) & 3u) << 4u);
           mn_hi = (b1 >> 4u)   | (((s1 >> (sh + 14u)) & 3u) << 4u);
         }
-        sW0[rm] = vec2(dm.x * float(sc_lo), dm.y * float(mn_lo));
-        sW1[rm] = vec2(dm.x * float(sc_hi), dm.y * float(mn_hi));
+        sW0[rm] = vec2(dm.x * float(sc_lo), -dm.y * float(mn_lo));
+        sW1[rm] = vec2(dm.x * float(sc_hi), -dm.y * float(mn_hi));
       }
     } else {
       sA[kw][rm] = 0; sA[kw + 1u][rm] = 0; sA[kw + 8u][rm] = 0; sA[kw + 9u][rm] = 0;
@@ -109,12 +107,9 @@ void main() {
 
     barrier();
 
-    // Lo sub-block (k = 0..7)
     {
-      int i00 = 0, i01 = 0, i02 = 0, i03 = 0;
-      int i10 = 0, i11 = 0, i12 = 0, i13 = 0;
-      int i20 = 0, i21 = 0, i22 = 0, i23 = 0;
-      int i30 = 0, i31 = 0, i32 = 0, i33 = 0;
+      int i00 = 0, i01 = 0, i02 = 0, i03 = 0, i10 = 0, i11 = 0, i12 = 0, i13 = 0;
+      int i20 = 0, i21 = 0, i22 = 0, i23 = 0, i30 = 0, i31 = 0, i32 = 0, i33 = 0;
       for (uint k = 0u; k < 8u; k++) {
         int a0 = sA[k][ty]; int a1 = sA[k][ty + 16u]; int a2 = sA[k][ty + 32u]; int a3 = sA[k][ty + 48u];
         int b0 = sB[k][tx]; int b1 = sB[k][tx + 16u]; int b2 = sB[k][tx + 32u]; int b3 = sB[k][tx + 48u];
@@ -125,22 +120,19 @@ void main() {
       }
       vec2 w0 = sW0[ty]; vec2 w1 = sW0[ty + 16u]; vec2 w2 = sW0[ty + 32u]; vec2 w3 = sW0[ty + 48u];
       vec2 x0 = sX0[tx]; vec2 x1 = sX0[tx + 16u]; vec2 x2 = sX0[tx + 32u]; vec2 x3 = sX0[tx + 48u];
-      c00 += w0.x * x0.x * float(i00) - w0.y * x0.y; c01 += w0.x * x1.x * float(i01) - w0.y * x1.y;
-      c02 += w0.x * x2.x * float(i02) - w0.y * x2.y; c03 += w0.x * x3.x * float(i03) - w0.y * x3.y;
-      c10 += w1.x * x0.x * float(i10) - w1.y * x0.y; c11 += w1.x * x1.x * float(i11) - w1.y * x1.y;
-      c12 += w1.x * x2.x * float(i12) - w1.y * x2.y; c13 += w1.x * x3.x * float(i13) - w1.y * x3.y;
-      c20 += w2.x * x0.x * float(i20) - w2.y * x0.y; c21 += w2.x * x1.x * float(i21) - w2.y * x1.y;
-      c22 += w2.x * x2.x * float(i22) - w2.y * x2.y; c23 += w2.x * x3.x * float(i23) - w2.y * x3.y;
-      c30 += w3.x * x0.x * float(i30) - w3.y * x0.y; c31 += w3.x * x1.x * float(i31) - w3.y * x1.y;
-      c32 += w3.x * x2.x * float(i32) - w3.y * x2.y; c33 += w3.x * x3.x * float(i33) - w3.y * x3.y;
+      c00 += (w0.x * x0.x) * float(i00) + w0.y * x0.y; c01 += (w0.x * x1.x) * float(i01) + w0.y * x1.y;
+      c02 += (w0.x * x2.x) * float(i02) + w0.y * x2.y; c03 += (w0.x * x3.x) * float(i03) + w0.y * x3.y;
+      c10 += (w1.x * x0.x) * float(i10) + w1.y * x0.y; c11 += (w1.x * x1.x) * float(i11) + w1.y * x1.y;
+      c12 += (w1.x * x2.x) * float(i12) + w1.y * x2.y; c13 += (w1.x * x3.x) * float(i13) + w1.y * x3.y;
+      c20 += (w2.x * x0.x) * float(i20) + w2.y * x0.y; c21 += (w2.x * x1.x) * float(i21) + w2.y * x1.y;
+      c22 += (w2.x * x2.x) * float(i22) + w2.y * x2.y; c23 += (w2.x * x3.x) * float(i23) + w2.y * x3.y;
+      c30 += (w3.x * x0.x) * float(i30) + w3.y * x0.y; c31 += (w3.x * x1.x) * float(i31) + w3.y * x1.y;
+      c32 += (w3.x * x2.x) * float(i32) + w3.y * x2.y; c33 += (w3.x * x3.x) * float(i33) + w3.y * x3.y;
     }
 
-    // Hi sub-block (k = 8..15)
     {
-      int i00 = 0, i01 = 0, i02 = 0, i03 = 0;
-      int i10 = 0, i11 = 0, i12 = 0, i13 = 0;
-      int i20 = 0, i21 = 0, i22 = 0, i23 = 0;
-      int i30 = 0, i31 = 0, i32 = 0, i33 = 0;
+      int i00 = 0, i01 = 0, i02 = 0, i03 = 0, i10 = 0, i11 = 0, i12 = 0, i13 = 0;
+      int i20 = 0, i21 = 0, i22 = 0, i23 = 0, i30 = 0, i31 = 0, i32 = 0, i33 = 0;
       for (uint k = 8u; k < 16u; k++) {
         int a0 = sA[k][ty]; int a1 = sA[k][ty + 16u]; int a2 = sA[k][ty + 32u]; int a3 = sA[k][ty + 48u];
         int b0 = sB[k][tx]; int b1 = sB[k][tx + 16u]; int b2 = sB[k][tx + 32u]; int b3 = sB[k][tx + 48u];
@@ -151,14 +143,14 @@ void main() {
       }
       vec2 w0 = sW1[ty]; vec2 w1 = sW1[ty + 16u]; vec2 w2 = sW1[ty + 32u]; vec2 w3 = sW1[ty + 48u];
       vec2 x0 = sX1[tx]; vec2 x1 = sX1[tx + 16u]; vec2 x2 = sX1[tx + 32u]; vec2 x3 = sX1[tx + 48u];
-      c00 += w0.x * x0.x * float(i00) - w0.y * x0.y; c01 += w0.x * x1.x * float(i01) - w0.y * x1.y;
-      c02 += w0.x * x2.x * float(i02) - w0.y * x2.y; c03 += w0.x * x3.x * float(i03) - w0.y * x3.y;
-      c10 += w1.x * x0.x * float(i10) - w1.y * x0.y; c11 += w1.x * x1.x * float(i11) - w1.y * x1.y;
-      c12 += w1.x * x2.x * float(i12) - w1.y * x2.y; c13 += w1.x * x3.x * float(i13) - w1.y * x3.y;
-      c20 += w2.x * x0.x * float(i20) - w2.y * x0.y; c21 += w2.x * x1.x * float(i21) - w2.y * x1.y;
-      c22 += w2.x * x2.x * float(i22) - w2.y * x2.y; c23 += w2.x * x3.x * float(i23) - w2.y * x3.y;
-      c30 += w3.x * x0.x * float(i30) - w3.y * x0.y; c31 += w3.x * x1.x * float(i31) - w3.y * x1.y;
-      c32 += w3.x * x2.x * float(i32) - w3.y * x2.y; c33 += w3.x * x3.x * float(i33) - w3.y * x3.y;
+      c00 += (w0.x * x0.x) * float(i00) + w0.y * x0.y; c01 += (w0.x * x1.x) * float(i01) + w0.y * x1.y;
+      c02 += (w0.x * x2.x) * float(i02) + w0.y * x2.y; c03 += (w0.x * x3.x) * float(i03) + w0.y * x3.y;
+      c10 += (w1.x * x0.x) * float(i10) + w1.y * x0.y; c11 += (w1.x * x1.x) * float(i11) + w1.y * x1.y;
+      c12 += (w1.x * x2.x) * float(i12) + w1.y * x2.y; c13 += (w1.x * x3.x) * float(i13) + w1.y * x3.y;
+      c20 += (w2.x * x0.x) * float(i20) + w2.y * x0.y; c21 += (w2.x * x1.x) * float(i21) + w2.y * x1.y;
+      c22 += (w2.x * x2.x) * float(i22) + w2.y * x2.y; c23 += (w2.x * x3.x) * float(i23) + w2.y * x3.y;
+      c30 += (w3.x * x0.x) * float(i30) + w3.y * x0.y; c31 += (w3.x * x1.x) * float(i31) + w3.y * x1.y;
+      c32 += (w3.x * x2.x) * float(i32) + w3.y * x2.y; c33 += (w3.x * x3.x) * float(i33) + w3.y * x3.y;
     }
 
     barrier();

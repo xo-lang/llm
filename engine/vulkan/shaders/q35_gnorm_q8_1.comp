@@ -1,0 +1,100 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fused Qwen 3.5 DeltaNet gated RMSNorm + Q8_1 quantization directly into qx_buf.
+// Eliminates intermediate m.gn_buf DRAM write/readback and separate quant_q8_1 dispatch + barrier.
+// Requires Dv % 32 == 0 and subgroup_size >= 32.
+// Dispatch: gx = Hv, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufY { float y[]; };
+layout(set = 0, binding = 1) readonly buffer BufZ { float z[]; };
+layout(set = 0, binding = 2) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 3) writeonly buffer BufQ { int qx[]; };
+
+layout(push_constant) uniform Params {
+  uint Hv;
+  uint Dv;
+  uint eps_bits;
+  uint n_toks;
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+void main() {
+  uint hv = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (hv >= p.Hv || t >= p.n_toks) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint base = (t * p.Hv + hv) * p.Dv;
+
+  float ss = 0.0;
+  for (uint i = tid; i < p.Dv; i += 64u) {
+    float v = y[base + i];
+    ss += v * v;
+  }
+  float r = inversesqrt(wg_sum(ss) / float(p.Dv) + uintBitsToFloat(p.eps_bits));
+
+  uint nb_head = p.Dv >> 5u;
+  uint nb_tok = p.Hv * nb_head;
+  uint q_head_base = t * nb_tok + hv * nb_head;
+  uint half_wg = tid >> 5u; // 0 or 1
+  uint lane = tid & 31u;    // 0..31
+
+  for (uint blk = half_wg; blk < nb_head; blk += 2u) {
+    uint i = (blk << 5u) + lane;
+    float zv = z[base + i];
+    float g = zv / (1.0 + exp(-zv));
+    float v = y[base + i] * r * w[i] * g;
+
+    float s16 = v;
+    s16 += subgroupShuffleXor(s16, 1u);
+    s16 += subgroupShuffleXor(s16, 2u);
+    s16 += subgroupShuffleXor(s16, 4u);
+    s16 += subgroupShuffleXor(s16, 8u);
+    float s_other = subgroupShuffleXor(s16, 16u);
+
+    float amax = abs(v);
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    amax = max(amax, subgroupShuffleXor(amax, 8u));
+    amax = max(amax, subgroupShuffleXor(amax, 16u));
+
+    float d = amax * (1.0 / 127.0);
+    float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    uint q0 = uint(clamp(int(round(v * inv_d)), -127, 127)) & 0xFFu;
+    uint q1 = subgroupShuffleXor(q0, 1u);
+    uint q2 = subgroupShuffleXor(q0, 2u);
+    uint q3 = subgroupShuffleXor(q1, 2u);
+
+    uint dst = (q_head_base + blk) * 12u;
+    if ((lane & 3u) == 0u) {
+      qx[dst + (lane >> 2u)] = int(q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u));
+    } else if (lane == 1u) {
+      qx[dst + 8u] = floatBitsToInt(d);
+    } else if (lane == 2u) {
+      qx[dst + 9u] = floatBitsToInt(s16);
+    } else if (lane == 3u) {
+      qx[dst + 10u] = floatBitsToInt(s_other);
+    } else if (lane == 5u) {
+      qx[dst + 11u] = floatBitsToInt(s16 + s_other);
+    }
+  }
+}

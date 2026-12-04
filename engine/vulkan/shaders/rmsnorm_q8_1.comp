@@ -1,0 +1,104 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fused RMSNorm + Q8_1 quantization: quantizes rmsnorm(x, w) directly into Q8_1 blocks
+// without writing/re-reading an intermediate FP32 activation buffer.
+// Uses vec4 loads for the sum-of-squares pass and zero-barrier subgroupShuffleXor for Q8_1 packing.
+// Requires H % 32 == 0.
+// Dispatch: gx = 1, gy = n_rows, gz = 1.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { vec4 x4[]; };
+layout(set = 0, binding = 1) readonly buffer BufW { vec4 w4[]; };
+layout(set = 0, binding = 2) writeonly buffer BufQ { int qx[]; };
+
+layout(push_constant) uniform Params {
+  uint H;
+  uint eps_bits;
+  uint n_rows;
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+void main() {
+  uint row = gl_WorkGroupID.y;
+  if (row >= p.n_rows) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint h4 = p.H >> 2u;
+  uint row4 = row * h4;
+
+  // Pass 1: coalesced 128-bit vec4 sum-of-squares
+  float sq = 0.0;
+  for (uint i = tid; i < h4; i += 256u) {
+    vec4 v = x4[row4 + i];
+    sq += dot(v, v);
+  }
+  float r = inversesqrt(wg_sum(sq) / float(p.H) + uintBitsToFloat(p.eps_bits));
+
+  // Pass 2: normalize + zero-barrier subgroupShuffleXor Q8_1 quantization (8 blocks/iter)
+  uint nb = p.H >> 5u;
+  uint blk_local = tid >> 5u; // 0..7
+  uint lane = tid & 31u;      // 0..31
+  uint q_row_base = row * nb;
+
+  for (uint blk = blk_local; blk < nb; blk += 8u) {
+    uint elem = (blk << 5u) + lane;
+    uint e4 = elem >> 2u;
+    uint ec = elem & 3u;
+    vec4 xv = x4[row4 + e4];
+    vec4 wv = w4[e4];
+    float xf = (ec == 0u) ? xv.x : ((ec == 1u) ? xv.y : ((ec == 2u) ? xv.z : xv.w));
+    float wf = (ec == 0u) ? wv.x : ((ec == 1u) ? wv.y : ((ec == 2u) ? wv.z : wv.w));
+    float v = xf * r * wf;
+
+    float s16 = v;
+    s16 += subgroupShuffleXor(s16, 1u);
+    s16 += subgroupShuffleXor(s16, 2u);
+    s16 += subgroupShuffleXor(s16, 4u);
+    s16 += subgroupShuffleXor(s16, 8u);
+    float s_other = subgroupShuffleXor(s16, 16u);
+
+    float amax = abs(v);
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    amax = max(amax, subgroupShuffleXor(amax, 8u));
+    amax = max(amax, subgroupShuffleXor(amax, 16u));
+
+    float d = amax * (1.0 / 127.0);
+    float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    uint q0 = uint(clamp(int(round(v * inv_d)), -127, 127)) & 0xFFu;
+    uint q1 = subgroupShuffleXor(q0, 1u);
+    uint q2 = subgroupShuffleXor(q0, 2u);
+    uint q3 = subgroupShuffleXor(q1, 2u);
+
+    uint dst = (q_row_base + blk) * 12u;
+    if ((lane & 3u) == 0u) {
+      qx[dst + (lane >> 2u)] = int(q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u));
+    } else if (lane == 1u) {
+      qx[dst + 8u] = floatBitsToInt(d);
+    } else if (lane == 2u) {
+      qx[dst + 9u] = floatBitsToInt(s16);
+    } else if (lane == 3u) {
+      qx[dst + 10u] = floatBitsToInt(s_other);
+    } else if (lane == 5u) {
+      qx[dst + 11u] = floatBitsToInt(s16 + s_other);
+    }
+  }
+}

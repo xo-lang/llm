@@ -1,0 +1,236 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fused prefill DP4A GEMM: Q4_K gate + Q4_K up + SwiGLU/GeGLU + Q8_1 quantization directly into qx_out!
+// Tile: M_TILE=32 (= 1 exact Q8_1 block of 32 elements!), N_TILE=64 tokens, K_STEP=64.
+// Each thread computes 2x4 gate + 2x4 up = 16 float accumulators (identical <= 64 VGPR budget to gemm_q4_k_dp4a).
+// Reuses sA/sB LDS at the end to quantize all 64 tokens' 32-element output block via zero-barrier subgroupShuffleXor,
+// completely eliminating intermediate m.fg, m.fu, and m.ff DRAM traffic (~806 MB/chunk on Qwen 3.5, ~1.2 GB on Gemma 4).
+// act_kind == 0: silu(g) * u (Qwen 3.5 SwiGLU)
+// act_kind == 1: gelu_tanh(g) * u (Gemma 4 GeGLU)
+// Requires M % 32 == 0, K % 256 == 0, subgroup_size >= 32.
+// Dispatch: gx = M / 32, gy = (N + 63) / 64, gz = 1.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufWG { uint wg[]; };
+layout(set = 0, binding = 1) readonly buffer BufWU { uint wu[]; };
+layout(set = 0, binding = 2) readonly buffer BufQI { int qx_in[]; };
+layout(set = 0, binding = 3) writeonly buffer BufQO { int qx_out[]; };
+
+layout(push_constant) uniform Params {
+  uint M;
+  uint K;
+  uint N;
+  uint act_kind;
+} p;
+
+shared int  sA[16][65];
+shared int  sB[16][65];
+shared vec2 sW0[64];
+shared vec2 sW1[64];
+shared vec2 sX0[64];
+shared vec2 sX1[64];
+
+float gated_act(float g, float u, uint kind) {
+  if (kind == 0u) {
+    return (g / (1.0 + exp(-g))) * u;
+  }
+  float vc = clamp(g, -12.0, 12.0);
+  float inner = clamp(0.7978845608028654 * (vc + 0.044715 * vc * vc * vc), -10.0, 10.0);
+  return 0.5 * g * (1.0 + tanh(inner)) * u;
+}
+
+void main() {
+  uint tx = gl_LocalInvocationID.x;
+  uint ty = gl_LocalInvocationID.y;
+  uint tid = (ty << 4u) | tx;
+
+  uint blk_m = gl_WorkGroupID.x;
+  uint m0 = blk_m << 5u; // 32 rows per WG (= 1 Q8_1 block)
+  uint n0 = gl_WorkGroupID.y << 6u;
+
+  uint nb_sb = p.K >> 8u;
+  uint nb_q8 = p.K >> 5u;
+  uint n_chunks = p.K >> 6u;
+  uint stride = nb_sb * 36u;
+
+  // c0*, c1* = gate rows (ty, ty+16); c2*, c3* = up rows (ty, ty+16)
+  float c00 = 0.0, c01 = 0.0, c02 = 0.0, c03 = 0.0;
+  float c10 = 0.0, c11 = 0.0, c12 = 0.0, c13 = 0.0;
+  float c20 = 0.0, c21 = 0.0, c22 = 0.0, c23 = 0.0;
+  float c30 = 0.0, c31 = 0.0, c32 = 0.0, c33 = 0.0;
+
+  uint rm = tid >> 2u;       // 0..31 = gate row rm, 32..63 = up row (rm - 32)
+  uint kw = (tid & 3u) << 1u;
+  bool is_up = rm >= 32u;
+  uint row_g = m0 + (rm & 31u);
+  uint tok_g = n0 + rm;
+  bool row_ok = row_g < p.M;
+  bool tok_ok = tok_g < p.N;
+  uint row_base = row_g * stride;
+  uint tok_base = tok_g * nb_q8;
+
+  for (uint ch = 0u; ch < n_chunks; ch++) {
+    if (row_ok) {
+      uint sb = ch >> 2u;
+      uint chunk = ch & 3u;
+      uint base = row_base + sb * 36u;
+      uint qb = base + 4u + (chunk << 3u) + kw;
+      uint q0 = is_up ? wu[qb]      : wg[qb];
+      uint q1 = is_up ? wu[qb + 1u] : wg[qb + 1u];
+      sA[kw][rm]      = int(q0 & 0x0F0F0F0Fu);
+      sA[kw + 1u][rm] = int(q1 & 0x0F0F0F0Fu);
+      sA[kw + 8u][rm] = int((q0 >> 4u) & 0x0F0F0F0Fu);
+      sA[kw + 9u][rm] = int((q1 >> 4u) & 0x0F0F0F0Fu);
+      if (kw == 0u) {
+        uint h0 = is_up ? wu[base]      : wg[base];
+        uint s0 = is_up ? wu[base + 1u] : wg[base + 1u];
+        uint s1 = is_up ? wu[base + 2u] : wg[base + 2u];
+        uint s2 = is_up ? wu[base + 3u] : wg[base + 3u];
+        vec2 dm = unpackHalf2x16(h0);
+        uint sc_lo, mn_lo, sc_hi, mn_hi;
+        if (chunk < 2u) {
+          uint sh = chunk << 4u;
+          sc_lo = (s0 >> sh) & 63u; mn_lo = (s1 >> sh) & 63u;
+          sc_hi = (s0 >> (sh + 8u)) & 63u; mn_hi = (s1 >> (sh + 8u)) & 63u;
+        } else {
+          uint sh = (chunk - 2u) << 4u;
+          uint b0 = (s2 >> sh) & 0xFFu; uint b1 = (s2 >> (sh + 8u)) & 0xFFu;
+          sc_lo = (b0 & 0x0Fu) | (((s0 >> (sh + 6u)) & 3u) << 4u);
+          mn_lo = (b0 >> 4u)   | (((s1 >> (sh + 6u)) & 3u) << 4u);
+          sc_hi = (b1 & 0x0Fu) | (((s0 >> (sh + 14u)) & 3u) << 4u);
+          mn_hi = (b1 >> 4u)   | (((s1 >> (sh + 14u)) & 3u) << 4u);
+        }
+        sW0[rm] = vec2(dm.x * float(sc_lo), -dm.y * float(mn_lo));
+        sW1[rm] = vec2(dm.x * float(sc_hi), -dm.y * float(mn_hi));
+      }
+    } else {
+      sA[kw][rm] = 0; sA[kw + 1u][rm] = 0; sA[kw + 8u][rm] = 0; sA[kw + 9u][rm] = 0;
+      if (kw == 0u) { sW0[rm] = vec2(0.0); sW1[rm] = vec2(0.0); }
+    }
+
+    if (tok_ok) {
+      uint xb0 = (tok_base + (ch << 1u)) * 12u;
+      uint xb1 = xb0 + 12u;
+      sB[kw][rm]      = qx_in[xb0 + kw];
+      sB[kw + 1u][rm] = qx_in[xb0 + kw + 1u];
+      sB[kw + 8u][rm] = qx_in[xb1 + kw];
+      sB[kw + 9u][rm] = qx_in[xb1 + kw + 1u];
+      if (kw == 0u) {
+        sX0[rm] = vec2(intBitsToFloat(qx_in[xb0 + 8u]), intBitsToFloat(qx_in[xb0 + 11u]));
+        sX1[rm] = vec2(intBitsToFloat(qx_in[xb1 + 8u]), intBitsToFloat(qx_in[xb1 + 11u]));
+      }
+    } else {
+      sB[kw][rm] = 0; sB[kw + 1u][rm] = 0; sB[kw + 8u][rm] = 0; sB[kw + 9u][rm] = 0;
+      if (kw == 0u) { sX0[rm] = vec2(0.0); sX1[rm] = vec2(0.0); }
+    }
+
+    barrier();
+
+    {
+      int i00 = 0, i01 = 0, i02 = 0, i03 = 0, i10 = 0, i11 = 0, i12 = 0, i13 = 0;
+      int i20 = 0, i21 = 0, i22 = 0, i23 = 0, i30 = 0, i31 = 0, i32 = 0, i33 = 0;
+      for (uint k = 0u; k < 8u; k++) {
+        int a0 = sA[k][ty]; int a1 = sA[k][ty + 16u]; int a2 = sA[k][ty + 32u]; int a3 = sA[k][ty + 48u];
+        int b0 = sB[k][tx]; int b1 = sB[k][tx + 16u]; int b2 = sB[k][tx + 32u]; int b3 = sB[k][tx + 48u];
+        i00 += dotPacked4x8EXT(a0, b0); i01 += dotPacked4x8EXT(a0, b1); i02 += dotPacked4x8EXT(a0, b2); i03 += dotPacked4x8EXT(a0, b3);
+        i10 += dotPacked4x8EXT(a1, b0); i11 += dotPacked4x8EXT(a1, b1); i12 += dotPacked4x8EXT(a1, b2); i13 += dotPacked4x8EXT(a1, b3);
+        i20 += dotPacked4x8EXT(a2, b0); i21 += dotPacked4x8EXT(a2, b1); i22 += dotPacked4x8EXT(a2, b2); i23 += dotPacked4x8EXT(a2, b3);
+        i30 += dotPacked4x8EXT(a3, b0); i31 += dotPacked4x8EXT(a3, b1); i32 += dotPacked4x8EXT(a3, b2); i33 += dotPacked4x8EXT(a3, b3);
+      }
+      vec2 w0 = sW0[ty]; vec2 w1 = sW0[ty + 16u]; vec2 w2 = sW0[ty + 32u]; vec2 w3 = sW0[ty + 48u];
+      vec2 x0 = sX0[tx]; vec2 x1 = sX0[tx + 16u]; vec2 x2 = sX0[tx + 32u]; vec2 x3 = sX0[tx + 48u];
+      c00 += (w0.x * x0.x) * float(i00) + w0.y * x0.y; c01 += (w0.x * x1.x) * float(i01) + w0.y * x1.y;
+      c02 += (w0.x * x2.x) * float(i02) + w0.y * x2.y; c03 += (w0.x * x3.x) * float(i03) + w0.y * x3.y;
+      c10 += (w1.x * x0.x) * float(i10) + w1.y * x0.y; c11 += (w1.x * x1.x) * float(i11) + w1.y * x1.y;
+      c12 += (w1.x * x2.x) * float(i12) + w1.y * x2.y; c13 += (w1.x * x3.x) * float(i13) + w1.y * x3.y;
+      c20 += (w2.x * x0.x) * float(i20) + w2.y * x0.y; c21 += (w2.x * x1.x) * float(i21) + w2.y * x1.y;
+      c22 += (w2.x * x2.x) * float(i22) + w2.y * x2.y; c23 += (w2.x * x3.x) * float(i23) + w2.y * x3.y;
+      c30 += (w3.x * x0.x) * float(i30) + w3.y * x0.y; c31 += (w3.x * x1.x) * float(i31) + w3.y * x1.y;
+      c32 += (w3.x * x2.x) * float(i32) + w3.y * x2.y; c33 += (w3.x * x3.x) * float(i33) + w3.y * x3.y;
+    }
+
+    {
+      int i00 = 0, i01 = 0, i02 = 0, i03 = 0, i10 = 0, i11 = 0, i12 = 0, i13 = 0;
+      int i20 = 0, i21 = 0, i22 = 0, i23 = 0, i30 = 0, i31 = 0, i32 = 0, i33 = 0;
+      for (uint k = 8u; k < 16u; k++) {
+        int a0 = sA[k][ty]; int a1 = sA[k][ty + 16u]; int a2 = sA[k][ty + 32u]; int a3 = sA[k][ty + 48u];
+        int b0 = sB[k][tx]; int b1 = sB[k][tx + 16u]; int b2 = sB[k][tx + 32u]; int b3 = sB[k][tx + 48u];
+        i00 += dotPacked4x8EXT(a0, b0); i01 += dotPacked4x8EXT(a0, b1); i02 += dotPacked4x8EXT(a0, b2); i03 += dotPacked4x8EXT(a0, b3);
+        i10 += dotPacked4x8EXT(a1, b0); i11 += dotPacked4x8EXT(a1, b1); i12 += dotPacked4x8EXT(a1, b2); i13 += dotPacked4x8EXT(a1, b3);
+        i20 += dotPacked4x8EXT(a2, b0); i21 += dotPacked4x8EXT(a2, b1); i22 += dotPacked4x8EXT(a2, b2); i23 += dotPacked4x8EXT(a2, b3);
+        i30 += dotPacked4x8EXT(a3, b0); i31 += dotPacked4x8EXT(a3, b1); i32 += dotPacked4x8EXT(a3, b2); i33 += dotPacked4x8EXT(a3, b3);
+      }
+      vec2 w0 = sW1[ty]; vec2 w1 = sW1[ty + 16u]; vec2 w2 = sW1[ty + 32u]; vec2 w3 = sW1[ty + 48u];
+      vec2 x0 = sX1[tx]; vec2 x1 = sX1[tx + 16u]; vec2 x2 = sX1[tx + 32u]; vec2 x3 = sX1[tx + 48u];
+      c00 += (w0.x * x0.x) * float(i00) + w0.y * x0.y; c01 += (w0.x * x1.x) * float(i01) + w0.y * x1.y;
+      c02 += (w0.x * x2.x) * float(i02) + w0.y * x2.y; c03 += (w0.x * x3.x) * float(i03) + w0.y * x3.y;
+      c10 += (w1.x * x0.x) * float(i10) + w1.y * x0.y; c11 += (w1.x * x1.x) * float(i11) + w1.y * x1.y;
+      c12 += (w1.x * x2.x) * float(i12) + w1.y * x2.y; c13 += (w1.x * x3.x) * float(i13) + w1.y * x3.y;
+      c20 += (w2.x * x0.x) * float(i20) + w2.y * x0.y; c21 += (w2.x * x1.x) * float(i21) + w2.y * x1.y;
+      c22 += (w2.x * x2.x) * float(i22) + w2.y * x2.y; c23 += (w2.x * x3.x) * float(i23) + w2.y * x3.y;
+      c30 += (w3.x * x0.x) * float(i30) + w3.y * x0.y; c31 += (w3.x * x1.x) * float(i31) + w3.y * x1.y;
+      c32 += (w3.x * x2.x) * float(i32) + w3.y * x2.y; c33 += (w3.x * x3.x) * float(i33) + w3.y * x3.y;
+    }
+
+    barrier();
+  }
+
+  // Fused activation in registers -> stage [32 rows x 64 tokens] into existing sA (rows 0..15) and sB (rows 16..31)
+  sA[ty][tx]       = floatBitsToInt(gated_act(c00, c20, p.act_kind));
+  sA[ty][tx + 16u] = floatBitsToInt(gated_act(c01, c21, p.act_kind));
+  sA[ty][tx + 32u] = floatBitsToInt(gated_act(c02, c22, p.act_kind));
+  sA[ty][tx + 48u] = floatBitsToInt(gated_act(c03, c23, p.act_kind));
+  sB[ty][tx]       = floatBitsToInt(gated_act(c10, c30, p.act_kind));
+  sB[ty][tx + 16u] = floatBitsToInt(gated_act(c11, c31, p.act_kind));
+  sB[ty][tx + 32u] = floatBitsToInt(gated_act(c12, c32, p.act_kind));
+  sB[ty][tx + 48u] = floatBitsToInt(gated_act(c13, c33, p.act_kind));
+  barrier();
+
+  // Quantize all 64 tokens' Q8_1 block blk_m directly to qx_out using 8x 32-lane subgroupShuffleXor groups.
+  uint grp = tid >> 5u;  // 0..7
+  uint lane = tid & 31u; // 0..31 (row within M_TILE=32)
+  uint nb_out = p.M >> 5u;
+
+  for (uint tl = grp; tl < 64u; tl += 8u) {
+    uint t_g = n0 + tl;
+    float v = (lane < 16u) ? intBitsToFloat(sA[lane][tl]) : intBitsToFloat(sB[lane - 16u][tl]);
+
+    float s16 = v;
+    s16 += subgroupShuffleXor(s16, 1u);
+    s16 += subgroupShuffleXor(s16, 2u);
+    s16 += subgroupShuffleXor(s16, 4u);
+    s16 += subgroupShuffleXor(s16, 8u);
+    float s_other = subgroupShuffleXor(s16, 16u);
+
+    float amax = abs(v);
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    amax = max(amax, subgroupShuffleXor(amax, 8u));
+    amax = max(amax, subgroupShuffleXor(amax, 16u));
+
+    float d = amax * (1.0 / 127.0);
+    float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    uint q0 = uint(clamp(int(round(v * inv_d)), -127, 127)) & 0xFFu;
+    uint q1 = subgroupShuffleXor(q0, 1u);
+    uint q2 = subgroupShuffleXor(q0, 2u);
+    uint q3 = subgroupShuffleXor(q1, 2u);
+
+    if (t_g < p.N) {
+      uint dst = (t_g * nb_out + blk_m) * 12u;
+      if ((lane & 3u) == 0u) {
+        qx_out[dst + (lane >> 2u)] = int(q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u));
+      } else if (lane == 1u) {
+        qx_out[dst + 8u] = floatBitsToInt(d);
+      } else if (lane == 2u) {
+        qx_out[dst + 9u] = floatBitsToInt(s16);
+      } else if (lane == 3u) {
+        qx_out[dst + 10u] = floatBitsToInt(s_other);
+      } else if (lane == 5u) {
+        qx_out[dst + 11u] = floatBitsToInt(s16 + s_other);
+      }
+    }
+  }
+}
