@@ -19,10 +19,14 @@ int64_t xollg_available(void);
 int64_t xollg_load(const char *path);
 const char *xollg_last_error(void);
 
+// Fast O(1) lookup for an already-cached tokenizer by (vocab_size, tok_eos, fingerprint).
+// Returns handle > 0 on hit, 0 on miss.
+int64_t xollg_tokenizer_find(int64_t vocab_size, int64_t tok_eos, int64_t fp);
+
 // Cached tokenizer creation from packed buffer:
 //   [vocab_size * 4 bytes of little-endian uint32 token lengths | concatenated token bytes].
 // Special tokens should be prefixed with byte 0xFF (matching llguidance's convention).
-int64_t xollg_tokenizer_get(int64_t vocab_size, int64_t tok_eos,
+int64_t xollg_tokenizer_get(int64_t vocab_size, int64_t tok_eos, int64_t fp,
                             const unsigned char *data, int64_t n);
 void xollg_tokenizer_free(int64_t tok_h);
 

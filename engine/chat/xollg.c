@@ -258,6 +258,7 @@ typedef struct {
   int in_use;
   uint32_t vocab_size;
   uint32_t tok_eos;
+  int64_t fp;
   uint64_t hash;
   LlgTokenizer *tok;
 } TokSlot;
@@ -320,7 +321,25 @@ static int64_t alloc_matcher_slot_locked(void) {
   return idx;
 }
 
-int64_t xollg_tokenizer_get(int64_t vocab_size, int64_t tok_eos,
+int64_t xollg_tokenizer_find(int64_t vocab_size, int64_t tok_eos, int64_t fp) {
+  if (vocab_size <= 0 || tok_eos < 0 || tok_eos >= vocab_size) return 0;
+  mu_lock();
+  if (!G.loaded) {
+    mu_unlock();
+    return 0;
+  }
+  for (int64_t i = 1; i < g_toks_cap; i++) {
+    if (g_toks[i].in_use && g_toks[i].vocab_size == (uint32_t)vocab_size &&
+        g_toks[i].tok_eos == (uint32_t)tok_eos && g_toks[i].fp == fp) {
+      mu_unlock();
+      return i;
+    }
+  }
+  mu_unlock();
+  return 0;
+}
+
+int64_t xollg_tokenizer_get(int64_t vocab_size, int64_t tok_eos, int64_t fp,
                             const unsigned char *data, int64_t n) {
   if (vocab_size <= 0 || tok_eos < 0 || tok_eos >= vocab_size) {
     set_err("xollg_tokenizer_get: invalid vocab_size or tok_eos");
@@ -409,6 +428,7 @@ int64_t xollg_tokenizer_get(int64_t vocab_size, int64_t tok_eos,
   g_toks[slot].in_use = 1;
   g_toks[slot].vocab_size = (uint32_t)vocab_size;
   g_toks[slot].tok_eos = (uint32_t)tok_eos;
+  g_toks[slot].fp = fp;
   g_toks[slot].hash = h;
   g_toks[slot].tok = tok;
   mu_unlock();
