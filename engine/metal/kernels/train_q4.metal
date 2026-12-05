@@ -1874,3 +1874,33 @@ kernel void bf16_to_f32(
   if (idx < p[0]) dst[idx] = tq_bf(src[idx]);
 }
 
+// Gather M rows from src [T, H] into dst [M, H] using row indices idx [M].
+// p = [M, H]
+kernel void gather_rows_f32(
+    device const float *src [[buffer(0)]],
+    device const uint  *idx [[buffer(1)]],
+    device float       *dst [[buffer(2)]],
+    constant uint      *p   [[buffer(30)]],
+    uint g                  [[thread_position_in_grid]]) {
+  uint M = p[0], H = p[1];
+  if (g >= M * H) return;
+  uint i = g / H;
+  uint d = g % H;
+  dst[g] = src[ulong(idx[i]) * ulong(H) + ulong(d)];
+}
+
+// Scatter M rows from src [M, H] into dst [T, H] at row indices idx [M].
+// p = [M, H]
+kernel void scatter_rows_f32(
+    device const float *src [[buffer(0)]],
+    device const uint  *idx [[buffer(1)]],
+    device float       *dst [[buffer(2)]],
+    constant uint      *p   [[buffer(30)]],
+    uint g                  [[thread_position_in_grid]]) {
+  uint M = p[0], H = p[1];
+  if (g >= M * H) return;
+  uint i = g / H;
+  uint d = g % H;
+  dst[ulong(idx[i]) * ulong(H) + ulong(d)] = src[g];
+}
+

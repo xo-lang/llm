@@ -100,6 +100,7 @@ pub struct Q4TrainLayer {
 pub struct Q4TrainModel {
   pub cfg: Q4TrainConfig
   pub max_t: Int
+  pub lm_chunk: Int
   pub max_rank: Int
   pub fks: TrainFwdKernels
   pub bks: TrainBwdKernels
@@ -113,12 +114,15 @@ pub struct Q4TrainModel {
   // Activation checkpoints: h_ckpt[l] is H [T, hc, D] entering layer l; h_final is H after layer L-1
   pub h_ckpt: List[Int]
   pub h_final: Int
-  // Inputs & loss buffers
+  // Inputs & loss buffers (masked chunked lm_head saves 3+ GB GPU RAM at T>=2048)
   pub s_ids: Int
   pub s_targets: Int
   pub s_mask: Int
   pub s_old_lp: Int
   pub s_ref_lp: Int
+  pub s_sup_idx: Int
+  pub s_x_sup: Int
+  pub s_dx_sup: Int
   pub s_emb: Int
   pub s_ple_emb: Int
   pub s_logits: Int
@@ -326,9 +330,11 @@ pub fn build_q4_train_model(
     h_ckpt.push(gpu_alloc_zero_f32(max_t * hc_dim)?)
   }
 
+  let lm_chunk = if max_t < 512 { max_t } else { 512 }
   Ok(Q4TrainModel{
     cfg: cfg,
     max_t: max_t,
+    lm_chunk: lm_chunk,
     max_rank: max_rank,
     fks: fks,
     bks: bks,
@@ -341,16 +347,19 @@ pub fn build_q4_train_model(
     h_ckpt: h_ckpt,
     h_final: gpu_alloc_zero_f32(max_t * hc_dim)?,
     s_ids: gpu_alloc_zero_f32(max_t)?,
-    s_targets: gpu_alloc_zero_f32(max_t)?,
-    s_mask: gpu_alloc_zero_f32(max_t)?,
-    s_old_lp: gpu_alloc_zero_f32(max_t)?,
-    s_ref_lp: gpu_alloc_zero_f32(max_t)?,
+    s_targets: gpu_alloc_zero_f32(lm_chunk)?,
+    s_mask: gpu_alloc_zero_f32(lm_chunk)?,
+    s_old_lp: gpu_alloc_zero_f32(lm_chunk)?,
+    s_ref_lp: gpu_alloc_zero_f32(lm_chunk)?,
+    s_sup_idx: gpu_alloc_zero_f32(lm_chunk)?,
+    s_x_sup: gpu_alloc_zero_f32(lm_chunk * h)?,
+    s_dx_sup: gpu_alloc_zero_f32(lm_chunk * h)?,
     s_emb: gpu_alloc_zero_f32(max_t * h)?,
     s_ple_emb: gpu_alloc_zero_f32(max_t * h)?,
-    s_logits: gpu_alloc_zero_f32(max_t * cfg.vocab)?,
-    s_dlogits: gpu_alloc_zero_f32(max_t * cfg.vocab)?,
-    s_losses: gpu_alloc_zero_f32(max_t)?,
-    s_grpo_met: gpu_alloc_zero_f32(max_t * 4)?,
+    s_logits: gpu_alloc_zero_f32(lm_chunk * cfg.vocab)?,
+    s_dlogits: gpu_alloc_zero_f32(lm_chunk * cfg.vocab)?,
+    s_losses: gpu_alloc_zero_f32(lm_chunk)?,
+    s_grpo_met: gpu_alloc_zero_f32(lm_chunk * 4)?,
     s_h_after_ple: gpu_alloc_zero_f32(max_t * hc_dim)?,
     s_h_after_attn: gpu_alloc_zero_f32(max_t * hc_dim)?,
     s_ple_key: gpu_alloc_zero_f32(max_t * hc_dim)?,
@@ -660,7 +669,7 @@ fn (m: Q4TrainModel) encode_layer_fwd(l: Int, h_in: Int, h_out: Int, t_len: Int)
   run_plain(m.qks.fwd_inject, [h_out, m.s_tot_mlp, m.s_mhc_inj], t_len * hc_dim, [u(t_len), u(h), u(hc)])
 }
 
-fn (m: Q4TrainModel) encode_full_fwd(t_len: Int) uses ffi {
+fn (m: Q4TrainModel) encode_body_fwd(t_len: Int) uses ffi {
   let c = m.cfg
   match m.ple_host {
     Some(q4) => {
@@ -676,12 +685,11 @@ fn (m: Q4TrainModel) encode_full_fwd(t_len: Int) uses ffi {
     let h_out = if l + 1 < c.layers { m.h_ckpt[l + 1] } else { m.h_final }
     m.encode_layer_fwd(l, m.h_ckpt[l], h_out, t_len)
   }
-  // Final hyper-connection -> s_x -> lm_head -> s_logits
+  // Final hyper-connection -> s_x [t_len, H]
   m.encode_hc_fwd(m.fhc, m.h_final, m.s_hc_norm, m.s_hc_raw, m.s_hc_low, m.s_hc_inj, m.s_hc_up, m.s_x, t_len, false)
-  q4_lin_fwd(m.fks, m.qks, m.s_x, m.head, m.s_logits, t_len, c.vocab, c.hidden, false)
 }
 
-fn (m: Q4TrainModel) encode_full_bwd(t_len: Int) uses ffi {
+fn (m: Q4TrainModel) encode_body_bwd(t_len: Int) uses ffi {
   let c = m.cfg
   let h = c.hidden
   let hc = c.hc
@@ -692,8 +700,7 @@ fn (m: Q4TrainModel) encode_full_bwd(t_len: Int) uses ffi {
   let kv_dim = c.kvh * c.hd
   let attn_scale = 1.0 / Float(c.hd).sqrt()
 
-  // 1. LM head backward -> Final HC backward -> m.s_dh
-  q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dlogits, m.head, m.s_dx, t_len, c.vocab, h, false)
+  // 1. Final HC backward from m.s_dx -> m.s_dh
   m.encode_hc_bwd(m.fhc, m.h_final, m.s_hc_norm, m.s_hc_raw, m.s_hc_up, m.s_dx, m.s_dinj, m.s_dh, t_len, false, false)
 
   // 2. Reverse activation-checkpointed layer loop (L-1 down to 0)
@@ -810,53 +817,189 @@ fn (m: Q4TrainModel) prep_inputs(ids: List[Int]) uses ffi {
   }
 }
 
-pub fn (m: Q4TrainModel) compute_token_logps(ids: List[Int], targets: List[Int]) -> List[Float] ! Str uses ffi {
+pub fn (m: Q4TrainModel) compute_token_logps_masked(ids: List[Int], targets: List[Int], mask: List[Float]) -> List[Float] ! Str uses ffi {
   let t_len = ids.len()
+  let h = m.cfg.hidden
+  var sup_idx: List[Int] = []
+  var sup_tgt: List[Int] = []
+  for t in 0..t_len {
+    if mask[t] > 0.0 {
+      sup_idx.push(t)
+      sup_tgt.push(targets[t])
+    }
+  }
+  var out: List[Float] = []
+  for _ in 0..t_len { out.push(0.0) }
+  let m_cnt = sup_idx.len()
+  if m_cnt == 0 { return Ok(out) }
+
   m.prep_inputs(ids)
-  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
+  if m_cnt <= m.lm_chunk {
+    mg.xg_write_at(m.s_sup_idx, 0, u32_to_bytes(sup_idx))
+    mg.xg_write_at(m.s_targets, 0, u32_to_bytes(sup_tgt))
+    mg.xg_begin()
+    m.encode_body_fwd(t_len)
+    run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], m_cnt * h, [u(m_cnt), u(h)])
+    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, m_cnt, m.cfg.vocab, h, false)
+    run_simd1d(m.fks.token_logp, [m.s_logits, m.s_targets, m.s_losses], m_cnt, [u(m_cnt), u(m.cfg.vocab)])
+    if mg.xg_commit() < 0 { return Err("q4 compute_token_logps_masked: ${mg.xg_last_error()}") }
+    let vals = gpu_read_f32(m.s_losses, m_cnt)
+    for k in 0..m_cnt { out[sup_idx[k]] = vals[k] }
+    return Ok(out)
+  }
+
   mg.xg_begin()
-  m.encode_full_fwd(t_len)
-  run_simd1d(m.fks.token_logp, [m.s_logits, m.s_targets, m.s_losses], t_len, [u(t_len), u(m.cfg.vocab)])
-  if mg.xg_commit() < 0 { return Err("q4 compute_token_logps: ${mg.xg_last_error()}") }
-  Ok(gpu_read_f32(m.s_losses, t_len))
+  m.encode_body_fwd(t_len)
+  if mg.xg_commit() < 0 { return Err("q4 compute_token_logps_masked body: ${mg.xg_last_error()}") }
+  var c0 = 0
+  while c0 < m_cnt {
+    let c1 = if c0 + m.lm_chunk < m_cnt { c0 + m.lm_chunk } else { m_cnt }
+    let cl = c1 - c0
+    mg.xg_write_at(m.s_sup_idx, 0, u32_to_bytes(sup_idx[c0..c1]))
+    mg.xg_write_at(m.s_targets, 0, u32_to_bytes(sup_tgt[c0..c1]))
+    mg.xg_begin()
+    run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], cl * h, [u(cl), u(h)])
+    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, cl, m.cfg.vocab, h, false)
+    run_simd1d(m.fks.token_logp, [m.s_logits, m.s_targets, m.s_losses], cl, [u(cl), u(m.cfg.vocab)])
+    if mg.xg_commit() < 0 { return Err("q4 compute_token_logps_masked chunk: ${mg.xg_last_error()}") }
+    let vals = gpu_read_f32(m.s_losses, cl)
+    for k in 0..cl { out[sup_idx[c0 + k]] = vals[k] }
+    c0 = c1
+  }
+  Ok(out)
+}
+
+pub fn (m: Q4TrainModel) compute_token_logps(ids: List[Int], targets: List[Int]) -> List[Float] ! Str uses ffi {
+  var ones: List[Float] = []
+  for _ in 0..ids.len() { ones.push(1.0) }
+  m.compute_token_logps_masked(ids, targets, ones)
 }
 
 pub fn (m: Q4TrainModel) eval_sft_loss(ids: List[Int], targets: List[Int], mask: List[Float]) -> Float ! Str uses ffi {
   let t_len = ids.len()
+  let h = m.cfg.hidden
+  var sup_idx: List[Int] = []
+  var sup_tgt: List[Int] = []
+  var sup_msk: List[Float] = []
   var sup = 0.0
-  for mv in mask { sup += mv }
+  for t in 0..t_len {
+    if mask[t] > 0.0 {
+      sup_idx.push(t)
+      sup_tgt.push(targets[t])
+      sup_msk.push(mask[t])
+      sup += mask[t]
+    }
+  }
   if sup <= 0.0 { return Ok(0.0) }
   let inv_sup = 1.0 / sup
+  let m_cnt = sup_idx.len()
   m.prep_inputs(ids)
-  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
-  mg.xg_write_at(m.s_mask, 0, f32_to_bytes(mask))
+
+  if m_cnt <= m.lm_chunk {
+    mg.xg_write_at(m.s_sup_idx, 0, u32_to_bytes(sup_idx))
+    mg.xg_write_at(m.s_targets, 0, u32_to_bytes(sup_tgt))
+    mg.xg_write_at(m.s_mask, 0, f32_to_bytes(sup_msk))
+    mg.xg_begin()
+    m.encode_body_fwd(t_len)
+    run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], m_cnt * h, [u(m_cnt), u(h)])
+    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, m_cnt, m.cfg.vocab, h, false)
+    dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, m_cnt, m.cfg.vocab, inv_sup)
+    if mg.xg_commit() < 0 { return Err("q4 eval_sft_loss: ${mg.xg_last_error()}") }
+    let ls = gpu_read_f32(m.s_losses, m_cnt)
+    var tot = 0.0
+    for lv in ls { tot += lv }
+    return Ok(tot * inv_sup)
+  }
+
   mg.xg_begin()
-  m.encode_full_fwd(t_len)
-  dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, t_len, m.cfg.vocab, inv_sup)
-  if mg.xg_commit() < 0 { return Err("q4 eval_sft_loss: ${mg.xg_last_error()}") }
-  let ls = gpu_read_f32(m.s_losses, t_len)
+  m.encode_body_fwd(t_len)
+  if mg.xg_commit() < 0 { return Err("q4 eval_sft_loss body: ${mg.xg_last_error()}") }
   var tot = 0.0
-  for lv in ls { tot += lv }
+  var c0 = 0
+  while c0 < m_cnt {
+    let c1 = if c0 + m.lm_chunk < m_cnt { c0 + m.lm_chunk } else { m_cnt }
+    let cl = c1 - c0
+    mg.xg_write_at(m.s_sup_idx, 0, u32_to_bytes(sup_idx[c0..c1]))
+    mg.xg_write_at(m.s_targets, 0, u32_to_bytes(sup_tgt[c0..c1]))
+    mg.xg_write_at(m.s_mask, 0, f32_to_bytes(sup_msk[c0..c1]))
+    mg.xg_begin()
+    run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], cl * h, [u(cl), u(h)])
+    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, cl, m.cfg.vocab, h, false)
+    dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, cl, m.cfg.vocab, inv_sup)
+    if mg.xg_commit() < 0 { return Err("q4 eval_sft_loss chunk: ${mg.xg_last_error()}") }
+    let ls = gpu_read_f32(m.s_losses, cl)
+    for lv in ls { tot += lv }
+    c0 = c1
+  }
   Ok(tot * inv_sup)
 }
 
 pub fn (m: Q4TrainModel) backward_sft(ids: List[Int], targets: List[Int], mask: List[Float], loss_scale: Float) -> Float ! Str uses ffi {
   let t_len = ids.len()
+  let h = m.cfg.hidden
+  var sup_idx: List[Int] = []
+  var sup_tgt: List[Int] = []
+  var sup_msk: List[Float] = []
   var sup = 0.0
-  for mv in mask { sup += mv }
+  for t in 0..t_len {
+    if mask[t] > 0.0 {
+      sup_idx.push(t)
+      sup_tgt.push(targets[t])
+      sup_msk.push(mask[t])
+      sup += mask[t]
+    }
+  }
   if sup <= 0.0 { return Ok(0.0) }
   let inv_sup = loss_scale / sup
+  let m_cnt = sup_idx.len()
   m.prep_inputs(ids)
-  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
-  mg.xg_write_at(m.s_mask, 0, f32_to_bytes(mask))
+
+  if m_cnt <= m.lm_chunk {
+    mg.xg_write_at(m.s_sup_idx, 0, u32_to_bytes(sup_idx))
+    mg.xg_write_at(m.s_targets, 0, u32_to_bytes(sup_tgt))
+    mg.xg_write_at(m.s_mask, 0, f32_to_bytes(sup_msk))
+    mg.xg_begin()
+    m.encode_body_fwd(t_len)
+    run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], m_cnt * h, [u(m_cnt), u(h)])
+    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, m_cnt, m.cfg.vocab, h, false)
+    dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, m_cnt, m.cfg.vocab, inv_sup)
+    q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dlogits, m.head, m.s_dx_sup, m_cnt, m.cfg.vocab, h, false)
+    dispatch_vec_zero(m.qks, m.s_dx, t_len * h)
+    run_plain(m.qks.scatter_rows, [m.s_dx_sup, m.s_sup_idx, m.s_dx], m_cnt * h, [u(m_cnt), u(h)])
+    m.encode_body_bwd(t_len)
+    if mg.xg_commit() < 0 { return Err("q4 backward_sft: ${mg.xg_last_error()}") }
+    let ls = gpu_read_f32(m.s_losses, m_cnt)
+    var tot = 0.0
+    for lv in ls { tot += lv }
+    return Ok(tot / sup)
+  }
+
   mg.xg_begin()
-  m.encode_full_fwd(t_len)
-  dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, t_len, m.cfg.vocab, inv_sup)
-  m.encode_full_bwd(t_len)
-  if mg.xg_commit() < 0 { return Err("q4 backward_sft: ${mg.xg_last_error()}") }
-  let ls = gpu_read_f32(m.s_losses, t_len)
+  m.encode_body_fwd(t_len)
+  dispatch_vec_zero(m.qks, m.s_dx, t_len * h)
+  if mg.xg_commit() < 0 { return Err("q4 backward_sft body fwd: ${mg.xg_last_error()}") }
   var tot = 0.0
-  for lv in ls { tot += lv }
+  var c0 = 0
+  while c0 < m_cnt {
+    let c1 = if c0 + m.lm_chunk < m_cnt { c0 + m.lm_chunk } else { m_cnt }
+    let cl = c1 - c0
+    mg.xg_write_at(m.s_sup_idx, 0, u32_to_bytes(sup_idx[c0..c1]))
+    mg.xg_write_at(m.s_targets, 0, u32_to_bytes(sup_tgt[c0..c1]))
+    mg.xg_write_at(m.s_mask, 0, f32_to_bytes(sup_msk[c0..c1]))
+    mg.xg_begin()
+    run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], cl * h, [u(cl), u(h)])
+    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, cl, m.cfg.vocab, h, false)
+    dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, cl, m.cfg.vocab, inv_sup)
+    q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dlogits, m.head, m.s_dx_sup, cl, m.cfg.vocab, h, false)
+    run_plain(m.qks.scatter_rows, [m.s_dx_sup, m.s_sup_idx, m.s_dx], cl * h, [u(cl), u(h)])
+    if mg.xg_commit() < 0 { return Err("q4 backward_sft chunk: ${mg.xg_last_error()}") }
+    let ls = gpu_read_f32(m.s_losses, cl)
+    for lv in ls { tot += lv }
+    c0 = c1
+  }
+  mg.xg_begin()
+  m.encode_body_bwd(t_len)
+  if mg.xg_commit() < 0 { return Err("q4 backward_sft body bwd: ${mg.xg_last_error()}") }
   Ok(tot / sup)
 }
 
@@ -871,32 +1014,82 @@ pub fn (m: Q4TrainModel) eval_grpo_loss(
   kl_beta: Float,
 ) -> GrpoStepMetrics ! Str uses ffi {
   let t_len = ids.len()
+  let h = m.cfg.hidden
+  var sup_idx: List[Int] = []
+  var sup_tgt: List[Int] = []
+  var sup_msk: List[Float] = []
+  var sup_old: List[Float] = []
+  var sup_ref: List[Float] = []
   var sup = 0.0
-  for mv in mask { sup += mv }
+  for t in 0..t_len {
+    if mask[t] > 0.0 {
+      sup_idx.push(t)
+      sup_tgt.push(targets[t])
+      sup_msk.push(mask[t])
+      sup_old.push(old_lp[t])
+      sup_ref.push(ref_lp[t])
+      sup += mask[t]
+    }
+  }
   if sup <= 0.0 {
     return Ok(GrpoStepMetrics{pg_loss: 0.0, kl: 0.0, ratio: 1.0, clipped_frac: 0.0, total_loss: 0.0})
   }
   let inv_sup = 1.0 / sup
+  let m_cnt = sup_idx.len()
   m.prep_inputs(ids)
-  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
-  mg.xg_write_at(m.s_mask, 0, f32_to_bytes(mask))
-  mg.xg_write_at(m.s_old_lp, 0, f32_to_bytes(old_lp))
-  mg.xg_write_at(m.s_ref_lp, 0, f32_to_bytes(ref_lp))
-  mg.xg_begin()
-  m.encode_full_fwd(t_len)
-  dispatch_bwd_grpo(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, t_len, m.cfg.vocab, inv_sup, adv, clip_eps, kl_beta)
-  if mg.xg_commit() < 0 { return Err("q4 eval_grpo_loss: ${mg.xg_last_error()}") }
-  let met = gpu_read_f32(m.s_grpo_met, t_len * 4)
+
   var pg = 0.0
   var kl = 0.0
   var rat = 0.0
   var clp = 0.0
-  for t in 0..t_len {
-    if mask[t] > 0.0 {
-      pg += met[t * 4 + 0] * mask[t]
-      kl += met[t * 4 + 1] * mask[t]
-      rat += met[t * 4 + 2] * mask[t]
-      clp += met[t * 4 + 3] * mask[t]
+
+  if m_cnt <= m.lm_chunk {
+    mg.xg_write_at(m.s_sup_idx, 0, u32_to_bytes(sup_idx))
+    mg.xg_write_at(m.s_targets, 0, u32_to_bytes(sup_tgt))
+    mg.xg_write_at(m.s_mask, 0, f32_to_bytes(sup_msk))
+    mg.xg_write_at(m.s_old_lp, 0, f32_to_bytes(sup_old))
+    mg.xg_write_at(m.s_ref_lp, 0, f32_to_bytes(sup_ref))
+    mg.xg_begin()
+    m.encode_body_fwd(t_len)
+    run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], m_cnt * h, [u(m_cnt), u(h)])
+    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, m_cnt, m.cfg.vocab, h, false)
+    dispatch_bwd_grpo(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, m_cnt, m.cfg.vocab, inv_sup, adv, clip_eps, kl_beta)
+    if mg.xg_commit() < 0 { return Err("q4 eval_grpo_loss: ${mg.xg_last_error()}") }
+    let met = gpu_read_f32(m.s_grpo_met, m_cnt * 4)
+    for k in 0..m_cnt {
+      let mv = sup_msk[k]
+      pg += met[k * 4 + 0] * mv
+      kl += met[k * 4 + 1] * mv
+      rat += met[k * 4 + 2] * mv
+      clp += met[k * 4 + 3] * mv
+    }
+  } else {
+    mg.xg_begin()
+    m.encode_body_fwd(t_len)
+    if mg.xg_commit() < 0 { return Err("q4 eval_grpo_loss body: ${mg.xg_last_error()}") }
+    var c0 = 0
+    while c0 < m_cnt {
+      let c1 = if c0 + m.lm_chunk < m_cnt { c0 + m.lm_chunk } else { m_cnt }
+      let cl = c1 - c0
+      mg.xg_write_at(m.s_sup_idx, 0, u32_to_bytes(sup_idx[c0..c1]))
+      mg.xg_write_at(m.s_targets, 0, u32_to_bytes(sup_tgt[c0..c1]))
+      mg.xg_write_at(m.s_mask, 0, f32_to_bytes(sup_msk[c0..c1]))
+      mg.xg_write_at(m.s_old_lp, 0, f32_to_bytes(sup_old[c0..c1]))
+      mg.xg_write_at(m.s_ref_lp, 0, f32_to_bytes(sup_ref[c0..c1]))
+      mg.xg_begin()
+      run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], cl * h, [u(cl), u(h)])
+      q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, cl, m.cfg.vocab, h, false)
+      dispatch_bwd_grpo(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, cl, m.cfg.vocab, inv_sup, adv, clip_eps, kl_beta)
+      if mg.xg_commit() < 0 { return Err("q4 eval_grpo_loss chunk: ${mg.xg_last_error()}") }
+      let met = gpu_read_f32(m.s_grpo_met, cl * 4)
+      for k in 0..cl {
+        let mv = sup_msk[c0 + k]
+        pg += met[k * 4 + 0] * mv
+        kl += met[k * 4 + 1] * mv
+        rat += met[k * 4 + 2] * mv
+        clp += met[k * 4 + 3] * mv
+      }
+      c0 = c1
     }
   }
   let pg_m = pg / sup
@@ -916,34 +1109,93 @@ pub fn (m: Q4TrainModel) backward_grpo(
   loss_scale: Float,
 ) -> GrpoStepMetrics ! Str uses ffi {
   let t_len = ids.len()
+  let h = m.cfg.hidden
+  var sup_idx: List[Int] = []
+  var sup_tgt: List[Int] = []
+  var sup_msk: List[Float] = []
+  var sup_old: List[Float] = []
+  var sup_ref: List[Float] = []
   var sup = 0.0
-  for mv in mask { sup += mv }
+  for t in 0..t_len {
+    if mask[t] > 0.0 {
+      sup_idx.push(t)
+      sup_tgt.push(targets[t])
+      sup_msk.push(mask[t])
+      sup_old.push(old_lp[t])
+      sup_ref.push(ref_lp[t])
+      sup += mask[t]
+    }
+  }
   if sup <= 0.0 {
     return Ok(GrpoStepMetrics{pg_loss: 0.0, kl: 0.0, ratio: 1.0, clipped_frac: 0.0, total_loss: 0.0})
   }
   let inv_sup = loss_scale / sup
+  let m_cnt = sup_idx.len()
   m.prep_inputs(ids)
-  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
-  mg.xg_write_at(m.s_mask, 0, f32_to_bytes(mask))
-  mg.xg_write_at(m.s_old_lp, 0, f32_to_bytes(old_lp))
-  mg.xg_write_at(m.s_ref_lp, 0, f32_to_bytes(ref_lp))
-  mg.xg_begin()
-  m.encode_full_fwd(t_len)
-  dispatch_bwd_grpo(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, t_len, m.cfg.vocab, inv_sup, adv, clip_eps, kl_beta)
-  m.encode_full_bwd(t_len)
-  if mg.xg_commit() < 0 { return Err("q4 backward_grpo: ${mg.xg_last_error()}") }
-  let met = gpu_read_f32(m.s_grpo_met, t_len * 4)
+
   var pg = 0.0
   var kl = 0.0
   var rat = 0.0
   var clp = 0.0
-  for t in 0..t_len {
-    if mask[t] > 0.0 {
-      pg += met[t * 4 + 0] * mask[t]
-      kl += met[t * 4 + 1] * mask[t]
-      rat += met[t * 4 + 2] * mask[t]
-      clp += met[t * 4 + 3] * mask[t]
+
+  if m_cnt <= m.lm_chunk {
+    mg.xg_write_at(m.s_sup_idx, 0, u32_to_bytes(sup_idx))
+    mg.xg_write_at(m.s_targets, 0, u32_to_bytes(sup_tgt))
+    mg.xg_write_at(m.s_mask, 0, f32_to_bytes(sup_msk))
+    mg.xg_write_at(m.s_old_lp, 0, f32_to_bytes(sup_old))
+    mg.xg_write_at(m.s_ref_lp, 0, f32_to_bytes(sup_ref))
+    mg.xg_begin()
+    m.encode_body_fwd(t_len)
+    run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], m_cnt * h, [u(m_cnt), u(h)])
+    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, m_cnt, m.cfg.vocab, h, false)
+    dispatch_bwd_grpo(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, m_cnt, m.cfg.vocab, inv_sup, adv, clip_eps, kl_beta)
+    q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dlogits, m.head, m.s_dx_sup, m_cnt, m.cfg.vocab, h, false)
+    dispatch_vec_zero(m.qks, m.s_dx, t_len * h)
+    run_plain(m.qks.scatter_rows, [m.s_dx_sup, m.s_sup_idx, m.s_dx], m_cnt * h, [u(m_cnt), u(h)])
+    m.encode_body_bwd(t_len)
+    if mg.xg_commit() < 0 { return Err("q4 backward_grpo: ${mg.xg_last_error()}") }
+    let met = gpu_read_f32(m.s_grpo_met, m_cnt * 4)
+    for k in 0..m_cnt {
+      let mv = sup_msk[k]
+      pg += met[k * 4 + 0] * mv
+      kl += met[k * 4 + 1] * mv
+      rat += met[k * 4 + 2] * mv
+      clp += met[k * 4 + 3] * mv
     }
+  } else {
+    mg.xg_begin()
+    m.encode_body_fwd(t_len)
+    dispatch_vec_zero(m.qks, m.s_dx, t_len * h)
+    if mg.xg_commit() < 0 { return Err("q4 backward_grpo body fwd: ${mg.xg_last_error()}") }
+    var c0 = 0
+    while c0 < m_cnt {
+      let c1 = if c0 + m.lm_chunk < m_cnt { c0 + m.lm_chunk } else { m_cnt }
+      let cl = c1 - c0
+      mg.xg_write_at(m.s_sup_idx, 0, u32_to_bytes(sup_idx[c0..c1]))
+      mg.xg_write_at(m.s_targets, 0, u32_to_bytes(sup_tgt[c0..c1]))
+      mg.xg_write_at(m.s_mask, 0, f32_to_bytes(sup_msk[c0..c1]))
+      mg.xg_write_at(m.s_old_lp, 0, f32_to_bytes(sup_old[c0..c1]))
+      mg.xg_write_at(m.s_ref_lp, 0, f32_to_bytes(sup_ref[c0..c1]))
+      mg.xg_begin()
+      run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], cl * h, [u(cl), u(h)])
+      q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, cl, m.cfg.vocab, h, false)
+      dispatch_bwd_grpo(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, cl, m.cfg.vocab, inv_sup, adv, clip_eps, kl_beta)
+      q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dlogits, m.head, m.s_dx_sup, cl, m.cfg.vocab, h, false)
+      run_plain(m.qks.scatter_rows, [m.s_dx_sup, m.s_sup_idx, m.s_dx], cl * h, [u(cl), u(h)])
+      if mg.xg_commit() < 0 { return Err("q4 backward_grpo chunk: ${mg.xg_last_error()}") }
+      let met = gpu_read_f32(m.s_grpo_met, cl * 4)
+      for k in 0..cl {
+        let mv = sup_msk[c0 + k]
+        pg += met[k * 4 + 0] * mv
+        kl += met[k * 4 + 1] * mv
+        rat += met[k * 4 + 2] * mv
+        clp += met[k * 4 + 3] * mv
+      }
+      c0 = c1
+    }
+    mg.xg_begin()
+    m.encode_body_bwd(t_len)
+    if mg.xg_commit() < 0 { return Err("q4 backward_grpo body bwd: ${mg.xg_last_error()}") }
   }
   let pg_m = pg / sup
   let kl_m = kl / sup
@@ -1303,14 +1555,14 @@ pub fn cmd_train_q4_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
 
   if ref_ad.len() > 0 { let _ = load_lora_safetensors(fs, ref_ad, m.all_loras())? }
   var ref_lps: List[List[Float]] = []
-  for sp in samples { ref_lps.push(m.compute_token_logps(sp.ids, sp.targets)?) }
+  for sp in samples { ref_lps.push(m.compute_token_logps_masked(sp.ids, sp.targets, sp.mask)?) }
 
   var old_lps: List[List[Float]] = []
   if init_ad == ref_ad {
     old_lps = ref_lps
   } else {
     if init_ad.len() > 0 { let _ = load_lora_safetensors(fs, init_ad, m.all_loras())? }
-    for sp in samples { old_lps.push(m.compute_token_logps(sp.ids, sp.targets)?) }
+    for sp in samples { old_lps.push(m.compute_token_logps_masked(sp.ids, sp.targets, sp.mask)?) }
   }
 
   let total_rows = samples.len() * epochs
