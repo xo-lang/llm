@@ -1,0 +1,302 @@
+// Universal native Metal backward & optimizer ops for pure-Xo LoRA/GRPO training.
+// Compiles `kernels/train_bwd.metal` standalone and exposes clean GPU dispatch wrappers
+// usable by every model architecture in engine/metal/.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+const K_TRAIN_BWD: Str = embed("kernels/train_bwd.metal")
+
+pub struct TrainBwdKernels {
+  pub ce_loss: Int
+  pub grpo_loss: Int
+  pub rmsnorm: Int
+  pub swiglu: Int
+  pub rope: Int
+  pub lora_h: Int
+  pub lora_dh: Int
+  pub lora_db: Int
+  pub lora_da: Int
+  pub lora_dx: Int
+  pub q4_dx: Int
+  pub attn_dq: Int
+  pub attn_dkv: Int
+  pub adamw: Int
+}
+
+pub fn train_bwd_src() -> Str {
+  metal_src(K_TRAIN_BWD, "train_bwd.metal", [])
+}
+
+pub fn load_train_bwd_kernels() -> TrainBwdKernels ! Str uses ffi {
+  let src = train_bwd_src()
+  Ok(TrainBwdKernels{
+    ce_loss:   mk_kernel(src, "bwd_ce_loss")?,
+    grpo_loss: mk_kernel(src, "bwd_grpo_loss")?,
+    rmsnorm:   mk_kernel(src, "bwd_rmsnorm")?,
+    swiglu:    mk_kernel(src, "bwd_swiglu")?,
+    rope:      mk_kernel(src, "bwd_rope")?,
+    lora_h:    mk_kernel(src, "bwd_lora_h")?,
+    lora_dh:   mk_kernel(src, "bwd_lora_dh")?,
+    lora_db:   mk_kernel(src, "bwd_lora_db")?,
+    lora_da:   mk_kernel(src, "bwd_lora_da")?,
+    lora_dx:   mk_kernel(src, "bwd_lora_dx")?,
+    q4_dx:     mk_kernel(src, "bwd_q4_dx")?,
+    attn_dq:   mk_kernel(src, "bwd_attn_dq")?,
+    attn_dkv:  mk_kernel(src, "bwd_attn_dkv")?,
+    adamw:     mk_kernel(src, "adamw_step")?,
+  })
+}
+
+pub fn f32_to_bytes(xs: List[Float]) -> Bytes {
+  var bb = BytesBuilder.with_capacity(xs.len() * 4)
+  for x in xs {
+    bb.write_le(Int(Float32(x).to_bits()), 4)
+  }
+  bb.freeze()
+}
+
+pub fn u32_to_bytes(xs: List[Int]) -> Bytes {
+  var bb = BytesBuilder.with_capacity(xs.len() * 4)
+  for x in xs {
+    bb.write_le(x, 4)
+  }
+  bb.freeze()
+}
+
+pub fn u16_to_bytes(xs: List[Int]) -> Bytes {
+  var bb = BytesBuilder.with_capacity(xs.len() * 2)
+  for x in xs {
+    bb.write_le(x, 2)
+  }
+  bb.freeze()
+}
+
+pub fn f32_to_bf16_u16(x: Float) -> Int {
+  let bits = Int(Float32(x).to_bits())
+  (bits >> 16) & 0xFFFF
+}
+
+pub fn gpu_alloc_f32(xs: List[Float]) -> Int ! Str uses ffi {
+  let b = mg.xg_alloc(xs.len() * 4)
+  if b == 0 {
+    return Err("xg_alloc failed: ${mg.xg_last_error()}")
+  }
+  let raw = f32_to_bytes(xs)
+  mg.xg_write_at(b, 0, raw)
+  Ok(b)
+}
+
+pub fn gpu_alloc_u32(xs: List[Int]) -> Int ! Str uses ffi {
+  let b = mg.xg_alloc(xs.len() * 4)
+  if b == 0 {
+    return Err("xg_alloc failed: ${mg.xg_last_error()}")
+  }
+  let raw = u32_to_bytes(xs)
+  mg.xg_write_at(b, 0, raw)
+  Ok(b)
+}
+
+pub fn gpu_alloc_u16(xs: List[Int]) -> Int ! Str uses ffi {
+  let b = mg.xg_alloc(xs.len() * 2)
+  if b == 0 {
+    return Err("xg_alloc failed: ${mg.xg_last_error()}")
+  }
+  let raw = u16_to_bytes(xs)
+  mg.xg_write_at(b, 0, raw)
+  Ok(b)
+}
+
+pub fn gpu_alloc_zero_f32(n: Int) -> Int ! Str uses ffi {
+  let b = mg.xg_alloc(n * 4)
+  if b == 0 {
+    return Err("xg_alloc failed: ${mg.xg_last_error()}")
+  }
+  mg.xg_zero(b)
+  Ok(b)
+}
+
+pub fn gpu_read_f32(buf: Int, n: Int) -> List[Float] uses ffi {
+  let raw = mg.xg_read_at(buf, 0, n * 4)
+  let v = raw.view[Float32]()
+  var out: List[Float] = []
+  for i in 0..n {
+    out.push(Float(v[i]))
+  }
+  out
+}
+
+fn run_simd1d(k: Int, bufs: List[Int], groups: Int, ps: List[UInt32]) uses ffi {
+  let _r = mg.xg_add(k, view_of(bufs), groups * 32, 1, 32, view_of(ps))
+}
+
+/// Dispatch fused SFT masked cross-entropy forward + backward on GPU.
+pub fn dispatch_bwd_ce(
+  ks: TrainBwdKernels,
+  logits: Int,
+  targets: Int,
+  mask: Int,
+  dlogits: Int,
+  losses: Int,
+  t_len: Int,
+  vocab: Int,
+  inv_sup: Float,
+) uses ffi {
+  run_simd1d(ks.ce_loss, [logits, targets, mask, dlogits, losses], t_len, [u(t_len), u(vocab), fbits(inv_sup)])
+}
+
+/// Dispatch fused GRPO clipped-ratio + Schulman-K3 KL forward + backward on GPU.
+pub fn dispatch_bwd_grpo(
+  ks: TrainBwdKernels,
+  logits: Int,
+  targets: Int,
+  mask: Int,
+  old_logp: Int,
+  ref_logp: Int,
+  dlogits: Int,
+  metrics_out: Int,
+  t_len: Int,
+  vocab: Int,
+  inv_sup: Float,
+  adv: Float,
+  clip_eps: Float,
+  kl_beta: Float,
+) uses ffi {
+  run_simd1d(
+    ks.grpo_loss,
+    [logits, targets, mask, old_logp, ref_logp, dlogits, metrics_out],
+    t_len,
+    [u(t_len), u(vocab), fbits(inv_sup), fbits(adv), fbits(clip_eps), fbits(kl_beta)],
+  )
+}
+
+/// Dispatch RMSNorm backward on GPU (`plus_one = true` for Gemma/Qwen3.5+ `(1 + w)` norm).
+pub fn dispatch_bwd_rmsnorm(
+  ks: TrainBwdKernels,
+  x: Int,
+  w: Int,
+  dy: Int,
+  dx: Int,
+  t_len: Int,
+  dim: Int,
+  eps: Float,
+  plus_one: Bool,
+) uses ffi {
+  run_simd1d(ks.rmsnorm, [x, w, dy, dx], t_len, [u(t_len), u(dim), fbits(eps), u(if plus_one { 1 } else { 0 })])
+}
+
+/// Dispatch SwiGLU backward on GPU (`y = silu(g) * u`).
+pub fn dispatch_bwd_swiglu(ks: TrainBwdKernels, g: Int, u_buf: Int, dy: Int, dg: Int, du: Int, n: Int) uses ffi {
+  run_plain(ks.swiglu, [g, u_buf, dy, dg, du], n, [u(n)])
+}
+
+/// Dispatch half-split RoPE backward (inverse rotation) on GPU.
+pub fn dispatch_bwd_rope(
+  ks: TrainBwdKernels,
+  dy: Int,
+  dx: Int,
+  t_len: Int,
+  heads: Int,
+  hd: Int,
+  rot_dim: Int,
+  theta: Float,
+) uses ffi {
+  let pairs = t_len * heads * (rot_dim / 2)
+  run_plain(ks.rope, [dy, dx], pairs, [u(t_len), u(heads), u(hd), u(rot_dim), fbits(theta)])
+}
+
+/// Dispatch full LoRA backward: accumulates into `dA`, `dB`, and `dx` using scratch `h_buf`, `dh_buf` (`T * R`).
+pub fn dispatch_bwd_lora(
+  ks: TrainBwdKernels,
+  x: Int,
+  dy: Int,
+  a_buf: Int,
+  b_buf: Int,
+  h_buf: Int,
+  dh_buf: Int,
+  da_buf: Int,
+  db_buf: Int,
+  dx_buf: Int,
+  t_len: Int,
+  d_in: Int,
+  d_out: Int,
+  rank: Int,
+  scale: Float,
+) uses ffi {
+  run_plain(ks.lora_h,  [x, a_buf, h_buf],     t_len * rank,  [u(t_len), u(d_in),  u(rank)])
+  run_plain(ks.lora_dh, [dy, b_buf, dh_buf],   t_len * rank,  [u(t_len), u(d_out), u(rank), fbits(scale)])
+  run_plain(ks.lora_db, [dy, h_buf, db_buf],   d_out * rank,  [u(t_len), u(d_out), u(rank), fbits(scale)])
+  run_plain(ks.lora_da, [dh_buf, x, da_buf],   rank * d_in,   [u(t_len), u(d_in),  u(rank)])
+  run_plain(ks.lora_dx, [dh_buf, a_buf, dx_buf], t_len * d_in, [u(t_len), u(d_in), u(rank)])
+}
+
+/// Dispatch frozen 4-bit MLX affine quantized linear backward (`dx += dy @ W_q4`).
+pub fn dispatch_bwd_q4_dx(
+  ks: TrainBwdKernels,
+  dy: Int,
+  w_q4: Int,
+  scales: Int,
+  biases: Int,
+  dx: Int,
+  t_len: Int,
+  d_out: Int,
+  d_in: Int,
+  accumulate: Bool,
+) uses ffi {
+  run_plain(ks.q4_dx, [dy, w_q4, scales, biases, dx], t_len * d_in, [u(t_len), u(d_out), u(d_in), u(if accumulate { 1 } else { 0 })])
+}
+
+/// Dispatch exact causal GQA attention backward (`dQ`, `dK`, `dV`).
+pub fn dispatch_bwd_attn(
+  ks: TrainBwdKernels,
+  q: Int,
+  k: Int,
+  v: Int,
+  o: Int,
+  d_o: Int,
+  d_q: Int,
+  d_k: Int,
+  d_v: Int,
+  d_vec: Int,
+  lse_vec: Int,
+  t_len: Int,
+  hq: Int,
+  hkv: Int,
+  hd: Int,
+  scale: Float,
+) uses ffi {
+  let ps = [u(t_len), u(hq), u(hkv), u(hd), fbits(scale)]
+  run_simd1d(ks.attn_dq,  [q, k, v, o, d_o, d_q, d_vec, lse_vec], t_len * hq, ps)
+  run_simd1d(ks.attn_dkv, [q, k, v, d_o, d_vec, lse_vec, d_k, d_v], t_len * hkv, ps)
+}
+
+/// Dispatch fused GPU AdamW optimizer step on float32 master weights + moments.
+pub fn dispatch_adamw(
+  ks: TrainBwdKernels,
+  w: Int,
+  grad: Int,
+  m: Int,
+  v: Int,
+  n: Int,
+  lr: Float,
+  beta1: Float,
+  beta2: Float,
+  eps: Float,
+  wd: Float,
+  step: Int,
+  grad_scale: Float,
+) uses ffi {
+  var b1p = 1.0
+  var b2p = 1.0
+  for _ in 0..step {
+    b1p = b1p * beta1
+    b2p = b2p * beta2
+  }
+  let bc1_inv = 1.0 / (1.0 - b1p)
+  let bc2_inv = 1.0 / (1.0 - b2p)
+  run_plain(
+    ks.adamw,
+    [w, grad, m, v],
+    n,
+    [u(n), fbits(lr), fbits(beta1), fbits(beta2), fbits(eps), fbits(wd), fbits(bc1_inv), fbits(bc2_inv), fbits(grad_scale)],
+  )
+}

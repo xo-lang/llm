@@ -1,0 +1,603 @@
+// Universal architecture-agnostic Metal backward & optimizer kernels for native Xo LoRA/GRPO training.
+// Shared across all models in engine/metal/ (Qwen, Gemma, Llama, Inkling, GLM, DeepSeek).
+// Compiled standalone (no dependency on model-specific forward files).
+#include <metal_stdlib>
+using namespace metal;
+
+static inline float tb_bf(ushort h) {
+  return as_type<float>(uint(h) << 16);
+}
+
+static inline float tb_silu(float x) {
+  return x / (1.0f + exp(-x));
+}
+
+// ============================================================================
+// 1. Fused Masked Cross-Entropy Forward + Backward (SFT)
+//    logits:  [T, V] float
+//    targets: [T]    uint (token id at position t; ignored when mask[t] == 0)
+//    mask:    [T]    float (1.0 supervised, 0.0 masked)
+//    dlogits: [T, V] float (written: (softmax - onehot) * mask[t] * inv_sup)
+//    losses:  [T]    float (written: -log(softmax[target]) * mask[t])
+//    p = [T, V, as_type<uint>(inv_sup)]
+//    Dispatch: grid = (T * 32, 1, 1), tg = (32, 1, 1) — 1 SIMD group per token.
+// ============================================================================
+kernel void bwd_ce_loss(
+    device const float *logits   [[buffer(0)]],
+    device const uint  *targets  [[buffer(1)]],
+    device const float *mask     [[buffer(2)]],
+    device float       *dlogits  [[buffer(3)]],
+    device float       *losses   [[buffer(4)]],
+    constant uint      *p        [[buffer(30)]],
+    uint gid                     [[threadgroup_position_in_grid]],
+    uint lane                    [[thread_index_in_simdgroup]]) {
+  uint T = p[0];
+  uint V = p[1];
+  float inv_sup = as_type<float>(p[2]);
+  if (gid >= T) return;
+
+  ulong row_off = ulong(gid) * ulong(V);
+  float m = mask[gid];
+  if (m == 0.0f) {
+    for (uint v = lane; v < V; v += 32u) {
+      dlogits[row_off + v] = 0.0f;
+    }
+    if (lane == 0u) losses[gid] = 0.0f;
+    return;
+  }
+
+  float mx = -INFINITY;
+  for (uint v = lane; v < V; v += 32u) {
+    mx = max(mx, logits[row_off + v]);
+  }
+  mx = simd_max(mx);
+
+  float sum_e = 0.0f;
+  for (uint v = lane; v < V; v += 32u) {
+    sum_e += exp(logits[row_off + v] - mx);
+  }
+  sum_e = simd_sum(sum_e);
+  float lse = mx + log(sum_e);
+  uint tgt = targets[gid];
+  float scale = m * inv_sup;
+
+  for (uint v = lane; v < V; v += 32u) {
+    float prob = exp(logits[row_off + v] - lse);
+    float g = (v == tgt) ? (prob - 1.0f) : prob;
+    dlogits[row_off + v] = g * scale;
+  }
+  if (lane == 0u) {
+    float tgt_logit = (tgt < V) ? logits[row_off + tgt] : 0.0f;
+    losses[gid] = (lse - tgt_logit) * m;
+  }
+}
+
+// ============================================================================
+// 2. Fused GRPO Clipped-Ratio + Exact Schulman-K3 KL Forward + Backward
+//    Objective per supervised token t (minimized):
+//      lp      = log softmax(logits[t])[tgt]
+//      ratio   = exp(clamp(lp - old_lp[t], -10, 10))
+//      pg_loss = -min(ratio * adv, clamp(ratio, 1-eps, 1+eps) * adv)
+//      r_kl    = clamp(ref_lp[t] - lp, -10, 10)
+//      kl_loss = exp(r_kl) - r_kl - 1   (exact Schulman K3 >= 0)
+//      L_t     = (pg_loss + kl_beta * kl_loss) * mask[t] * inv_sup
+//    Exact derivative w.r.t. lp:
+//      d(pg_loss)/d(lp) = -ratio * adv  if unclipped, else 0
+//      d(kl_loss)/d(lp) = 1 - exp(r_kl)
+//      dL/d(logits[t, v]) = dL/d(lp) * (1_{v == tgt} - softmax(logits[t, v]))
+//    p = [T, V, as_type<uint>(inv_sup), as_type<uint>(adv), as_type<uint>(clip_eps), as_type<uint>(kl_beta)]
+//    metrics_out: [T * 4] -> (pg_loss_t, kl_t, ratio_t, clipped_t)
+//    Dispatch: grid = (T * 32, 1, 1), tg = (32, 1, 1).
+// ============================================================================
+kernel void bwd_grpo_loss(
+    device const float *logits      [[buffer(0)]],
+    device const uint  *targets     [[buffer(1)]],
+    device const float *mask        [[buffer(2)]],
+    device const float *old_logp    [[buffer(3)]],
+    device const float *ref_logp    [[buffer(4)]],
+    device float       *dlogits     [[buffer(5)]],
+    device float       *metrics_out [[buffer(6)]],
+    constant uint      *p           [[buffer(30)]],
+    uint gid                        [[threadgroup_position_in_grid]],
+    uint lane                       [[thread_index_in_simdgroup]]) {
+  uint T = p[0];
+  uint V = p[1];
+  float inv_sup  = as_type<float>(p[2]);
+  float adv      = as_type<float>(p[3]);
+  float clip_eps = as_type<float>(p[4]);
+  float kl_beta  = as_type<float>(p[5]);
+  if (gid >= T) return;
+
+  ulong row_off = ulong(gid) * ulong(V);
+  float m = mask[gid];
+  if (m == 0.0f) {
+    for (uint v = lane; v < V; v += 32u) {
+      dlogits[row_off + v] = 0.0f;
+    }
+    if (lane == 0u) {
+      metrics_out[gid * 4u + 0u] = 0.0f;
+      metrics_out[gid * 4u + 1u] = 0.0f;
+      metrics_out[gid * 4u + 2u] = 0.0f;
+      metrics_out[gid * 4u + 3u] = 0.0f;
+    }
+    return;
+  }
+
+  float mx = -INFINITY;
+  for (uint v = lane; v < V; v += 32u) {
+    mx = max(mx, logits[row_off + v]);
+  }
+  mx = simd_max(mx);
+
+  float sum_e = 0.0f;
+  for (uint v = lane; v < V; v += 32u) {
+    sum_e += exp(logits[row_off + v] - mx);
+  }
+  sum_e = simd_sum(sum_e);
+  float lse = mx + log(sum_e);
+
+  uint tgt = targets[gid];
+  float lp = ((tgt < V) ? logits[row_off + tgt] : 0.0f) - lse;
+  float diff_old = clamp(lp - old_logp[gid], -10.0f, 10.0f);
+  float ratio = exp(diff_old);
+  float lo = 1.0f - clip_eps;
+  float hi = 1.0f + clip_eps;
+  float ratio_c = clamp(ratio, lo, hi);
+
+  float surr1 = ratio * adv;
+  float surr2 = ratio_c * adv;
+  bool unclipped = (surr1 <= surr2);
+  float pg_loss = -min(surr1, surr2);
+  float dpg_dlp = unclipped ? (-ratio * adv) : 0.0f;
+
+  float r_kl = clamp(ref_logp[gid] - lp, -10.0f, 10.0f);
+  float exp_rkl = exp(r_kl);
+  float kl_val = exp_rkl - r_kl - 1.0f;
+  float dkl_dlp = (r_kl > -10.0f && r_kl < 10.0f) ? (1.0f - exp_rkl) : 0.0f;
+
+  float dL_dlp = (dpg_dlp + kl_beta * dkl_dlp) * m * inv_sup;
+  for (uint v = lane; v < V; v += 32u) {
+    float prob = exp(logits[row_off + v] - lse);
+    float dlp_dz = (v == tgt) ? (1.0f - prob) : (-prob);
+    dlogits[row_off + v] = dL_dlp * dlp_dz;
+  }
+  if (lane == 0u) {
+    metrics_out[gid * 4u + 0u] = pg_loss * m;
+    metrics_out[gid * 4u + 1u] = kl_val * m;
+    metrics_out[gid * 4u + 2u] = ratio * m;
+    metrics_out[gid * 4u + 3u] = (unclipped ? 0.0f : 1.0f) * m;
+  }
+}
+
+// ============================================================================
+// 3. Exact RMSNorm Forward + Backward (supports both `w` and `1 + w` norm styles)
+//    y[t, d] = x[t, d] * inv_rms * w_eff[d],  inv_rms = rsqrt(mean(x^2) + eps)
+//    dx[t, d] = inv_rms * (dy[t, d] * w_eff[d] - x[t, d] * inv_rms^2 * mean(dy * w_eff * x))
+//    p = [T, D, as_type<uint>(eps), plus_one]
+//    Dispatch: grid = (T * 32, 1, 1), tg = (32, 1, 1).
+// ============================================================================
+kernel void bwd_rmsnorm(
+    device const float *x    [[buffer(0)]],
+    device const float *w    [[buffer(1)]],
+    device const float *dy   [[buffer(2)]],
+    device float       *dx   [[buffer(3)]],
+    constant uint      *p    [[buffer(30)]],
+    uint gid                 [[threadgroup_position_in_grid]],
+    uint lane                [[thread_index_in_simdgroup]]) {
+  uint T = p[0];
+  uint D = p[1];
+  float eps = as_type<float>(p[2]);
+  float bias = (p[3] != 0u) ? 1.0f : 0.0f;
+  if (gid >= T) return;
+
+  ulong off = ulong(gid) * ulong(D);
+  float ss = 0.0f;
+  float dot_gx = 0.0f;
+  for (uint d = lane; d < D; d += 32u) {
+    float xv = x[off + d];
+    float we = w[d] + bias;
+    ss += xv * xv;
+    dot_gx += dy[off + d] * we * xv;
+  }
+  ss = simd_sum(ss);
+  dot_gx = simd_sum(dot_gx);
+
+  float inv_rms = rsqrt(ss / float(D) + eps);
+  float coeff = (dot_gx / float(D)) * inv_rms * inv_rms;
+  for (uint d = lane; d < D; d += 32u) {
+    float we = w[d] + bias;
+    dx[off + d] = inv_rms * (dy[off + d] * we - x[off + d] * coeff);
+  }
+}
+
+// ============================================================================
+// 4. Exact SwiGLU Backward: y = silu(g) * u
+//    du = dy * silu(g)
+//    dg = dy * u * sig(g) * (1 + g * (1 - sig(g)))
+//    p = [N]
+// ============================================================================
+kernel void bwd_swiglu(
+    device const float *g   [[buffer(0)]],
+    device const float *u   [[buffer(1)]],
+    device const float *dy  [[buffer(2)]],
+    device float       *dg  [[buffer(3)]],
+    device float       *du  [[buffer(4)]],
+    constant uint      *p   [[buffer(30)]],
+    uint idx                [[thread_position_in_grid]]) {
+  if (idx >= p[0]) return;
+  float gv = g[idx];
+  float uv = u[idx];
+  float dyv = dy[idx];
+  float sig = 1.0f / (1.0f + exp(-gv));
+  float silu_g = gv * sig;
+  float dsilu = sig * (1.0f + gv * (1.0f - sig));
+  du[idx] = dyv * silu_g;
+  dg[idx] = dyv * uv * dsilu;
+}
+
+// ============================================================================
+// 5. Exact Half-Split RoPE Backward (inverse rotation: transpose of 2x2 rotation)
+//    Forward:  y0 = x0*c - x1*s,  y1 = x0*s + x1*c
+//    Backward: dx0 = dy0*c + dy1*s,  dx1 = -dy0*s + dy1*c
+//    x layout: [T, H, D], rotates first rot_dim dims in pairs (j, j + rot_dim/2).
+//    p = [T, H, D, rot_dim, as_type<uint>(theta)]
+// ============================================================================
+kernel void bwd_rope(
+    device const float *dy  [[buffer(0)]],
+    device float       *dx  [[buffer(1)]],
+    constant uint      *p   [[buffer(30)]],
+    uint idx                [[thread_position_in_grid]]) {
+  uint T = p[0];
+  uint H = p[1];
+  uint D = p[2];
+  uint rot = p[3];
+  float theta = as_type<float>(p[4]);
+  uint half_r = rot >> 1;
+  uint total_pairs = T * H * half_r;
+  if (idx >= total_pairs) return;
+
+  uint j = idx % half_r;
+  uint th = idx / half_r;
+  uint h = th % H;
+  uint t = th / H;
+
+  float inv_freq = pow(theta, -float(2u * j) / float(rot));
+  float ang = float(t) * inv_freq;
+  float c = cos(ang);
+  float s = sin(ang);
+
+  ulong base = (ulong(t) * ulong(H) + ulong(h)) * ulong(D);
+  float dy0 = dy[base + j];
+  float dy1 = dy[base + j + half_r];
+  dx[base + j]          =  dy0 * c + dy1 * s;
+  dx[base + j + half_r] = -dy0 * s + dy1 * c;
+  // Pass-through for unrotated tail dimensions when rot < D
+  if (j == 0u && rot < D) {
+    for (uint d = rot; d < D; d++) {
+      dx[base + d] = dy[base + d];
+    }
+  }
+}
+
+// ============================================================================
+// 6. Universal LoRA Forward/Backward Primitives
+//    y = Wx + scale * ((x @ A^T) @ B^T)
+//      x:  [T, D_in],  A: [R, D_in],  B: [D_out, R],  dy: [T, D_out]
+//      h = x @ A^T               [T, R]
+//      dh = scale * (dy @ B)     [T, R]
+//      dB += scale * (dy^T @ h)  [D_out, R]
+//      dA += dh^T @ x            [R, D_in]
+//      dx += dh @ A              [T, D_in]
+// ============================================================================
+
+// h[t, r] = sum_k x[t, k] * A[r, k]
+// p = [T, D_in, R]
+kernel void bwd_lora_h(
+    device const float *x [[buffer(0)]],
+    device const float *A [[buffer(1)]],
+    device float       *h [[buffer(2)]],
+    constant uint      *p [[buffer(30)]],
+    uint idx              [[thread_position_in_grid]]) {
+  uint T = p[0], D_in = p[1], R = p[2];
+  if (idx >= T * R) return;
+  uint t = idx / R;
+  uint r = idx % R;
+  float acc = 0.0f;
+  ulong xoff = ulong(t) * ulong(D_in);
+  ulong aoff = ulong(r) * ulong(D_in);
+  for (uint k = 0u; k < D_in; k++) {
+    acc += x[xoff + k] * A[aoff + k];
+  }
+  h[idx] = acc;
+}
+
+// dh[t, r] = scale * sum_o dy[t, o] * B[o, r]
+// p = [T, D_out, R, as_type<uint>(scale)]
+kernel void bwd_lora_dh(
+    device const float *dy [[buffer(0)]],
+    device const float *B  [[buffer(1)]],
+    device float       *dh [[buffer(2)]],
+    constant uint      *p  [[buffer(30)]],
+    uint idx               [[thread_position_in_grid]]) {
+  uint T = p[0], D_out = p[1], R = p[2];
+  float scale = as_type<float>(p[3]);
+  if (idx >= T * R) return;
+  uint t = idx / R;
+  uint r = idx % R;
+  float acc = 0.0f;
+  ulong dyoff = ulong(t) * ulong(D_out);
+  for (uint o = 0u; o < D_out; o++) {
+    acc += dy[dyoff + o] * B[ulong(o) * ulong(R) + r];
+  }
+  dh[idx] = acc * scale;
+}
+
+// dB[o, r] += scale * sum_t dy[t, o] * h[t, r]
+// p = [T, D_out, R, as_type<uint>(scale)]
+kernel void bwd_lora_db(
+    device const float *dy [[buffer(0)]],
+    device const float *h  [[buffer(1)]],
+    device float       *dB [[buffer(2)]],
+    constant uint      *p  [[buffer(30)]],
+    uint idx               [[thread_position_in_grid]]) {
+  uint T = p[0], D_out = p[1], R = p[2];
+  float scale = as_type<float>(p[3]);
+  if (idx >= D_out * R) return;
+  uint o = idx / R;
+  uint r = idx % R;
+  float acc = 0.0f;
+  for (uint t = 0u; t < T; t++) {
+    acc += dy[ulong(t) * ulong(D_out) + o] * h[ulong(t) * ulong(R) + r];
+  }
+  dB[idx] += acc * scale;
+}
+
+// dA[r, k] += sum_t dh[t, r] * x[t, k]
+// p = [T, D_in, R]
+kernel void bwd_lora_da(
+    device const float *dh [[buffer(0)]],
+    device const float *x  [[buffer(1)]],
+    device float       *dA [[buffer(2)]],
+    constant uint      *p  [[buffer(30)]],
+    uint idx               [[thread_position_in_grid]]) {
+  uint T = p[0], D_in = p[1], R = p[2];
+  if (idx >= R * D_in) return;
+  uint r = idx / D_in;
+  uint k = idx % D_in;
+  float acc = 0.0f;
+  for (uint t = 0u; t < T; t++) {
+    acc += dh[ulong(t) * ulong(R) + r] * x[ulong(t) * ulong(D_in) + k];
+  }
+  dA[idx] += acc;
+}
+
+// dx[t, k] += sum_r dh[t, r] * A[r, k]
+// p = [T, D_in, R]
+kernel void bwd_lora_dx(
+    device const float *dh [[buffer(0)]],
+    device const float *A  [[buffer(1)]],
+    device float       *dx [[buffer(2)]],
+    constant uint      *p  [[buffer(30)]],
+    uint idx               [[thread_position_in_grid]]) {
+  uint T = p[0], D_in = p[1], R = p[2];
+  if (idx >= T * D_in) return;
+  uint t = idx / D_in;
+  uint k = idx % D_in;
+  float acc = 0.0f;
+  ulong dhoff = ulong(t) * ulong(R);
+  for (uint r = 0u; r < R; r++) {
+    acc += dh[dhoff + r] * A[ulong(r) * ulong(D_in) + k];
+  }
+  dx[idx] += acc;
+}
+
+// ============================================================================
+// 7. Frozen 4-bit MLX Affine Quantized Linear Backward: dx += dy @ W_q4
+//    W_q4 layout (group_size = 64):
+//      w: [D_out, D_in / 8]  uint  (8 4-bit nibbles per uint)
+//      s: [D_out, D_in / 64] bf16  (per-group scale)
+//      b: [D_out, D_in / 64] bf16  (per-group bias)
+//    p = [T, D_out, D_in, accumulate_flag]
+//    Dispatch: grid = (T * D_in, 1, 1)
+// ============================================================================
+kernel void bwd_q4_dx(
+    device const float  *dy [[buffer(0)]],
+    device const uint   *w  [[buffer(1)]],
+    device const ushort *s  [[buffer(2)]],
+    device const ushort *b  [[buffer(3)]],
+    device float        *dx [[buffer(4)]],
+    constant uint       *p  [[buffer(30)]],
+    uint idx                [[thread_position_in_grid]]) {
+  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
+  if (idx >= T * D_in) return;
+  uint t = idx / D_in;
+  uint k = idx % D_in;
+
+  uint words = D_in >> 3;
+  uint grps  = D_in >> 6;
+  uint w_col = k >> 3;
+  uint shift = (k & 7u) << 2;
+  uint g_col = k >> 6;
+
+  ulong dy_row = ulong(t) * ulong(D_out);
+  float acc = 0.0f;
+  for (uint o = 0u; o < D_out; o++) {
+    uint packed = w[ulong(o) * ulong(words) + w_col];
+    float q = float((packed >> shift) & 15u);
+    float sc = tb_bf(s[ulong(o) * ulong(grps) + g_col]);
+    float bi = tb_bf(b[ulong(o) * ulong(grps) + g_col]);
+    acc += dy[dy_row + o] * (q * sc + bi);
+  }
+  if (accum != 0u) {
+    dx[idx] += acc;
+  } else {
+    dx[idx] = acc;
+  }
+}
+
+// ============================================================================
+// 8. Exact Causal GQA Attention Backward (dQ, dK, dV)
+//    Q, dQ, O, dO: [T, Hq, D]
+//    K, V, dK, dV: [T, Hkv, D]
+//    Step A (`bwd_attn_dq`): 1 threadgroup (32 lanes) per (t, hq) -> writes dQ[t, hq, :] and D_vec[t, hq] = dot(dO, O)
+//    Step B (`bwd_attn_dkv`): 1 threadgroup (32 lanes) per (s, hkv) -> writes dK[s, hkv, :] and dV[s, hkv, :]
+//    p = [T, Hq, Hkv, D, as_type<uint>(scale)]
+// ============================================================================
+kernel void bwd_attn_dq(
+    device const float *Q     [[buffer(0)]],
+    device const float *K     [[buffer(1)]],
+    device const float *V     [[buffer(2)]],
+    device const float *O     [[buffer(3)]],
+    device const float *dO    [[buffer(4)]],
+    device float       *dQ    [[buffer(5)]],
+    device float       *D_vec [[buffer(6)]],
+    device float       *lse_v [[buffer(7)]],
+    constant uint      *p     [[buffer(30)]],
+    uint gid                  [[threadgroup_position_in_grid]],
+    uint lane                 [[thread_index_in_simdgroup]]) {
+  uint T = p[0], Hq = p[1], Hkv = p[2], D = p[3];
+  float scale = as_type<float>(p[4]);
+  if (gid >= T * Hq) return;
+
+  uint t = gid / Hq;
+  uint hq = gid % Hq;
+  uint hkv = hq / (Hq / Hkv);
+  ulong q_off = (ulong(t) * ulong(Hq) + ulong(hq)) * ulong(D);
+
+  // Compute D_i = dot(dO[t, hq], O[t, hq])
+  float di = 0.0f;
+  for (uint d = lane; d < D; d += 32u) {
+    di += dO[q_off + d] * O[q_off + d];
+  }
+  di = simd_sum(di);
+  if (lane == 0u) D_vec[gid] = di;
+
+  // Pass 1: causal log-sum-exp for (t, hq)
+  float mx = -INFINITY;
+  for (uint s = 0u; s <= t; s++) {
+    ulong k_off = (ulong(s) * ulong(Hkv) + ulong(hkv)) * ulong(D);
+    float dot_qk = 0.0f;
+    for (uint d = lane; d < D; d += 32u) {
+      dot_qk += Q[q_off + d] * K[k_off + d];
+    }
+    float sc = simd_sum(dot_qk) * scale;
+    mx = max(mx, sc);
+  }
+  float sum_e = 0.0f;
+  for (uint s = 0u; s <= t; s++) {
+    ulong k_off = (ulong(s) * ulong(Hkv) + ulong(hkv)) * ulong(D);
+    float dot_qk = 0.0f;
+    for (uint d = lane; d < D; d += 32u) {
+      dot_qk += Q[q_off + d] * K[k_off + d];
+    }
+    sum_e += exp(simd_sum(dot_qk) * scale - mx);
+  }
+  float lse = mx + log(sum_e);
+  if (lane == 0u) lse_v[gid] = lse;
+
+  // Pass 2: accumulate dQ[t, hq, d] = sum_{s <= t} dS_{t,s} * scale * K[s, hkv, d]
+  for (uint d = lane; d < D; d += 32u) {
+    dQ[q_off + d] = 0.0f;
+  }
+  for (uint s = 0u; s <= t; s++) {
+    ulong k_off = (ulong(s) * ulong(Hkv) + ulong(hkv)) * ulong(D);
+    float dot_qk = 0.0f;
+    float dot_dov = 0.0f;
+    for (uint d = lane; d < D; d += 32u) {
+      dot_qk  += Q[q_off + d] * K[k_off + d];
+      dot_dov += dO[q_off + d] * V[k_off + d];
+    }
+    float prob = exp(simd_sum(dot_qk) * scale - lse);
+    float dp = simd_sum(dot_dov);
+    float ds = prob * (dp - di) * scale;
+    for (uint d = lane; d < D; d += 32u) {
+      dQ[q_off + d] += ds * K[k_off + d];
+    }
+  }
+}
+
+kernel void bwd_attn_dkv(
+    device const float *Q     [[buffer(0)]],
+    device const float *K     [[buffer(1)]],
+    device const float *V     [[buffer(2)]],
+    device const float *dO    [[buffer(3)]],
+    device const float *D_vec [[buffer(4)]],
+    device const float *lse_v [[buffer(5)]],
+    device float       *dK    [[buffer(6)]],
+    device float       *dV    [[buffer(7)]],
+    constant uint      *p     [[buffer(30)]],
+    uint gid                  [[threadgroup_position_in_grid]],
+    uint lane                 [[thread_index_in_simdgroup]]) {
+  uint T = p[0], Hq = p[1], Hkv = p[2], D = p[3];
+  float scale = as_type<float>(p[4]);
+  if (gid >= T * Hkv) return;
+
+  uint s = gid / Hkv;
+  uint hkv = gid % Hkv;
+  uint g_ratio = Hq / Hkv;
+  ulong kv_off = (ulong(s) * ulong(Hkv) + ulong(hkv)) * ulong(D);
+
+  for (uint d = lane; d < D; d += 32u) {
+    dK[kv_off + d] = 0.0f;
+    dV[kv_off + d] = 0.0f;
+  }
+
+  for (uint g = 0u; g < g_ratio; g++) {
+    uint hq = hkv * g_ratio + g;
+    for (uint t = s; t < T; t++) {
+      ulong q_off = (ulong(t) * ulong(Hq) + ulong(hq)) * ulong(D);
+      uint q_id = t * Hq + hq;
+      float lse = lse_v[q_id];
+      float di = D_vec[q_id];
+
+      float dot_qk = 0.0f;
+      float dot_dov = 0.0f;
+      for (uint d = lane; d < D; d += 32u) {
+        dot_qk  += Q[q_off + d] * K[kv_off + d];
+        dot_dov += dO[q_off + d] * V[kv_off + d];
+      }
+      float prob = exp(simd_sum(dot_qk) * scale - lse);
+      float dp = simd_sum(dot_dov);
+      float ds = prob * (dp - di) * scale;
+      for (uint d = lane; d < D; d += 32u) {
+        dV[kv_off + d] += prob * dO[q_off + d];
+        dK[kv_off + d] += ds * Q[q_off + d];
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 9. Fused GPU AdamW Optimizer Step (in-place on f32 master weights + moments)
+//    p = [N, as_type<uint>(lr), as_type<uint>(beta1), as_type<uint>(beta2),
+//         as_type<uint>(eps), as_type<uint>(wd), as_type<uint>(bc1_inv),
+//         as_type<uint>(bc2_inv), as_type<uint>(grad_scale)]
+// ============================================================================
+kernel void adamw_step(
+    device float       *w    [[buffer(0)]],
+    device const float *grad [[buffer(1)]],
+    device float       *m    [[buffer(2)]],
+    device float       *v    [[buffer(3)]],
+    constant uint      *p    [[buffer(30)]],
+    uint idx                 [[thread_position_in_grid]]) {
+  if (idx >= p[0]) return;
+  float lr         = as_type<float>(p[1]);
+  float beta1      = as_type<float>(p[2]);
+  float beta2      = as_type<float>(p[3]);
+  float eps        = as_type<float>(p[4]);
+  float wd         = as_type<float>(p[5]);
+  float bc1_inv    = as_type<float>(p[6]);
+  float bc2_inv    = as_type<float>(p[7]);
+  float grad_scale = as_type<float>(p[8]);
+
+  float g = grad[idx] * grad_scale;
+  float mv = beta1 * m[idx] + (1.0f - beta1) * g;
+  float vv = beta2 * v[idx] + (1.0f - beta2) * g * g;
+  m[idx] = mv;
+  v[idx] = vv;
+
+  float m_hat = mv * bc1_inv;
+  float v_hat = vv * bc2_inv;
+  float wv = w[idx];
+  w[idx] = wv * (1.0f - lr * wd) - lr * (m_hat / (sqrt(v_hat) + eps));
+}

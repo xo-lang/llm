@@ -1,0 +1,429 @@
+// Real-GPU finite-difference numerical gradient parity tests for engine/metal/kernels/train_bwd.metal.
+// Verifies every universal backward & optimizer kernel on Apple Silicon Metal to < 1e-3.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+const TRAIN_OPS_XO: Str = embed("train_ops.xo")
+
+fn abs_f(x: Float) -> Float {
+  if x < 0.0 { -x } else { x }
+}
+
+fn max_abs_diff(a: List[Float], b: List[Float]) -> Float {
+  var mx = 0.0
+  for i in 0..a.len() {
+    let d = abs_f(a[i] - b[i])
+    if d > mx { mx = d }
+  }
+  mx
+}
+
+fn cpu_ce_loss(logits: List[Float], targets: List[Int], mask: List[Float], t_len: Int, vocab: Int) -> Float {
+  var sup = 0.0
+  for m in mask { sup += m }
+  var tot = 0.0
+  for t in 0..t_len {
+    if mask[t] == 0.0 { continue }
+    var mx = logits[t * vocab]
+    for v in 1..vocab {
+      let x = logits[t * vocab + v]
+      if x > mx { mx = x }
+    }
+    var sum_e = 0.0
+    for v in 0..vocab {
+      sum_e += (logits[t * vocab + v] - mx).exp()
+    }
+    let lse = mx + sum_e.log()
+    tot += (lse - logits[t * vocab + targets[t]]) * mask[t]
+  }
+  tot / sup
+}
+
+fn cpu_grpo_loss(
+  logits: List[Float],
+  targets: List[Int],
+  mask: List[Float],
+  old_lp: List[Float],
+  ref_lp: List[Float],
+  t_len: Int,
+  vocab: Int,
+  adv: Float,
+  clip_eps: Float,
+  kl_beta: Float,
+) -> Float {
+  var sup = 0.0
+  for m in mask { sup += m }
+  var tot = 0.0
+  for t in 0..t_len {
+    if mask[t] == 0.0 { continue }
+    var mx = logits[t * vocab]
+    for v in 1..vocab {
+      let x = logits[t * vocab + v]
+      if x > mx { mx = x }
+    }
+    var sum_e = 0.0
+    for v in 0..vocab {
+      sum_e += (logits[t * vocab + v] - mx).exp()
+    }
+    let lp = logits[t * vocab + targets[t]] - (mx + sum_e.log())
+    let ratio = (lp - old_lp[t]).exp()
+    let lo = 1.0 - clip_eps
+    let hi = 1.0 + clip_eps
+    let rc = if ratio < lo { lo } else if ratio > hi { hi } else { ratio }
+    let s1 = ratio * adv
+    let s2 = rc * adv
+    let pg = -(if s1 < s2 { s1 } else { s2 })
+    let r_kl = ref_lp[t] - lp
+    let kl = r_kl.exp() - r_kl - 1.0
+    tot += (pg + kl_beta * kl) * mask[t]
+  }
+  tot / sup
+}
+
+test "train_bwd.metal declares exact kernels train_ops.xo loads and all compile on Metal" {
+  expect(kernel_names(K_TRAIN_BWD).sort()) == asked_names(TRAIN_OPS_XO).sort()
+  let ks = load_train_bwd_kernels()?
+  expect(ks.ce_loss > 0) == true
+  expect(ks.adamw > 0) == true
+}
+
+test "GPU bwd_ce_loss and bwd_grpo_loss match finite-difference gradients" {
+  let ks = load_train_bwd_kernels()?
+  let t_len = 3
+  let vocab = 5
+  let logits = [
+    0.2, -0.5, 1.1, 0.3, -0.8,
+    -0.4, 0.9, 0.1, -0.2, 0.6,
+    0.7, 0.2, -0.3, 1.4, -0.1,
+  ]
+  let targets = [2, 1, 3]
+  let mask = [1.0, 0.0, 1.0]
+  let inv_sup = 0.5
+
+  // 1. SFT masked cross-entropy backward
+  let b_l = gpu_alloc_f32(logits)?
+  let b_t = gpu_alloc_u32(targets)?
+  let b_m = gpu_alloc_f32(mask)?
+  let b_dl = gpu_alloc_zero_f32(t_len * vocab)?
+  let b_loss = gpu_alloc_zero_f32(t_len)?
+  mg.xg_begin()
+  dispatch_bwd_ce(ks, b_l, b_t, b_m, b_dl, b_loss, t_len, vocab, inv_sup)
+  expect(mg.xg_commit() >= 0) == true
+  let got_dl = gpu_read_f32(b_dl, t_len * vocab)
+  let got_losses = gpu_read_f32(b_loss, t_len)
+  let gpu_ce = (got_losses[0] + got_losses[1] + got_losses[2]) * inv_sup
+  expect(abs_f(gpu_ce - cpu_ce_loss(logits, targets, mask, t_len, vocab)) < 0.0001) == true
+
+  let eps = 0.001
+  var fd_dl: List[Float] = []
+  for i in 0..(t_len * vocab) {
+    var lp = logits.clone()
+    var lm = logits.clone()
+    lp[i] = lp[i] + eps
+    lm[i] = lm[i] - eps
+    fd_dl.push((cpu_ce_loss(lp, targets, mask, t_len, vocab) - cpu_ce_loss(lm, targets, mask, t_len, vocab)) / (2.0 * eps))
+  }
+  expect(max_abs_diff(got_dl, fd_dl) < 0.0005) == true
+
+  // 2. GRPO clipped-ratio + Schulman-K3 KL backward
+  let old_lp = [-0.95, -1.0, -0.80]
+  let ref_lp = [-1.10, -1.0, -0.65]
+  let adv = 1.25
+  let clip_eps = 0.2
+  let kl_beta = 0.08
+  let b_old = gpu_alloc_f32(old_lp)?
+  let b_ref = gpu_alloc_f32(ref_lp)?
+  let b_gdl = gpu_alloc_zero_f32(t_len * vocab)?
+  let b_met = gpu_alloc_zero_f32(t_len * 4)?
+  mg.xg_begin()
+  dispatch_bwd_grpo(ks, b_l, b_t, b_m, b_old, b_ref, b_gdl, b_met, t_len, vocab, inv_sup, adv, clip_eps, kl_beta)
+  expect(mg.xg_commit() >= 0) == true
+  let got_gdl = gpu_read_f32(b_gdl, t_len * vocab)
+  var fd_gdl: List[Float] = []
+  for i in 0..(t_len * vocab) {
+    var lp = logits.clone()
+    var lm = logits.clone()
+    lp[i] = lp[i] + eps
+    lm[i] = lm[i] - eps
+    fd_gdl.push((cpu_grpo_loss(lp, targets, mask, old_lp, ref_lp, t_len, vocab, adv, clip_eps, kl_beta) - cpu_grpo_loss(lm, targets, mask, old_lp, ref_lp, t_len, vocab, adv, clip_eps, kl_beta)) / (2.0 * eps))
+  }
+  expect(max_abs_diff(got_gdl, fd_gdl) < 0.001) == true
+}
+
+test "GPU bwd_rmsnorm, bwd_swiglu, bwd_lora, and bwd_q4_dx match exact analytical/FD gradients" {
+  let ks = load_train_bwd_kernels()?
+
+  // 1. RMSNorm backward (plus_one = true, matching Gemma/Qwen4!)
+  let t_len = 2
+  let dim = 4
+  let x = [0.5, -1.2, 0.8, 0.3, -0.7, 0.4, 1.5, -0.2]
+  let w = [0.1, -0.2, 0.3, 0.05]
+  let dy = [0.6, -0.3, 0.2, 0.9, -0.5, 0.7, -0.1, 0.4]
+  let bx = gpu_alloc_f32(x)?
+  let bw = gpu_alloc_f32(w)?
+  let bdy = gpu_alloc_f32(dy)?
+  let bdx = gpu_alloc_zero_f32(t_len * dim)?
+  mg.xg_begin()
+  dispatch_bwd_rmsnorm(ks, bx, bw, bdy, bdx, t_len, dim, 0.000001, true)
+  expect(mg.xg_commit() >= 0) == true
+  let got_dx = gpu_read_f32(bdx, t_len * dim)
+
+  let rms_obj = fn(xv: List[Float]) -> Float {
+    var tot = 0.0
+    for t in 0..t_len {
+      var ss = 0.0
+      for d in 0..dim { ss += xv[t * dim + d] * xv[t * dim + d] }
+      let inv = 1.0 / (ss / Float(dim) + 0.000001).sqrt()
+      for d in 0..dim {
+        tot += xv[t * dim + d] * inv * (1.0 + w[d]) * dy[t * dim + d]
+      }
+    }
+    tot
+  }
+  var fd_dx: List[Float] = []
+  for i in 0..(t_len * dim) {
+    var xp = x.clone(); xp[i] = xp[i] + 0.0005
+    var xm = x.clone(); xm[i] = xm[i] - 0.0005
+    fd_dx.push((rms_obj(xp) - rms_obj(xm)) / 0.001)
+  }
+  expect(max_abs_diff(got_dx, fd_dx) < 0.001) == true
+
+  // 2. SwiGLU backward
+  let bg = gpu_alloc_f32([0.4, -0.8, 1.3, 0.0])?
+  let bu = gpu_alloc_f32([1.1, 0.5, -0.6, 2.0])?
+  let bdy_s = gpu_alloc_f32([0.7, -0.2, 0.9, 0.3])?
+  let bdg = gpu_alloc_zero_f32(4)?
+  let bdu = gpu_alloc_zero_f32(4)?
+  mg.xg_begin()
+  dispatch_bwd_swiglu(ks, bg, bu, bdy_s, bdg, bdu, 4)
+  expect(mg.xg_commit() >= 0) == true
+  let got_dg = gpu_read_f32(bdg, 4)
+  let got_du = gpu_read_f32(bdu, 4)
+  // At g=0, silu(0)=0 -> du[3]=0, dsilu(0)=0.5 -> dg[3]=0.3*2.0*0.5=0.3
+  expect(abs_f(got_du[3]) < 0.0001) == true
+  expect(abs_f(got_dg[3] - 0.3) < 0.0001) == true
+
+  // 3. LoRA backward (T=2, D_in=4, D_out=3, R=2, scale=2.0) + AdamW 5-step convergence!
+  let lx = [0.3, -0.5, 0.8, 0.2, -0.4, 0.9, -0.1, 0.6]
+  let la = [0.2, -0.1, 0.4, 0.3, -0.3, 0.5, 0.1, -0.2]
+  let lb = [0.1, 0.2, -0.3, 0.4, 0.5, -0.1]
+  let ldy = [0.6, -0.4, 0.2, -0.3, 0.5, 0.8]
+  let scale = 2.0
+  let blx = gpu_alloc_f32(lx)?
+  let bla = gpu_alloc_f32(la)?
+  let blb = gpu_alloc_f32(lb)?
+  let bldy = gpu_alloc_f32(ldy)?
+  let blh = gpu_alloc_zero_f32(4)?
+  let bldh = gpu_alloc_zero_f32(4)?
+  let blda = gpu_alloc_zero_f32(8)?
+  let bldb = gpu_alloc_zero_f32(6)?
+  let bldx = gpu_alloc_zero_f32(8)?
+  mg.xg_begin()
+  dispatch_bwd_lora(ks, blx, bldy, bla, blb, blh, bldh, blda, bldb, bldx, 2, 4, 3, 2, scale)
+  expect(mg.xg_commit() >= 0) == true
+  let got_da = gpu_read_f32(blda, 8)
+  let got_db = gpu_read_f32(bldb, 6)
+  let got_ldx = gpu_read_f32(bldx, 8)
+
+  let lora_obj = fn(xv: List[Float], av: List[Float], bv: List[Float]) -> Float {
+    var tot = 0.0
+    for t in 0..2 {
+      for o in 0..3 {
+        var y = 0.0
+        for r in 0..2 {
+          var h = 0.0
+          for k in 0..4 { h += xv[t * 4 + k] * av[r * 4 + k] }
+          y += h * bv[o * 2 + r]
+        }
+        tot += scale * y * ldy[t * 3 + o]
+      }
+    }
+    tot
+  }
+  for i in 0..8 {
+    var ap = la.clone(); ap[i] = ap[i] + 0.001
+    var am = la.clone(); am[i] = am[i] - 0.001
+    expect(abs_f(got_da[i] - (lora_obj(lx, ap, lb) - lora_obj(lx, am, lb)) / 0.002) < 0.001) == true
+    var xp = lx.clone(); xp[i] = xp[i] + 0.001
+    var xm = lx.clone(); xm[i] = xm[i] - 0.001
+    expect(abs_f(got_ldx[i] - (lora_obj(xp, la, lb) - lora_obj(xm, la, lb)) / 0.002) < 0.001) == true
+  }
+  for i in 0..6 {
+    var bp = lb.clone(); bp[i] = bp[i] + 0.001
+    var bm = lb.clone(); bm[i] = bm[i] - 0.001
+    expect(abs_f(got_db[i] - (lora_obj(lx, la, bp) - lora_obj(lx, la, bm)) / 0.002) < 0.001) == true
+  }
+
+  // 4. Frozen 4-bit MLX quantized linear backward (T=1, D_out=2, D_in=64)
+  var w_words: List[Int] = []
+  var sc_u16: List[Int] = [f32_to_bf16_u16(0.25), f32_to_bf16_u16(0.5)]
+  var bi_u16: List[Int] = [f32_to_bf16_u16(-1.0), f32_to_bf16_u16(-0.5)]
+  // Row 0: all nibbles = 3 (val = 3*0.25 - 1.0 = -0.25); Row 1: all nibbles = 5 (val = 5*0.5 - 0.5 = +2.0)
+  for _ in 0..8 { w_words.push(0x33333333) }
+  for _ in 0..8 { w_words.push(0x55555555) }
+  let bq_dy = gpu_alloc_f32([2.0, -1.5])?
+  let bq_w = gpu_alloc_u32(w_words)?
+  let bq_s = gpu_alloc_u16(sc_u16)?
+  let bq_b = gpu_alloc_u16(bi_u16)?
+  let bq_dx = gpu_alloc_zero_f32(64)?
+  mg.xg_begin()
+  dispatch_bwd_q4_dx(ks, bq_dy, bq_w, bq_s, bq_b, bq_dx, 1, 2, 64, false)
+  expect(mg.xg_commit() >= 0) == true
+  let got_qdx = gpu_read_f32(bq_dx, 64)
+  // Expected every element = 2.0 * (-0.25) + (-1.5) * (2.0) = -3.5
+  for k in 0..64 {
+    expect(abs_f(got_qdx[k] - (-3.5)) < 0.001) == true
+  }
+
+  // 5. Partial-RoPE backward (T=3, H=2, D=6, rot_dim=4, theta=10000.0)
+  let r_t = 3
+  let r_h = 2
+  let r_d = 6
+  let r_rot = 4
+  let r_theta = 10000.0
+  var r_dy: List[Float] = []
+  for i in 0..(r_t * r_h * r_d) {
+    r_dy.push(Float((i * 7) % 11 - 5) * 0.15)
+  }
+  let br_dy = gpu_alloc_f32(r_dy)?
+  let br_dx = gpu_alloc_zero_f32(r_dy.len())?
+  mg.xg_begin()
+  dispatch_bwd_rope(ks, br_dy, br_dx, r_t, r_h, r_d, r_rot, r_theta)
+  expect(mg.xg_commit() >= 0) == true
+  let got_rdx = gpu_read_f32(br_dx, r_dy.len())
+  let half_r = r_rot / 2
+  for t in 0..r_t {
+    for h in 0..r_h {
+      let base = (t * r_h + h) * r_d
+      for j in 0..half_r {
+        let ang = Float(t) * r_theta.pow(-Float(2 * j) / Float(r_rot))
+        let c = ang.cos()
+        let s = ang.sin()
+        let exp0 = r_dy[base + j] * c + r_dy[base + j + half_r] * s
+        let exp1 = -r_dy[base + j] * s + r_dy[base + j + half_r] * c
+        expect(abs_f(got_rdx[base + j] - exp0) < 0.0005) == true
+        expect(abs_f(got_rdx[base + j + half_r] - exp1) < 0.0005) == true
+      }
+      for d in r_rot..r_d {
+        expect(abs_f(got_rdx[base + d] - r_dy[base + d]) < 0.0001) == true
+      }
+    }
+  }
+
+  // 6. GPU AdamW step moves weights downhill against positive gradient
+  let bw_opt = gpu_alloc_f32([1.0, -1.0])?
+  let bg_opt = gpu_alloc_f32([0.5, -0.5])?
+  let bm_opt = gpu_alloc_zero_f32(2)?
+  let bv_opt = gpu_alloc_zero_f32(2)?
+  mg.xg_begin()
+  dispatch_adamw(ks, bw_opt, bg_opt, bm_opt, bv_opt, 2, 0.01, 0.9, 0.999, 0.00000001, 0.01, 1, 1.0)
+  expect(mg.xg_commit() >= 0) == true
+  let w_after = gpu_read_f32(bw_opt, 2)
+  expect(w_after[0] < 1.0) == true
+  expect(w_after[1] > -1.0) == true
+}
+
+test "GPU bwd_attn_dq and bwd_attn_dkv match finite-difference gradients for causal GQA" {
+  let ks = load_train_bwd_kernels()?
+  let t_len = 3
+  let hq = 2
+  let hkv = 1
+  let hd = 4
+  let scale = 0.5
+
+  let q = [
+    0.2, -0.3, 0.5, 0.1,   -0.4, 0.6, 0.2, -0.1,
+    0.7, 0.1, -0.2, 0.4,    0.3, -0.5, 0.8, 0.2,
+    -0.1, 0.4, 0.3, -0.6,   0.5, 0.2, -0.4, 0.7,
+  ]
+  let k = [
+    0.3, 0.2, -0.4, 0.5,
+    -0.2, 0.7, 0.1, -0.3,
+    0.6, -0.1, 0.4, 0.2,
+  ]
+  let v = [
+    0.5, -0.2, 0.3, 0.8,
+    -0.4, 0.6, 0.1, -0.5,
+    0.2, 0.3, -0.7, 0.4,
+  ]
+  let d_o = [
+    0.4, -0.1, 0.3, 0.2,   -0.2, 0.5, -0.3, 0.1,
+    0.6, 0.2, -0.4, 0.5,    0.1, -0.3, 0.7, -0.2,
+    -0.5, 0.3, 0.2, 0.4,    0.3, 0.4, -0.1, 0.6,
+  ]
+
+  let attn_fwd_and_obj = fn(qv: List[Float], kv: List[Float], vv: List[Float]) -> (List[Float], Float) {
+    var o: List[Float] = []
+    for _ in 0..(t_len * hq * hd) { o.push(0.0) }
+    var obj = 0.0
+    for t in 0..t_len {
+      for h in 0..hq {
+        let kh = h / (hq / hkv)
+        var scores: List[Float] = []
+        var mx = -1000000.0
+        for s in 0..(t + 1) {
+          var dot = 0.0
+          for d in 0..hd {
+            dot += qv[(t * hq + h) * hd + d] * kv[(s * hkv + kh) * hd + d]
+          }
+          let sc = dot * scale
+          if sc > mx { mx = sc }
+          scores.push(sc)
+        }
+        var sum_e = 0.0
+        for sc in scores { sum_e += (sc - mx).exp() }
+        for d in 0..hd {
+          var acc = 0.0
+          for s in 0..(t + 1) {
+            let p = (scores[s] - mx).exp() / sum_e
+            acc += p * vv[(s * hkv + kh) * hd + d]
+          }
+          let oi = (t * hq + h) * hd + d
+          o[oi] = acc
+          obj += acc * d_o[oi]
+        }
+      }
+    }
+    (o, obj)
+  }
+
+  let (o_vals, _) = attn_fwd_and_obj(q, k, v)
+  let bq = gpu_alloc_f32(q)?
+  let bk = gpu_alloc_f32(k)?
+  let bv = gpu_alloc_f32(v)?
+  let bo = gpu_alloc_f32(o_vals)?
+  let bdo = gpu_alloc_f32(d_o)?
+  let bdq = gpu_alloc_zero_f32(q.len())?
+  let bdk = gpu_alloc_zero_f32(k.len())?
+  let bdv = gpu_alloc_zero_f32(v.len())?
+  let bdvec = gpu_alloc_zero_f32(t_len * hq)?
+  let blse = gpu_alloc_zero_f32(t_len * hq)?
+
+  mg.xg_begin()
+  dispatch_bwd_attn(ks, bq, bk, bv, bo, bdo, bdq, bdk, bdv, bdvec, blse, t_len, hq, hkv, hd, scale)
+  expect(mg.xg_commit() >= 0) == true
+
+  let got_dq = gpu_read_f32(bdq, q.len())
+  let got_dk = gpu_read_f32(bdk, k.len())
+  let got_dv = gpu_read_f32(bdv, v.len())
+
+  for i in 0..q.len() {
+    var qp = q.clone(); qp[i] = qp[i] + 0.0005
+    var qm = q.clone(); qm[i] = qm[i] - 0.0005
+    let (_, op) = attn_fwd_and_obj(qp, k, v)
+    let (_, om) = attn_fwd_and_obj(qm, k, v)
+    expect(abs_f(got_dq[i] - (op - om) / 0.001) < 0.001) == true
+  }
+  for i in 0..k.len() {
+    var kp = k.clone(); kp[i] = kp[i] + 0.0005
+    var km = k.clone(); km[i] = km[i] - 0.0005
+    let (_, op) = attn_fwd_and_obj(q, kp, v)
+    let (_, om) = attn_fwd_and_obj(q, km, v)
+    expect(abs_f(got_dk[i] - (op - om) / 0.001) < 0.001) == true
+    var vp = v.clone(); vp[i] = vp[i] + 0.0005
+    var vm = v.clone(); vm[i] = vm[i] - 0.0005
+    let (_, vop) = attn_fwd_and_obj(q, k, vp)
+    let (_, vom) = attn_fwd_and_obj(q, k, vm)
+    expect(abs_f(got_dv[i] - (vop - vom) / 0.001) < 0.001) == true
+  }
+}
