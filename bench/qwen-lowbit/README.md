@@ -1,5 +1,7 @@
 # bench/qwen-lowbit
 
+> **Note (Dec 2026):** The historical one-off Python probe scripts below were retired once their findings were archived in `bench/results/` and the repository moved to 100% pure Xo (`0` `.py` files). The active shell harness (`guard.sh`, `guard_test.sh`, `ink_*_check.sh`) remains here.
+
 The scripts behind `bench/results/qwen3-lowbit-experts-2026-11-25.md`: low bit
 experts for the Qwen3 mixture of experts models that `engine/metal` runs
 (tasks #934 and #936). They need Python 3 and numpy and work on model

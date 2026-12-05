@@ -31,13 +31,24 @@ reference_path() { # TASK STEPS: every step of the reference path passes; the la
   done
   "$M" prompt $n "$D/box" > "$D/prompt-last.json" || { echo "prompt $n failed"; exit 1; }
   out=$(cd "$D/box" && HOME="$D/box/.home" XO_BACKEND_CACHE_DIR="$D/box/.xocache" "$XOMSTEP_XO" run . 2>&1)
-  rl=$(python3 -c 'import json,sys; print(json.dumps({"text": "It printed:\n" + sys.argv[1], "tool": None, "args": {}}))' "$out")
+  rl=$(jq -cn --arg out "$out" '{text: ("It printed:\n" + $out), tool: null, args: {}}')
   expect "$1 step $n, the reference reply" true "$(verdict $n "$rl")"
 }
 
 # ---- scores: the first set
 reference_path scores 8
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); m=d["messages"]; assert d["step"]==8 and len(d["tools"])==3 and len(m)==16, (d["step"], len(m)); assert m[0]["role"]=="system" and m[1]["role"]=="user"; assert "XO0601" in m[7]["content"], m[7]["content"]; assert "FAIL: 3 passed, 1 failed" in m[11]["content"], m[11]["content"]; assert "frost: total -16, mean -5, top -2" in m[15]["content"], m[15]["content"]; print("ok   scores: the conversation before step 8: 16 messages, the check error, the failing test and the output in the tool results")' "$D/prompt-last.json" || bad=$((bad + 1))
+if jq -e '
+  .step == 8 and (.tools | length) == 3 and (.messages | length) == 16 and
+  .messages[0].role == "system" and .messages[1].role == "user" and
+  (.messages[7].content | contains("XO0601")) and
+  (.messages[11].content | contains("FAIL: 3 passed, 1 failed")) and
+  (.messages[15].content | contains("frost: total -16, mean -5, top -2"))
+' "$D/prompt-last.json" >/dev/null; then
+  say "ok   scores: the conversation before step 8: 16 messages, the check error, the failing test and the output in the tool results"
+else
+  say "BAD  scores: prompt-last.json assertion failed"
+  bad=$((bad + 1))
+fi
 same=0
 for s in 1 2 3 4 5 6 7 8; do
   "$M" prompt $s "$D/box" > "$D/p.json" || exit 1
@@ -58,12 +69,29 @@ expect "scores step 8, an output that is not the program s" false "$(verdict 8 '
 
 # ---- scores2: the same rules, step 7 reworded in the task message
 reference_path scores2 8
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); t=d["messages"][1]["content"]; assert "(7) run the program: call the run tool with the command `run` (the edit of step 6 has been checked; do not run the tests again)" in t, t; print("ok   scores2: the task message names the command at step 7")' "$D/prompt-last.json" || bad=$((bad + 1))
+if jq -e '.messages[1].content | contains("(7) run the program: call the run tool with the command `run` (the edit of step 6 has been checked; do not run the tests again)")' "$D/prompt-last.json" >/dev/null; then
+  say "ok   scores2: the task message names the command at step 7"
+else
+  say "BAD  scores2: task message assertion failed"
+  bad=$((bad + 1))
+fi
 expect "scores2 step 7, the tests run again" false "$(verdict 7 '{"tool":"run","args":{"command":"test"}}')"
 
 # ---- words: the second module, ten steps
 reference_path words 10
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); m=d["messages"]; assert d["step"]==10 and len(m)==20, len(m); assert "## Closures" in m[0]["content"]; assert "XO0401" in m[7]["content"], m[7]["content"]; assert "FAIL: 1 passed, 2 failed" in m[11]["content"], m[11]["content"]; assert "FAIL: 2 passed, 1 failed" in m[15]["content"], m[15]["content"]; assert "frequent: tea, rice" in m[19]["content"], m[19]["content"]; print("ok   words: the conversation before step 10: 20 messages, the type error, two failing tests, then one, then the output")' "$D/prompt-last.json" || bad=$((bad + 1))
+if jq -e '
+  .step == 10 and (.messages | length) == 20 and
+  (.messages[0].content | contains("## Closures")) and
+  (.messages[7].content | contains("XO0401")) and
+  (.messages[11].content | contains("FAIL: 1 passed, 2 failed")) and
+  (.messages[15].content | contains("FAIL: 2 passed, 1 failed")) and
+  (.messages[19].content | contains("frequent: tea, rice"))
+' "$D/prompt-last.json" >/dev/null; then
+  say "ok   words: the conversation before step 10: 20 messages, the type error, two failing tests, then one, then the output"
+else
+  say "BAD  words: prompt-last.json assertion failed"
+  bad=$((bad + 1))
+fi
 expect "words step 1, a file of the other task" false "$(verdict 1 '{"tool":"read_file","args":{"path":"scores.xo"}}')"
 expect "words step 4, an edit that leaves the type error" false "$(verdict 4 '{"tool":"edit_file","args":{"path":"words.xo","old_text":"  counts.get(word)\n","new_text":"  counts.get(word) + 0\n"}}')"
 expect "words step 4, another right fix (a match)" true "$(verdict 4 '{"tool":"edit_file","args":{"path":"words.xo","old_text":"  counts.get(word)\n","new_text":"  match counts.get(word) {\n    Some(n) => n\n    None => 0\n  }\n"}}')"

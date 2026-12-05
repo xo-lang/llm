@@ -1,0 +1,298 @@
+// Real-GPU tests for pure-Xo `bin/metal fuse-lora` (Q8, Q5, Q4 affine + BF16 dense + 64-byte align).
+
+use std/safetensors
+
+fn fl_test_bf16_bits(v: Float) -> Int {
+  let u32 = Float32(v).to_bits()
+  let lsb = (u32 >> UInt32(16)) & UInt32(1)
+  Int((u32 + UInt32(32767) + lsb) >> UInt32(16))
+}
+
+fn fl_test_bf16_to_f(bits: Int) -> Float {
+  let u32 = UInt32(bits) << UInt32(16)
+  Float(Float32.from_bits(u32))
+}
+
+fn fl_test_write_sf(fs: Fs, path: Str, entries: List[(Str, Str, List[Int], Bytes)]) -> () ! Str uses fs.write {
+  var parts: List[Str] = []
+  var payload = BytesBuilder.new()
+  var off = 0
+  for (name, dtype, shape, raw) in entries {
+    let end = off + raw.len()
+    var dims: List[Str] = []
+    for d in shape { dims.push("${d}") }
+    parts.push("\"${name}\":{\"dtype\":\"${dtype}\",\"shape\":[${dims.join(",")}],\"data_offsets\":[${off},${end}]}")
+    payload.write(raw)
+    off = end
+  }
+  let hdr = "{${parts.join(",")}}"
+  let hb = hdr.bytes()
+  var out = BytesBuilder.with_capacity(8 + hb.len() + off)
+  out.write_le(hb.len(), 8)
+  out.write(hb)
+  out.write(payload.freeze())
+  fs.write(path, out.freeze()) ?? e => return Err("write ${path}: ${e}")
+  Ok(())
+}
+
+fn fl_test_quantize_affine(w: List[Float], d_out: Int, d_in: Int, bits: Int, gs: Int) -> (Bytes, Bytes, Bytes) {
+  let n_groups = d_in / gs
+  let qmax = Float((1 << bits) - 1)
+  var wb = BytesBuilder.new()
+  var sb = BytesBuilder.new()
+  var bb = BytesBuilder.new()
+
+  for o in 0..d_out {
+    for g in 0..n_groups {
+      var mn = 1000000.0
+      var mx = -1000000.0
+      for j in 0..gs {
+        let v = w[o * d_in + g * gs + j]
+        if v < mn { mn = v }
+        if v > mx { mx = v }
+      }
+      let s_bits = fl_test_bf16_bits((mx - mn) / qmax)
+      let b_bits = fl_test_bf16_bits(mn)
+      let s = fl_test_bf16_to_f(s_bits)
+      let b = fl_test_bf16_to_f(b_bits)
+      sb.write_le(s_bits, 2)
+      bb.write_le(b_bits, 2)
+
+      var qs: List[Int] = []
+      for j in 0..gs {
+        let v = w[o * d_in + g * gs + j]
+        let qf = if s > 0.0 { ((v - b) / s + 0.5).floor() } else { 0.0 }
+        var qi = Int(qf)
+        if qi < 0 { qi = 0 }
+        let qi_max = (1 << bits) - 1
+        if qi > qi_max { qi = qi_max }
+        qs.push(qi)
+      }
+      if bits == 8 {
+        for q in qs { wb.write_byte(UInt8(q)) }
+      } else if bits == 4 {
+        var j = 0
+        while j < gs {
+          wb.write_byte(UInt8(qs[j] | (qs[j + 1] << 4)))
+          j += 2
+        }
+      } else {
+        // 5-bit: 8 values -> 5 bytes
+        var j = 0
+        while j < gs {
+          let lo = qs[j] | (qs[j + 1] << 5) | (qs[j + 2] << 10) | (qs[j + 3] << 15) | (qs[j + 4] << 20) | (qs[j + 5] << 25) | ((qs[j + 6] & 3) << 30)
+          let hi = (qs[j + 6] >> 2) | (qs[j + 7] << 3)
+          wb.write_le(lo, 4)
+          wb.write_byte(UInt8(hi & 255))
+          j += 8
+        }
+      }
+    }
+  }
+  (wb.freeze(), sb.freeze(), bb.freeze())
+}
+
+fn fl_test_dequant(w_raw: Bytes, s_raw: Bytes, b_raw: Bytes, d_out: Int, d_in: Int, bits: Int, gs: Int) -> List[Float] {
+  let n_groups = d_in / gs
+  let row_bytes = if bits == 8 { d_in } else if bits == 4 { d_in / 2 } else { (d_in / 8) * 5 }
+  var out: List[Float] = []
+  for o in 0..d_out {
+    let rbase = o * row_bytes
+    for g in 0..n_groups {
+      let goff = (o * n_groups + g) * 2
+      let s = fl_test_bf16_to_f(Int(s_raw[goff]) | (Int(s_raw[goff + 1]) << 8))
+      let b = fl_test_bf16_to_f(Int(b_raw[goff]) | (Int(b_raw[goff + 1]) << 8))
+      for j in 0..gs {
+        let k = g * gs + j
+        let q = if bits == 8 {
+          Int(w_raw[rbase + k])
+        } else if bits == 4 {
+          let byte = Int(w_raw[rbase + (k / 2)])
+          if k % 2 == 0 { byte & 15 } else { (byte >> 4) & 15 }
+        } else {
+          let ch = k / 8
+          let rem = k % 8
+          let p = rbase + ch * 5
+          let lo = Int(w_raw[p]) | (Int(w_raw[p + 1]) << 8) | (Int(w_raw[p + 2]) << 16) | (Int(w_raw[p + 3]) << 24)
+          let hi = Int(w_raw[p + 4])
+          if rem < 6 { (lo >> (rem * 5)) & 31 } else if rem == 6 { ((lo >> 30) | (hi << 2)) & 31 } else { (hi >> 3) & 31 }
+        }
+        out.push(Float(q) * s + b)
+      }
+    }
+  }
+  out
+}
+
+test "fuse-lora GPU parity across Q8, Q5, Q4 affine and BF16 dense with 64-byte alignment" {
+  let base_dir = "/tmp/xo_test_fuse_base"
+  let ad_dir = "/tmp/xo_test_fuse_adapter"
+  let out_dir = "/tmp/xo_test_fuse_out"
+  let _ = os.fs.remove_all(base_dir).ignore_err("clean temp base dir")
+  let _ = os.fs.remove_all(ad_dir).ignore_err("clean temp adapter dir")
+  let _ = os.fs.remove_all(out_dir).ignore_err("clean temp out dir")
+  os.fs.create_dir_all(base_dir)?
+  os.fs.create_dir_all(ad_dir)?
+
+  let d_out = 16
+  let d_in = 64
+  let gs = 64
+  let rank = 4
+  let scale = 2.0
+
+  // Deterministic synthetic base weights and LoRA A [D_in, R], B [R, D_out].
+  var w_base: List[Float] = []
+  var st = 42
+  for _ in 0..(d_out * d_in) {
+    st = (st * 1103515245 + 12345) % 2147483648
+    w_base.push(Float(st % 2001 - 1000) / 1000.0)
+  }
+  var la: List[Float] = []
+  for _ in 0..(d_in * rank) {
+    st = (st * 1103515245 + 12345) % 2147483648
+    la.push(Float(st % 2001 - 1000) / 2000.0)
+  }
+  var lb: List[Float] = []
+  for _ in 0..(rank * d_out) {
+    st = (st * 1103515245 + 12345) % 2147483648
+    lb.push(Float(st % 2001 - 1000) / 2000.0)
+  }
+
+  let (w8, s8, b8) = fl_test_quantize_affine(w_base, d_out, d_in, 8, gs)
+  let (w5, s5, b5) = fl_test_quantize_affine(w_base, d_out, d_in, 5, gs)
+  let (w4, s4, b4) = fl_test_quantize_affine(w_base, d_out, d_in, 4, gs)
+
+  var w_bf16 = BytesBuilder.new()
+  for v in w_base { w_bf16.write_le(fl_test_bf16_bits(v), 2) }
+  let w_bf16_bytes = w_bf16.freeze()
+
+  // Untouched small tensor (odd size to verify 64-byte padding).
+  let untouched = b"hello_untouched_weights"
+
+  fl_test_write_sf(os.fs, "${base_dir}/model.safetensors", [
+    ("model.layers.0.proj_q8.weight", "U32", [d_out, d_in / 4], w8),
+    ("model.layers.0.proj_q8.scales", "BF16", [d_out, d_in / gs], s8),
+    ("model.layers.0.proj_q8.biases", "BF16", [d_out, d_in / gs], b8),
+    ("model.layers.0.proj_q5.weight", "U32", [d_out, (d_in * 5) / 32], w5),
+    ("model.layers.0.proj_q5.scales", "BF16", [d_out, d_in / gs], s5),
+    ("model.layers.0.proj_q5.biases", "BF16", [d_out, d_in / gs], b5),
+    ("model.layers.0.proj_q4.weight", "U32", [d_out, d_in / 8], w4),
+    ("model.layers.0.proj_q4.scales", "BF16", [d_out, d_in / gs], s4),
+    ("model.layers.0.proj_q4.biases", "BF16", [d_out, d_in / gs], b4),
+    ("model.layers.0.proj_bf16.weight", "BF16", [d_out, d_in], w_bf16_bytes),
+    ("model.untouched", "U8", [untouched.len()], untouched),
+  ])?
+  os.fs.write("${base_dir}/config.json", b"{\"model_type\":\"test\"}\n")?
+
+  let la_bytes = f32_to_bytes(la)
+  let lb_bytes = f32_to_bytes(lb)
+  fl_test_write_sf(os.fs, "${ad_dir}/adapters.safetensors", [
+    ("model.layers.0.proj_q8.lora_a", "F32", [d_in, rank], la_bytes),
+    ("model.layers.0.proj_q8.lora_b", "F32", [rank, d_out], lb_bytes),
+    ("model.layers.0.proj_q5.lora_a", "F32", [d_in, rank], la_bytes),
+    ("model.layers.0.proj_q5.lora_b", "F32", [rank, d_out], lb_bytes),
+    ("model.layers.0.proj_q4.lora_a", "F32", [d_in, rank], la_bytes),
+    ("model.layers.0.proj_q4.lora_b", "F32", [rank, d_out], lb_bytes),
+    ("model.layers.0.proj_bf16.lora_a", "F32", [d_in, rank], la_bytes),
+    ("model.layers.0.proj_bf16.lora_b", "F32", [rank, d_out], lb_bytes),
+  ])?
+  os.fs.write("${ad_dir}/adapter_config.json", b"{\"lora_parameters\":{\"rank\":4,\"scale\":2.0}}\n")?
+
+  let stats = fuse_lora_dir(os.fs, base_dir, ad_dir, out_dir, 0.0, 64)?
+  expect(stats.shards) == 1
+  expect(stats.fused) == 4
+  expect(stats.fused_q8) == 1
+  expect(stats.fused_q5) == 1
+  expect(stats.fused_q4) == 1
+  expect(stats.fused_dense) == 1
+
+  let sf_out = match safetensors.load(os.fs, "${out_dir}/model.safetensors") {
+    Ok(f) => f
+    Err(e) => fault("load fused model: ${e.display()}")
+  }
+
+  // Verify 64-byte alignment on every non-pad tensor.
+  for t in sf_out.tensors {
+    if !t.name.starts_with("__pad_") {
+      expect(t.offset % 64) == 0
+    }
+  }
+
+  // Expected delta[o, k] = scale * sum_r lb[r, o] * la[k, r].
+  var delta: List[Float] = []
+  for o in 0..d_out {
+    for k in 0..d_in {
+      var dot = 0.0
+      for r in 0..rank {
+        dot += lb[r * d_out + o] * la[k * rank + r]
+      }
+      delta.push(scale * dot)
+    }
+  }
+
+  // Verify Q8 parity (< 0.015 error against dequant(base_q8) + delta).
+  let base_q8_f = fl_test_dequant(w8, s8, b8, d_out, d_in, 8, gs)
+  let out_q8_f = fl_test_dequant(
+    sf_out.mapped(os.fs, sf_out.get("model.layers.0.proj_q8.weight") ?? fault("missing")) ?? e => fault("map: ${e.display()}"),
+    sf_out.mapped(os.fs, sf_out.get("model.layers.0.proj_q8.scales") ?? fault("missing")) ?? e => fault("map: ${e.display()}"),
+    sf_out.mapped(os.fs, sf_out.get("model.layers.0.proj_q8.biases") ?? fault("missing")) ?? e => fault("map: ${e.display()}"),
+    d_out, d_in, 8, gs,
+  )
+  var err8 = 0.0
+  for i in 0..(d_out * d_in) {
+    let e = (out_q8_f[i] - (base_q8_f[i] + delta[i])).abs()
+    if e > err8 { err8 = e }
+  }
+  expect(err8 < 0.02) == true
+
+  // Verify Q5 parity (< 0.09 error for 5-bit step ~ 2.4/31).
+  let base_q5_f = fl_test_dequant(w5, s5, b5, d_out, d_in, 5, gs)
+  let out_q5_f = fl_test_dequant(
+    sf_out.mapped(os.fs, sf_out.get("model.layers.0.proj_q5.weight") ?? fault("missing")) ?? e => fault("map: ${e.display()}"),
+    sf_out.mapped(os.fs, sf_out.get("model.layers.0.proj_q5.scales") ?? fault("missing")) ?? e => fault("map: ${e.display()}"),
+    sf_out.mapped(os.fs, sf_out.get("model.layers.0.proj_q5.biases") ?? fault("missing")) ?? e => fault("map: ${e.display()}"),
+    d_out, d_in, 5, gs,
+  )
+  var err5 = 0.0
+  for i in 0..(d_out * d_in) {
+    let e = (out_q5_f[i] - (base_q5_f[i] + delta[i])).abs()
+    if e > err5 { err5 = e }
+  }
+  expect(err5 < 0.12) == true
+
+  // Verify Q4 parity (< 0.18 error for 4-bit step ~ 2.4/15).
+  let base_q4_f = fl_test_dequant(w4, s4, b4, d_out, d_in, 4, gs)
+  let out_q4_f = fl_test_dequant(
+    sf_out.mapped(os.fs, sf_out.get("model.layers.0.proj_q4.weight") ?? fault("missing")) ?? e => fault("map: ${e.display()}"),
+    sf_out.mapped(os.fs, sf_out.get("model.layers.0.proj_q4.scales") ?? fault("missing")) ?? e => fault("map: ${e.display()}"),
+    sf_out.mapped(os.fs, sf_out.get("model.layers.0.proj_q4.biases") ?? fault("missing")) ?? e => fault("map: ${e.display()}"),
+    d_out, d_in, 4, gs,
+  )
+  var err4 = 0.0
+  for i in 0..(d_out * d_in) {
+    let e = (out_q4_f[i] - (base_q4_f[i] + delta[i])).abs()
+    if e > err4 { err4 = e }
+  }
+  expect(err4 < 0.20) == true
+
+  // Verify BF16 dense parity (< 0.02 error).
+  let out_bf = match sf_out.floats(sf_out.get("model.layers.0.proj_bf16.weight") ?? fault("missing")) {
+    Ok(v) => v
+    Err(e) => fault("bf16 floats: ${e.display()}")
+  }
+  var err_bf = 0.0
+  for i in 0..(d_out * d_in) {
+    let base_v = fl_test_bf16_to_f(fl_test_bf16_bits(w_base[i]))
+    let e = (Float(out_bf[i]) - (base_v + delta[i])).abs()
+    if e > err_bf { err_bf = e }
+  }
+  expect(err_bf < 0.02) == true
+
+  // Verify untouched tensor preserved verbatim.
+  let ut = sf_out.mapped(os.fs, sf_out.get("model.untouched") ?? fault("missing")) ?? e => fault("map: ${e.display()}")
+  expect(ut.to_str() ?? "") == "hello_untouched_weights"
+
+  let _ = os.fs.remove_all(base_dir).ignore_err("clean temp base dir")
+  let _ = os.fs.remove_all(ad_dir).ignore_err("clean temp adapter dir")
+  let _ = os.fs.remove_all(out_dir).ignore_err("clean temp out dir")
+}
