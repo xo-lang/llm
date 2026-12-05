@@ -1,0 +1,1438 @@
+// Universal Gated DeltaNet + Qwen4 Hybrid Architecture Forward & Backward Metal Kernels.
+// Covers: Q8/Q5 MLX affine linear backward, causal dilated Conv1D+SiLU, DeltaNet Q/K L2-norm,
+// chunk-checkpointed exact Gated DeltaNet forward/backward (Qwen3.5 & Qwen4), Gated RMSNorm
+// (sigmoid & SiLU), 4-stream GatedResidual Hyper-Connections, PLE Gate, QSA/Shared sigmoid gate,
+// and Top-K renormalized softmax router backward.
+#include <metal_stdlib>
+using namespace metal;
+
+static inline float tq_bf(ushort h) {
+  return as_type<float>(uint(h) << 16);
+}
+
+static inline float tq_silu(float x) {
+  return x / (1.0f + exp(-x));
+}
+
+static inline float tq_dsilu(float x) {
+  float s = 1.0f / (1.0f + exp(-x));
+  return s * (1.0f + x * (1.0f - s));
+}
+
+static inline float tq_sig(float x) {
+  return 1.0f / (1.0f + exp(-x));
+}
+
+// ============================================================================
+// 1. MLX 8-bit & 5-bit Affine Quantized Linear Forward & Backward (group_size = 64)
+//    x: [T, D_in], W: [D_out, D_in], y: [T, D_out], dy: [T, D_out], dx: [T, D_in]
+//    p = [T, D_out, D_in, accumulate]
+// ============================================================================
+
+kernel void fwd_linear_q8(
+    device const float  *x      [[buffer(0)]],
+    device const uint   *w_q8   [[buffer(1)]],
+    device const ushort *scales [[buffer(2)]],
+    device const ushort *biases [[buffer(3)]],
+    device float        *y      [[buffer(4)]],
+    constant uint       *p      [[buffer(30)]],
+    uint idx                    [[thread_position_in_grid]]) {
+  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
+  if (idx >= T * D_out) return;
+  uint t = idx / D_out;
+  uint o = idx % D_out;
+  uint words_per_row = D_in >> 2;
+  uint groups_per_row = D_in >> 6;
+  ulong xoff = ulong(t) * ulong(D_in);
+  ulong wrow = ulong(o) * ulong(words_per_row);
+  ulong grow = ulong(o) * ulong(groups_per_row);
+  float acc = 0.0f;
+  for (uint g = 0u; g < groups_per_row; g++) {
+    float sc = tq_bf(scales[grow + g]);
+    float bi = tq_bf(biases[grow + g]);
+    uint base_k = g << 6;
+    uint base_w = g << 4;
+    for (uint w = 0u; w < 16u; w++) {
+      uint pack = w_q8[wrow + base_w + w];
+      uint k0 = base_k + (w << 2);
+      acc += x[xoff + k0 + 0u] * (float(pack & 255u) * sc + bi);
+      acc += x[xoff + k0 + 1u] * (float((pack >> 8) & 255u) * sc + bi);
+      acc += x[xoff + k0 + 2u] * (float((pack >> 16) & 255u) * sc + bi);
+      acc += x[xoff + k0 + 3u] * (float((pack >> 24) & 255u) * sc + bi);
+    }
+  }
+  y[idx] = accum ? (y[idx] + acc) : acc;
+}
+
+kernel void bwd_q8_dx(
+    device const float  *dy     [[buffer(0)]],
+    device const uint   *w_q8   [[buffer(1)]],
+    device const ushort *scales [[buffer(2)]],
+    device const ushort *biases [[buffer(3)]],
+    device float        *dx     [[buffer(4)]],
+    constant uint       *p      [[buffer(30)]],
+    uint idx                    [[thread_position_in_grid]]) {
+  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
+  if (idx >= T * D_in) return;
+  uint t = idx / D_in;
+  uint k = idx % D_in;
+  uint words_per_row = D_in >> 2;
+  uint groups_per_row = D_in >> 6;
+  uint widx = k >> 2;
+  uint shift = (k & 3u) * 8u;
+  uint gidx = k >> 6;
+  ulong dyoff = ulong(t) * ulong(D_out);
+  float acc = 0.0f;
+  for (uint o = 0u; o < D_out; o++) {
+    uint pack = w_q8[ulong(o) * ulong(words_per_row) + widx];
+    float q = float((pack >> shift) & 255u);
+    ulong goff = ulong(o) * ulong(groups_per_row) + gidx;
+    float w_ok = q * tq_bf(scales[goff]) + tq_bf(biases[goff]);
+    acc += dy[dyoff + o] * w_ok;
+  }
+  dx[idx] = accum ? (dx[idx] + acc) : acc;
+}
+
+// 5-bit MLX affine unpack: 8 values in 5 bytes (group_size = 64 -> 40 bytes/group)
+static inline float tq_unpack5(const device uchar *row_bytes, uint k) {
+  uint ch = k >> 3;
+  uint rem = k & 7u;
+  const device uchar *p = row_bytes + ulong(ch) * 5ul;
+  uint lo = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
+  uint hi = uint(p[4]);
+  uint q = (rem < 6u) ? ((lo >> (rem * 5u)) & 31u)
+         : (rem == 6u) ? (((lo >> 30) | (hi << 2)) & 31u)
+         : ((hi >> 3) & 31u);
+  return float(q);
+}
+
+kernel void fwd_linear_q5(
+    device const float  *x      [[buffer(0)]],
+    device const uchar  *w_q5   [[buffer(1)]],
+    device const ushort *scales [[buffer(2)]],
+    device const ushort *biases [[buffer(3)]],
+    device float        *y      [[buffer(4)]],
+    constant uint       *p      [[buffer(30)]],
+    uint idx                    [[thread_position_in_grid]]) {
+  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
+  if (idx >= T * D_out) return;
+  uint t = idx / D_out;
+  uint o = idx % D_out;
+  uint row_bytes = (D_in >> 3) * 5u;
+  uint groups_per_row = D_in >> 6;
+  ulong xoff = ulong(t) * ulong(D_in);
+  const device uchar *wrow = w_q5 + ulong(o) * ulong(row_bytes);
+  ulong grow = ulong(o) * ulong(groups_per_row);
+  float acc = 0.0f;
+  for (uint k = 0u; k < D_in; k++) {
+    ulong goff = grow + (k >> 6);
+    float w_ok = tq_unpack5(wrow, k) * tq_bf(scales[goff]) + tq_bf(biases[goff]);
+    acc += x[xoff + k] * w_ok;
+  }
+  y[idx] = accum ? (y[idx] + acc) : acc;
+}
+
+kernel void bwd_q5_dx(
+    device const float  *dy     [[buffer(0)]],
+    device const uchar  *w_q5   [[buffer(1)]],
+    device const ushort *scales [[buffer(2)]],
+    device const ushort *biases [[buffer(3)]],
+    device float        *dx     [[buffer(4)]],
+    constant uint       *p      [[buffer(30)]],
+    uint idx                    [[thread_position_in_grid]]) {
+  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
+  if (idx >= T * D_in) return;
+  uint t = idx / D_in;
+  uint k = idx % D_in;
+  uint row_bytes = (D_in >> 3) * 5u;
+  uint groups_per_row = D_in >> 6;
+  uint gidx = k >> 6;
+  ulong dyoff = ulong(t) * ulong(D_out);
+  float acc = 0.0f;
+  for (uint o = 0u; o < D_out; o++) {
+    const device uchar *wrow = w_q5 + ulong(o) * ulong(row_bytes);
+    ulong goff = ulong(o) * ulong(groups_per_row) + gidx;
+    float w_ok = tq_unpack5(wrow, k) * tq_bf(scales[goff]) + tq_bf(biases[goff]);
+    acc += dy[dyoff + o] * w_ok;
+  }
+  dx[idx] = accum ? (dx[idx] + acc) : acc;
+}
+
+// ============================================================================
+// 2. Causal Dilated Depthwise Conv1D (K=4) + SiLU Forward & Backward
+//    Handles BOTH DeltaNet conv1d (dilation=1) AND Qwen4 PLE conv1d (dilation=3)!
+//    x: [T, C], w: [C, 4] (F32), pre: [T, C], out: [T, C]
+//    Forward:  pre[t, c] = sum_{j=0..3} w[c*4 + j] * x[t - (3 - j) * dil, c]
+//              out[t, c] = silu(pre[t, c])
+//    Backward: dv[t, c] = dout[t, c] * dsilu(pre[t, c])
+//              dx[t, c] = sum_{j=0..3} w[c*4 + j] * dv[t + (3 - j) * dil, c]
+//    p = [T, C, dilation]
+// ============================================================================
+
+kernel void fwd_conv1d_silu(
+    device const float *x   [[buffer(0)]],
+    device const float *w   [[buffer(1)]],
+    device float       *pre [[buffer(2)]],
+    device float       *out [[buffer(3)]],
+    constant uint      *p   [[buffer(30)]],
+    uint idx                [[thread_position_in_grid]]) {
+  uint T = p[0], C = p[1], dil = p[2];
+  if (idx >= T * C) return;
+  uint t = idx / C;
+  uint c = idx % C;
+  float v = 0.0f;
+  for (uint j = 0u; j < 4u; j++) {
+    uint back = (3u - j) * dil;
+    if (t >= back) {
+      v += w[ulong(c) * 4ul + j] * x[ulong(t - back) * ulong(C) + c];
+    }
+  }
+  pre[idx] = v;
+  out[idx] = tq_silu(v);
+}
+
+kernel void bwd_conv1d_silu(
+    device const float *pre  [[buffer(0)]],
+    device const float *w    [[buffer(1)]],
+    device const float *dout [[buffer(2)]],
+    device float       *dx   [[buffer(3)]],
+    constant uint      *p    [[buffer(30)]],
+    uint idx                 [[thread_position_in_grid]]) {
+  uint T = p[0], C = p[1], dil = p[2];
+  if (idx >= T * C) return;
+  uint t = idx / C;
+  uint c = idx % C;
+  float acc = 0.0f;
+  for (uint j = 0u; j < 4u; j++) {
+    uint fwd = (3u - j) * dil;
+    uint t2 = t + fwd;
+    if (t2 < T) {
+      ulong off = ulong(t2) * ulong(C) + c;
+      float dv = dout[off] * tq_dsilu(pre[off]);
+      acc += w[ulong(c) * 4ul + j] * dv;
+    }
+  }
+  dx[idx] = acc;
+}
+
+// ============================================================================
+// 3. DeltaNet Q/K Head L2/RMS Normalization Forward & Backward (matches `q35qkb`)
+//    c: [T, cdim] where Q is [0..Hk*Dk), K is [Hk*Dk..2*Hk*Dk), V is [2*Hk*Dk..cdim)
+//    qn: [T, Hk, Dk], kn: [T, Hk, Dk]
+//    r = rsqrt(mean(v^2) + eps / Dk), sc = (is_q ? 1/Dk : 1/sqrt(Dk)) * r
+//    p = [T, Hk, Dk, cdim, as_type<uint>(eps)]
+//    Dispatch: grid = (T * 2 * Hk * 32, 1, 1), tg = (32, 1, 1)
+// ============================================================================
+
+kernel void fwd_qk_l2norm(
+    device const float *c  [[buffer(0)]],
+    device float       *qn [[buffer(1)]],
+    device float       *kn [[buffer(2)]],
+    constant uint      *p  [[buffer(30)]],
+    uint gid               [[threadgroup_position_in_grid]],
+    uint lane              [[thread_index_in_simdgroup]]) {
+  uint T = p[0], Hk = p[1], Dk = p[2], cdim = p[3];
+  float eps = as_type<float>(p[4]);
+  uint total = T * 2u * Hk;
+  if (gid >= total) return;
+
+  uint t = gid / (2u * Hk);
+  uint rem = gid % (2u * Hk);
+  bool is_q = rem < Hk;
+  uint hi = is_q ? rem : (rem - Hk);
+  ulong coff = ulong(t) * ulong(cdim) + ulong(is_q ? 0u : (Hk * Dk)) + ulong(hi) * ulong(Dk);
+  ulong ooff = (ulong(t) * ulong(Hk) + ulong(hi)) * ulong(Dk);
+
+  float ss = 0.0f;
+  for (uint d = lane; d < Dk; d += 32u) {
+    float v = c[coff + d];
+    ss += v * v;
+  }
+  ss = simd_sum(ss);
+  float inv_dk = 1.0f / float(Dk);
+  float r = rsqrt(ss * inv_dk + eps * inv_dk);
+  float mult = is_q ? inv_dk : sqrt(inv_dk);
+  float sc = mult * r;
+  device float *dst = is_q ? qn : kn;
+  for (uint d = lane; d < Dk; d += 32u) {
+    dst[ooff + d] = c[coff + d] * sc;
+  }
+}
+
+kernel void bwd_qk_l2norm(
+    device const float *c   [[buffer(0)]],
+    device const float *dqn [[buffer(1)]],
+    device const float *dkn [[buffer(2)]],
+    device float       *dc  [[buffer(3)]],
+    constant uint      *p   [[buffer(30)]],
+    uint gid                [[threadgroup_position_in_grid]],
+    uint lane               [[thread_index_in_simdgroup]]) {
+  uint T = p[0], Hk = p[1], Dk = p[2], cdim = p[3];
+  float eps = as_type<float>(p[4]);
+  uint total = T * 2u * Hk;
+  if (gid >= total) return;
+
+  uint t = gid / (2u * Hk);
+  uint rem = gid % (2u * Hk);
+  bool is_q = rem < Hk;
+  uint hi = is_q ? rem : (rem - Hk);
+  ulong coff = ulong(t) * ulong(cdim) + ulong(is_q ? 0u : (Hk * Dk)) + ulong(hi) * ulong(Dk);
+  ulong doff = (ulong(t) * ulong(Hk) + ulong(hi)) * ulong(Dk);
+
+  const device float *dy = is_q ? dqn : dkn;
+  float ss = 0.0f;
+  float dot_vdy = 0.0f;
+  for (uint d = lane; d < Dk; d += 32u) {
+    float v = c[coff + d];
+    ss += v * v;
+    dot_vdy += v * dy[doff + d];
+  }
+  ss = simd_sum(ss);
+  dot_vdy = simd_sum(dot_vdy);
+
+  float inv_dk = 1.0f / float(Dk);
+  float r = rsqrt(ss * inv_dk + eps * inv_dk);
+  float mult = is_q ? inv_dk : sqrt(inv_dk);
+  float sc = mult * r;
+  // d(v * mult * r)/dv = mult * r * (dy - (r^2 / Dk) * dot(v, dy) * v)
+  float coeff = (r * r) * inv_dk * dot_vdy;
+  for (uint d = lane; d < Dk; d += 32u) {
+    dc[coff + d] = sc * (dy[doff + d] - coeff * c[coff + d]);
+  }
+}
+
+// ============================================================================
+// 4. Chunk-Checkpointed Exact Gated DeltaNet Forward & Backward (Qwen3.5 & Qwen4)
+//    Supports any Dk <= 128 and chunk_size C <= 32, zero divide-by-g cancellation!
+//    qn, kn: [T, Hk, Dk],  v: [T, Hv, Dv],  a, b: [T, Hv],  alog, dtb: [Hv]
+//    S_ckpt: [num_chunks, Hv, Dv, Dk]
+//    y:      [T, Hv, Dv]
+//    p = [T, Hk, Hv, Dk, Dv, chunk_size]
+//    Dispatch: grid = (Hv * Dv * 32, 1, 1), tg = (32, 1, 1) — 1 SIMD group per (hv, dv)
+// ============================================================================
+
+kernel void fwd_gated_deltanet(
+    device const float *qn     [[buffer(0)]],
+    device const float *kn     [[buffer(1)]],
+    device const float *v      [[buffer(2)]],
+    device const float *a      [[buffer(3)]],
+    device const float *b      [[buffer(4)]],
+    device const float *alog   [[buffer(5)]],
+    device const float *dtb    [[buffer(6)]],
+    device float       *S_ckpt [[buffer(7)]],
+    device float       *y      [[buffer(8)]],
+    constant uint      *p      [[buffer(30)]],
+    uint gid                   [[threadgroup_position_in_grid]],
+    uint lane                  [[thread_index_in_simdgroup]]) {
+  uint T = p[0], Hk = p[1], Hv = p[2], Dk = p[3], Dv = p[4], C = p[5];
+  if (gid >= Hv * Dv) return;
+
+  uint hv = gid / Dv;
+  uint dv = gid % Dv;
+  uint hk = hv / (Hv / Hk);
+  float exp_alog = exp(alog[hv]);
+  float dtb_h = dtb[hv];
+
+  float s_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  ulong row_stride = ulong(Hv) * ulong(Dv) * ulong(Dk);
+  ulong my_row = ulong(gid) * ulong(Dk);
+
+  for (uint t = 0u; t < T; t++) {
+    if ((t % C) == 0u) {
+      ulong ck = ulong(t / C) * row_stride + my_row;
+      for (uint j = 0u; j < 4u; j++) {
+        uint k = lane + j * 32u;
+        if (k < Dk) S_ckpt[ck + k] = s_reg[j];
+      }
+    }
+    float sp_in = a[ulong(t) * ulong(Hv) + hv] + dtb_h;
+    float sp = (sp_in > 20.0f) ? sp_in : log(1.0f + exp(sp_in));
+    float g = exp(-exp_alog * sp);
+    float beta = tq_sig(b[ulong(t) * ulong(Hv) + hv]);
+
+    ulong qk_off = (ulong(t) * ulong(Hk) + ulong(hk)) * ulong(Dk);
+    float mem = 0.0f;
+    for (uint j = 0u; j < 4u; j++) {
+      uint k = lane + j * 32u;
+      if (k < Dk) mem += (s_reg[j] * g) * kn[qk_off + k];
+    }
+    mem = simd_sum(mem);
+
+    float vt = v[ulong(t) * ulong(Hv * Dv) + gid];
+    float delta = (vt - mem) * beta;
+
+    float o = 0.0f;
+    for (uint j = 0u; j < 4u; j++) {
+      uint k = lane + j * 32u;
+      if (k < Dk) {
+        s_reg[j] = s_reg[j] * g + kn[qk_off + k] * delta;
+        o += s_reg[j] * qn[qk_off + k];
+      }
+    }
+    o = simd_sum(o);
+    if (lane == 0u) {
+      y[ulong(t) * ulong(Hv * Dv) + gid] = o;
+    }
+  }
+}
+
+// Exact reverse-mode Gated DeltaNet backward via chunk replay (C <= 32, Dk <= 128).
+// Outputs dq, dk, da, db MUST be zeroed before dispatch!
+// S_chunk scratch: [Hv * Dv, C, Dk] float
+// p = [T, Hk, Hv, Dk, Dv, chunk_size]
+kernel void bwd_gated_deltanet(
+    device const float   *qn      [[buffer(0)]],
+    device const float   *kn      [[buffer(1)]],
+    device const float   *v       [[buffer(2)]],
+    device const float   *a       [[buffer(3)]],
+    device const float   *b       [[buffer(4)]],
+    device const float   *alog    [[buffer(5)]],
+    device const float   *dtb     [[buffer(6)]],
+    device const float   *S_ckpt  [[buffer(7)]],
+    device const float   *dy      [[buffer(8)]],
+    device float         *S_chunk [[buffer(9)]],
+    device atomic<float> *dq      [[buffer(10)]],
+    device atomic<float> *dk      [[buffer(11)]],
+    device float         *dv_out  [[buffer(12)]],
+    device atomic<float> *da      [[buffer(13)]],
+    device atomic<float> *db      [[buffer(14)]],
+    constant uint        *p       [[buffer(30)]],
+    uint gid                      [[threadgroup_position_in_grid]],
+    uint lane                     [[thread_index_in_simdgroup]]) {
+  uint T = p[0], Hk = p[1], Hv = p[2], Dk = p[3], Dv = p[4], C = p[5];
+  if (gid >= Hv * Dv) return;
+
+  uint hv = gid / Dv;
+  uint dv = gid % Dv;
+  uint hk = hv / (Hv / Hk);
+  float exp_alog = exp(alog[hv]);
+  float dtb_h = dtb[hv];
+
+  float ds_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float mem_arr[32];
+  float delta_arr[32];
+
+  ulong ck_stride = ulong(Hv) * ulong(Dv) * ulong(Dk);
+  ulong my_row = ulong(gid) * ulong(Dk);
+  ulong my_chunk_base = ulong(gid) * ulong(C) * ulong(Dk);
+  uint num_chunks = (T + C - 1u) / C;
+
+  for (int ci = int(num_chunks) - 1; ci >= 0; ci--) {
+    uint t0 = uint(ci) * C;
+    uint t1 = min(t0 + C, T);
+    uint clen = t1 - t0;
+
+    // 1. Local forward replay from S_ckpt[ci] -> populate S_chunk[0..clen-1], mem_arr, delta_arr
+    float s_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    ulong ck = ulong(ci) * ck_stride + my_row;
+    for (uint j = 0u; j < 4u; j++) {
+      uint k = lane + j * 32u;
+      if (k < Dk) s_reg[j] = S_ckpt[ck + k];
+    }
+
+    for (uint u = 0u; u < clen; u++) {
+      uint t = t0 + u;
+      ulong sc_off = my_chunk_base + ulong(u) * ulong(Dk);
+      for (uint j = 0u; j < 4u; j++) {
+        uint k = lane + j * 32u;
+        if (k < Dk) S_chunk[sc_off + k] = s_reg[j];
+      }
+      float sp_in = a[ulong(t) * ulong(Hv) + hv] + dtb_h;
+      float sp = (sp_in > 20.0f) ? sp_in : log(1.0f + exp(sp_in));
+      float g = exp(-exp_alog * sp);
+      float beta = tq_sig(b[ulong(t) * ulong(Hv) + hv]);
+      ulong qk_off = (ulong(t) * ulong(Hk) + ulong(hk)) * ulong(Dk);
+
+      float mem = 0.0f;
+      for (uint j = 0u; j < 4u; j++) {
+        uint k = lane + j * 32u;
+        if (k < Dk) mem += (s_reg[j] * g) * kn[qk_off + k];
+      }
+      mem = simd_sum(mem);
+      float vt = v[ulong(t) * ulong(Hv * Dv) + gid];
+      float delta = (vt - mem) * beta;
+      mem_arr[u] = mem;
+      delta_arr[u] = delta;
+
+      for (uint j = 0u; j < 4u; j++) {
+        uint k = lane + j * 32u;
+        if (k < Dk) s_reg[j] = s_reg[j] * g + kn[qk_off + k] * delta;
+      }
+    }
+
+    // 2. Exact reverse-mode sweep over chunk [t1-1 .. t0]
+    for (int ui = int(clen) - 1; ui >= 0; ui--) {
+      uint u = uint(ui);
+      uint t = t0 + u;
+      ulong sc_off = my_chunk_base + ulong(u) * ulong(Dk);
+      ulong qk_off = (ulong(t) * ulong(Hk) + ulong(hk)) * ulong(Dk);
+
+      float sp_in = a[ulong(t) * ulong(Hv) + hv] + dtb_h;
+      float sp = (sp_in > 20.0f) ? sp_in : log(1.0f + exp(sp_in));
+      float sig_sp = (sp_in > 20.0f) ? 1.0f : tq_sig(sp_in);
+      float g = exp(-exp_alog * sp);
+      float dg_da = -g * exp_alog * sig_sp;
+      float beta = tq_sig(b[ulong(t) * ulong(Hv) + hv]);
+
+      float dy_t = dy[ulong(t) * ulong(Hv * Dv) + gid];
+      float vt = v[ulong(t) * ulong(Hv * Dv) + gid];
+      float mem = mem_arr[u];
+      float delta = delta_arr[u];
+
+      float s_prev[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float ddelta = 0.0f;
+      for (uint j = 0u; j < 4u; j++) {
+        uint k = lane + j * 32u;
+        if (k < Dk) {
+          float spv = S_chunk[sc_off + k];
+          s_prev[j] = spv;
+          float kv = kn[qk_off + k];
+          float qv = qn[qk_off + k];
+          float s_cur = spv * g + kv * delta;
+          atomic_fetch_add_explicit(&dq[qk_off + k], dy_t * s_cur, memory_order_relaxed);
+          ds_reg[j] += dy_t * qv;
+          ddelta += ds_reg[j] * kv;
+        }
+      }
+      ddelta = simd_sum(ddelta);
+
+      float b_dd = beta * ddelta;
+      if (lane == 0u) {
+        dv_out[ulong(t) * ulong(Hv * Dv) + gid] = b_dd;
+        float db_val = ddelta * (vt - mem) * beta * (1.0f - beta);
+        atomic_fetch_add_explicit(&db[ulong(t) * ulong(Hv) + hv], db_val, memory_order_relaxed);
+      }
+
+      float dg_sum = 0.0f;
+      for (uint j = 0u; j < 4u; j++) {
+        uint k = lane + j * 32u;
+        if (k < Dk) {
+          float kv = kn[qk_off + k];
+          float spv = s_prev[j];
+          float ds_dec = ds_reg[j] - b_dd * kv;
+          float dk_val = delta * ds_reg[j] - b_dd * (g * spv);
+          atomic_fetch_add_explicit(&dk[qk_off + k], dk_val, memory_order_relaxed);
+          dg_sum += ds_dec * spv;
+          ds_reg[j] = g * ds_dec;
+        }
+      }
+      dg_sum = simd_sum(dg_sum);
+      if (lane == 0u) {
+        atomic_fetch_add_explicit(&da[ulong(t) * ulong(Hv) + hv], dg_sum * dg_da, memory_order_relaxed);
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 5. Gated RMSNorm Forward & Backward (`out = rmsnorm(y, w) * act(z)`)
+//    use_sigmoid = 1 for Qwen4 (`sigmoid(z)`), 0 for Qwen3.5 (`silu(z)`).
+//    y, z, out, dy, dz: [N, Dv], w: [Dv] (F32)
+//    p = [N, Dv, as_type<uint>(eps), use_sigmoid]
+//    Dispatch: grid = (N * 32, 1, 1), tg = (32, 1, 1)
+// ============================================================================
+
+kernel void fwd_gnorm_gated(
+    device const float *y   [[buffer(0)]],
+    device const float *z   [[buffer(1)]],
+    device const float *w   [[buffer(2)]],
+    device float       *out [[buffer(3)]],
+    constant uint      *p   [[buffer(30)]],
+    uint gid                [[threadgroup_position_in_grid]],
+    uint lane               [[thread_index_in_simdgroup]]) {
+  uint N = p[0], Dv = p[1], use_sig = p[3];
+  float eps = as_type<float>(p[2]);
+  if (gid >= N) return;
+  ulong off = ulong(gid) * ulong(Dv);
+  float ss = 0.0f;
+  for (uint d = lane; d < Dv; d += 32u) {
+    float v = y[off + d];
+    ss += v * v;
+  }
+  float r = rsqrt(simd_sum(ss) / float(Dv) + eps);
+  for (uint d = lane; d < Dv; d += 32u) {
+    float zv = z[off + d];
+    float act = use_sig ? tq_sig(zv) : tq_silu(zv);
+    out[off + d] = y[off + d] * r * w[d] * act;
+  }
+}
+
+kernel void bwd_gnorm_gated(
+    device const float *y    [[buffer(0)]],
+    device const float *z    [[buffer(1)]],
+    device const float *w    [[buffer(2)]],
+    device const float *dout [[buffer(3)]],
+    device float       *dy   [[buffer(4)]],
+    device float       *dz   [[buffer(5)]],
+    constant uint      *p    [[buffer(30)]],
+    uint gid                 [[threadgroup_position_in_grid]],
+    uint lane                [[thread_index_in_simdgroup]]) {
+  uint N = p[0], Dv = p[1], use_sig = p[3];
+  float eps = as_type<float>(p[2]);
+  if (gid >= N) return;
+  ulong off = ulong(gid) * ulong(Dv);
+  float ss = 0.0f;
+  float dot_yr = 0.0f;
+  for (uint d = lane; d < Dv; d += 32u) {
+    float yv = y[off + d];
+    float zv = z[off + d];
+    float act = use_sig ? tq_sig(zv) : tq_silu(zv);
+    ss += yv * yv;
+    dot_yr += yv * (dout[off + d] * act * w[d]);
+  }
+  ss = simd_sum(ss);
+  dot_yr = simd_sum(dot_yr);
+  float r = rsqrt(ss / float(Dv) + eps);
+  float mean_dot = (r * r / float(Dv)) * dot_yr;
+  for (uint d = lane; d < Dv; d += 32u) {
+    float yv = y[off + d];
+    float zv = z[off + d];
+    float act = use_sig ? tq_sig(zv) : tq_silu(zv);
+    float dact = use_sig ? (act * (1.0f - act)) : tq_dsilu(zv);
+    float wv = w[d];
+    float dov = dout[off + d];
+    dz[off + d] = dov * (yv * r * wv) * dact;
+    dy[off + d] = r * (dov * act * wv - mean_dot * yv);
+  }
+}
+
+// ============================================================================
+// 6. Qwen4 4-Stream Hyper-Connection Forward & Backward
+//    Group RMSNorm: x [T, hc, D], w [hc, D] (F32) -> out [T, hc, D]
+//    p = [T, D, hc, as_type<uint>(eps)]
+// ============================================================================
+
+kernel void fwd_q4_grms(
+    device const float *x   [[buffer(0)]],
+    device const float *w   [[buffer(1)]],
+    device float       *out [[buffer(2)]],
+    constant uint      *p   [[buffer(30)]],
+    uint gid                [[threadgroup_position_in_grid]],
+    uint lane               [[thread_index_in_simdgroup]]) {
+  uint T = p[0], D = p[1], hc = p[2];
+  float eps = as_type<float>(p[3]);
+  if (gid >= T * hc) return;
+  uint c = gid % hc;
+  ulong xoff = ulong(gid) * ulong(D);
+  ulong woff = ulong(c) * ulong(D);
+  float ss = 0.0f;
+  for (uint d = lane; d < D; d += 32u) {
+    float v = x[xoff + d];
+    ss += v * v;
+  }
+  float r = rsqrt(simd_sum(ss) / float(D) + eps);
+  for (uint d = lane; d < D; d += 32u) {
+    out[xoff + d] = x[xoff + d] * r * w[woff + d];
+  }
+}
+
+kernel void bwd_q4_grms(
+    device const float *x   [[buffer(0)]],
+    device const float *w   [[buffer(1)]],
+    device const float *dy  [[buffer(2)]],
+    device float       *dx  [[buffer(3)]],
+    constant uint      *p   [[buffer(30)]],
+    uint gid                [[threadgroup_position_in_grid]],
+    uint lane               [[thread_index_in_simdgroup]]) {
+  uint T = p[0], D = p[1], hc = p[2];
+  float eps = as_type<float>(p[3]);
+  if (gid >= T * hc) return;
+  uint c = gid % hc;
+  ulong xoff = ulong(gid) * ulong(D);
+  ulong woff = ulong(c) * ulong(D);
+  float ss = 0.0f;
+  float dot_x = 0.0f;
+  for (uint d = lane; d < D; d += 32u) {
+    float xv = x[xoff + d];
+    ss += xv * xv;
+    dot_x += xv * dy[xoff + d] * w[woff + d];
+  }
+  ss = simd_sum(ss);
+  dot_x = simd_sum(dot_x);
+  float r = rsqrt(ss / float(D) + eps);
+  float coeff = (r * r / float(D)) * dot_x;
+  for (uint d = lane; d < D; d += 32u) {
+    dx[xoff + d] = r * (dy[xoff + d] * w[woff + d] - coeff * x[xoff + d]);
+  }
+}
+
+// hc_down_act forward & backward:
+//   raw: [T, rows], low: [T, lr], inj: [T, hc] (when rows == lr + hc)
+//   p = [T, lr, rows, hc]
+kernel void fwd_q4_hc_down_act(
+    device const float *raw [[buffer(0)]],
+    device float       *low [[buffer(1)]],
+    device float       *inj [[buffer(2)]],
+    constant uint      *p   [[buffer(30)]],
+    uint idx                [[thread_position_in_grid]]) {
+  uint T = p[0], lr = p[1], rows = p[2], hc = p[3];
+  if (idx >= T * rows) return;
+  uint t = idx / rows;
+  uint r = idx % rows;
+  float sc = raw[idx] / float(hc);
+  if (r < lr) {
+    low[ulong(t) * ulong(lr) + r] = tq_silu(sc);
+  } else {
+    inj[ulong(t) * ulong(hc) + (r - lr)] = 2.0f * tq_sig(sc);
+  }
+}
+
+kernel void bwd_q4_hc_down_act(
+    device const float *raw  [[buffer(0)]],
+    device const float *dlow [[buffer(1)]],
+    device const float *dinj [[buffer(2)]],
+    device float       *draw [[buffer(3)]],
+    constant uint      *p    [[buffer(30)]],
+    uint idx                 [[thread_position_in_grid]]) {
+  uint T = p[0], lr = p[1], rows = p[2], hc = p[3];
+  if (idx >= T * rows) return;
+  uint t = idx / rows;
+  uint r = idx % rows;
+  float inv_hc = 1.0f / float(hc);
+  float sc = raw[idx] * inv_hc;
+  if (r < lr) {
+    draw[idx] = dlow[ulong(t) * ulong(lr) + r] * tq_dsilu(sc) * inv_hc;
+  } else {
+    float s = tq_sig(sc);
+    draw[idx] = dinj[ulong(t) * ulong(hc) + (r - lr)] * (2.0f * s * (1.0f - s)) * inv_hc;
+  }
+}
+
+// hc_up_mix forward & backward:
+//   up_raw, normed: [T, hc, D], mixed: [T, D]
+//   p = [T, D, hc]
+kernel void fwd_q4_hc_up_mix(
+    device const float *up_raw [[buffer(0)]],
+    device const float *normed [[buffer(1)]],
+    device float       *mixed  [[buffer(2)]],
+    constant uint      *p      [[buffer(30)]],
+    uint idx                   [[thread_position_in_grid]]) {
+  uint T = p[0], D = p[1], hc = p[2];
+  if (idx >= T * D) return;
+  uint t = idx / D;
+  uint d = idx % D;
+  ulong base = ulong(t) * ulong(hc * D);
+  float acc = 0.0f;
+  for (uint c = 0u; c < hc; c++) {
+    ulong off = base + ulong(c) * ulong(D) + d;
+    acc += tq_sig(up_raw[off]) * normed[off];
+  }
+  mixed[idx] = acc / float(hc);
+}
+
+kernel void bwd_q4_hc_up_mix(
+    device const float *up_raw  [[buffer(0)]],
+    device const float *normed  [[buffer(1)]],
+    device const float *dmixed  [[buffer(2)]],
+    device float       *dup_raw [[buffer(3)]],
+    device float       *dnormed [[buffer(4)]],
+    constant uint      *p       [[buffer(30)]],
+    uint idx                    [[thread_position_in_grid]]) {
+  uint T = p[0], D = p[1], hc = p[2];
+  if (idx >= T * hc * D) return;
+  uint t = idx / (hc * D);
+  uint d = idx % D;
+  float dm = dmixed[ulong(t) * ulong(D) + d] / float(hc);
+  float s = tq_sig(up_raw[idx]);
+  dnormed[idx] = dm * s;
+  dup_raw[idx] = dm * normed[idx] * s * (1.0f - s);
+}
+
+// inject backward: H[t, c, d] += x[t, d] * inj[t, c]
+//   Given dH [T, hc, D], x [T, D], inj [T, hc]:
+//   dx[t, d] = sum_c dH[t, c, d] * inj[t, c]
+//   dinj[t, c] = sum_d dH[t, c, d] * x[t, d]
+//   p = [T, D, hc]
+//   bwd_q4_inject_dx:   grid = T * D
+//   bwd_q4_inject_dinj: grid = T * hc * 32, tg = 32
+kernel void bwd_q4_inject_dx(
+    device const float *dH  [[buffer(0)]],
+    device const float *inj [[buffer(1)]],
+    device float       *dx  [[buffer(2)]],
+    constant uint      *p   [[buffer(30)]],
+    uint idx                [[thread_position_in_grid]]) {
+  uint T = p[0], D = p[1], hc = p[2];
+  if (idx >= T * D) return;
+  uint t = idx / D;
+  uint d = idx % D;
+  ulong base = ulong(t) * ulong(hc * D);
+  float acc = 0.0f;
+  for (uint c = 0u; c < hc; c++) {
+    acc += dH[base + ulong(c) * ulong(D) + d] * inj[ulong(t) * ulong(hc) + c];
+  }
+  dx[idx] = acc;
+}
+
+kernel void bwd_q4_inject_dinj(
+    device const float *dH   [[buffer(0)]],
+    device const float *x    [[buffer(1)]],
+    device float       *dinj [[buffer(2)]],
+    constant uint      *p    [[buffer(30)]],
+    uint gid                 [[threadgroup_position_in_grid]],
+    uint lane                [[thread_index_in_simdgroup]]) {
+  uint T = p[0], D = p[1], hc = p[2];
+  if (gid >= T * hc) return;
+  uint t = gid / hc;
+  ulong hoff = ulong(gid) * ulong(D);
+  ulong xoff = ulong(t) * ulong(D);
+  float acc = 0.0f;
+  for (uint d = lane; d < D; d += 32u) {
+    acc += dH[hoff + d] * x[xoff + d];
+  }
+  acc = simd_sum(acc);
+  if (lane == 0u) dinj[gid] = acc;
+}
+
+// ============================================================================
+// 7. Qwen4 PLE Gate Backward & Sigmoid-Mul Backward (QSA gate + shared expert gate)
+//    PLE gate forward:
+//      g = dot(key[t, c], query[t, c]) / sqrt(D)
+//      sg = sign(g) * sqrt(max(|g|, 1e-6))
+//      sig = sigmoid(sg)
+//      gated[t, c, d] = sig * val[t, d]
+//    p = [T, D, hc]
+//    Dispatch: grid = (T * hc * 32, 1, 1), tg = (32, 1, 1); dval MUST be zeroed!
+// ============================================================================
+
+kernel void fwd_q4_ple_gate(
+    device const float *key   [[buffer(0)]],
+    device const float *query [[buffer(1)]],
+    device const float *val   [[buffer(2)]],
+    device float       *gated [[buffer(3)]],
+    constant uint      *p     [[buffer(30)]],
+    uint gid                  [[threadgroup_position_in_grid]],
+    uint lane                 [[thread_index_in_simdgroup]]) {
+  uint T = p[0], D = p[1], hc = p[2];
+  if (gid >= T * hc) return;
+  uint t = gid / hc;
+  ulong row = ulong(gid) * ulong(D);
+  ulong vrow = ulong(t) * ulong(D);
+  float acc = 0.0f;
+  for (uint d = lane; d < D; d += 32u) {
+    acc += key[row + d] * query[row + d];
+  }
+  float g = simd_sum(acc) * rsqrt(float(D));
+  float sg = (g >= 0.0f ? 1.0f : -1.0f) * sqrt(max(fabs(g), 1e-6f));
+  float sig = tq_sig(sg);
+  for (uint d = lane; d < D; d += 32u) {
+    gated[row + d] = val[vrow + d] * sig;
+  }
+}
+
+kernel void bwd_q4_ple_gate(
+    device const float   *key    [[buffer(0)]],
+    device const float   *query  [[buffer(1)]],
+    device const float   *val    [[buffer(2)]],
+    device const float   *dgated [[buffer(3)]],
+    device float         *dkey   [[buffer(4)]],
+    device float         *dquery [[buffer(5)]],
+    device atomic<float> *dval   [[buffer(6)]],
+    constant uint        *p      [[buffer(30)]],
+    uint gid                     [[threadgroup_position_in_grid]],
+    uint lane                    [[thread_index_in_simdgroup]]) {
+  uint T = p[0], D = p[1], hc = p[2];
+  if (gid >= T * hc) return;
+  uint t = gid / hc;
+  ulong row = ulong(gid) * ulong(D);
+  ulong vrow = ulong(t) * ulong(D);
+  float acc = 0.0f;
+  float dsig = 0.0f;
+  for (uint d = lane; d < D; d += 32u) {
+    acc += key[row + d] * query[row + d];
+    dsig += dgated[row + d] * val[vrow + d];
+  }
+  float inv_sqrt_d = rsqrt(float(D));
+  float g = simd_sum(acc) * inv_sqrt_d;
+  dsig = simd_sum(dsig);
+  float abs_g = fabs(g);
+  float root = sqrt(max(abs_g, 1e-6f));
+  float sg = (g >= 0.0f ? 1.0f : -1.0f) * root;
+  float sig = tq_sig(sg);
+  float dsg_dg = (abs_g > 1e-6f) ? (0.5f / root) : 0.0f;
+  float dg = dsig * sig * (1.0f - sig) * dsg_dg * inv_sqrt_d;
+  for (uint d = lane; d < D; d += 32u) {
+    dkey[row + d] = dg * query[row + d];
+    dquery[row + d] = dg * key[row + d];
+    atomic_fetch_add_explicit(&dval[vrow + d], dgated[row + d] * sig, memory_order_relaxed);
+  }
+}
+
+// Elementwise sigmoid-gated multiply backward: y = a * sigmoid(b)
+//   p = [N]
+kernel void bwd_q4_sig_mul(
+    device const float *a  [[buffer(0)]],
+    device const float *b  [[buffer(1)]],
+    device const float *dy [[buffer(2)]],
+    device float       *da [[buffer(3)]],
+    device float       *db [[buffer(4)]],
+    constant uint      *p  [[buffer(30)]],
+    uint idx               [[thread_position_in_grid]]) {
+  uint N = p[0];
+  if (idx >= N) return;
+  float s = tq_sig(b[idx]);
+  float dyv = dy[idx];
+  da[idx] = dyv * s;
+  db[idx] = dyv * a[idx] * s * (1.0f - s);
+}
+
+// Top-K renormalized softmax backward for MoE router:
+//   Given sel_i [T, K], sel_w [T, K], dsel_w [T, K] -> dlogits [T, E] (zeroed before dispatch)
+//   For selected k in 0..K-1: dlogits[t, sel_i[t,k]] = sel_w[t,k] * (dsel_w[t,k] - sum_j sel_w[t,j] * dsel_w[t,j])
+//   p = [T, E, K]
+//   Dispatch: grid = T * 32, tg = 32
+kernel void bwd_q4_topk_softmax(
+    device const uint  *sel_i   [[buffer(0)]],
+    device const float *sel_w   [[buffer(1)]],
+    device const float *dsel_w  [[buffer(2)]],
+    device float       *dlogits [[buffer(3)]],
+    constant uint      *p       [[buffer(30)]],
+    uint gid                    [[threadgroup_position_in_grid]],
+    uint lane                   [[thread_index_in_simdgroup]]) {
+  uint T = p[0], E = p[1], K = p[2];
+  if (gid >= T) return;
+  ulong soff = ulong(gid) * ulong(K);
+  float dot_wd = 0.0f;
+  for (uint k = lane; k < K; k += 32u) {
+    dot_wd += sel_w[soff + k] * dsel_w[soff + k];
+  }
+  dot_wd = simd_sum(dot_wd);
+  ulong loff = ulong(gid) * ulong(E);
+  for (uint k = lane; k < K; k += 32u) {
+    uint e = sel_i[soff + k];
+    if (e < E) {
+      dlogits[loff + e] = sel_w[soff + k] * (dsel_w[soff + k] - dot_wd);
+    }
+  }
+}
+
+// ============================================================================
+// 8. Qwen4 Hybrid Graph Glue & Sparse MoE Forward/Backward Kernels
+// ============================================================================
+
+// Tile token embeddings [T, D] into 4-stream hyper-connection state H [T, hc, D]
+// p = [T, D, hc]
+kernel void fwd_q4_tile_hc(
+    device const float *emb [[buffer(0)]],
+    device float       *H   [[buffer(1)]],
+    constant uint      *p   [[buffer(30)]],
+    uint idx                [[thread_position_in_grid]]) {
+  uint T = p[0], D = p[1], hc = p[2];
+  if (idx >= T * hc * D) return;
+  uint t = idx / (hc * D);
+  uint d = idx % D;
+  H[idx] = emb[ulong(t) * ulong(D) + d];
+}
+
+// Forward inject: H[t, c, d] += x[t, d] * inj[t, c]. p = [T, D, hc]
+kernel void fwd_q4_inject(
+    device float       *H   [[buffer(0)]],
+    device const float *x   [[buffer(1)]],
+    device const float *inj [[buffer(2)]],
+    constant uint      *p   [[buffer(30)]],
+    uint idx                [[thread_position_in_grid]]) {
+  uint T = p[0], D = p[1], hc = p[2];
+  if (idx >= T * hc * D) return;
+  uint t = idx / (hc * D);
+  uint rem = idx % (hc * D);
+  uint c = rem / D;
+  uint d = rem % D;
+  H[idx] += x[ulong(t) * ulong(D) + d] * inj[ulong(t) * ulong(hc) + c];
+}
+
+// Split/merge interleaved QSA q_raw [T, Hq, 2*Hd] <-> q_pre [T, Hq, Hd] + gate [T, Hq, Hd]
+// p = [T, Hq, Hd]
+kernel void fwd_q4_split_qg(
+    device const float *qraw  [[buffer(0)]],
+    device float       *qpre  [[buffer(1)]],
+    device float       *gate  [[buffer(2)]],
+    constant uint      *p     [[buffer(30)]],
+    uint idx                  [[thread_position_in_grid]]) {
+  uint T = p[0], Hq = p[1], Hd = p[2];
+  if (idx >= T * Hq * Hd) return;
+  uint th = idx / Hd;
+  uint d = idx % Hd;
+  ulong raw_base = ulong(th) * ulong(2u * Hd);
+  qpre[idx] = qraw[raw_base + d];
+  gate[idx] = qraw[raw_base + Hd + d];
+}
+
+kernel void bwd_q4_split_qg(
+    device const float *dqpre [[buffer(0)]],
+    device const float *dgate [[buffer(1)]],
+    device float       *dqraw [[buffer(2)]],
+    constant uint      *p     [[buffer(30)]],
+    uint idx                  [[thread_position_in_grid]]) {
+  uint T = p[0], Hq = p[1], Hd = p[2];
+  if (idx >= T * Hq * Hd) return;
+  uint th = idx / Hd;
+  uint d = idx % Hd;
+  ulong raw_base = ulong(th) * ulong(2u * Hd);
+  dqraw[raw_base + d] = dqpre[idx];
+  dqraw[raw_base + Hd + d] = dgate[idx];
+}
+
+// Elementwise sigmoid-gated multiply forward: y = a * sigmoid(b). p = [N]
+kernel void fwd_q4_sig_mul(
+    device const float *a [[buffer(0)]],
+    device const float *b [[buffer(1)]],
+    device float       *y [[buffer(2)]],
+    constant uint      *p [[buffer(30)]],
+    uint idx              [[thread_position_in_grid]]) {
+  uint N = p[0];
+  if (idx >= N) return;
+  y[idx] = a[idx] * tq_sig(b[idx]);
+}
+
+// Slice/scatter V [T, vdim] from/to DeltaNet c [T, cdim] at offset v_off = 2*Hk*Dk
+// p = [T, cdim, v_off, vdim]
+kernel void fwd_q4_slice_v(
+    device const float *c [[buffer(0)]],
+    device float       *v [[buffer(1)]],
+    constant uint      *p [[buffer(30)]],
+    uint idx              [[thread_position_in_grid]]) {
+  uint T = p[0], cdim = p[1], v_off = p[2], vdim = p[3];
+  if (idx >= T * vdim) return;
+  uint t = idx / vdim;
+  uint d = idx % vdim;
+  v[idx] = c[ulong(t) * ulong(cdim) + v_off + d];
+}
+
+kernel void bwd_q4_scatter_v(
+    device const float *dv [[buffer(0)]],
+    device float       *dc [[buffer(1)]],
+    constant uint      *p  [[buffer(30)]],
+    uint idx               [[thread_position_in_grid]]) {
+  uint T = p[0], cdim = p[1], v_off = p[2], vdim = p[3];
+  if (idx >= T * vdim) return;
+  uint t = idx / vdim;
+  uint d = idx % vdim;
+  dc[ulong(t) * ulong(cdim) + v_off + d] = dv[idx];
+}
+
+// Scalar shared-expert sigmoid gate forward & backward:
+//   out[t, d] = sh_down[t, d] * sigmoid(sg1[t])
+//   p = [T, D]
+kernel void fwd_q4_sh_gate(
+    device const float *sh_down [[buffer(0)]],
+    device const float *sg1     [[buffer(1)]],
+    device float       *out     [[buffer(2)]],
+    constant uint      *p       [[buffer(30)]],
+    uint idx                    [[thread_position_in_grid]]) {
+  uint T = p[0], D = p[1];
+  if (idx >= T * D) return;
+  uint t = idx / D;
+  out[idx] = sh_down[idx] * tq_sig(sg1[t]);
+}
+
+// Dispatch: grid = T * 32, tg = 32
+kernel void bwd_q4_sh_gate(
+    device const float *sh_down  [[buffer(0)]],
+    device const float *sg1      [[buffer(1)]],
+    device const float *dout     [[buffer(2)]],
+    device float       *dsh_down [[buffer(3)]],
+    device float       *dsg1     [[buffer(4)]],
+    constant uint      *p        [[buffer(30)]],
+    uint gid                     [[threadgroup_position_in_grid]],
+    uint lane                    [[thread_index_in_simdgroup]]) {
+  uint T = p[0], D = p[1];
+  if (gid >= T) return;
+  float s = tq_sig(sg1[gid]);
+  ulong row = ulong(gid) * ulong(D);
+  float acc = 0.0f;
+  for (uint d = lane; d < D; d += 32u) {
+    float dov = dout[row + d];
+    dsh_down[row + d] = dov * s;
+    acc += dov * sh_down[row + d];
+  }
+  acc = simd_sum(acc);
+  if (lane == 0u) dsg1[gid] = acc * s * (1.0f - s);
+}
+
+// Top-K renormalized softmax forward for MoE router:
+//   logits [T, E] -> sel_i [T, K], sel_w [T, K]
+//   p = [T, E, K]; Dispatch: grid = T * 32, tg = 32 (works for any E, K <= 16)
+kernel void fwd_q4_topk_softmax(
+    device const float *logits [[buffer(0)]],
+    device uint        *sel_i  [[buffer(1)]],
+    device float       *sel_w  [[buffer(2)]],
+    constant uint      *p      [[buffer(30)]],
+    uint gid                   [[threadgroup_position_in_grid]],
+    uint lane                  [[thread_index_in_simdgroup]]) {
+  uint T = p[0], E = p[1], K = p[2];
+  if (gid >= T) return;
+  const device float *sc = logits + ulong(gid) * ulong(E);
+  device uint *oi = sel_i + ulong(gid) * ulong(K);
+  device float *ow = sel_w + ulong(gid) * ulong(K);
+
+  uint picked_i[16];
+  float picked_v[16];
+  for (uint k = 0u; k < K; k++) {
+    float best_v = -INFINITY;
+    uint best_e = 0u;
+    for (uint e = lane; e < E; e += 32u) {
+      bool used = false;
+      for (uint j = 0u; j < k; j++) {
+        if (picked_i[j] == e) used = true;
+      }
+      if (!used) {
+        float v = sc[e];
+        if (v > best_v) { best_v = v; best_e = e; }
+      }
+    }
+    float gmax = simd_max(best_v);
+    uint cand = (best_v == gmax) ? best_e : 0xFFFFFFFFu;
+    uint win_e = simd_min(cand);
+    picked_i[k] = win_e;
+    picked_v[k] = gmax;
+  }
+  if (lane == 0u) {
+    float mx = picked_v[0];
+    float sum_e = 0.0f;
+    for (uint k = 0u; k < K; k++) {
+      picked_v[k] = exp(picked_v[k] - mx);
+      sum_e += picked_v[k];
+    }
+    for (uint k = 0u; k < K; k++) {
+      oi[k] = picked_i[k];
+      ow[k] = picked_v[k] / sum_e;
+    }
+  }
+}
+
+// Sparse MoE Top-K expert forward & backward (F32 version for tests, Q4/Q5 version for real Qwen4-35B!)
+// F32 forward: x [T, H], eg [E, I, H], eu [E, I, H], ed [E, H, I], sel_i [T, K], sel_w [T, K]
+//   -> g_out [T, K, I], u_out [T, K, I], m_out [T, K, I], part [T, K, H], moe_out [T, H]
+// p = [T, H, I, K]
+kernel void fwd_q4_moe_gu_f32(
+    device const float *x     [[buffer(0)]],
+    device const float *eg    [[buffer(1)]],
+    device const float *eu    [[buffer(2)]],
+    device const uint  *sel_i [[buffer(3)]],
+    device float       *g_out [[buffer(4)]],
+    device float       *u_out [[buffer(5)]],
+    device float       *m_out [[buffer(6)]],
+    constant uint      *p     [[buffer(30)]],
+    uint idx                  [[thread_position_in_grid]]) {
+  uint T = p[0], H = p[1], I = p[2], K = p[3];
+  if (idx >= T * K * I) return;
+  uint tk = idx / I;
+  uint i = idx % I;
+  uint t = tk / K;
+  uint e = sel_i[tk];
+  ulong xoff = ulong(t) * ulong(H);
+  ulong woff = (ulong(e) * ulong(I) + ulong(i)) * ulong(H);
+  float ag = 0.0f, au = 0.0f;
+  for (uint h = 0u; h < H; h++) {
+    float xv = x[xoff + h];
+    ag += xv * eg[woff + h];
+    au += xv * eu[woff + h];
+  }
+  g_out[idx] = ag;
+  u_out[idx] = au;
+  m_out[idx] = tq_silu(ag) * au;
+}
+
+kernel void fwd_q4_moe_down_f32(
+    device const float *m_in  [[buffer(0)]],
+    device const float *ed    [[buffer(1)]],
+    device const uint  *sel_i [[buffer(2)]],
+    device float       *part  [[buffer(3)]],
+    constant uint      *p     [[buffer(30)]],
+    uint idx                  [[thread_position_in_grid]]) {
+  uint T = p[0], H = p[1], I = p[2], K = p[3];
+  if (idx >= T * K * H) return;
+  uint tk = idx / H;
+  uint h = idx % H;
+  uint e = sel_i[tk];
+  ulong moff = ulong(tk) * ulong(I);
+  ulong woff = (ulong(e) * ulong(H) + ulong(h)) * ulong(I);
+  float acc = 0.0f;
+  for (uint i = 0u; i < I; i++) {
+    acc += m_in[moff + i] * ed[woff + i];
+  }
+  part[idx] = acc;
+}
+
+// Weighted reduce: moe_out[t, h] = sum_k sel_w[t, k] * part[t, k, h]. p = [T, H, K]
+kernel void fwd_q4_moe_reduce(
+    device const float *part    [[buffer(0)]],
+    device const float *sel_w   [[buffer(1)]],
+    device float       *moe_out [[buffer(2)]],
+    constant uint      *p       [[buffer(30)]],
+    uint idx                    [[thread_position_in_grid]]) {
+  uint T = p[0], H = p[1], K = p[2];
+  if (idx >= T * H) return;
+  uint t = idx / H;
+  uint h = idx % H;
+  float acc = 0.0f;
+  for (uint k = 0u; k < K; k++) {
+    uint tk = t * K + k;
+    acc += sel_w[tk] * part[ulong(tk) * ulong(H) + h];
+  }
+  moe_out[idx] = acc;
+}
+
+// MoE reduce backward: dsel_w[t, k] = dot(dmoe[t], part[t, k]). Grid = T * K * 32, tg = 32. p = [T, H, K]
+kernel void bwd_q4_moe_dselw(
+    device const float *part   [[buffer(0)]],
+    device const float *dmoe   [[buffer(1)]],
+    device float       *dsel_w [[buffer(2)]],
+    constant uint      *p      [[buffer(30)]],
+    uint gid                   [[threadgroup_position_in_grid]],
+    uint lane                  [[thread_index_in_simdgroup]]) {
+  uint T = p[0], H = p[1], K = p[2];
+  if (gid >= T * K) return;
+  uint t = gid / K;
+  ulong poff = ulong(gid) * ulong(H);
+  ulong doff = ulong(t) * ulong(H);
+  float acc = 0.0f;
+  for (uint h = lane; h < H; h += 32u) {
+    acc += part[poff + h] * dmoe[doff + h];
+  }
+  acc = simd_sum(acc);
+  if (lane == 0u) dsel_w[gid] = acc;
+}
+
+// F32 MoE expert backward: (dmoe, sel_i, sel_w, g_in, u_in, eg, eu, ed) -> dm, dg, du, dx_moe (accumulated!)
+// Step 1: dm[tk, i] = sel_w[tk] * sum_h dmoe[t, h] * ed[e, h, i] -> dg[tk, i], du[tk, i]
+// p = [T, H, I, K]
+kernel void bwd_q4_moe_down_f32(
+    device const float *dmoe  [[buffer(0)]],
+    device const float *ed    [[buffer(1)]],
+    device const uint  *sel_i [[buffer(2)]],
+    device const float *sel_w [[buffer(3)]],
+    device const float *g_in  [[buffer(4)]],
+    device const float *u_in  [[buffer(5)]],
+    device float       *dg    [[buffer(6)]],
+    device float       *du    [[buffer(7)]],
+    constant uint      *p     [[buffer(30)]],
+    uint idx                  [[thread_position_in_grid]]) {
+  uint T = p[0], H = p[1], I = p[2], K = p[3];
+  if (idx >= T * K * I) return;
+  uint tk = idx / I;
+  uint i = idx % I;
+  uint t = tk / K;
+  uint e = sel_i[tk];
+  float sw = sel_w[tk];
+  ulong doff = ulong(t) * ulong(H);
+  ulong ebase = ulong(e) * ulong(H) * ulong(I);
+  float dm = 0.0f;
+  for (uint h = 0u; h < H; h++) {
+    dm += dmoe[doff + h] * ed[ebase + ulong(h) * ulong(I) + i];
+  }
+  dm *= sw;
+  float gv = g_in[idx];
+  float uv = u_in[idx];
+  dg[idx] = dm * uv * tq_dsilu(gv);
+  du[idx] = dm * tq_silu(gv);
+}
+
+// Step 2: dx[t, h] += sum_{k, i} (dg[tk, i] * eg[e, i, h] + du[tk, i] * eu[e, i, h])
+// p = [T, H, I, K]
+kernel void bwd_q4_moe_gu_f32(
+    device const float *dg    [[buffer(0)]],
+    device const float *du    [[buffer(1)]],
+    device const float *eg    [[buffer(2)]],
+    device const float *eu    [[buffer(3)]],
+    device const uint  *sel_i [[buffer(4)]],
+    device float       *dx    [[buffer(5)]],
+    constant uint      *p     [[buffer(30)]],
+    uint idx                  [[thread_position_in_grid]]) {
+  uint T = p[0], H = p[1], I = p[2], K = p[3];
+  if (idx >= T * H) return;
+  uint t = idx / H;
+  uint h = idx % H;
+  float acc = 0.0f;
+  for (uint k = 0u; k < K; k++) {
+    uint tk = t * K + k;
+    uint e = sel_i[tk];
+    ulong dgoff = ulong(tk) * ulong(I);
+    ulong ebase = ulong(e) * ulong(I) * ulong(H);
+    for (uint i = 0u; i < I; i++) {
+      ulong woff = ebase + ulong(i) * ulong(H) + h;
+      acc += dg[dgoff + i] * eg[woff] + du[dgoff + i] * eu[woff];
+    }
+  }
+  dx[idx] += acc;
+}
+
+// Real Qwen4-35B Quantized MoE (4-bit eg/eu, 5-bit ed, group_size = 64) Forward & Backward!
+// Forward Q4 gate+up+swiglu: p = [T, H, I, K]
+kernel void fwd_q4_moe_gu_q4(
+    device const float  *x     [[buffer(0)]],
+    device const uint   *eg_w  [[buffer(1)]],
+    device const ushort *eg_s  [[buffer(2)]],
+    device const ushort *eg_b  [[buffer(3)]],
+    device const uint   *eu_w  [[buffer(4)]],
+    device const ushort *eu_s  [[buffer(5)]],
+    device const ushort *eu_b  [[buffer(6)]],
+    device const uint   *sel_i [[buffer(7)]],
+    device float        *g_out [[buffer(8)]],
+    device float        *u_out [[buffer(9)]],
+    device float        *m_out [[buffer(10)]],
+    constant uint       *p     [[buffer(30)]],
+    uint idx                   [[thread_position_in_grid]]) {
+  uint T = p[0], H = p[1], I = p[2], K = p[3];
+  if (idx >= T * K * I) return;
+  uint tk = idx / I;
+  uint i = idx % I;
+  uint t = tk / K;
+  uint e = sel_i[tk];
+  uint words_per_row = H >> 3;
+  uint groups_per_row = H >> 6;
+  ulong xoff = ulong(t) * ulong(H);
+  ulong row_id = ulong(e) * ulong(I) + ulong(i);
+  ulong wrow = row_id * ulong(words_per_row);
+  ulong grow = row_id * ulong(groups_per_row);
+  float ag = 0.0f, au = 0.0f;
+  for (uint g = 0u; g < groups_per_row; g++) {
+    float scg = tq_bf(eg_s[grow + g]), big = tq_bf(eg_b[grow + g]);
+    float scu = tq_bf(eu_s[grow + g]), biu = tq_bf(eu_b[grow + g]);
+    uint base_k = g << 6;
+    uint base_w = g << 3;
+    for (uint w = 0u; w < 8u; w++) {
+      uint pg = eg_w[wrow + base_w + w];
+      uint pu = eu_w[wrow + base_w + w];
+      uint k0 = base_k + (w << 3);
+      for (uint n = 0u; n < 8u; n++) {
+        float xv = x[xoff + k0 + n];
+        ag += xv * (float((pg >> (n * 4u)) & 0xFu) * scg + big);
+        au += xv * (float((pu >> (n * 4u)) & 0xFu) * scu + biu);
+      }
+    }
+  }
+  g_out[idx] = ag;
+  u_out[idx] = au;
+  m_out[idx] = tq_silu(ag) * au;
+}
+
+// Forward Q5 down: p = [T, H, I, K]
+kernel void fwd_q4_moe_down_q5(
+    device const float  *m_in  [[buffer(0)]],
+    device const uchar  *ed_w  [[buffer(1)]],
+    device const ushort *ed_s  [[buffer(2)]],
+    device const ushort *ed_b  [[buffer(3)]],
+    device const uint   *sel_i [[buffer(4)]],
+    device float        *part  [[buffer(5)]],
+    constant uint       *p     [[buffer(30)]],
+    uint idx                   [[thread_position_in_grid]]) {
+  uint T = p[0], H = p[1], I = p[2], K = p[3];
+  if (idx >= T * K * H) return;
+  uint tk = idx / H;
+  uint h = idx % H;
+  uint e = sel_i[tk];
+  uint row_bytes = (I >> 3) * 5u;
+  uint groups_per_row = I >> 6;
+  ulong moff = ulong(tk) * ulong(I);
+  ulong row_id = ulong(e) * ulong(H) + ulong(h);
+  const device uchar *wrow = ed_w + row_id * ulong(row_bytes);
+  ulong grow = row_id * ulong(groups_per_row);
+  float acc = 0.0f;
+  for (uint i = 0u; i < I; i++) {
+    ulong goff = grow + (i >> 6);
+    float w_hi = tq_unpack5(wrow, i) * tq_bf(ed_s[goff]) + tq_bf(ed_b[goff]);
+    acc += m_in[moff + i] * w_hi;
+  }
+  part[idx] = acc;
+}
+
+// Backward Q5 down + SwiGLU: p = [T, H, I, K]
+kernel void bwd_q4_moe_down_q5(
+    device const float  *dmoe  [[buffer(0)]],
+    device const uchar  *ed_w  [[buffer(1)]],
+    device const ushort *ed_s  [[buffer(2)]],
+    device const ushort *ed_b  [[buffer(3)]],
+    device const uint   *sel_i [[buffer(4)]],
+    device const float  *sel_w [[buffer(5)]],
+    device const float  *g_in  [[buffer(6)]],
+    device const float  *u_in  [[buffer(7)]],
+    device float        *dg    [[buffer(8)]],
+    device float        *du    [[buffer(9)]],
+    constant uint       *p     [[buffer(30)]],
+    uint idx                   [[thread_position_in_grid]]) {
+  uint T = p[0], H = p[1], I = p[2], K = p[3];
+  if (idx >= T * K * I) return;
+  uint tk = idx / I;
+  uint i = idx % I;
+  uint t = tk / K;
+  uint e = sel_i[tk];
+  float sw = sel_w[tk];
+  uint row_bytes = (I >> 3) * 5u;
+  uint groups_per_row = I >> 6;
+  uint gidx = i >> 6;
+  ulong doff = ulong(t) * ulong(H);
+  float dm = 0.0f;
+  for (uint h = 0u; h < H; h++) {
+    ulong row_id = ulong(e) * ulong(H) + ulong(h);
+    const device uchar *wrow = ed_w + row_id * ulong(row_bytes);
+    ulong goff = row_id * ulong(groups_per_row) + gidx;
+    float w_hi = tq_unpack5(wrow, i) * tq_bf(ed_s[goff]) + tq_bf(ed_b[goff]);
+    dm += dmoe[doff + h] * w_hi;
+  }
+  dm *= sw;
+  float gv = g_in[idx];
+  float uv = u_in[idx];
+  dg[idx] = dm * uv * tq_dsilu(gv);
+  du[idx] = dm * tq_silu(gv);
+}
+
+// Backward Q4 gate+up -> dx[t, h] += sum_{k, i} (dg * eg + du * eu). p = [T, H, I, K]
+kernel void bwd_q4_moe_gu_q4(
+    device const float  *dg    [[buffer(0)]],
+    device const float  *du    [[buffer(1)]],
+    device const uint   *eg_w  [[buffer(2)]],
+    device const ushort *eg_s  [[buffer(3)]],
+    device const ushort *eg_b  [[buffer(4)]],
+    device const uint   *eu_w  [[buffer(5)]],
+    device const ushort *eu_s  [[buffer(6)]],
+    device const ushort *eu_b  [[buffer(7)]],
+    device const uint   *sel_i [[buffer(8)]],
+    device float        *dx    [[buffer(9)]],
+    constant uint       *p     [[buffer(30)]],
+    uint idx                   [[thread_position_in_grid]]) {
+  uint T = p[0], H = p[1], I = p[2], K = p[3];
+  if (idx >= T * H) return;
+  uint t = idx / H;
+  uint h = idx % H;
+  uint words_per_row = H >> 3;
+  uint groups_per_row = H >> 6;
+  uint widx = h >> 3;
+  uint shift = (h & 7u) * 4u;
+  uint gidx = h >> 6;
+  float acc = 0.0f;
+  for (uint k = 0u; k < K; k++) {
+    uint tk = t * K + k;
+    uint e = sel_i[tk];
+    ulong dgoff = ulong(tk) * ulong(I);
+    for (uint i = 0u; i < I; i++) {
+      ulong row_id = ulong(e) * ulong(I) + ulong(i);
+      ulong goff = row_id * ulong(groups_per_row) + gidx;
+      uint pg = eg_w[row_id * ulong(words_per_row) + widx];
+      uint pu = eu_w[row_id * ulong(words_per_row) + widx];
+      float wg = float((pg >> shift) & 0xFu) * tq_bf(eg_s[goff]) + tq_bf(eg_b[goff]);
+      float wu = float((pu >> shift) & 0xFu) * tq_bf(eu_s[goff]) + tq_bf(eu_b[goff]);
+      acc += dg[dgoff + i] * wg + du[dgoff + i] * wu;
+    }
+  }
+  dx[idx] += acc;
+}
+
+// In-batch zero kernel so atomic/sparse gradient buffers can be cleared without ending xg_begin().
+// p = [N]
+kernel void vec_zero(
+    device float  *buf [[buffer(0)]],
+    constant uint *p   [[buffer(30)]],
+    uint idx           [[thread_position_in_grid]]) {
+  if (idx < p[0]) buf[idx] = 0.0f;
+}
+
+// Convert BF16 GPU buffer (including page-offset mapped buffers) to F32 on GPU.
+// p = [N]
+kernel void bf16_to_f32(
+    device const ushort *src [[buffer(0)]],
+    device float        *dst [[buffer(1)]],
+    constant uint       *p   [[buffer(30)]],
+    uint idx                 [[thread_position_in_grid]]) {
+  if (idx < p[0]) dst[idx] = tq_bf(src[idx]);
+}
+

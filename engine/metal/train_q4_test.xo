@@ -1,0 +1,224 @@
+// Full 2-layer Qwen4 Hybrid (PLE + 4-stream Hyper-Connections + Gated DeltaNet +
+// QSA Gated Attention + Top-K Sparse MoE + Gated Shared Expert) end-to-end GPU
+// finite-difference gradient parity (<1e-3) and SFT/GRPO convergence tests.
+use c "xometal.h" link "libxometal.dylib" as mg
+
+fn det_norm_floats(n: Int, seed: Int) -> List[Float] {
+  let raw = det_floats(n, seed, 0.2)
+  var out: List[Float] = []
+  for v in raw { out.push(1.0 + v) }
+  out
+}
+
+fn make_tiny_q4_hc(h: Int, hc: Int, lr: Int, has_inj: Bool, seed: Int) -> Q4TrainHC ! Str uses ffi {
+  let hc_dim = hc * h
+  let rows = if has_inj { lr + hc } else { lr }
+  Ok(Q4TrainHC{
+    norm: gpu_alloc_f32(det_norm_floats(hc_dim, seed + 1))?,
+    down: Q4Weight.F32(gpu_alloc_f32(det_floats(rows * hc_dim, seed + 2, 0.25))?),
+    up:   Q4Weight.F32(gpu_alloc_f32(det_floats(hc_dim * lr, seed + 3, 0.25))?),
+  })
+}
+
+fn make_tiny_q4_hybrid_model(init_b_nonzero: Bool) -> Q4TrainModel ! Str uses ffi {
+  let cfg = Q4TrainConfig{
+    hidden: 8,
+    hc: 4,
+    lowrank: 3,
+    layers: 2,
+    heads: 2,
+    kvh: 1,
+    hd: 4,
+    rot: 2,       // Partial RoPE (50% of hd=4, testing unrotated tail too!)
+    hk: 2,
+    hv: 4,
+    dk: 4,
+    dv: 2,
+    inter: 6,
+    sinter: 6,
+    experts: 4,
+    top_k: 2,
+    vocab: 10,
+    eps: 0.000001,
+    theta: 10000.0,
+    delta_chunk: 3, // Multi-chunk for T=6 -> 2 chunks of 3!
+  }
+  let h = cfg.hidden
+  let hc = cfg.hc
+  let hc_dim = hc * h
+  let cdim = 2 * cfg.hk * cfg.dk + cfg.hv * cfg.dv
+  let vdim = cfg.hv * cfg.dv
+  let q_dim = cfg.heads * cfg.hd
+  let kv_dim = cfg.kvh * cfg.hd
+  let rank = 2
+  let alpha = 4.0
+
+  let emb = Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.vocab * h, 601, 0.35))?)
+  let fhc = make_tiny_q4_hc(h, hc, cfg.lowrank, false, 610)?
+  let head = Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.vocab * h, 620, 1.0))?)
+
+  // Layer 0: PLE + Gated DeltaNet + Top-2 MoE + Shared Expert
+  let ly0 = Q4TrainLayer{
+    linear: true,
+    has_ple: true,
+    ahc: make_tiny_q4_hc(h, hc, cfg.lowrank, true, 700)?,
+    mhc: make_tiny_q4_hc(h, hc, cfg.lowrank, true, 710)?,
+    ple_k: Q4Weight.F32(gpu_alloc_f32(det_floats(hc_dim * h, 720, 0.25))?),
+    ple_v: Q4Weight.F32(gpu_alloc_f32(det_floats(h * h, 721, 0.25))?),
+    ple_nk: gpu_alloc_f32(det_floats(hc_dim, 722, 0.35))?,
+    ple_nq: gpu_alloc_f32(det_floats(hc_dim, 723, 0.35))?,
+    ple_nc: gpu_alloc_f32(det_floats(hc_dim, 724, 0.35))?,
+    ple_conv: gpu_alloc_f32(det_floats(hc_dim * 4, 725, 0.25))?,
+    l_pk: Some(new_lora_param("model.layers.0.ple.key_proj", h, hc_dim, rank, alpha, 726, init_b_nonzero)?),
+    l_pv: Some(new_lora_param("model.layers.0.ple.value_proj", h, h, rank, alpha, 727, init_b_nonzero)?),
+    qkv: Q4Weight.F32(gpu_alloc_f32(det_floats(cdim * h, 730, 0.25))?),
+    z: Q4Weight.F32(gpu_alloc_f32(det_floats(vdim * h, 731, 0.25))?),
+    a: Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.hv * h, 732, 0.25))?),
+    b: Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.hv * h, 733, 0.25))?),
+    outp: Q4Weight.F32(gpu_alloc_f32(det_floats(h * vdim, 734, 0.25))?),
+    conv: gpu_alloc_f32(det_floats(cdim * 4, 735, 0.25))?,
+    alog: gpu_alloc_f32([-0.5, -0.3, 0.1, -0.7])?,
+    dtb: gpu_alloc_f32([0.2, -0.1, 0.3, 0.05])?,
+    gn: gpu_alloc_f32(det_floats(cfg.dv, 736, 0.4))?,
+    l_qkv: Some(new_lora_param("model.layers.0.linear_attn.in_proj_qkv", h, cdim, rank, alpha, 737, init_b_nonzero)?),
+    l_z: Some(new_lora_param("model.layers.0.linear_attn.in_proj_z", h, vdim, rank, alpha, 738, init_b_nonzero)?),
+    l_outp: Some(new_lora_param("model.layers.0.linear_attn.out_proj", vdim, h, rank, alpha, 739, init_b_nonzero)?),
+    q: Q4Weight.Empty, k: Q4Weight.Empty, v: Q4Weight.Empty, o: Q4Weight.Empty,
+    qn: 0, kn: 0, l_q: None, l_k: None, l_v: None, l_o: None,
+    gate: Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.experts * h, 740, 0.3))?),
+    moe: Q4TrainMoE.F32(
+      eg: gpu_alloc_f32(det_floats(cfg.experts * cfg.inter * h, 741, 0.2))?,
+      eu: gpu_alloc_f32(det_floats(cfg.experts * cfg.inter * h, 742, 0.2))?,
+      ed: gpu_alloc_f32(det_floats(cfg.experts * h * cfg.inter, 743, 0.2))?,
+    ),
+    sgp: Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.sinter * h, 744, 0.25))?),
+    sup: Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.sinter * h, 745, 0.25))?),
+    sdp: Q4Weight.F32(gpu_alloc_f32(det_floats(h * cfg.sinter, 746, 0.25))?),
+    sg: Q4Weight.F32(gpu_alloc_f32(det_floats(h, 747, 0.25))?),
+    l_sgp: new_lora_param("model.layers.0.mlp.shared_expert.gate_proj", h, cfg.sinter, rank, alpha, 748, init_b_nonzero)?,
+    l_sup: new_lora_param("model.layers.0.mlp.shared_expert.up_proj", h, cfg.sinter, rank, alpha, 749, init_b_nonzero)?,
+    l_sdp: new_lora_param("model.layers.0.mlp.shared_expert.down_proj", cfg.sinter, h, rank, alpha, 750, init_b_nonzero)?,
+  }
+
+  // Layer 1: QSA Gated Attention + Top-2 MoE + Shared Expert
+  let ly1 = Q4TrainLayer{
+    linear: false,
+    has_ple: false,
+    ahc: make_tiny_q4_hc(h, hc, cfg.lowrank, true, 800)?,
+    mhc: make_tiny_q4_hc(h, hc, cfg.lowrank, true, 810)?,
+    ple_k: Q4Weight.Empty, ple_v: Q4Weight.Empty, ple_nk: 0, ple_nq: 0, ple_nc: 0, ple_conv: 0, l_pk: None, l_pv: None,
+    qkv: Q4Weight.Empty, z: Q4Weight.Empty, a: Q4Weight.Empty, b: Q4Weight.Empty, outp: Q4Weight.Empty,
+    conv: 0, alog: 0, dtb: 0, gn: 0, l_qkv: None, l_z: None, l_outp: None,
+    q: Q4Weight.F32(gpu_alloc_f32(det_floats(2 * q_dim * h, 820, 0.25))?),
+    k: Q4Weight.F32(gpu_alloc_f32(det_floats(kv_dim * h, 821, 0.25))?),
+    v: Q4Weight.F32(gpu_alloc_f32(det_floats(kv_dim * h, 822, 0.25))?),
+    o: Q4Weight.F32(gpu_alloc_f32(det_floats(h * q_dim, 823, 0.25))?),
+    qn: gpu_alloc_f32(det_floats(cfg.hd, 824, 0.4))?,
+    kn: gpu_alloc_f32(det_floats(cfg.hd, 825, 0.4))?,
+    l_q: Some(new_lora_param("model.layers.1.self_attn.q_proj", h, 2 * q_dim, rank, alpha, 826, init_b_nonzero)?),
+    l_k: Some(new_lora_param("model.layers.1.self_attn.k_proj", h, kv_dim, rank, alpha, 827, init_b_nonzero)?),
+    l_v: Some(new_lora_param("model.layers.1.self_attn.v_proj", h, kv_dim, rank, alpha, 828, init_b_nonzero)?),
+    l_o: Some(new_lora_param("model.layers.1.self_attn.o_proj", q_dim, h, rank, alpha, 829, init_b_nonzero)?),
+    gate: Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.experts * h, 840, 0.3))?),
+    moe: Q4TrainMoE.F32(
+      eg: gpu_alloc_f32(det_floats(cfg.experts * cfg.inter * h, 841, 0.2))?,
+      eu: gpu_alloc_f32(det_floats(cfg.experts * cfg.inter * h, 842, 0.2))?,
+      ed: gpu_alloc_f32(det_floats(cfg.experts * h * cfg.inter, 843, 0.2))?,
+    ),
+    sgp: Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.sinter * h, 844, 0.25))?),
+    sup: Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.sinter * h, 845, 0.25))?),
+    sdp: Q4Weight.F32(gpu_alloc_f32(det_floats(h * cfg.sinter, 846, 0.25))?),
+    sg: Q4Weight.F32(gpu_alloc_f32(det_floats(h, 847, 0.25))?),
+    l_sgp: new_lora_param("model.layers.1.mlp.shared_expert.gate_proj", h, cfg.sinter, rank, alpha, 848, init_b_nonzero)?,
+    l_sup: new_lora_param("model.layers.1.mlp.shared_expert.up_proj", h, cfg.sinter, rank, alpha, 849, init_b_nonzero)?,
+    l_sdp: new_lora_param("model.layers.1.mlp.shared_expert.down_proj", cfg.sinter, h, rank, alpha, 850, init_b_nonzero)?,
+  }
+
+  let m = build_q4_train_model(cfg, 12, rank, emb, fhc, head, [ly0, ly1], None)?
+  // Seed deterministic synthetic PLE n-gram embeddings for T <= 12
+  mg.xg_write_at(m.s_ple_emb, 0, f32_to_bytes(det_floats(12 * h, 999, 0.4)))
+  Ok(m)
+}
+
+fn check_q4_fd_sft(
+  m: Q4TrainModel,
+  lp: LoraParam,
+  use_b: Bool,
+  idx: Int,
+  ids: List[Int],
+  targets: List[Int],
+  mask: List[Float],
+) -> Float ! Str uses ffi {
+  let pbuf = if use_b { lp.b } else { lp.a }
+  let gbuf = if use_b { lp.db } else { lp.da }
+  let n = if use_b { lp.d_out * lp.rank } else { lp.rank * lp.d_in }
+  let vals = gpu_read_f32(pbuf, n)
+  let grads = gpu_read_f32(gbuf, n)
+  let eps = 0.0005
+  var vp = vals.clone(); vp[idx] = vp[idx] + eps
+  mg.xg_write_at(pbuf, 0, f32_to_bytes(vp))
+  let lp_v = m.eval_sft_loss(ids, targets, mask)?
+  var vm = vals.clone(); vm[idx] = vm[idx] - eps
+  mg.xg_write_at(pbuf, 0, f32_to_bytes(vm))
+  let lm_v = m.eval_sft_loss(ids, targets, mask)?
+  mg.xg_write_at(pbuf, 0, f32_to_bytes(vals))
+  abs_f(grads[idx] - (lp_v - lm_v) / (2.0 * eps))
+}
+
+test "GPU Qwen4 hybrid 2-layer (PLE + DeltaNet + QSA + 4-stream HC + Top-2 MoE) matches exact FD gradients on ALL 12 LoRA families" {
+  let m = make_tiny_q4_hybrid_model(true)?
+  let ids = [1, 3, 5, 2, 7, 4]
+  let targets = [3, 5, 2, 7, 4, 9]
+  let mask = [0.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+  m.zero_grads()
+  let loss = m.backward_sft(ids, targets, mask, 1.0)?
+  expect(loss > 0.5) == true
+
+  // Verify EVERY SINGLE ONE of the 15 LoRA adapters across all 12 Qwen4 LoRA families (Layer 0 AND Layer 1)!
+  let loras = m.all_loras()
+  expect(loras.len()) == 15
+  for lp in loras {
+    expect(check_q4_fd_sft(m, lp, false, 2, ids, targets, mask)? < 0.001) == true
+    expect(check_q4_fd_sft(m, lp, true, 1, ids, targets, mask)? < 0.001) == true
+  }
+}
+
+test "GPU Qwen4 hybrid 2-layer SFT + GRPO multi-step native Metal training converges cleanly" {
+  let m = make_tiny_q4_hybrid_model(false)?
+  let ids = [1, 4, 2, 6, 8]
+  let targets = [4, 2, 6, 8, 3]
+  let mask = [0.0, 1.0, 1.0, 1.0, 1.0]
+
+  // 1. SFT convergence
+  let l0 = m.eval_sft_loss(ids, targets, mask)?
+  var l_last = l0
+  for step in 1..26 {
+    m.zero_grads()
+    l_last = m.backward_sft(ids, targets, mask, 1.0)?
+    let gnorm = m.optimizer_step(0.02, 0.0, 1.0, step)?
+    expect(gnorm >= 0.0) == true
+  }
+  expect(l_last < l0 * 0.5) == true
+
+  // 2. GRPO shifts positive-advantage log-prob UP and negative-advantage log-prob DOWN
+  let pos_ids = [2, 5, 7]
+  let pos_tgt = [5, 7, 1]
+  let neg_ids = [3, 6, 9]
+  let neg_tgt = [6, 9, 2]
+  let m3 = [1.0, 1.0, 1.0]
+  let ref_pos = m.compute_token_logps(pos_ids, pos_tgt)?
+  let ref_neg = m.compute_token_logps(neg_ids, neg_tgt)?
+  let pos0 = ref_pos[0] + ref_pos[1] + ref_pos[2]
+  let neg0 = ref_neg[0] + ref_neg[1] + ref_neg[2]
+  for step in 16..24 {
+    m.zero_grads()
+    let _ = m.backward_grpo(pos_ids, pos_tgt, m3, ref_pos, ref_pos, 1.0, 0.2, 0.05, 0.5)?
+    let _ = m.backward_grpo(neg_ids, neg_tgt, m3, ref_neg, ref_neg, -1.0, 0.2, 0.05, 0.5)?
+    let _ = m.optimizer_step(0.02, 0.0, 1.0, step)?
+  }
+  let pos1 = m.compute_token_logps(pos_ids, pos_tgt)?
+  let neg1 = m.compute_token_logps(neg_ids, neg_tgt)?
+  expect((pos1[0] + pos1[1] + pos1[2]) > pos0) == true
+  expect((neg1[0] + neg1[1] + neg1[2]) < neg0) == true
+}

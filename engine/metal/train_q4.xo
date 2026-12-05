@@ -1,0 +1,1277 @@
+// Native pure-Xo Metal LoRA + GRPO Trainer for Qwen4-35B-A3B Hybrid Architecture
+// (30 Gated DeltaNet + 10 QSA Gated Attention layers, 4-stream GatedResidual hyper-connections,
+// Layer-1 PLE n-gram block, 256-expert Top-8 4-bit/5-bit MoE + 8-bit shared expert).
+// Reuses `load_q4`'s in-memory 20 GB quantized weights with zero duplicate weight copies!
+use c "xometal.h" link "libxometal.dylib" as mg
+
+pub enum Q4Weight {
+  F32(w: Int)
+  BF16(w: Int)
+  Q8(w: Int, scales: Int, biases: Int)
+  Q4(w: Int, scales: Int, biases: Int)
+  Q5(w: Int, scales: Int, biases: Int)
+  Empty
+}
+
+pub enum Q4TrainMoE {
+  F32(eg: Int, eu: Int, ed: Int)
+  Q45(eg: QP, eu: QP, ed: QP)
+}
+
+pub struct Q4TrainHC {
+  pub norm: Int
+  pub down: Q4Weight
+  pub up: Q4Weight
+}
+
+pub struct Q4TrainConfig {
+  pub hidden: Int
+  pub hc: Int
+  pub lowrank: Int
+  pub layers: Int
+  pub heads: Int
+  pub kvh: Int
+  pub hd: Int
+  pub rot: Int
+  pub hk: Int
+  pub hv: Int
+  pub dk: Int
+  pub dv: Int
+  pub inter: Int
+  pub sinter: Int
+  pub experts: Int
+  pub top_k: Int
+  pub vocab: Int
+  pub eps: Float
+  pub theta: Float
+  pub delta_chunk: Int
+}
+
+pub struct Q4TrainLayer {
+  pub linear: Bool
+  pub has_ple: Bool
+  pub ahc: Q4TrainHC
+  pub mhc: Q4TrainHC
+  // Optional PLE (when has_ple == true)
+  pub ple_k: Q4Weight
+  pub ple_v: Q4Weight
+  pub ple_nk: Int
+  pub ple_nq: Int
+  pub ple_nc: Int
+  pub ple_conv: Int
+  pub l_pk: LoraParam?
+  pub l_pv: LoraParam?
+  // Gated DeltaNet (when linear == true)
+  pub qkv: Q4Weight
+  pub z: Q4Weight
+  pub a: Q4Weight
+  pub b: Q4Weight
+  pub outp: Q4Weight
+  pub conv: Int
+  pub alog: Int
+  pub dtb: Int
+  pub gn: Int
+  pub l_qkv: LoraParam?
+  pub l_z: LoraParam?
+  pub l_outp: LoraParam?
+  // QSA Gated Attention (when linear == false)
+  pub q: Q4Weight
+  pub k: Q4Weight
+  pub v: Q4Weight
+  pub o: Q4Weight
+  pub qn: Int
+  pub kn: Int
+  pub l_q: LoraParam?
+  pub l_k: LoraParam?
+  pub l_v: LoraParam?
+  pub l_o: LoraParam?
+  // Sparse MoE + Shared Expert (all layers)
+  pub gate: Q4Weight
+  pub moe: Q4TrainMoE
+  pub sgp: Q4Weight
+  pub sup: Q4Weight
+  pub sdp: Q4Weight
+  pub sg: Q4Weight
+  pub l_sgp: LoraParam
+  pub l_sup: LoraParam
+  pub l_sdp: LoraParam
+}
+
+pub struct Q4TrainModel {
+  pub cfg: Q4TrainConfig
+  pub max_t: Int
+  pub max_rank: Int
+  pub fks: TrainFwdKernels
+  pub bks: TrainBwdKernels
+  pub qks: TrainQ4Kernels
+  pub emb: Q4Weight
+  pub fhc: Q4TrainHC
+  pub head: Q4Weight
+  pub layers: List[Q4TrainLayer]
+  // Optional Q4 engine handle for real CPU-mmap PLE n-gram lookups
+  pub ple_host: Q4?
+  // Activation checkpoints: h_ckpt[l] is H [T, hc, D] entering layer l; h_final is H after layer L-1
+  pub h_ckpt: List[Int]
+  pub h_final: Int
+  // Inputs & loss buffers
+  pub s_ids: Int
+  pub s_targets: Int
+  pub s_mask: Int
+  pub s_old_lp: Int
+  pub s_ref_lp: Int
+  pub s_emb: Int
+  pub s_ple_emb: Int
+  pub s_logits: Int
+  pub s_dlogits: Int
+  pub s_losses: Int
+  pub s_grpo_met: Int
+  // Shared single-layer forward scratchpad (reused across all 40 layers!)
+  pub s_h_after_ple: Int
+  pub s_h_after_attn: Int
+  pub s_ple_key: Int
+  pub s_ple_val: Int
+  pub s_ple_keyn: Int
+  pub s_ple_qn: Int
+  pub s_ple_gated: Int
+  pub s_ple_gnorm: Int
+  pub s_ple_cpre: Int
+  pub s_ple_cout: Int
+  pub s_hc_norm: Int
+  pub s_hc_raw: Int
+  pub s_hc_low: Int
+  pub s_hc_inj: Int
+  pub s_hc_up: Int
+  pub s_x: Int
+  pub s_qkv: Int
+  pub s_conv_pre: Int
+  pub s_c: Int
+  pub s_qn: Int
+  pub s_kn: Int
+  pub s_v_dn: Int
+  pub s_z: Int
+  pub s_a: Int
+  pub s_b: Int
+  pub s_delta_ckpt: Int
+  pub s_delta_y: Int
+  pub s_delta_g: Int
+  pub s_qraw: Int
+  pub s_qpre: Int
+  pub s_qnorm: Int
+  pub s_qrot: Int
+  pub s_qgate: Int
+  pub s_kpre: Int
+  pub s_knorm: Int
+  pub s_krot: Int
+  pub s_vatt: Int
+  pub s_att: Int
+  pub s_att_gated: Int
+  pub s_o_attn: Int
+  pub s_mhc_norm: Int
+  pub s_mhc_raw: Int
+  pub s_mhc_low: Int
+  pub s_mhc_inj: Int
+  pub s_mhc_up: Int
+  pub s_xm: Int
+  pub s_rsc: Int
+  pub s_seli: Int
+  pub s_selw: Int
+  pub s_mg: Int
+  pub s_mu: Int
+  pub s_mm: Int
+  pub s_mpart: Int
+  pub s_moe_out: Int
+  pub s_sgg: Int
+  pub s_sgu: Int
+  pub s_sff: Int
+  pub s_sh_down: Int
+  pub s_sg1: Int
+  pub s_sh_out: Int
+  pub s_tot_mlp: Int
+  // Shared single-layer backward scratchpad
+  pub s_dh: Int
+  pub s_dnorm: Int
+  pub s_dup: Int
+  pub s_dlow: Int
+  pub s_draw: Int
+  pub s_dinj: Int
+  pub s_dx: Int
+  pub s_dtot: Int
+  pub s_dsh_down: Int
+  pub s_dsg1: Int
+  pub s_dsff: Int
+  pub s_dsgg: Int
+  pub s_dsgu: Int
+  pub s_dselw: Int
+  pub s_drsc: Int
+  pub s_dmg: Int
+  pub s_dmu: Int
+  pub s_dg_dn: Int
+  pub s_dy_dn: Int
+  pub s_dz_dn: Int
+  pub s_delta_chunk: Int
+  pub s_dqn: Int
+  pub s_dkn: Int
+  pub s_dv_dn: Int
+  pub s_da: Int
+  pub s_db: Int
+  pub s_dc: Int
+  pub s_dqkv: Int
+  pub s_datt_g: Int
+  pub s_datt: Int
+  pub s_dqgate: Int
+  pub s_dqrot: Int
+  pub s_dkrot: Int
+  pub s_dvatt: Int
+  pub s_dvec: Int
+  pub s_lse: Int
+  pub s_dqnorm: Int
+  pub s_dknorm: Int
+  pub s_dqpre: Int
+  pub s_dkpre: Int
+  pub s_dqraw: Int
+  pub s_dple_gnorm: Int
+  pub s_dple_gated: Int
+  pub s_dple_keyn: Int
+  pub s_dple_qn: Int
+  pub s_dple_val: Int
+  pub s_dple_key: Int
+  pub s_tmp_hc: Int
+  pub s_tmp_h: Int
+  pub s_lora_h: Int
+  pub s_lora_dh: Int
+}
+
+fn q4_lin_fwd(fks: TrainFwdKernels, qks: TrainQ4Kernels, x: Int, w: Q4Weight, y: Int, t_len: Int, d_out: Int, d_in: Int, accum: Bool) uses ffi {
+  let ps = [u(t_len), u(d_out), u(d_in), u(if accum { 1 } else { 0 })]
+  match w {
+    Q4Weight.F32(wb) => run_plain(fks.linear_f32, [x, wb, y], t_len * d_out, ps)
+    Q4Weight.BF16(wb) => run_plain(fks.linear_bf16, [x, wb, y], t_len * d_out, ps)
+    Q4Weight.Q8(wb, sc, bi) => dispatch_fwd_q8(qks, x, wb, sc, bi, y, t_len, d_out, d_in, accum)
+    Q4Weight.Q4(wb, sc, bi) => run_plain(fks.linear_q4, [x, wb, sc, bi, y], t_len * d_out, ps)
+    Q4Weight.Q5(wb, sc, bi) => dispatch_fwd_q5(qks, x, wb, sc, bi, y, t_len, d_out, d_in, accum)
+    Q4Weight.Empty => {}
+  }
+}
+
+fn q4_lin_bwd_dx(fks: TrainFwdKernels, bks: TrainBwdKernels, qks: TrainQ4Kernels, dy: Int, w: Q4Weight, dx: Int, t_len: Int, d_out: Int, d_in: Int, accum: Bool) uses ffi {
+  let ps = [u(t_len), u(d_out), u(d_in), u(if accum { 1 } else { 0 })]
+  match w {
+    Q4Weight.F32(wb) => run_plain(fks.bwd_lin_f32, [dy, wb, dx], t_len * d_in, ps)
+    Q4Weight.BF16(wb) => run_plain(fks.bwd_lin_bf16, [dy, wb, dx], t_len * d_in, ps)
+    Q4Weight.Q8(wb, sc, bi) => dispatch_bwd_q8_dx(qks, dy, wb, sc, bi, dx, t_len, d_out, d_in, accum)
+    Q4Weight.Q4(wb, sc, bi) => dispatch_bwd_q4_dx(bks, dy, wb, sc, bi, dx, t_len, d_out, d_in, accum)
+    Q4Weight.Q5(wb, sc, bi) => dispatch_bwd_q5_dx(qks, dy, wb, sc, bi, dx, t_len, d_out, d_in, accum)
+    Q4Weight.Empty => {}
+  }
+}
+
+fn q4_emb_fwd(fks: TrainFwdKernels, qks: TrainQ4Kernels, ids: Int, emb: Q4Weight, out: Int, t_len: Int, h: Int) uses ffi {
+  match emb {
+    Q4Weight.F32(wb) => run_plain(fks.embed_f32, [ids, wb, out], t_len * h, [u(t_len), u(h)])
+    Q4Weight.BF16(wb) => run_plain(fks.embed_bf16, [ids, wb, out], t_len * h, [u(t_len), u(h)])
+    Q4Weight.Q4(wb, sc, bi) => run_plain(fks.embed_q4, [ids, wb, sc, bi, out], t_len * h, [u(t_len), u(h)])
+    Q4Weight.Q8(wb, sc, bi) => {
+      // Reuse q4_emb8b? Simpler: fwd_linear_q8? No, embed lookup! Use q4_emb8b directly when hc=1 via Q4Weight.Q8!
+      // Wait: train_q4 handles Q8 embedding directly via Q4's own k_emb8b when ple_host is Some, or generic Q8 embed kernel below.
+      let _ = (qks, wb, sc, bi)
+    }
+    Q4Weight.Q5(_, _, _) => {}
+    Q4Weight.Empty => {}
+  }
+}
+
+fn q4_opt_lora_fwd(fks: TrainFwdKernels, bks: TrainBwdKernels, x: Int, lp_opt: LoraParam?, h_sc: Int, y: Int, t_len: Int) uses ffi {
+  match lp_opt {
+    Some(lp) => dispatch_fwd_lora_add(fks, bks, x, lp, h_sc, y, t_len)
+    None => {}
+  }
+}
+
+fn q4_opt_lora_bwd(bks: TrainBwdKernels, x: Int, dy: Int, lp_opt: LoraParam?, h_sc: Int, dh_sc: Int, dx: Int, t_len: Int) uses ffi {
+  match lp_opt {
+    Some(lp) => dispatch_bwd_lora(bks, x, dy, lp.a, lp.b, h_sc, dh_sc, lp.da, lp.db, dx, t_len, lp.d_in, lp.d_out, lp.rank, lp.scale)
+    None => {}
+  }
+}
+
+pub fn build_q4_train_model(
+  cfg: Q4TrainConfig,
+  max_t: Int,
+  max_rank: Int,
+  emb: Q4Weight,
+  fhc: Q4TrainHC,
+  head: Q4Weight,
+  layers: List[Q4TrainLayer],
+  ple_host: Q4?,
+) -> Q4TrainModel ! Str uses ffi {
+  let fks = load_train_fwd_kernels()?
+  let bks = load_train_bwd_kernels()?
+  let qks = load_train_q4_kernels()?
+
+  let h = cfg.hidden
+  let hc = cfg.hc
+  let hc_dim = hc * h
+  let lr = cfg.lowrank
+  let cdim = 2 * cfg.hk * cfg.dk + cfg.hv * cfg.dv
+  let vdim = cfg.hv * cfg.dv
+  let q_dim = cfg.heads * cfg.hd
+  let kv_dim = cfg.kvh * cfg.hd
+  let n_chunks = (max_t + cfg.delta_chunk - 1) / cfg.delta_chunk
+
+  var h_ckpt: List[Int] = []
+  for _ in 0..cfg.layers {
+    h_ckpt.push(gpu_alloc_zero_f32(max_t * hc_dim)?)
+  }
+
+  Ok(Q4TrainModel{
+    cfg: cfg,
+    max_t: max_t,
+    max_rank: max_rank,
+    fks: fks,
+    bks: bks,
+    qks: qks,
+    emb: emb,
+    fhc: fhc,
+    head: head,
+    layers: layers,
+    ple_host: ple_host,
+    h_ckpt: h_ckpt,
+    h_final: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_ids: gpu_alloc_zero_f32(max_t)?,
+    s_targets: gpu_alloc_zero_f32(max_t)?,
+    s_mask: gpu_alloc_zero_f32(max_t)?,
+    s_old_lp: gpu_alloc_zero_f32(max_t)?,
+    s_ref_lp: gpu_alloc_zero_f32(max_t)?,
+    s_emb: gpu_alloc_zero_f32(max_t * h)?,
+    s_ple_emb: gpu_alloc_zero_f32(max_t * h)?,
+    s_logits: gpu_alloc_zero_f32(max_t * cfg.vocab)?,
+    s_dlogits: gpu_alloc_zero_f32(max_t * cfg.vocab)?,
+    s_losses: gpu_alloc_zero_f32(max_t)?,
+    s_grpo_met: gpu_alloc_zero_f32(max_t * 4)?,
+    s_h_after_ple: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_h_after_attn: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_ple_key: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_ple_val: gpu_alloc_zero_f32(max_t * h)?,
+    s_ple_keyn: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_ple_qn: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_ple_gated: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_ple_gnorm: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_ple_cpre: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_ple_cout: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_hc_norm: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_hc_raw: gpu_alloc_zero_f32(max_t * (lr + hc))?,
+    s_hc_low: gpu_alloc_zero_f32(max_t * lr)?,
+    s_hc_inj: gpu_alloc_zero_f32(max_t * hc)?,
+    s_hc_up: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_x: gpu_alloc_zero_f32(max_t * h)?,
+    s_qkv: gpu_alloc_zero_f32(max_t * cdim)?,
+    s_conv_pre: gpu_alloc_zero_f32(max_t * cdim)?,
+    s_c: gpu_alloc_zero_f32(max_t * cdim)?,
+    s_qn: gpu_alloc_zero_f32(max_t * cfg.hk * cfg.dk)?,
+    s_kn: gpu_alloc_zero_f32(max_t * cfg.hk * cfg.dk)?,
+    s_v_dn: gpu_alloc_zero_f32(max_t * vdim)?,
+    s_z: gpu_alloc_zero_f32(max_t * vdim)?,
+    s_a: gpu_alloc_zero_f32(max_t * cfg.hv)?,
+    s_b: gpu_alloc_zero_f32(max_t * cfg.hv)?,
+    s_delta_ckpt: gpu_alloc_zero_f32(n_chunks * vdim * cfg.dk)?,
+    s_delta_y: gpu_alloc_zero_f32(max_t * vdim)?,
+    s_delta_g: gpu_alloc_zero_f32(max_t * vdim)?,
+    s_qraw: gpu_alloc_zero_f32(max_t * 2 * q_dim)?,
+    s_qpre: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_qnorm: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_qrot: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_qgate: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_kpre: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_knorm: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_krot: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_vatt: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_att: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_att_gated: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_o_attn: gpu_alloc_zero_f32(max_t * h)?,
+    s_mhc_norm: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_mhc_raw: gpu_alloc_zero_f32(max_t * (lr + hc))?,
+    s_mhc_low: gpu_alloc_zero_f32(max_t * lr)?,
+    s_mhc_inj: gpu_alloc_zero_f32(max_t * hc)?,
+    s_mhc_up: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_xm: gpu_alloc_zero_f32(max_t * h)?,
+    s_rsc: gpu_alloc_zero_f32(max_t * cfg.experts)?,
+    s_seli: gpu_alloc_zero_f32(max_t * cfg.top_k)?,
+    s_selw: gpu_alloc_zero_f32(max_t * cfg.top_k)?,
+    s_mg: gpu_alloc_zero_f32(max_t * cfg.top_k * cfg.inter)?,
+    s_mu: gpu_alloc_zero_f32(max_t * cfg.top_k * cfg.inter)?,
+    s_mm: gpu_alloc_zero_f32(max_t * cfg.top_k * cfg.inter)?,
+    s_mpart: gpu_alloc_zero_f32(max_t * cfg.top_k * h)?,
+    s_moe_out: gpu_alloc_zero_f32(max_t * h)?,
+    s_sgg: gpu_alloc_zero_f32(max_t * cfg.sinter)?,
+    s_sgu: gpu_alloc_zero_f32(max_t * cfg.sinter)?,
+    s_sff: gpu_alloc_zero_f32(max_t * cfg.sinter)?,
+    s_sh_down: gpu_alloc_zero_f32(max_t * h)?,
+    s_sg1: gpu_alloc_zero_f32(max_t)?,
+    s_sh_out: gpu_alloc_zero_f32(max_t * h)?,
+    s_tot_mlp: gpu_alloc_zero_f32(max_t * h)?,
+    s_dh: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_dnorm: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_dup: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_dlow: gpu_alloc_zero_f32(max_t * lr)?,
+    s_draw: gpu_alloc_zero_f32(max_t * (lr + hc))?,
+    s_dinj: gpu_alloc_zero_f32(max_t * hc)?,
+    s_dx: gpu_alloc_zero_f32(max_t * h)?,
+    s_dtot: gpu_alloc_zero_f32(max_t * h)?,
+    s_dsh_down: gpu_alloc_zero_f32(max_t * h)?,
+    s_dsg1: gpu_alloc_zero_f32(max_t)?,
+    s_dsff: gpu_alloc_zero_f32(max_t * cfg.sinter)?,
+    s_dsgg: gpu_alloc_zero_f32(max_t * cfg.sinter)?,
+    s_dsgu: gpu_alloc_zero_f32(max_t * cfg.sinter)?,
+    s_dselw: gpu_alloc_zero_f32(max_t * cfg.top_k)?,
+    s_drsc: gpu_alloc_zero_f32(max_t * cfg.experts)?,
+    s_dmg: gpu_alloc_zero_f32(max_t * cfg.top_k * cfg.inter)?,
+    s_dmu: gpu_alloc_zero_f32(max_t * cfg.top_k * cfg.inter)?,
+    s_dg_dn: gpu_alloc_zero_f32(max_t * vdim)?,
+    s_dy_dn: gpu_alloc_zero_f32(max_t * vdim)?,
+    s_dz_dn: gpu_alloc_zero_f32(max_t * vdim)?,
+    s_delta_chunk: gpu_alloc_zero_f32(vdim * cfg.delta_chunk * cfg.dk)?,
+    s_dqn: gpu_alloc_zero_f32(max_t * cfg.hk * cfg.dk)?,
+    s_dkn: gpu_alloc_zero_f32(max_t * cfg.hk * cfg.dk)?,
+    s_dv_dn: gpu_alloc_zero_f32(max_t * vdim)?,
+    s_da: gpu_alloc_zero_f32(max_t * cfg.hv)?,
+    s_db: gpu_alloc_zero_f32(max_t * cfg.hv)?,
+    s_dc: gpu_alloc_zero_f32(max_t * cdim)?,
+    s_dqkv: gpu_alloc_zero_f32(max_t * cdim)?,
+    s_datt_g: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_datt: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_dqgate: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_dqrot: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_dkrot: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_dvatt: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_dvec: gpu_alloc_zero_f32(max_t * cfg.heads)?,
+    s_lse: gpu_alloc_zero_f32(max_t * cfg.heads)?,
+    s_dqnorm: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_dknorm: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_dqpre: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_dkpre: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_dqraw: gpu_alloc_zero_f32(max_t * 2 * q_dim)?,
+    s_dple_gnorm: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_dple_gated: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_dple_keyn: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_dple_qn: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_dple_val: gpu_alloc_zero_f32(max_t * h)?,
+    s_dple_key: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_tmp_hc: gpu_alloc_zero_f32(max_t * hc_dim)?,
+    s_tmp_h: gpu_alloc_zero_f32(max_t * h)?,
+    s_lora_h: gpu_alloc_zero_f32(max_t * max_rank)?,
+    s_lora_dh: gpu_alloc_zero_f32(max_t * max_rank)?,
+  })
+}
+
+fn push_opt_lora(var out: List[LoraParam], lp: LoraParam?) {
+  match lp {
+    Some(p) => out.push(p)
+    None => {}
+  }
+}
+
+pub fn (m: Q4TrainModel) all_loras() -> List[LoraParam] {
+  var out: List[LoraParam] = []
+  for ly in m.layers {
+    push_opt_lora(out, ly.l_pk)
+    push_opt_lora(out, ly.l_pv)
+    push_opt_lora(out, ly.l_qkv)
+    push_opt_lora(out, ly.l_z)
+    push_opt_lora(out, ly.l_outp)
+    push_opt_lora(out, ly.l_q)
+    push_opt_lora(out, ly.l_k)
+    push_opt_lora(out, ly.l_v)
+    push_opt_lora(out, ly.l_o)
+    out.push(ly.l_sgp)
+    out.push(ly.l_sup)
+    out.push(ly.l_sdp)
+  }
+  out
+}
+
+pub fn (m: Q4TrainModel) zero_grads() uses ffi {
+  for lp in m.all_loras() {
+    mg.xg_zero(lp.da)
+    mg.xg_zero(lp.db)
+  }
+}
+
+fn (m: Q4TrainModel) encode_hc_fwd(
+  hc_w: Q4TrainHC,
+  h_in: Int,
+  b_norm: Int,
+  b_raw: Int,
+  b_low: Int,
+  b_inj: Int,
+  b_up: Int,
+  b_mixed: Int,
+  t_len: Int,
+  has_inj: Bool,
+) uses ffi {
+  let c = m.cfg
+  let hc_dim = c.hc * c.hidden
+  let rows = if has_inj { c.lowrank + c.hc } else { c.lowrank }
+  dispatch_fwd_q4_grms(m.qks, h_in, hc_w.norm, b_norm, t_len, c.hidden, c.hc, c.eps)
+  q4_lin_fwd(m.fks, m.qks, b_norm, hc_w.down, b_raw, t_len, rows, hc_dim, false)
+  dispatch_fwd_q4_hc_down(m.qks, b_raw, b_low, b_inj, t_len, c.lowrank, rows, c.hc)
+  q4_lin_fwd(m.fks, m.qks, b_low, hc_w.up, b_up, t_len, hc_dim, c.lowrank, false)
+  dispatch_fwd_q4_hc_up(m.qks, b_up, b_norm, b_mixed, t_len, c.hidden, c.hc)
+}
+
+fn (m: Q4TrainModel) encode_hc_bwd(
+  hc_w: Q4TrainHC,
+  h_in: Int,
+  b_norm: Int,
+  b_raw: Int,
+  b_up: Int,
+  dmixed: Int,
+  dinj: Int,
+  dh_dst: Int,
+  t_len: Int,
+  has_inj: Bool,
+  accum_dh: Bool,
+) uses ffi {
+  let c = m.cfg
+  let hc_dim = c.hc * c.hidden
+  let rows = if has_inj { c.lowrank + c.hc } else { c.lowrank }
+  dispatch_bwd_q4_hc_up(m.qks, b_up, b_norm, dmixed, m.s_dup, m.s_dnorm, t_len, c.hidden, c.hc)
+  q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dup, hc_w.up, m.s_dlow, t_len, hc_dim, c.lowrank, false)
+  dispatch_bwd_q4_hc_down(m.qks, b_raw, m.s_dlow, dinj, m.s_draw, t_len, c.lowrank, rows, c.hc)
+  q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_draw, hc_w.down, m.s_dnorm, t_len, rows, hc_dim, true)
+  if accum_dh {
+    dispatch_bwd_q4_grms(m.qks, h_in, hc_w.norm, m.s_dnorm, m.s_tmp_hc, t_len, c.hidden, c.hc, c.eps)
+    dispatch_vec_add_ip(m.fks, dh_dst, m.s_tmp_hc, t_len * hc_dim)
+  } else {
+    dispatch_bwd_q4_grms(m.qks, h_in, hc_w.norm, m.s_dnorm, dh_dst, t_len, c.hidden, c.hc, c.eps)
+  }
+}
+
+/// Encode layer `l` forward pass from `h_in` -> `h_out`, populating all shared scratchpad activations.
+fn (m: Q4TrainModel) encode_layer_fwd(l: Int, h_in: Int, h_out: Int, t_len: Int) uses ffi {
+  let ly = m.layers[l]
+  let c = m.cfg
+  let h = c.hidden
+  let hc = c.hc
+  let hc_dim = hc * h
+  let cdim = 2 * c.hk * c.dk + c.hv * c.dv
+  let vdim = c.hv * c.dv
+  let q_dim = c.heads * c.hd
+  let kv_dim = c.kvh * c.hd
+  let attn_scale = 1.0 / Float(c.hd).sqrt()
+
+  // 1. Optional PLE block (Layer 1)
+  var h_pre_attn = h_in
+  if ly.has_ple {
+    q4_lin_fwd(m.fks, m.qks, m.s_ple_emb, ly.ple_k, m.s_ple_key, t_len, hc_dim, h, false)
+    q4_opt_lora_fwd(m.fks, m.bks, m.s_ple_emb, ly.l_pk, m.s_lora_h, m.s_ple_key, t_len)
+    q4_lin_fwd(m.fks, m.qks, m.s_ple_emb, ly.ple_v, m.s_ple_val, t_len, h, h, false)
+    q4_opt_lora_fwd(m.fks, m.bks, m.s_ple_emb, ly.l_pv, m.s_lora_h, m.s_ple_val, t_len)
+    dispatch_fwd_q4_grms(m.qks, m.s_ple_key, ly.ple_nk, m.s_ple_keyn, t_len, h, hc, c.eps)
+    dispatch_fwd_q4_grms(m.qks, h_in, ly.ple_nq, m.s_ple_qn, t_len, h, hc, c.eps)
+    dispatch_fwd_q4_ple_gate(m.qks, m.s_ple_keyn, m.s_ple_qn, m.s_ple_val, m.s_ple_gated, t_len, h, hc)
+    dispatch_fwd_q4_grms(m.qks, m.s_ple_gated, ly.ple_nc, m.s_ple_gnorm, t_len, h, hc, c.eps)
+    dispatch_fwd_conv1d_silu(m.qks, m.s_ple_gnorm, ly.ple_conv, m.s_ple_cpre, m.s_ple_cout, t_len, hc_dim, 3)
+    dispatch_vec_add(m.fks, h_in, m.s_ple_gated, m.s_h_after_ple, t_len * hc_dim)
+    dispatch_vec_add_ip(m.fks, m.s_h_after_ple, m.s_ple_cout, t_len * hc_dim)
+    h_pre_attn = m.s_h_after_ple
+  }
+
+  // 2. Attention/DeltaNet hyper-connection mix
+  m.encode_hc_fwd(ly.ahc, h_pre_attn, m.s_hc_norm, m.s_hc_raw, m.s_hc_low, m.s_hc_inj, m.s_hc_up, m.s_x, t_len, true)
+
+  // 3. Gated DeltaNet OR QSA Gated Attention
+  if ly.linear {
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.qkv, m.s_qkv, t_len, cdim, h, false)
+    q4_opt_lora_fwd(m.fks, m.bks, m.s_x, ly.l_qkv, m.s_lora_h, m.s_qkv, t_len)
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.z, m.s_z, t_len, vdim, h, false)
+    q4_opt_lora_fwd(m.fks, m.bks, m.s_x, ly.l_z, m.s_lora_h, m.s_z, t_len)
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.a, m.s_a, t_len, c.hv, h, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.b, m.s_b, t_len, c.hv, h, false)
+    dispatch_fwd_conv1d_silu(m.qks, m.s_qkv, ly.conv, m.s_conv_pre, m.s_c, t_len, cdim, 1)
+    dispatch_fwd_qk_l2(m.qks, m.s_c, m.s_qn, m.s_kn, t_len, c.hk, c.dk, cdim, 0.000001)
+    run_plain(m.qks.fwd_slice_v, [m.s_c, m.s_v_dn], t_len * vdim, [u(t_len), u(cdim), u(2 * c.hk * c.dk), u(vdim)])
+    dispatch_fwd_deltanet(m.qks, m.s_qn, m.s_kn, m.s_v_dn, m.s_a, m.s_b, ly.alog, ly.dtb, m.s_delta_ckpt, m.s_delta_y, t_len, c.hk, c.hv, c.dk, c.dv, c.delta_chunk)
+    dispatch_fwd_gnorm_gated(m.qks, m.s_delta_y, m.s_z, ly.gn, m.s_delta_g, t_len * c.hv, c.dv, c.eps, true)
+    q4_lin_fwd(m.fks, m.qks, m.s_delta_g, ly.outp, m.s_o_attn, t_len, h, vdim, false)
+    q4_opt_lora_fwd(m.fks, m.bks, m.s_delta_g, ly.l_outp, m.s_lora_h, m.s_o_attn, t_len)
+  } else {
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.q, m.s_qraw, t_len, 2 * q_dim, h, false)
+    q4_opt_lora_fwd(m.fks, m.bks, m.s_x, ly.l_q, m.s_lora_h, m.s_qraw, t_len)
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.k, m.s_kpre, t_len, kv_dim, h, false)
+    q4_opt_lora_fwd(m.fks, m.bks, m.s_x, ly.l_k, m.s_lora_h, m.s_kpre, t_len)
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.v, m.s_vatt, t_len, kv_dim, h, false)
+    q4_opt_lora_fwd(m.fks, m.bks, m.s_x, ly.l_v, m.s_lora_h, m.s_vatt, t_len)
+    run_plain(m.qks.fwd_split_qg, [m.s_qraw, m.s_qpre, m.s_qgate], t_len * q_dim, [u(t_len), u(c.heads), u(c.hd)])
+    dispatch_fwd_rmsnorm(m.fks, m.s_qpre, ly.qn, m.s_qnorm, t_len * c.heads, c.hd, c.eps, false)
+    dispatch_fwd_rmsnorm(m.fks, m.s_kpre, ly.kn, m.s_knorm, t_len * c.kvh, c.hd, c.eps, false)
+    dispatch_fwd_rope(m.fks, m.s_qnorm, m.s_qrot, t_len, c.heads, c.hd, c.rot, c.theta)
+    dispatch_fwd_rope(m.fks, m.s_knorm, m.s_krot, t_len, c.kvh, c.hd, c.rot, c.theta)
+    dispatch_fwd_attn(m.fks, m.s_qrot, m.s_krot, m.s_vatt, m.s_att, t_len, c.heads, c.kvh, c.hd, attn_scale)
+    run_plain(m.qks.fwd_sig_mul, [m.s_att, m.s_qgate, m.s_att_gated], t_len * q_dim, [u(t_len * q_dim)])
+    q4_lin_fwd(m.fks, m.qks, m.s_att_gated, ly.o, m.s_o_attn, t_len, h, q_dim, false)
+    q4_opt_lora_fwd(m.fks, m.bks, m.s_att_gated, ly.l_o, m.s_lora_h, m.s_o_attn, t_len)
+  }
+
+  // Copy h_pre_attn -> s_h_after_attn, then inject s_o_attn * s_hc_inj
+  dispatch_vec_zero(m.qks, m.s_h_after_attn, t_len * hc_dim)
+  dispatch_vec_add_ip(m.fks, m.s_h_after_attn, h_pre_attn, t_len * hc_dim)
+  run_plain(m.qks.fwd_inject, [m.s_h_after_attn, m.s_o_attn, m.s_hc_inj], t_len * hc_dim, [u(t_len), u(h), u(hc)])
+
+  // 4. MLP hyper-connection mix
+  m.encode_hc_fwd(ly.mhc, m.s_h_after_attn, m.s_mhc_norm, m.s_mhc_raw, m.s_mhc_low, m.s_mhc_inj, m.s_mhc_up, m.s_xm, t_len, true)
+
+  // 5. Top-K Sparse MoE + Gated Shared Expert
+  q4_lin_fwd(m.fks, m.qks, m.s_xm, ly.gate, m.s_rsc, t_len, c.experts, h, false)
+  run_simd1d(m.qks.fwd_topk_soft, [m.s_rsc, m.s_seli, m.s_selw], t_len, [u(t_len), u(c.experts), u(c.top_k)])
+  match ly.moe {
+    Q4TrainMoE.F32(eg, eu, ed) => {
+      run_plain(m.qks.fwd_moe_gu_f32, [m.s_xm, eg, eu, m.s_seli, m.s_mg, m.s_mu, m.s_mm], t_len * c.top_k * c.inter, [u(t_len), u(h), u(c.inter), u(c.top_k)])
+      run_plain(m.qks.fwd_moe_dn_f32, [m.s_mm, ed, m.s_seli, m.s_mpart], t_len * c.top_k * h, [u(t_len), u(h), u(c.inter), u(c.top_k)])
+    }
+    Q4TrainMoE.Q45(eg, eu, ed) => {
+      run_plain(m.qks.fwd_moe_gu_q4, [m.s_xm, eg.w, eg.s, eg.b, eu.w, eu.s, eu.b, m.s_seli, m.s_mg, m.s_mu, m.s_mm], t_len * c.top_k * c.inter, [u(t_len), u(h), u(c.inter), u(c.top_k)])
+      run_plain(m.qks.fwd_moe_dn_q5, [m.s_mm, ed.w, ed.s, ed.b, m.s_seli, m.s_mpart], t_len * c.top_k * h, [u(t_len), u(h), u(c.inter), u(c.top_k)])
+    }
+  }
+  run_plain(m.qks.fwd_moe_red, [m.s_mpart, m.s_selw, m.s_moe_out], t_len * h, [u(t_len), u(h), u(c.top_k)])
+
+  // Shared expert (+ LoRA)
+  q4_lin_fwd(m.fks, m.qks, m.s_xm, ly.sgp, m.s_sgg, t_len, c.sinter, h, false)
+  dispatch_fwd_lora_add(m.fks, m.bks, m.s_xm, ly.l_sgp, m.s_lora_h, m.s_sgg, t_len)
+  q4_lin_fwd(m.fks, m.qks, m.s_xm, ly.sup, m.s_sgu, t_len, c.sinter, h, false)
+  dispatch_fwd_lora_add(m.fks, m.bks, m.s_xm, ly.l_sup, m.s_lora_h, m.s_sgu, t_len)
+  dispatch_fwd_swiglu(m.fks, m.s_sgg, m.s_sgu, m.s_sff, t_len * c.sinter)
+  q4_lin_fwd(m.fks, m.qks, m.s_sff, ly.sdp, m.s_sh_down, t_len, h, c.sinter, false)
+  dispatch_fwd_lora_add(m.fks, m.bks, m.s_sff, ly.l_sdp, m.s_lora_h, m.s_sh_down, t_len)
+  q4_lin_fwd(m.fks, m.qks, m.s_xm, ly.sg, m.s_sg1, t_len, 1, h, false)
+  run_plain(m.qks.fwd_sh_gate, [m.s_sh_down, m.s_sg1, m.s_sh_out], t_len * h, [u(t_len), u(h)])
+  dispatch_vec_add(m.fks, m.s_moe_out, m.s_sh_out, m.s_tot_mlp, t_len * h)
+
+  // Output H_out = s_h_after_attn + inject(tot_mlp, mhc_inj)
+  dispatch_vec_zero(m.qks, h_out, t_len * hc_dim)
+  dispatch_vec_add_ip(m.fks, h_out, m.s_h_after_attn, t_len * hc_dim)
+  run_plain(m.qks.fwd_inject, [h_out, m.s_tot_mlp, m.s_mhc_inj], t_len * hc_dim, [u(t_len), u(h), u(hc)])
+}
+
+fn (m: Q4TrainModel) encode_full_fwd(t_len: Int) uses ffi {
+  let c = m.cfg
+  match m.ple_host {
+    Some(q4) => {
+      // Real Qwen4 8-bit embedding tiles directly into h_ckpt[0] [T, hc, D]!
+      run_plain(q4.k_emb8b, [q4.emb.w, q4.emb.s, q4.emb.b, m.s_ids, m.h_ckpt[0]], t_len * c.hidden, [u(c.hidden), u(t_len), u(c.hc)])
+    }
+    None => {
+      q4_emb_fwd(m.fks, m.qks, m.s_ids, m.emb, m.s_emb, t_len, c.hidden)
+      run_plain(m.qks.fwd_tile_hc, [m.s_emb, m.h_ckpt[0]], t_len * c.hc * c.hidden, [u(t_len), u(c.hidden), u(c.hc)])
+    }
+  }
+  for l in 0..c.layers {
+    let h_out = if l + 1 < c.layers { m.h_ckpt[l + 1] } else { m.h_final }
+    m.encode_layer_fwd(l, m.h_ckpt[l], h_out, t_len)
+  }
+  // Final hyper-connection -> s_x -> lm_head -> s_logits
+  m.encode_hc_fwd(m.fhc, m.h_final, m.s_hc_norm, m.s_hc_raw, m.s_hc_low, m.s_hc_inj, m.s_hc_up, m.s_x, t_len, false)
+  q4_lin_fwd(m.fks, m.qks, m.s_x, m.head, m.s_logits, t_len, c.vocab, c.hidden, false)
+}
+
+fn (m: Q4TrainModel) encode_full_bwd(t_len: Int) uses ffi {
+  let c = m.cfg
+  let h = c.hidden
+  let hc = c.hc
+  let hc_dim = hc * h
+  let cdim = 2 * c.hk * c.dk + c.hv * c.dv
+  let vdim = c.hv * c.dv
+  let q_dim = c.heads * c.hd
+  let kv_dim = c.kvh * c.hd
+  let attn_scale = 1.0 / Float(c.hd).sqrt()
+
+  // 1. LM head backward -> Final HC backward -> m.s_dh
+  q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dlogits, m.head, m.s_dx, t_len, c.vocab, h, false)
+  m.encode_hc_bwd(m.fhc, m.h_final, m.s_hc_norm, m.s_hc_raw, m.s_hc_up, m.s_dx, m.s_dinj, m.s_dh, t_len, false, false)
+
+  // 2. Reverse activation-checkpointed layer loop (L-1 down to 0)
+  var l = c.layers - 1
+  while l >= 0 {
+    let ly = m.layers[l]
+    // Recompute layer `l` activations from h_ckpt[l] (discard output into s_tmp_hc)
+    m.encode_layer_fwd(l, m.h_ckpt[l], m.s_tmp_hc, t_len)
+
+    // --- MLP + MoE + Shared Expert backward ---
+    dispatch_bwd_q4_inject(m.qks, m.s_dh, m.s_tot_mlp, m.s_mhc_inj, m.s_dtot, m.s_dinj, t_len, h, hc)
+
+    // Shared expert backward -> s_dx
+    run_simd1d(m.qks.bwd_sh_gate, [m.s_sh_down, m.s_sg1, m.s_dtot, m.s_dsh_down, m.s_dsg1], t_len, [u(t_len), u(h)])
+    q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dsh_down, ly.sdp, m.s_dsff, t_len, h, c.sinter, false)
+    dispatch_bwd_lora(m.bks, m.s_sff, m.s_dsh_down, ly.l_sdp.a, ly.l_sdp.b, m.s_lora_h, m.s_lora_dh, ly.l_sdp.da, ly.l_sdp.db, m.s_dsff, t_len, c.sinter, h, ly.l_sdp.rank, ly.l_sdp.scale)
+    dispatch_bwd_swiglu(m.bks, m.s_sgg, m.s_sgu, m.s_dsff, m.s_dsgg, m.s_dsgu, t_len * c.sinter)
+    q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dsgg, ly.sgp, m.s_dx, t_len, c.sinter, h, false)
+    dispatch_bwd_lora(m.bks, m.s_xm, m.s_dsgg, ly.l_sgp.a, ly.l_sgp.b, m.s_lora_h, m.s_lora_dh, ly.l_sgp.da, ly.l_sgp.db, m.s_dx, t_len, h, c.sinter, ly.l_sgp.rank, ly.l_sgp.scale)
+    q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dsgu, ly.sup, m.s_dx, t_len, c.sinter, h, true)
+    dispatch_bwd_lora(m.bks, m.s_xm, m.s_dsgu, ly.l_sup.a, ly.l_sup.b, m.s_lora_h, m.s_lora_dh, ly.l_sup.da, ly.l_sup.db, m.s_dx, t_len, h, c.sinter, ly.l_sup.rank, ly.l_sup.scale)
+    // Shared scalar gate backward -> += s_dx
+    q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dsg1, ly.sg, m.s_dx, t_len, 1, h, true)
+
+    // Frozen Top-K MoE backward (router + active K experts) -> += s_dx
+    run_simd1d(m.qks.bwd_moe_dselw, [m.s_mpart, m.s_dtot, m.s_dselw], t_len * c.top_k, [u(t_len), u(h), u(c.top_k)])
+    dispatch_vec_zero(m.qks, m.s_drsc, t_len * c.experts)
+    dispatch_bwd_q4_topk_softmax(m.qks, m.s_seli, m.s_selw, m.s_dselw, m.s_drsc, t_len, c.experts, c.top_k)
+    q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_drsc, ly.gate, m.s_dx, t_len, c.experts, h, true)
+    match ly.moe {
+      Q4TrainMoE.F32(eg, eu, ed) => {
+        run_plain(m.qks.bwd_moe_dn_f32, [m.s_dtot, ed, m.s_seli, m.s_selw, m.s_mg, m.s_mu, m.s_dmg, m.s_dmu], t_len * c.top_k * c.inter, [u(t_len), u(h), u(c.inter), u(c.top_k)])
+        run_plain(m.qks.bwd_moe_gu_f32, [m.s_dmg, m.s_dmu, eg, eu, m.s_seli, m.s_dx], t_len * h, [u(t_len), u(h), u(c.inter), u(c.top_k)])
+      }
+      Q4TrainMoE.Q45(eg, eu, ed) => {
+        run_plain(m.qks.bwd_moe_dn_q5, [m.s_dtot, ed.w, ed.s, ed.b, m.s_seli, m.s_selw, m.s_mg, m.s_mu, m.s_dmg, m.s_dmu], t_len * c.top_k * c.inter, [u(t_len), u(h), u(c.inter), u(c.top_k)])
+        run_plain(m.qks.bwd_moe_gu_q4, [m.s_dmg, m.s_dmu, eg.w, eg.s, eg.b, eu.w, eu.s, eu.b, m.s_seli, m.s_dx], t_len * h, [u(t_len), u(h), u(c.inter), u(c.top_k)])
+      }
+    }
+
+    // MLP hyper-connection backward accumulates into m.s_dh
+    m.encode_hc_bwd(ly.mhc, m.s_h_after_attn, m.s_mhc_norm, m.s_mhc_raw, m.s_mhc_up, m.s_dx, m.s_dinj, m.s_dh, t_len, true, true)
+
+    // --- Attention / Gated DeltaNet backward ---
+    dispatch_bwd_q4_inject(m.qks, m.s_dh, m.s_o_attn, m.s_hc_inj, m.s_dtot, m.s_dinj, t_len, h, hc)
+
+    if ly.linear {
+      q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dtot, ly.outp, m.s_dg_dn, t_len, h, vdim, false)
+      q4_opt_lora_bwd(m.bks, m.s_delta_g, m.s_dtot, ly.l_outp, m.s_lora_h, m.s_lora_dh, m.s_dg_dn, t_len)
+      dispatch_bwd_gnorm_gated(m.qks, m.s_delta_y, m.s_z, ly.gn, m.s_dg_dn, m.s_dy_dn, m.s_dz_dn, t_len * c.hv, c.dv, c.eps, true)
+      dispatch_vec_zero(m.qks, m.s_dqn, t_len * c.hk * c.dk)
+      dispatch_vec_zero(m.qks, m.s_dkn, t_len * c.hk * c.dk)
+      dispatch_vec_zero(m.qks, m.s_da, t_len * c.hv)
+      dispatch_vec_zero(m.qks, m.s_db, t_len * c.hv)
+      dispatch_bwd_deltanet(m.qks, m.s_qn, m.s_kn, m.s_v_dn, m.s_a, m.s_b, ly.alog, ly.dtb, m.s_delta_ckpt, m.s_dy_dn, m.s_delta_chunk, m.s_dqn, m.s_dkn, m.s_dv_dn, m.s_da, m.s_db, t_len, c.hk, c.hv, c.dk, c.dv, c.delta_chunk)
+      dispatch_bwd_qk_l2(m.qks, m.s_c, m.s_dqn, m.s_dkn, m.s_dc, t_len, c.hk, c.dk, cdim, 0.000001)
+      run_plain(m.qks.bwd_scatter_v, [m.s_dv_dn, m.s_dc], t_len * vdim, [u(t_len), u(cdim), u(2 * c.hk * c.dk), u(vdim)])
+      dispatch_bwd_conv1d_silu(m.qks, m.s_conv_pre, ly.conv, m.s_dc, m.s_dqkv, t_len, cdim, 1)
+      q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dqkv, ly.qkv, m.s_dx, t_len, cdim, h, false)
+      q4_opt_lora_bwd(m.bks, m.s_x, m.s_dqkv, ly.l_qkv, m.s_lora_h, m.s_lora_dh, m.s_dx, t_len)
+      q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dz_dn, ly.z, m.s_dx, t_len, vdim, h, true)
+      q4_opt_lora_bwd(m.bks, m.s_x, m.s_dz_dn, ly.l_z, m.s_lora_h, m.s_lora_dh, m.s_dx, t_len)
+      q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_da, ly.a, m.s_dx, t_len, c.hv, h, true)
+      q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_db, ly.b, m.s_dx, t_len, c.hv, h, true)
+    } else {
+      q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dtot, ly.o, m.s_datt_g, t_len, h, q_dim, false)
+      q4_opt_lora_bwd(m.bks, m.s_att_gated, m.s_dtot, ly.l_o, m.s_lora_h, m.s_lora_dh, m.s_datt_g, t_len)
+      dispatch_bwd_q4_sig_mul(m.qks, m.s_att, m.s_qgate, m.s_datt_g, m.s_datt, m.s_dqgate, t_len * q_dim)
+      dispatch_bwd_attn(m.bks, m.s_qrot, m.s_krot, m.s_vatt, m.s_att, m.s_datt, m.s_dqrot, m.s_dkrot, m.s_dvatt, m.s_dvec, m.s_lse, t_len, c.heads, c.kvh, c.hd, attn_scale)
+      dispatch_bwd_rope(m.bks, m.s_dqrot, m.s_dqnorm, t_len, c.heads, c.hd, c.rot, c.theta)
+      dispatch_bwd_rope(m.bks, m.s_dkrot, m.s_dknorm, t_len, c.kvh, c.hd, c.rot, c.theta)
+      dispatch_bwd_rmsnorm(m.bks, m.s_qpre, ly.qn, m.s_dqnorm, m.s_dqpre, t_len * c.heads, c.hd, c.eps, false)
+      dispatch_bwd_rmsnorm(m.bks, m.s_kpre, ly.kn, m.s_dknorm, m.s_dkpre, t_len * c.kvh, c.hd, c.eps, false)
+      run_plain(m.qks.bwd_split_qg, [m.s_dqpre, m.s_dqgate, m.s_dqraw], t_len * q_dim, [u(t_len), u(c.heads), u(c.hd)])
+      q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dqraw, ly.q, m.s_dx, t_len, 2 * q_dim, h, false)
+      q4_opt_lora_bwd(m.bks, m.s_x, m.s_dqraw, ly.l_q, m.s_lora_h, m.s_lora_dh, m.s_dx, t_len)
+      q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dkpre, ly.k, m.s_dx, t_len, kv_dim, h, true)
+      q4_opt_lora_bwd(m.bks, m.s_x, m.s_dkpre, ly.l_k, m.s_lora_h, m.s_lora_dh, m.s_dx, t_len)
+      q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dvatt, ly.v, m.s_dx, t_len, kv_dim, h, true)
+      q4_opt_lora_bwd(m.bks, m.s_x, m.s_dvatt, ly.l_v, m.s_lora_h, m.s_lora_dh, m.s_dx, t_len)
+    }
+
+    let h_pre_attn = if ly.has_ple { m.s_h_after_ple } else { m.h_ckpt[l] }
+    m.encode_hc_bwd(ly.ahc, h_pre_attn, m.s_hc_norm, m.s_hc_raw, m.s_hc_up, m.s_dx, m.s_dinj, m.s_dh, t_len, true, true)
+
+    // --- Optional PLE backward ---
+    if ly.has_ple {
+      dispatch_bwd_conv1d_silu(m.qks, m.s_ple_cpre, ly.ple_conv, m.s_dh, m.s_dple_gnorm, t_len, hc_dim, 3)
+      dispatch_bwd_q4_grms(m.qks, m.s_ple_gated, ly.ple_nc, m.s_dple_gnorm, m.s_dple_gated, t_len, h, hc, c.eps)
+      dispatch_vec_add_ip(m.fks, m.s_dple_gated, m.s_dh, t_len * hc_dim)
+      dispatch_vec_zero(m.qks, m.s_dple_val, t_len * h)
+      dispatch_bwd_q4_ple_gate(m.qks, m.s_ple_keyn, m.s_ple_qn, m.s_ple_val, m.s_dple_gated, m.s_dple_keyn, m.s_dple_qn, m.s_dple_val, t_len, h, hc)
+      dispatch_bwd_q4_grms(m.qks, m.s_ple_key, ly.ple_nk, m.s_dple_keyn, m.s_dple_key, t_len, h, hc, c.eps)
+      q4_opt_lora_bwd(m.bks, m.s_ple_emb, m.s_dple_key, ly.l_pk, m.s_lora_h, m.s_lora_dh, m.s_tmp_h, t_len)
+      q4_opt_lora_bwd(m.bks, m.s_ple_emb, m.s_dple_val, ly.l_pv, m.s_lora_h, m.s_lora_dh, m.s_tmp_h, t_len)
+      dispatch_bwd_q4_grms(m.qks, m.h_ckpt[l], ly.ple_nq, m.s_dple_qn, m.s_tmp_hc, t_len, h, hc, c.eps)
+      dispatch_vec_add_ip(m.fks, m.s_dh, m.s_tmp_hc, t_len * hc_dim)
+    }
+
+    l = l - 1
+  }
+}
+
+fn (m: Q4TrainModel) prep_inputs(ids: List[Int]) uses ffi {
+  mg.xg_write_at(m.s_ids, 0, u32_to_bytes(ids))
+  match m.ple_host {
+    Some(q4_ref) => {
+      var q4 = q4_ref
+      q4.ple_tabs.prev0 = q4.ple_tabs.eos
+      q4.ple_tabs.prev1 = q4.ple_tabs.eos
+      q4.ple_fill(ids, m.s_ple_emb)
+    }
+    None => {}
+  }
+}
+
+pub fn (m: Q4TrainModel) compute_token_logps(ids: List[Int], targets: List[Int]) -> List[Float] ! Str uses ffi {
+  let t_len = ids.len()
+  m.prep_inputs(ids)
+  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
+  mg.xg_begin()
+  m.encode_full_fwd(t_len)
+  run_simd1d(m.fks.token_logp, [m.s_logits, m.s_targets, m.s_losses], t_len, [u(t_len), u(m.cfg.vocab)])
+  if mg.xg_commit() < 0 { return Err("q4 compute_token_logps: ${mg.xg_last_error()}") }
+  Ok(gpu_read_f32(m.s_losses, t_len))
+}
+
+pub fn (m: Q4TrainModel) eval_sft_loss(ids: List[Int], targets: List[Int], mask: List[Float]) -> Float ! Str uses ffi {
+  let t_len = ids.len()
+  var sup = 0.0
+  for mv in mask { sup += mv }
+  if sup <= 0.0 { return Ok(0.0) }
+  let inv_sup = 1.0 / sup
+  m.prep_inputs(ids)
+  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
+  mg.xg_write_at(m.s_mask, 0, f32_to_bytes(mask))
+  mg.xg_begin()
+  m.encode_full_fwd(t_len)
+  dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, t_len, m.cfg.vocab, inv_sup)
+  if mg.xg_commit() < 0 { return Err("q4 eval_sft_loss: ${mg.xg_last_error()}") }
+  let ls = gpu_read_f32(m.s_losses, t_len)
+  var tot = 0.0
+  for lv in ls { tot += lv }
+  Ok(tot * inv_sup)
+}
+
+pub fn (m: Q4TrainModel) backward_sft(ids: List[Int], targets: List[Int], mask: List[Float], loss_scale: Float) -> Float ! Str uses ffi {
+  let t_len = ids.len()
+  var sup = 0.0
+  for mv in mask { sup += mv }
+  if sup <= 0.0 { return Ok(0.0) }
+  let inv_sup = loss_scale / sup
+  m.prep_inputs(ids)
+  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
+  mg.xg_write_at(m.s_mask, 0, f32_to_bytes(mask))
+  mg.xg_begin()
+  m.encode_full_fwd(t_len)
+  dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, t_len, m.cfg.vocab, inv_sup)
+  m.encode_full_bwd(t_len)
+  if mg.xg_commit() < 0 { return Err("q4 backward_sft: ${mg.xg_last_error()}") }
+  let ls = gpu_read_f32(m.s_losses, t_len)
+  var tot = 0.0
+  for lv in ls { tot += lv }
+  Ok(tot / sup)
+}
+
+pub fn (m: Q4TrainModel) eval_grpo_loss(
+  ids: List[Int],
+  targets: List[Int],
+  mask: List[Float],
+  old_lp: List[Float],
+  ref_lp: List[Float],
+  adv: Float,
+  clip_eps: Float,
+  kl_beta: Float,
+) -> GrpoStepMetrics ! Str uses ffi {
+  let t_len = ids.len()
+  var sup = 0.0
+  for mv in mask { sup += mv }
+  if sup <= 0.0 {
+    return Ok(GrpoStepMetrics{pg_loss: 0.0, kl: 0.0, ratio: 1.0, clipped_frac: 0.0, total_loss: 0.0})
+  }
+  let inv_sup = 1.0 / sup
+  m.prep_inputs(ids)
+  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
+  mg.xg_write_at(m.s_mask, 0, f32_to_bytes(mask))
+  mg.xg_write_at(m.s_old_lp, 0, f32_to_bytes(old_lp))
+  mg.xg_write_at(m.s_ref_lp, 0, f32_to_bytes(ref_lp))
+  mg.xg_begin()
+  m.encode_full_fwd(t_len)
+  dispatch_bwd_grpo(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, t_len, m.cfg.vocab, inv_sup, adv, clip_eps, kl_beta)
+  if mg.xg_commit() < 0 { return Err("q4 eval_grpo_loss: ${mg.xg_last_error()}") }
+  let met = gpu_read_f32(m.s_grpo_met, t_len * 4)
+  var pg = 0.0
+  var kl = 0.0
+  var rat = 0.0
+  var clp = 0.0
+  for t in 0..t_len {
+    if mask[t] > 0.0 {
+      pg += met[t * 4 + 0] * mask[t]
+      kl += met[t * 4 + 1] * mask[t]
+      rat += met[t * 4 + 2] * mask[t]
+      clp += met[t * 4 + 3] * mask[t]
+    }
+  }
+  let pg_m = pg / sup
+  let kl_m = kl / sup
+  Ok(GrpoStepMetrics{pg_loss: pg_m, kl: kl_m, ratio: rat / sup, clipped_frac: clp / sup, total_loss: pg_m + kl_beta * kl_m})
+}
+
+pub fn (m: Q4TrainModel) backward_grpo(
+  ids: List[Int],
+  targets: List[Int],
+  mask: List[Float],
+  old_lp: List[Float],
+  ref_lp: List[Float],
+  adv: Float,
+  clip_eps: Float,
+  kl_beta: Float,
+  loss_scale: Float,
+) -> GrpoStepMetrics ! Str uses ffi {
+  let t_len = ids.len()
+  var sup = 0.0
+  for mv in mask { sup += mv }
+  if sup <= 0.0 {
+    return Ok(GrpoStepMetrics{pg_loss: 0.0, kl: 0.0, ratio: 1.0, clipped_frac: 0.0, total_loss: 0.0})
+  }
+  let inv_sup = loss_scale / sup
+  m.prep_inputs(ids)
+  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
+  mg.xg_write_at(m.s_mask, 0, f32_to_bytes(mask))
+  mg.xg_write_at(m.s_old_lp, 0, f32_to_bytes(old_lp))
+  mg.xg_write_at(m.s_ref_lp, 0, f32_to_bytes(ref_lp))
+  mg.xg_begin()
+  m.encode_full_fwd(t_len)
+  dispatch_bwd_grpo(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, t_len, m.cfg.vocab, inv_sup, adv, clip_eps, kl_beta)
+  m.encode_full_bwd(t_len)
+  if mg.xg_commit() < 0 { return Err("q4 backward_grpo: ${mg.xg_last_error()}") }
+  let met = gpu_read_f32(m.s_grpo_met, t_len * 4)
+  var pg = 0.0
+  var kl = 0.0
+  var rat = 0.0
+  var clp = 0.0
+  for t in 0..t_len {
+    if mask[t] > 0.0 {
+      pg += met[t * 4 + 0] * mask[t]
+      kl += met[t * 4 + 1] * mask[t]
+      rat += met[t * 4 + 2] * mask[t]
+      clp += met[t * 4 + 3] * mask[t]
+    }
+  }
+  let pg_m = pg / sup
+  let kl_m = kl / sup
+  Ok(GrpoStepMetrics{pg_loss: pg_m, kl: kl_m, ratio: rat / sup, clipped_frac: clp / sup, total_loss: pg_m + kl_beta * kl_m})
+}
+
+pub fn (m: Q4TrainModel) optimizer_step(lr: Float, wd: Float, max_grad_norm: Float, step: Int) -> Float ! Str uses ffi {
+  let loras = m.all_loras()
+  var sq_sum = 0.0
+  for lp in loras {
+    let ga = gpu_read_f32(lp.da, lp.rank * lp.d_in)
+    for v in ga { sq_sum += v * v }
+    let gb = gpu_read_f32(lp.db, lp.d_out * lp.rank)
+    for v in gb { sq_sum += v * v }
+  }
+  let gnorm = sq_sum.sqrt()
+  let grad_scale = if max_grad_norm > 0.0 && gnorm > max_grad_norm { max_grad_norm / (gnorm + 0.000001) } else { 1.0 }
+  mg.xg_begin()
+  for lp in loras {
+    dispatch_adamw(m.bks, lp.a, lp.da, lp.ma, lp.va, lp.rank * lp.d_in, lr, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
+    dispatch_adamw(m.bks, lp.b, lp.db, lp.mb, lp.vb, lp.d_out * lp.rank, lr, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
+  }
+  if mg.xg_commit() < 0 { return Err("q4 optimizer_step: ${mg.xg_last_error()}") }
+  m.zero_grads()
+  Ok(gnorm)
+}
+
+fn bf16_gpu_to_f32_gpu(qks: TrainQ4Kernels, buf: Int, n: Int) -> Int ! Str uses ffi {
+  let out = gpu_alloc_zero_f32(n)?
+  mg.xg_begin()
+  dispatch_bf16_to_f32(qks, buf, out, n)
+  if mg.xg_commit() < 0 { return Err("bf16_gpu_to_f32_gpu: ${mg.xg_last_error()}") }
+  Ok(out)
+}
+
+fn qp_to_q8(q: QP) -> Q4Weight {
+  Q4Weight.Q8(w: q.w, scales: q.s, biases: q.b)
+}
+
+/// Wrap an already-loaded `Q4` engine (`load_q4`) into a zero-copy native Metal trainer!
+/// Reuses all ~20 GB of quantized GPU weights in-place; converts only tiny 1D BF16 norm/conv vectors (~4 MB) to F32 on GPU.
+pub fn wrap_q4_for_training(q4: Q4, max_t: Int, rank: Int, alpha: Float) -> Q4TrainModel ! Str uses ffi {
+  let qks = load_train_q4_kernels()?
+  let h = q4.hidden
+  let hc = q4.hc
+  let hc_dim = hc * h
+  let cdim = 2 * q4.hk * q4.dk + q4.hv * q4.dv
+  let vdim = q4.hv * q4.dv
+  let q_dim = q4.heads * q4.hd
+  let kv_dim = q4.kvh * q4.hd
+
+  let cfg = Q4TrainConfig{
+    hidden: h,
+    hc: hc,
+    lowrank: q4.lowrank,
+    layers: q4.layers.len(),
+    heads: q4.heads,
+    kvh: q4.kvh,
+    hd: q4.hd,
+    rot: q4.rot,
+    hk: q4.hk,
+    hv: q4.hv,
+    dk: q4.dk,
+    dv: q4.dv,
+    inter: q4.inter,
+    sinter: q4.sinter,
+    experts: q4.experts,
+    top_k: q4.top_k,
+    vocab: q4.vocab,
+    eps: q4.eps,
+    theta: q4.theta,
+    delta_chunk: 16,
+  }
+
+  let fhc = Q4TrainHC{
+    norm: bf16_gpu_to_f32_gpu(qks, q4.fhc.norm, hc_dim)?,
+    down: qp_to_q8(q4.fhc.down),
+    up: qp_to_q8(q4.fhc.up),
+  }
+
+  var tlayers: List[Q4TrainLayer] = []
+  for li in 0..q4.layers.len() {
+    let ly = q4.layers[li]
+    let pfx = "model.layers.${li}"
+    let sd = 20000 + li * 100
+    let ahc = Q4TrainHC{norm: bf16_gpu_to_f32_gpu(qks, ly.ahc.norm, hc_dim)?, down: qp_to_q8(ly.ahc.down), up: qp_to_q8(ly.ahc.up)}
+    let mhc = Q4TrainHC{norm: bf16_gpu_to_f32_gpu(qks, ly.mhc.norm, hc_dim)?, down: qp_to_q8(ly.mhc.down), up: qp_to_q8(ly.mhc.up)}
+
+    var ple_k = Q4Weight.Empty
+    var ple_v = Q4Weight.Empty
+    var ple_nk = 0
+    var ple_nq = 0
+    var ple_nc = 0
+    var ple_conv = 0
+    var l_pk: LoraParam? = None
+    var l_pv: LoraParam? = None
+    if ly.has_ple {
+      ple_k = qp_to_q8(ly.ple_k)
+      ple_v = qp_to_q8(ly.ple_v)
+      ple_nk = bf16_gpu_to_f32_gpu(qks, ly.ple_nk, hc_dim)?
+      ple_nq = bf16_gpu_to_f32_gpu(qks, ly.ple_nq, hc_dim)?
+      ple_nc = bf16_gpu_to_f32_gpu(qks, ly.ple_nc, hc_dim)?
+      ple_conv = bf16_gpu_to_f32_gpu(qks, ly.ple_conv, hc_dim * 4)?
+      l_pk = Some(new_lora_param("${pfx}.ple.key_proj", h, hc_dim, rank, alpha, sd + 1, false)?)
+      l_pv = Some(new_lora_param("${pfx}.ple.value_proj", h, h, rank, alpha, sd + 2, false)?)
+    }
+
+    var qkv = Q4Weight.Empty
+    var z_w = Q4Weight.Empty
+    var a_w = Q4Weight.Empty
+    var b_w = Q4Weight.Empty
+    var outp = Q4Weight.Empty
+    var conv = 0
+    var alog = 0
+    var dtb = 0
+    var gn = 0
+    var l_qkv: LoraParam? = None
+    var l_z: LoraParam? = None
+    var l_outp: LoraParam? = None
+
+    var q_w = Q4Weight.Empty
+    var k_w = Q4Weight.Empty
+    var v_w = Q4Weight.Empty
+    var o_w = Q4Weight.Empty
+    var qn = 0
+    var kn = 0
+    var l_q: LoraParam? = None
+    var l_k: LoraParam? = None
+    var l_v: LoraParam? = None
+    var l_o: LoraParam? = None
+
+    if ly.linear {
+      qkv = qp_to_q8(ly.qkv)
+      z_w = qp_to_q8(ly.z)
+      a_w = qp_to_q8(ly.a)
+      b_w = qp_to_q8(ly.b)
+      outp = qp_to_q8(ly.outp)
+      conv = bf16_gpu_to_f32_gpu(qks, ly.conv, cdim * 4)?
+      alog = ly.alog
+      dtb = bf16_gpu_to_f32_gpu(qks, ly.dtb, q4.hv)?
+      gn = bf16_gpu_to_f32_gpu(qks, ly.gn, q4.dv)?
+      l_qkv = Some(new_lora_param("${pfx}.linear_attn.in_proj_qkv", h, cdim, rank, alpha, sd + 11, false)?)
+      l_z = Some(new_lora_param("${pfx}.linear_attn.in_proj_z", h, vdim, rank, alpha, sd + 12, false)?)
+      l_outp = Some(new_lora_param("${pfx}.linear_attn.out_proj", vdim, h, rank, alpha, sd + 13, false)?)
+    } else {
+      q_w = qp_to_q8(ly.q)
+      k_w = qp_to_q8(ly.k)
+      v_w = qp_to_q8(ly.v)
+      o_w = qp_to_q8(ly.o)
+      qn = bf16_gpu_to_f32_gpu(qks, ly.qn, q4.hd)?
+      kn = bf16_gpu_to_f32_gpu(qks, ly.kn, q4.hd)?
+      l_q = Some(new_lora_param("${pfx}.self_attn.q_proj", h, 2 * q_dim, rank, alpha, sd + 21, false)?)
+      l_k = Some(new_lora_param("${pfx}.self_attn.k_proj", h, kv_dim, rank, alpha, sd + 22, false)?)
+      l_v = Some(new_lora_param("${pfx}.self_attn.v_proj", h, kv_dim, rank, alpha, sd + 23, false)?)
+      l_o = Some(new_lora_param("${pfx}.self_attn.o_proj", q_dim, h, rank, alpha, sd + 24, false)?)
+    }
+
+    let tly = Q4TrainLayer{
+      linear: ly.linear,
+      has_ple: ly.has_ple,
+      ahc: ahc,
+      mhc: mhc,
+      ple_k: ple_k,
+      ple_v: ple_v,
+      ple_nk: ple_nk,
+      ple_nq: ple_nq,
+      ple_nc: ple_nc,
+      ple_conv: ple_conv,
+      l_pk: l_pk,
+      l_pv: l_pv,
+      qkv: qkv,
+      z: z_w,
+      a: a_w,
+      b: b_w,
+      outp: outp,
+      conv: conv,
+      alog: alog,
+      dtb: dtb,
+      gn: gn,
+      l_qkv: l_qkv,
+      l_z: l_z,
+      l_outp: l_outp,
+      q: q_w,
+      k: k_w,
+      v: v_w,
+      o: o_w,
+      qn: qn,
+      kn: kn,
+      l_q: l_q,
+      l_k: l_k,
+      l_v: l_v,
+      l_o: l_o,
+      gate: Q4Weight.BF16(ly.gate),
+      moe: Q4TrainMoE.Q45(eg: ly.eg, eu: ly.eu, ed: ly.ed),
+      sgp: qp_to_q8(ly.sgp),
+      sup: qp_to_q8(ly.sup),
+      sdp: qp_to_q8(ly.sdp),
+      sg: qp_to_q8(ly.sg),
+      l_sgp: new_lora_param("${pfx}.mlp.shared_expert.gate_proj", h, q4.sinter, rank, alpha, sd + 31, false)?,
+      l_sup: new_lora_param("${pfx}.mlp.shared_expert.up_proj", h, q4.sinter, rank, alpha, sd + 32, false)?,
+      l_sdp: new_lora_param("${pfx}.mlp.shared_expert.down_proj", q4.sinter, h, rank, alpha, sd + 33, false)?,
+    }
+    tlayers.push(tly)
+  }
+
+  build_q4_train_model(cfg, max_t, rank, qp_to_q8(q4.emb), fhc, qp_to_q8(q4.head), tlayers, Some(q4))
+}
+
+/// CLI entrypoint: `bin/metal train-q4-lora --model DIR --data JSONL --out DIR [...]`
+pub fn cmd_train_q4_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
+  let model_dir = parse_flag(args, "--model", "")
+  let data_path = parse_flag(args, "--data", "")
+  let out_dir   = parse_flag(args, "--out", "q4-lora-out")
+  let init_ad   = parse_flag(args, "--init-adapter", "")
+  let rank      = Int.parse(parse_flag(args, "--rank", "32")) ?? 32
+  let alpha     = Float.parse(parse_flag(args, "--alpha", "64.0")) ?? 64.0
+  let lr_max    = Float.parse(parse_flag(args, "--lr", "0.00003")) ?? 0.00003
+  let lr_min    = Float.parse(parse_flag(args, "--min-lr", "0.000004")) ?? 0.000004
+  let steps     = Int.parse(parse_flag(args, "--steps", "50")) ?? 50
+  let accum     = Int.parse(parse_flag(args, "--grad-accum", "4")) ?? 4
+  let max_len   = Int.parse(parse_flag(args, "--max-len", "512")) ?? 512
+  let max_gnorm = Float.parse(parse_flag(args, "--max-grad-norm", "1.0")) ?? 1.0
+  let wd        = Float.parse(parse_flag(args, "--wd", "0.01")) ?? 0.01
+  let warmup    = Int.parse(parse_flag(args, "--warmup", "5")) ?? 5
+
+  if model_dir.len() == 0 || data_path.len() == 0 {
+    return Err("usage: metal train-q4-lora --model DIR --data JSONL --out DIR [--rank 32 --alpha 64 --lr 3e-5 --steps 50 --grad-accum 4 --max-len 512]")
+  }
+
+  stdio.println("[metal train-q4-lora] loading Qwen4 model ${model_dir} (rank=${rank}, alpha=${alpha}, max_len=${max_len})...")
+  let q4 = load_q4(fs, model_dir, max_len)?
+  let m = wrap_q4_for_training(q4, max_len, rank, alpha)?
+  if init_ad.len() > 0 {
+    let n = load_lora_safetensors(fs, init_ad, m.all_loras())?
+    stdio.println("[metal train-q4-lora] loaded ${n} adapter tensors from ${init_ad}")
+  }
+  let samples = load_token_jsonl(fs, data_path, max_len)?
+  if samples.len() == 0 { return Err("no valid token rows in ${data_path}") }
+  stdio.println("[metal train-q4-lora] ${samples.len()} samples | ${m.cfg.layers} layers | ${m.all_loras().len()} LoRA adapters | ${steps} steps (accum=${accum})")
+
+  var cursor = 0
+  let t0 = clock.now()
+  for step in 1..(steps + 1) {
+    let st0 = clock.now()
+    m.zero_grads()
+    var loss_sum = 0.0
+    for _ in 0..accum {
+      let sp = samples[cursor % samples.len()]
+      cursor += 1
+      let lv = m.backward_sft(sp.ids, sp.targets, sp.mask, 1.0 / Float(accum))?
+      loss_sum += lv
+    }
+    let lr = cosine_lr(step - 1, steps, warmup, lr_max, lr_min)
+    let gnorm = m.optimizer_step(lr, wd, max_gnorm, step)?
+    let dt_ms = clock.since(st0).millis()
+    stdio.println("[Q4-SFT ${step}/${steps}] loss=${(loss_sum / Float(accum)).to_fixed(4)} gnorm=${gnorm.to_fixed(3)} lr=${lr.to_exp(2)} dt=${dt_ms}ms")
+  }
+  let saved = save_lora_safetensors(fs, out_dir, m.all_loras(), rank, alpha)?
+  let tot_s = Float(clock.since(t0).millis()) / 1000.0
+  stdio.println("[metal train-q4-lora] saved ${saved} tensors to ${out_dir}/adapters.safetensors in ${tot_s.to_fixed(1)}s")
+  Ok(())
+}
+
+/// CLI entrypoint: `bin/metal train-q4-grpo --model DIR --data JSONL --out DIR [...]`
+pub fn cmd_train_q4_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
+  let model_dir = parse_flag(args, "--model", "")
+  let data_path = parse_flag(args, "--data", "")
+  let out_dir   = parse_flag(args, "--out", "q4-grpo-out")
+  let init_ad   = parse_flag(args, "--init-adapter", "")
+  let ref_ad    = parse_flag(args, "--ref-adapter", init_ad)
+  let rank      = Int.parse(parse_flag(args, "--rank", "32")) ?? 32
+  let alpha     = Float.parse(parse_flag(args, "--alpha", "64.0")) ?? 64.0
+  let lr_max    = Float.parse(parse_flag(args, "--lr", "0.000005")) ?? 0.000005
+  let lr_min    = Float.parse(parse_flag(args, "--min-lr", "0.000001")) ?? 0.000001
+  let epochs    = Int.parse(parse_flag(args, "--epochs", "1")) ?? 1
+  let accum     = Int.parse(parse_flag(args, "--grad-accum", "4")) ?? 4
+  let max_len   = Int.parse(parse_flag(args, "--max-len", "512")) ?? 512
+  let clip_eps  = Float.parse(parse_flag(args, "--clip-eps", "0.2")) ?? 0.2
+  let kl_beta   = Float.parse(parse_flag(args, "--kl-beta", "0.08")) ?? 0.08
+  let max_gnorm = Float.parse(parse_flag(args, "--max-grad-norm", "1.0")) ?? 1.0
+
+  if model_dir.len() == 0 || data_path.len() == 0 {
+    return Err("usage: metal train-q4-grpo --model DIR --data JSONL --out DIR [--init-adapter FILE --ref-adapter FILE --kl-beta 0.08]")
+  }
+
+  let t0 = clock.now()
+  let q4 = load_q4(fs, model_dir, max_len)?
+  let m = wrap_q4_for_training(q4, max_len, rank, alpha)?
+  let samples = load_token_jsonl(fs, data_path, max_len)?
+  if samples.len() == 0 { return Err("no valid GRPO rows in ${data_path}") }
+
+  if ref_ad.len() > 0 { let _ = load_lora_safetensors(fs, ref_ad, m.all_loras())? }
+  var ref_lps: List[List[Float]] = []
+  for sp in samples { ref_lps.push(m.compute_token_logps(sp.ids, sp.targets)?) }
+
+  var old_lps: List[List[Float]] = []
+  if init_ad == ref_ad {
+    old_lps = ref_lps
+  } else {
+    if init_ad.len() > 0 { let _ = load_lora_safetensors(fs, init_ad, m.all_loras())? }
+    for sp in samples { old_lps.push(m.compute_token_logps(sp.ids, sp.targets)?) }
+  }
+
+  let total_rows = samples.len() * epochs
+  let total_steps = (total_rows + accum - 1) / accum
+  stdio.println("[metal train-q4-grpo] ${samples.len()} rows x ${epochs} epochs = ${total_steps} steps | kl_beta=${kl_beta} clip_eps=${clip_eps}")
+
+  var step = 0
+  for ep in 0..epochs {
+    var i = 0
+    while i < samples.len() {
+      step += 1
+      m.zero_grads()
+      let batch_end = if i + accum < samples.len() { i + accum } else { samples.len() }
+      let bsz = batch_end - i
+      var pg_sum = 0.0
+      var kl_sum = 0.0
+      var rat_sum = 0.0
+      var clp_sum = 0.0
+      for j in i..batch_end {
+        let sp = samples[j]
+        let met = m.backward_grpo(sp.ids, sp.targets, sp.mask, old_lps[j], ref_lps[j], sp.advantage, clip_eps, kl_beta, 1.0 / Float(bsz))?
+        pg_sum += met.pg_loss
+        kl_sum += met.kl
+        rat_sum += met.ratio
+        clp_sum += met.clipped_frac
+      }
+      let lr = cosine_lr(step - 1, total_steps, 1, lr_max, lr_min)
+      let gnorm = m.optimizer_step(lr, 0.0, max_gnorm, step)?
+      stdio.println("[Q4-GRPO ep=${ep + 1} ${step}/${total_steps}] pg=${(pg_sum / Float(bsz)).to_fixed(4)} kl=${(kl_sum / Float(bsz)).to_fixed(4)} ratio=${(rat_sum / Float(bsz)).to_fixed(3)} clip=${(clp_sum * 100.0 / Float(bsz)).to_fixed(1)}% gnorm=${gnorm.to_fixed(2)} lr=${lr.to_exp(2)}")
+      i = batch_end
+    }
+  }
+  let saved = save_lora_safetensors(fs, out_dir, m.all_loras(), rank, alpha)?
+  let tot_s = Float(clock.since(t0).millis()) / 1000.0
+  stdio.println("[metal train-q4-grpo] saved ${saved} tensors to ${out_dir}/adapters.safetensors in ${tot_s.to_fixed(1)}s")
+  Ok(())
+}
