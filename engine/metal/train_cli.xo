@@ -3,6 +3,7 @@
 use c "xometal.h" link "libxometal.dylib" as mg
 use std/json
 use std/safetensors
+use github.com/xo-lang/llm/engine/chat
 
 struct ShardIndex {
   files: Map[Str, safetensors.File]
@@ -276,11 +277,96 @@ struct TokenSample {
   advantage: Float
 }
 
-fn load_token_jsonl(fs: Fs, path: Str, max_len: Int) -> List[TokenSample] ! Str uses fs.read {
+/// Split rendered Qwen4 text into `(chunk, supervised)` spans.
+/// When `last_turn_only` is true (GRPO), only the FINAL assistant turn is supervised;
+/// when false (SFT), all assistant turns are supervised.
+pub fn split_q4_train_spans(rendered: Str, effort: Str, last_turn_only: Bool) -> List[(Str, Bool)] {
+  let eff = if effort == "off" || effort == "none" { "off" } else { effort }
+  let im_start = "<|im_start|>assistant\n"
+  let im_end = "<|im_end|>"
+  let prefix_tag = if eff == "off" { im_start + "<think></think>" } else { im_start + "<think>" }
+
+  var raw_spans: List[(Str, Bool)] = []
+  var pos = 0
+  let n = rendered.len()
+  var last_sup_idx = -1
+  while pos < n {
+    let rest = rendered[pos..n]
+    let a_rel = match rest.find(im_start) {
+      Some(idx) => idx
+      None => {
+        if rest != "" { raw_spans.push((rest, false)) }
+        break
+      }
+    }
+    let a = pos + a_rel
+    let after_start = a + im_start.len()
+    let b_rel = match rendered[after_start..n].find(im_end) {
+      Some(idx) => idx
+      None => {
+        raw_spans.push((rendered[pos..n], false))
+        break
+      }
+    }
+    let b = after_start + b_rel
+    let split_at = if rendered[a..n].starts_with(prefix_tag) {
+      a + prefix_tag.len()
+    } else {
+      after_start
+    }
+    if split_at > pos {
+      raw_spans.push((rendered[pos..split_at], false))
+    }
+    let end_tok = b + im_end.len()
+    if end_tok > split_at {
+      last_sup_idx = raw_spans.len()
+      raw_spans.push((rendered[split_at..end_tok], true))
+    }
+    pos = end_tok
+  }
+  if !last_turn_only || last_sup_idx < 0 {
+    return raw_spans
+  }
+  var out: List[(Str, Bool)] = []
+  for i in 0..raw_spans.len() {
+    let sp = raw_spans[i]
+    out.push((sp.0, sp.1 && i == last_sup_idx))
+  }
+  out
+}
+
+fn render_q4_chat_text(msgs: List[json.Value], tools: List[json.Value], effort: Str) -> Str {
+  let eff = if effort == "off" || effort == "none" { "off" } else { effort }
+  let full = chat.qwen4_prompt(msgs, tools, eff)
+  let tail = if eff == "off" { "<|im_start|>assistant\n<think></think>" } else { "<|im_start|>assistant\n<think>" }
+  if full.ends_with(tail) { full[0..(full.len() - tail.len())] } else { full }
+}
+
+fn shuffle_token_samples(samples: List[TokenSample], seed: Int) -> List[TokenSample] {
+  var out = samples.clone()
+  if out.len() <= 1 { return out }
+  var st = (seed + 1337) % 2147483648
+  var i = out.len() - 1
+  while i > 0 {
+    st = (st * 1103515245 + 12345) % 2147483648
+    let j = st % (i + 1)
+    let tmp = out[i]
+    out[i] = out[j]
+    out[j] = tmp
+    i -= 1
+  }
+  out
+}
+
+/// Load SFT or GRPO JSONL: supports BOTH pre-tokenized rows (`tokens`/`input_ids` + `mask`)
+/// AND raw chat-trajectory rows (`messages` + optional `tools`/`effort`/`advantage`) tokenized
+/// natively via `engine/chat`'s `load_tokenizer` + `qwen4_prompt` (zero Python!).
+fn load_training_jsonl(fs: Fs, model_dir: Str, path: Str, max_len: Int, last_turn_only: Bool) -> List[TokenSample] ! Str uses fs.read {
   let raw = match fs.read_text(path) {
     Ok(s) => s
     Err(e) => return Err("read ${path}: ${e}")
   }
+  var tok_opt: chat.Tokenizer? = None
   var out: List[TokenSample] = []
   for line in raw.split("\n") {
     let ln = line.trim()
@@ -289,7 +375,10 @@ fn load_token_jsonl(fs: Fs, path: Str, max_len: Int) -> List[TokenSample] ! Str 
       Ok(v) => v
       Err(_) => continue
     }
+    let adv = j_float(obj, "advantage", 0.0)
     var toks: List[Int] = []
+    var raw_mask: List[Float] = []
+
     let tok_field = match obj.get("tokens") {
       Some(v) => Some(v)
       None => obj.get("input_ids")
@@ -303,41 +392,82 @@ fn load_token_jsonl(fs: Fs, path: Str, max_len: Int) -> List[TokenSample] ! Str 
             _ => {}
           }
         }
-      }
-      _ => {}
-    }
-    if toks.len() < 2 { continue }
-    let lim = if toks.len() > max_len + 1 { max_len + 1 } else { toks.len() }
-    var raw_mask: List[Float] = []
-    let mask_field = match obj.get("mask") {
-      Some(v) => Some(v)
-      None => obj.get("loss_mask")
-    }
-    match mask_field {
-      Some(json.Value.List(xs)) => {
-        for x in xs {
-          match x {
-            json.Value.Num(f) => raw_mask.push(f)
-            json.Value.Int(n) => raw_mask.push(Float(n))
-            _ => raw_mask.push(0.0)
+        let mask_field = match obj.get("mask") {
+          Some(v) => Some(v)
+          None => obj.get("loss_mask")
+        }
+        match mask_field {
+          Some(json.Value.List(ms)) => {
+            for x in ms {
+              match x {
+                json.Value.Num(f) => raw_mask.push(f)
+                json.Value.Int(n) => raw_mask.push(Float(n))
+                _ => raw_mask.push(0.0)
+              }
+            }
           }
+          _ => {}
         }
       }
-      _ => {}
+      _ => {
+        // Raw chat-trajectory row (`messages` + optional `tools` + `effort`)
+        match obj.get("messages") {
+          Some(json.Value.List(msgs)) => {
+            let tok = match tok_opt {
+              Some(t) => t
+              None => {
+                let loaded = match chat.load_tokenizer(fs, model_dir) {
+                  Ok(t) => t
+                  Err(e) => return Err("load_tokenizer(${model_dir}): ${e}")
+                }
+                tok_opt = Some(loaded)
+                loaded
+              }
+            }
+            let tools = match obj.get("tools") {
+              Some(json.Value.List(ts)) => ts
+              _ => []
+            }
+            let effort = j_str(obj, "effort", "high")
+            let rendered = render_q4_chat_text(msgs, tools, effort)
+            let spans = split_q4_train_spans(rendered, effort, last_turn_only)
+            for sp in spans {
+              let piece_ids = tok.encode(sp.0)
+              let mval = if sp.1 { 1.0 } else { 0.0 }
+              for id in piece_ids {
+                toks.push(id)
+                raw_mask.push(mval)
+                if toks.len() >= max_len + 1 { break }
+              }
+              if toks.len() >= max_len + 1 { break }
+            }
+          }
+          _ => {}
+        }
+      }
     }
+
+    if toks.len() < 2 { continue }
+    let lim = if toks.len() > max_len + 1 { max_len + 1 } else { toks.len() }
     var ids: List[Int] = []
     var targets: List[Int] = []
     var mask: List[Float] = []
+    var sup = 0.0
     for i in 0..(lim - 1) {
       ids.push(toks[i])
       targets.push(toks[i + 1])
       let mval = if i + 1 < raw_mask.len() { raw_mask[i + 1] } else { 1.0 }
       mask.push(mval)
+      sup += mval
     }
-    let adv = j_float(obj, "advantage", 0.0)
+    if sup <= 0.0 { continue }
     out.push(TokenSample{ids: ids, targets: targets, mask: mask, advantage: adv})
   }
   Ok(out)
+}
+
+fn load_token_jsonl(fs: Fs, path: Str, max_len: Int) -> List[TokenSample] ! Str uses fs.read {
+  load_training_jsonl(fs, ".", path, max_len, false)
 }
 
 fn parse_flag(args: List[Str], key: Str, def: Str) -> Str {

@@ -222,3 +222,29 @@ test "GPU Qwen4 hybrid 2-layer SFT + GRPO multi-step native Metal training conve
   expect((pos1[0] + pos1[1] + pos1[2]) > pos0) == true
   expect((neg1[0] + neg1[1] + neg1[2]) < neg0) == true
 }
+
+test "GPU trainer NaN gradient guard preserves weights and split_q4_train_spans isolates final GRPO turn" {
+  // 1. Non-finite gradient guard skips AdamW cleanly without poisoning weights
+  let m = make_tiny_q4_hybrid_model(true)?
+  let lp0 = m.all_loras()[0]
+  let before = gpu_read_f32(lp0.a, lp0.rank * lp0.d_in)
+  let nan_val = 0.0 / 0.0
+  mg.xg_write_at(lp0.da, 0, f32_to_bytes([nan_val]))
+  let gn = m.optimizer_step(0.1, 0.0, 1.0, 1)?
+  expect(gn.is_nan()) == true
+  let after = gpu_read_f32(lp0.a, lp0.rank * lp0.d_in)
+  expect(max_abs_diff(before, after) == 0.0) == true
+
+  // 2. GRPO last_turn_only masking supervises ONLY the final assistant turn, while SFT supervises both
+  let rendered = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>t1</think>a1<|im_end|>\n<|im_start|>user\nmore<|im_end|>\n<|im_start|>assistant\n<think>t2</think>a2<|im_end|>"
+  let sft_spans = split_q4_train_spans(rendered, "high", false)
+  let grpo_spans = split_q4_train_spans(rendered, "high", true)
+  var sft_sup = 0
+  for sp in sft_spans { if sp.1 { sft_sup += 1 } }
+  var grpo_sup = 0
+  var last_txt = ""
+  for sp in grpo_spans { if sp.1 { grpo_sup += 1; last_txt = sp.0 } }
+  expect(sft_sup) == 2
+  expect(grpo_sup) == 1
+  expect(last_txt) == "t2</think>a2<|im_end|>"
+}

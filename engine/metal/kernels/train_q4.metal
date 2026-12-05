@@ -24,9 +24,10 @@ static inline float tq_sig(float x) {
 }
 
 // ============================================================================
-// 1. MLX 8-bit & 5-bit Affine Quantized Linear Forward & Backward (group_size = 64)
+// 1. Tiled `simdgroup_float8x8` MLX 8-bit & Scalar 5-bit Affine Linear Forward & Backward (group_size = 64)
 //    x: [T, D_in], W: [D_out, D_in], y: [T, D_out], dy: [T, D_out], dx: [T, D_in]
 //    p = [T, D_out, D_in, accumulate]
+//    Q8 dispatch: gx = ((N + 31) / 32) * 128, gy = (M + 31) / 32, gw = 128
 // ============================================================================
 
 kernel void fwd_linear_q8(
@@ -36,32 +37,79 @@ kernel void fwd_linear_q8(
     device const ushort *biases [[buffer(3)]],
     device float        *y      [[buffer(4)]],
     constant uint       *p      [[buffer(30)]],
-    uint idx                    [[thread_position_in_grid]]) {
-  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
-  if (idx >= T * D_out) return;
-  uint t = idx / D_out;
-  uint o = idx % D_out;
-  uint words_per_row = D_in >> 2;
-  uint groups_per_row = D_in >> 6;
-  ulong xoff = ulong(t) * ulong(D_in);
-  ulong wrow = ulong(o) * ulong(words_per_row);
-  ulong grow = ulong(o) * ulong(groups_per_row);
-  float acc = 0.0f;
-  for (uint g = 0u; g < groups_per_row; g++) {
-    float sc = tq_bf(scales[grow + g]);
-    float bi = tq_bf(biases[grow + g]);
-    uint base_k = g << 6;
-    uint base_w = g << 4;
-    for (uint w = 0u; w < 16u; w++) {
-      uint pack = w_q8[wrow + base_w + w];
-      uint k0 = base_k + (w << 2);
-      acc += x[xoff + k0 + 0u] * (float(pack & 255u) * sc + bi);
-      acc += x[xoff + k0 + 1u] * (float((pack >> 8) & 255u) * sc + bi);
-      acc += x[xoff + k0 + 2u] * (float((pack >> 16) & 255u) * sc + bi);
-      acc += x[xoff + k0 + 3u] * (float((pack >> 24) & 255u) * sc + bi);
+    uint2 tg                    [[threadgroup_position_in_grid]],
+    uint lid                    [[thread_index_in_threadgroup]],
+    uint sg                     [[simdgroup_index_in_threadgroup]]) {
+  uint M = p[0], N = p[1], K = p[2], accum = p[3];
+  uint m0 = tg.y * 32u, n0 = tg.x * 32u;
+  uint sg_r = (sg >> 1) * 16u, sg_c = (sg & 1u) * 16u;
+  uint words_per_row = K >> 2;
+  uint groups_per_row = K >> 6;
+
+  threadgroup float As[32][32];
+  threadgroup float Bs[32][32];
+  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  uint o_loc = lid >> 2;          // 0..31 (row in N tile)
+  uint k_blk = (lid & 3u) << 3;   // 0, 8, 16, 24 (8 cols per thread)
+  uint w_blk = (lid & 3u) << 1;   // 0, 2, 4, 6 (2 uint32 words per thread)
+
+  for (uint k0 = 0u; k0 < K; k0 += 32u) {
+    // Load As[32][32] from x[m0..m0+31, k0..k0+31]
+    for (uint e = lid; e < 1024u; e += 128u) {
+      uint r = e >> 5, c = e & 31u;
+      As[r][c] = (m0 + r < M && k0 + c < K) ? x[ulong(m0 + r) * ulong(K) + (k0 + c)] : 0.0f;
+    }
+    // Load & dequantize W_q8[n0+o_loc, k0+k_blk..+7] transposed into Bs[k_loc][o_loc]
+    uint o = n0 + o_loc;
+    if (o < N) {
+      uint gidx = k0 >> 6;
+      ulong goff = ulong(o) * ulong(groups_per_row) + gidx;
+      float sc = tq_bf(scales[goff]);
+      float bi = tq_bf(biases[goff]);
+      ulong woff = ulong(o) * ulong(words_per_row) + (k0 >> 2) + w_blk;
+      uint p0 = w_q8[woff];
+      uint p1 = w_q8[woff + 1u];
+      Bs[k_blk + 0u][o_loc] = float(p0 & 255u) * sc + bi;
+      Bs[k_blk + 1u][o_loc] = float((p0 >> 8) & 255u) * sc + bi;
+      Bs[k_blk + 2u][o_loc] = float((p0 >> 16) & 255u) * sc + bi;
+      Bs[k_blk + 3u][o_loc] = float((p0 >> 24) & 255u) * sc + bi;
+      Bs[k_blk + 4u][o_loc] = float(p1 & 255u) * sc + bi;
+      Bs[k_blk + 5u][o_loc] = float((p1 >> 8) & 255u) * sc + bi;
+      Bs[k_blk + 6u][o_loc] = float((p1 >> 16) & 255u) * sc + bi;
+      Bs[k_blk + 7u][o_loc] = float((p1 >> 24) & 255u) * sc + bi;
+    } else {
+      for (uint j = 0u; j < 8u; j++) Bs[k_blk + j][o_loc] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint kk = 0u; kk < 32u; kk += 8u) {
+      simdgroup_float8x8 a0, a1, b0, b1;
+      simdgroup_load(a0, &As[sg_r][kk], 32);
+      simdgroup_load(a1, &As[sg_r + 8u][kk], 32);
+      simdgroup_load(b0, &Bs[kk][sg_c], 32);
+      simdgroup_load(b1, &Bs[kk][sg_c + 8u], 32);
+      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  simdgroup_store(acc00, &As[sg_r][sg_c], 32);
+  simdgroup_store(acc01, &As[sg_r][sg_c + 8u], 32);
+  simdgroup_store(acc10, &As[sg_r + 8u][sg_c], 32);
+  simdgroup_store(acc11, &As[sg_r + 8u][sg_c + 8u], 32);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint e = lid; e < 1024u; e += 128u) {
+    uint r = e >> 5, c = e & 31u;
+    if (m0 + r < M && n0 + c < N) {
+      ulong out_idx = ulong(m0 + r) * ulong(N) + (n0 + c);
+      y[out_idx] = accum ? (y[out_idx] + As[r][c]) : As[r][c];
     }
   }
-  y[idx] = accum ? (y[idx] + acc) : acc;
 }
 
 kernel void bwd_q8_dx(
@@ -71,26 +119,79 @@ kernel void bwd_q8_dx(
     device const ushort *biases [[buffer(3)]],
     device float        *dx     [[buffer(4)]],
     constant uint       *p      [[buffer(30)]],
-    uint idx                    [[thread_position_in_grid]]) {
-  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
-  if (idx >= T * D_in) return;
-  uint t = idx / D_in;
-  uint k = idx % D_in;
-  uint words_per_row = D_in >> 2;
-  uint groups_per_row = D_in >> 6;
-  uint widx = k >> 2;
-  uint shift = (k & 3u) * 8u;
-  uint gidx = k >> 6;
-  ulong dyoff = ulong(t) * ulong(D_out);
-  float acc = 0.0f;
-  for (uint o = 0u; o < D_out; o++) {
-    uint pack = w_q8[ulong(o) * ulong(words_per_row) + widx];
-    float q = float((pack >> shift) & 255u);
-    ulong goff = ulong(o) * ulong(groups_per_row) + gidx;
-    float w_ok = q * tq_bf(scales[goff]) + tq_bf(biases[goff]);
-    acc += dy[dyoff + o] * w_ok;
+    uint2 tg                    [[threadgroup_position_in_grid]],
+    uint lid                    [[thread_index_in_threadgroup]],
+    uint sg                     [[simdgroup_index_in_threadgroup]]) {
+  uint M = p[0], K = p[1], N = p[2], accum = p[3]; // M=T, K=D_out, N=D_in
+  uint m0 = tg.y * 32u, n0 = tg.x * 32u;
+  uint sg_r = (sg >> 1) * 16u, sg_c = (sg & 1u) * 16u;
+  uint words_per_row = N >> 2;
+  uint groups_per_row = N >> 6;
+
+  threadgroup float As[32][32];
+  threadgroup float Bs[32][32];
+  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  uint o_loc = lid >> 2;          // 0..31 (row in K=D_out tile)
+  uint k_blk = (lid & 3u) << 3;   // 0, 8, 16, 24 (col in N=D_in tile)
+  uint w_blk = (lid & 3u) << 1;   // 2 uint32 words per thread
+  uint gidx = n0 >> 6;            // all 32 cols in n0..n0+31 share one group!
+
+  for (uint k0 = 0u; k0 < K; k0 += 32u) {
+    // Load As[32][32] from dy[m0..m0+31, k0..k0+31]
+    for (uint e = lid; e < 1024u; e += 128u) {
+      uint r = e >> 5, c = e & 31u;
+      As[r][c] = (m0 + r < M && k0 + c < K) ? dy[ulong(m0 + r) * ulong(K) + (k0 + c)] : 0.0f;
+    }
+    // Load & dequantize W_q8[k0+o_loc, n0+k_blk..+7] directly into Bs[o_loc][k_loc] (100% coalesced!)
+    uint o = k0 + o_loc;
+    if (o < K && n0 + k_blk < N) {
+      ulong goff = ulong(o) * ulong(groups_per_row) + gidx;
+      float sc = tq_bf(scales[goff]);
+      float bi = tq_bf(biases[goff]);
+      ulong woff = ulong(o) * ulong(words_per_row) + (n0 >> 2) + w_blk;
+      uint p0 = w_q8[woff];
+      uint p1 = w_q8[woff + 1u];
+      Bs[o_loc][k_blk + 0u] = float(p0 & 255u) * sc + bi;
+      Bs[o_loc][k_blk + 1u] = float((p0 >> 8) & 255u) * sc + bi;
+      Bs[o_loc][k_blk + 2u] = float((p0 >> 16) & 255u) * sc + bi;
+      Bs[o_loc][k_blk + 3u] = float((p0 >> 24) & 255u) * sc + bi;
+      Bs[o_loc][k_blk + 4u] = float(p1 & 255u) * sc + bi;
+      Bs[o_loc][k_blk + 5u] = float((p1 >> 8) & 255u) * sc + bi;
+      Bs[o_loc][k_blk + 6u] = float((p1 >> 16) & 255u) * sc + bi;
+      Bs[o_loc][k_blk + 7u] = float((p1 >> 24) & 255u) * sc + bi;
+    } else {
+      for (uint j = 0u; j < 8u; j++) Bs[o_loc][k_blk + j] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint kk = 0u; kk < 32u; kk += 8u) {
+      simdgroup_float8x8 a0, a1, b0, b1;
+      simdgroup_load(a0, &As[sg_r][kk], 32);
+      simdgroup_load(a1, &As[sg_r + 8u][kk], 32);
+      simdgroup_load(b0, &Bs[kk][sg_c], 32);
+      simdgroup_load(b1, &Bs[kk][sg_c + 8u], 32);
+      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  dx[idx] = accum ? (dx[idx] + acc) : acc;
+  simdgroup_store(acc00, &As[sg_r][sg_c], 32);
+  simdgroup_store(acc01, &As[sg_r][sg_c + 8u], 32);
+  simdgroup_store(acc10, &As[sg_r + 8u][sg_c], 32);
+  simdgroup_store(acc11, &As[sg_r + 8u][sg_c + 8u], 32);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint e = lid; e < 1024u; e += 128u) {
+    uint r = e >> 5, c = e & 31u;
+    if (m0 + r < M && n0 + c < N) {
+      ulong out_idx = ulong(m0 + r) * ulong(N) + (n0 + c);
+      dx[out_idx] = accum ? (dx[out_idx] + As[r][c]) : As[r][c];
+    }
+  }
 }
 
 // 5-bit MLX affine unpack: 8 values in 5 bytes (group_size = 64 -> 40 bytes/group)
@@ -1256,165 +1357,502 @@ kernel void bwd_q4_moe_gu_f32(
   dx[idx] += acc;
 }
 
-// Real Qwen4-35B Quantized MoE (4-bit eg/eu, 5-bit ed, group_size = 64) Forward & Backward!
-// Forward Q4 gate+up+swiglu: p = [T, H, I, K]
+// Group T*K MoE routing slots by expert e in 0..E-1 (1 TG of 256 threads).
+// Produces x_off[E], x_cnt[E], x_slot[T*K] (sorted tk indices).
+// Dispatch: gx = 256, gy = 1, gw = 256. p = [E, total_slots(=T*K)]
+kernel void q4_moe_group(
+    device const uint *sel_i  [[buffer(0)]],
+    device uint       *x_off  [[buffer(1)]],
+    device uint       *x_cnt  [[buffer(2)]],
+    device uint       *x_slot [[buffer(3)]],
+    constant uint     *p      [[buffer(30)]],
+    uint lid                  [[thread_index_in_threadgroup]]) {
+  uint E = p[0], total = p[1];
+  threadgroup atomic_uint counts[256];
+  threadgroup uint offs[256];
+  if (lid < 256u) atomic_store_explicit(&counts[lid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint tk = lid; tk < total; tk += 256u) {
+    uint e = sel_i[tk];
+    if (e < E) atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (lid == 0u) {
+    uint acc = 0u;
+    for (uint e = 0u; e < E; e++) {
+      uint c = atomic_load_explicit(&counts[e], memory_order_relaxed);
+      offs[e] = acc;
+      x_off[e] = acc;
+      x_cnt[e] = c;
+      acc += c;
+      atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint tk = lid; tk < total; tk += 256u) {
+    uint e = sel_i[tk];
+    if (e < E) {
+      uint pos = offs[e] + atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+      x_slot[pos] = tk;
+    }
+  }
+}
+
+// Expert-Grouped `simdgroup_float8x8` Q4 Gate+Up+SwiGLU Forward (reads each expert ONCE!).
+// Dispatch: gx = ((I + 31) / 32) * 128, gy = E, gw = 128. p = [T, H, I, K]
 kernel void fwd_q4_moe_gu_q4(
-    device const float  *x     [[buffer(0)]],
-    device const uint   *eg_w  [[buffer(1)]],
-    device const ushort *eg_s  [[buffer(2)]],
-    device const ushort *eg_b  [[buffer(3)]],
-    device const uint   *eu_w  [[buffer(4)]],
-    device const ushort *eu_s  [[buffer(5)]],
-    device const ushort *eu_b  [[buffer(6)]],
-    device const uint   *sel_i [[buffer(7)]],
-    device float        *g_out [[buffer(8)]],
-    device float        *u_out [[buffer(9)]],
-    device float        *m_out [[buffer(10)]],
-    constant uint       *p     [[buffer(30)]],
-    uint idx                   [[thread_position_in_grid]]) {
-  uint T = p[0], H = p[1], I = p[2], K = p[3];
-  if (idx >= T * K * I) return;
-  uint tk = idx / I;
-  uint i = idx % I;
-  uint t = tk / K;
-  uint e = sel_i[tk];
+    device const float  *x      [[buffer(0)]],
+    device const uint   *eg_w   [[buffer(1)]],
+    device const ushort *eg_s   [[buffer(2)]],
+    device const ushort *eg_b   [[buffer(3)]],
+    device const uint   *eu_w   [[buffer(4)]],
+    device const ushort *eu_s   [[buffer(5)]],
+    device const ushort *eu_b   [[buffer(6)]],
+    device const uint   *x_off  [[buffer(7)]],
+    device const uint   *x_cnt  [[buffer(8)]],
+    device const uint   *x_slot [[buffer(9)]],
+    device float        *g_out  [[buffer(10)]],
+    device float        *u_out  [[buffer(11)]],
+    device float        *m_out  [[buffer(12)]],
+    constant uint       *p      [[buffer(30)]],
+    uint2 tg                    [[threadgroup_position_in_grid]],
+    uint lid                    [[thread_index_in_threadgroup]],
+    uint sg                     [[simdgroup_index_in_threadgroup]]) {
+  uint H = p[1], I = p[2], K = p[3];
+  uint e = tg.y;
+  uint cnt = x_cnt[e];
+  if (cnt == 0u) return;
+  uint base_slot = x_off[e];
+  uint n0 = tg.x * 32u;
+  uint sg_r = (sg >> 1) * 16u, sg_c = (sg & 1u) * 16u;
   uint words_per_row = H >> 3;
   uint groups_per_row = H >> 6;
-  ulong xoff = ulong(t) * ulong(H);
-  ulong row_id = ulong(e) * ulong(I) + ulong(i);
-  ulong wrow = row_id * ulong(words_per_row);
-  ulong grow = row_id * ulong(groups_per_row);
-  float ag = 0.0f, au = 0.0f;
-  for (uint g = 0u; g < groups_per_row; g++) {
-    float scg = tq_bf(eg_s[grow + g]), big = tq_bf(eg_b[grow + g]);
-    float scu = tq_bf(eu_s[grow + g]), biu = tq_bf(eu_b[grow + g]);
-    uint base_k = g << 6;
-    uint base_w = g << 3;
-    for (uint w = 0u; w < 8u; w++) {
-      uint pg = eg_w[wrow + base_w + w];
-      uint pu = eu_w[wrow + base_w + w];
-      uint k0 = base_k + (w << 3);
-      for (uint n = 0u; n < 8u; n++) {
-        float xv = x[xoff + k0 + n];
-        ag += xv * (float((pg >> (n * 4u)) & 0xFu) * scg + big);
-        au += xv * (float((pu >> (n * 4u)) & 0xFu) * scu + biu);
+
+  threadgroup uint tks[32];
+  threadgroup uint ts[32];
+  threadgroup float As[32][32];
+  threadgroup float Bg[32][32];
+  threadgroup float Bu[32][32];
+
+  uint i_loc = lid >> 2;          // 0..31 (row of I tile)
+  uint k_blk = (lid & 3u) << 3;   // 0, 8, 16, 24 (8 cols = 1 uint32 word!)
+  uint w_blk = lid & 3u;          // 0..3
+
+  for (uint m0 = 0u; m0 < cnt; m0 += 32u) {
+    uint mlen = min(32u, cnt - m0);
+    if (lid < mlen) {
+      uint tk = x_slot[base_slot + m0 + lid];
+      tks[lid] = tk;
+      ts[lid] = tk / K;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 g00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 u00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 u01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 u10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 u11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < H; k0 += 32u) {
+      for (uint el = lid; el < 1024u; el += 128u) {
+        uint r = el >> 5, c = el & 31u;
+        As[r][c] = (r < mlen && k0 + c < H) ? x[ulong(ts[r]) * ulong(H) + (k0 + c)] : 0.0f;
+      }
+      uint i = n0 + i_loc;
+      if (i < I) {
+        ulong row_id = ulong(e) * ulong(I) + ulong(i);
+        ulong goff = row_id * ulong(groups_per_row) + (k0 >> 6);
+        float scg = tq_bf(eg_s[goff]), big = tq_bf(eg_b[goff]);
+        float scu = tq_bf(eu_s[goff]), biu = tq_bf(eu_b[goff]);
+        ulong woff = row_id * ulong(words_per_row) + (k0 >> 3) + w_blk;
+        uint pg = eg_w[woff];
+        uint pu = eu_w[woff];
+        for (uint n = 0u; n < 8u; n++) {
+          Bg[k_blk + n][i_loc] = float((pg >> (n * 4u)) & 0xFu) * scg + big;
+          Bu[k_blk + n][i_loc] = float((pu >> (n * 4u)) & 0xFu) * scu + biu;
+        }
+      } else {
+        for (uint n = 0u; n < 8u; n++) { Bg[k_blk + n][i_loc] = 0.0f; Bu[k_blk + n][i_loc] = 0.0f; }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint kk = 0u; kk < 32u; kk += 8u) {
+        simdgroup_float8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &As[sg_r][kk], 32);
+        simdgroup_load(a1, &As[sg_r + 8u][kk], 32);
+        simdgroup_load(b0, &Bg[kk][sg_c], 32);
+        simdgroup_load(b1, &Bg[kk][sg_c + 8u], 32);
+        simdgroup_multiply_accumulate(g00, a0, b0, g00);
+        simdgroup_multiply_accumulate(g01, a0, b1, g01);
+        simdgroup_multiply_accumulate(g10, a1, b0, g10);
+        simdgroup_multiply_accumulate(g11, a1, b1, g11);
+        simdgroup_load(b0, &Bu[kk][sg_c], 32);
+        simdgroup_load(b1, &Bu[kk][sg_c + 8u], 32);
+        simdgroup_multiply_accumulate(u00, a0, b0, u00);
+        simdgroup_multiply_accumulate(u01, a0, b1, u01);
+        simdgroup_multiply_accumulate(u10, a1, b0, u10);
+        simdgroup_multiply_accumulate(u11, a1, b1, u11);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(g00, &Bg[sg_r][sg_c], 32);
+    simdgroup_store(g01, &Bg[sg_r][sg_c + 8u], 32);
+    simdgroup_store(g10, &Bg[sg_r + 8u][sg_c], 32);
+    simdgroup_store(g11, &Bg[sg_r + 8u][sg_c + 8u], 32);
+    simdgroup_store(u00, &Bu[sg_r][sg_c], 32);
+    simdgroup_store(u01, &Bu[sg_r][sg_c + 8u], 32);
+    simdgroup_store(u10, &Bu[sg_r + 8u][sg_c], 32);
+    simdgroup_store(u11, &Bu[sg_r + 8u][sg_c + 8u], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint el = lid; el < 1024u; el += 128u) {
+      uint r = el >> 5, c = el & 31u;
+      if (r < mlen && n0 + c < I) {
+        ulong out_idx = ulong(tks[r]) * ulong(I) + (n0 + c);
+        float gv = Bg[r][c];
+        float uv = Bu[r][c];
+        g_out[out_idx] = gv;
+        u_out[out_idx] = uv;
+        m_out[out_idx] = tq_silu(gv) * uv;
       }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  g_out[idx] = ag;
-  u_out[idx] = au;
-  m_out[idx] = tq_silu(ag) * au;
 }
 
-// Forward Q5 down: p = [T, H, I, K]
+// Expert-Grouped `simdgroup_float8x8` Q5 Down Forward (reads each expert ONCE!).
+// Dispatch: gx = ((H + 31) / 32) * 128, gy = E, gw = 128. p = [T, H, I, K]
 kernel void fwd_q4_moe_down_q5(
-    device const float  *m_in  [[buffer(0)]],
-    device const uchar  *ed_w  [[buffer(1)]],
-    device const ushort *ed_s  [[buffer(2)]],
-    device const ushort *ed_b  [[buffer(3)]],
-    device const uint   *sel_i [[buffer(4)]],
-    device float        *part  [[buffer(5)]],
-    constant uint       *p     [[buffer(30)]],
-    uint idx                   [[thread_position_in_grid]]) {
-  uint T = p[0], H = p[1], I = p[2], K = p[3];
-  if (idx >= T * K * H) return;
-  uint tk = idx / H;
-  uint h = idx % H;
-  uint e = sel_i[tk];
+    device const float  *m_in   [[buffer(0)]],
+    device const uchar  *ed_w   [[buffer(1)]],
+    device const ushort *ed_s   [[buffer(2)]],
+    device const ushort *ed_b   [[buffer(3)]],
+    device const uint   *x_off  [[buffer(4)]],
+    device const uint   *x_cnt  [[buffer(5)]],
+    device const uint   *x_slot [[buffer(6)]],
+    device float        *part   [[buffer(7)]],
+    constant uint       *p      [[buffer(30)]],
+    uint2 tg                    [[threadgroup_position_in_grid]],
+    uint lid                    [[thread_index_in_threadgroup]],
+    uint sg                     [[simdgroup_index_in_threadgroup]]) {
+  uint H = p[1], I = p[2];
+  uint e = tg.y;
+  uint cnt = x_cnt[e];
+  if (cnt == 0u) return;
+  uint base_slot = x_off[e];
+  uint n0 = tg.x * 32u;
+  uint sg_r = (sg >> 1) * 16u, sg_c = (sg & 1u) * 16u;
   uint row_bytes = (I >> 3) * 5u;
   uint groups_per_row = I >> 6;
-  ulong moff = ulong(tk) * ulong(I);
-  ulong row_id = ulong(e) * ulong(H) + ulong(h);
-  const device uchar *wrow = ed_w + row_id * ulong(row_bytes);
-  ulong grow = row_id * ulong(groups_per_row);
-  float acc = 0.0f;
-  for (uint i = 0u; i < I; i++) {
-    ulong goff = grow + (i >> 6);
-    float w_hi = tq_unpack5(wrow, i) * tq_bf(ed_s[goff]) + tq_bf(ed_b[goff]);
-    acc += m_in[moff + i] * w_hi;
+
+  threadgroup uint tks[32];
+  threadgroup float As[32][32];
+  threadgroup float Bs[32][32];
+
+  uint h_loc = lid >> 2;          // 0..31 (row of H tile)
+  uint k_blk = (lid & 3u) << 3;   // 0, 8, 16, 24 (1 chunk of 5 bytes = 8 values!)
+  uint ch_off = lid & 3u;
+
+  for (uint m0 = 0u; m0 < cnt; m0 += 32u) {
+    uint mlen = min(32u, cnt - m0);
+    if (lid < mlen) tks[lid] = x_slot[base_slot + m0 + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < I; k0 += 32u) {
+      for (uint el = lid; el < 1024u; el += 128u) {
+        uint r = el >> 5, c = el & 31u;
+        As[r][c] = (r < mlen && k0 + c < I) ? m_in[ulong(tks[r]) * ulong(I) + (k0 + c)] : 0.0f;
+      }
+      uint h = n0 + h_loc;
+      if (h < H) {
+        ulong row_id = ulong(e) * ulong(H) + ulong(h);
+        ulong goff = row_id * ulong(groups_per_row) + (k0 >> 6);
+        float sc = tq_bf(ed_s[goff]), bi = tq_bf(ed_b[goff]);
+        const device uchar *bp = ed_w + row_id * ulong(row_bytes) + ulong((k0 >> 3) + ch_off) * 5ul;
+        uint lo = uint(bp[0]) | (uint(bp[1]) << 8) | (uint(bp[2]) << 16) | (uint(bp[3]) << 24);
+        uint hi = uint(bp[4]);
+        Bs[k_blk + 0u][h_loc] = float(lo & 31u) * sc + bi;
+        Bs[k_blk + 1u][h_loc] = float((lo >> 5) & 31u) * sc + bi;
+        Bs[k_blk + 2u][h_loc] = float((lo >> 10) & 31u) * sc + bi;
+        Bs[k_blk + 3u][h_loc] = float((lo >> 15) & 31u) * sc + bi;
+        Bs[k_blk + 4u][h_loc] = float((lo >> 20) & 31u) * sc + bi;
+        Bs[k_blk + 5u][h_loc] = float((lo >> 25) & 31u) * sc + bi;
+        Bs[k_blk + 6u][h_loc] = float(((lo >> 30) | (hi << 2)) & 31u) * sc + bi;
+        Bs[k_blk + 7u][h_loc] = float((hi >> 3) & 31u) * sc + bi;
+      } else {
+        for (uint n = 0u; n < 8u; n++) Bs[k_blk + n][h_loc] = 0.0f;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint kk = 0u; kk < 32u; kk += 8u) {
+        simdgroup_float8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &As[sg_r][kk], 32);
+        simdgroup_load(a1, &As[sg_r + 8u][kk], 32);
+        simdgroup_load(b0, &Bs[kk][sg_c], 32);
+        simdgroup_load(b1, &Bs[kk][sg_c + 8u], 32);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, &As[sg_r][sg_c], 32);
+    simdgroup_store(acc01, &As[sg_r][sg_c + 8u], 32);
+    simdgroup_store(acc10, &As[sg_r + 8u][sg_c], 32);
+    simdgroup_store(acc11, &As[sg_r + 8u][sg_c + 8u], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint el = lid; el < 1024u; el += 128u) {
+      uint r = el >> 5, c = el & 31u;
+      if (r < mlen && n0 + c < H) part[ulong(tks[r]) * ulong(H) + (n0 + c)] = As[r][c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  part[idx] = acc;
 }
 
-// Backward Q5 down + SwiGLU: p = [T, H, I, K]
+// Expert-Grouped `simdgroup_float8x8` Q5 Down Backward + SwiGLU (reads each expert ONCE!).
+// Dispatch: gx = ((I + 31) / 32) * 128, gy = E, gw = 128. p = [T, H, I, K]
 kernel void bwd_q4_moe_down_q5(
-    device const float  *dmoe  [[buffer(0)]],
-    device const uchar  *ed_w  [[buffer(1)]],
-    device const ushort *ed_s  [[buffer(2)]],
-    device const ushort *ed_b  [[buffer(3)]],
-    device const uint   *sel_i [[buffer(4)]],
-    device const float  *sel_w [[buffer(5)]],
-    device const float  *g_in  [[buffer(6)]],
-    device const float  *u_in  [[buffer(7)]],
-    device float        *dg    [[buffer(8)]],
-    device float        *du    [[buffer(9)]],
-    constant uint       *p     [[buffer(30)]],
-    uint idx                   [[thread_position_in_grid]]) {
-  uint T = p[0], H = p[1], I = p[2], K = p[3];
-  if (idx >= T * K * I) return;
-  uint tk = idx / I;
-  uint i = idx % I;
-  uint t = tk / K;
-  uint e = sel_i[tk];
-  float sw = sel_w[tk];
+    device const float  *dmoe   [[buffer(0)]],
+    device const uchar  *ed_w   [[buffer(1)]],
+    device const ushort *ed_s   [[buffer(2)]],
+    device const ushort *ed_b   [[buffer(3)]],
+    device const uint   *x_off  [[buffer(4)]],
+    device const uint   *x_cnt  [[buffer(5)]],
+    device const uint   *x_slot [[buffer(6)]],
+    device const float  *sel_w  [[buffer(7)]],
+    device const float  *g_in   [[buffer(8)]],
+    device const float  *u_in   [[buffer(9)]],
+    device float        *dg     [[buffer(10)]],
+    device float        *du     [[buffer(11)]],
+    constant uint       *p      [[buffer(30)]],
+    uint2 tg                    [[threadgroup_position_in_grid]],
+    uint lid                    [[thread_index_in_threadgroup]],
+    uint sg                     [[simdgroup_index_in_threadgroup]]) {
+  uint H = p[1], I = p[2], K = p[3];
+  uint e = tg.y;
+  uint cnt = x_cnt[e];
+  if (cnt == 0u) return;
+  uint base_slot = x_off[e];
+  uint n0 = tg.x * 32u; // col tile along I
+  uint sg_r = (sg >> 1) * 16u, sg_c = (sg & 1u) * 16u;
   uint row_bytes = (I >> 3) * 5u;
   uint groups_per_row = I >> 6;
-  uint gidx = i >> 6;
-  ulong doff = ulong(t) * ulong(H);
-  float dm = 0.0f;
-  for (uint h = 0u; h < H; h++) {
-    ulong row_id = ulong(e) * ulong(H) + ulong(h);
-    const device uchar *wrow = ed_w + row_id * ulong(row_bytes);
-    ulong goff = row_id * ulong(groups_per_row) + gidx;
-    float w_hi = tq_unpack5(wrow, i) * tq_bf(ed_s[goff]) + tq_bf(ed_b[goff]);
-    dm += dmoe[doff + h] * w_hi;
+  uint gidx = n0 >> 6; // all 32 cols in n0..n0+31 share one group!
+
+  threadgroup uint tks[32];
+  threadgroup uint ts[32];
+  threadgroup float sws[32];
+  threadgroup float As[32][32];
+  threadgroup float Bs[32][32];
+
+  uint h_loc = lid >> 2;          // 0..31 (row of H tile)
+  uint i_blk = (lid & 3u) << 3;   // 0, 8, 16, 24 (1 chunk of 5 bytes = 8 values!)
+  uint ch_off = lid & 3u;
+
+  for (uint m0 = 0u; m0 < cnt; m0 += 32u) {
+    uint mlen = min(32u, cnt - m0);
+    if (lid < mlen) {
+      uint tk = x_slot[base_slot + m0 + lid];
+      tks[lid] = tk;
+      ts[lid] = tk / K;
+      sws[lid] = sel_w[tk];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < H; k0 += 32u) {
+      for (uint el = lid; el < 1024u; el += 128u) {
+        uint r = el >> 5, c = el & 31u;
+        As[r][c] = (r < mlen && k0 + c < H) ? dmoe[ulong(ts[r]) * ulong(H) + (k0 + c)] : 0.0f;
+      }
+      uint h = k0 + h_loc;
+      if (h < H && n0 + i_blk < I) {
+        ulong row_id = ulong(e) * ulong(H) + ulong(h);
+        ulong goff = row_id * ulong(groups_per_row) + gidx;
+        float sc = tq_bf(ed_s[goff]), bi = tq_bf(ed_b[goff]);
+        const device uchar *bp = ed_w + row_id * ulong(row_bytes) + ulong((n0 >> 3) + ch_off) * 5ul;
+        uint lo = uint(bp[0]) | (uint(bp[1]) << 8) | (uint(bp[2]) << 16) | (uint(bp[3]) << 24);
+        uint hi = uint(bp[4]);
+        Bs[h_loc][i_blk + 0u] = float(lo & 31u) * sc + bi;
+        Bs[h_loc][i_blk + 1u] = float((lo >> 5) & 31u) * sc + bi;
+        Bs[h_loc][i_blk + 2u] = float((lo >> 10) & 31u) * sc + bi;
+        Bs[h_loc][i_blk + 3u] = float((lo >> 15) & 31u) * sc + bi;
+        Bs[h_loc][i_blk + 4u] = float((lo >> 20) & 31u) * sc + bi;
+        Bs[h_loc][i_blk + 5u] = float((lo >> 25) & 31u) * sc + bi;
+        Bs[h_loc][i_blk + 6u] = float(((lo >> 30) | (hi << 2)) & 31u) * sc + bi;
+        Bs[h_loc][i_blk + 7u] = float((hi >> 3) & 31u) * sc + bi;
+      } else {
+        for (uint n = 0u; n < 8u; n++) Bs[h_loc][i_blk + n] = 0.0f;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint kk = 0u; kk < 32u; kk += 8u) {
+        simdgroup_float8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &As[sg_r][kk], 32);
+        simdgroup_load(a1, &As[sg_r + 8u][kk], 32);
+        simdgroup_load(b0, &Bs[kk][sg_c], 32);
+        simdgroup_load(b1, &Bs[kk][sg_c + 8u], 32);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, &As[sg_r][sg_c], 32);
+    simdgroup_store(acc01, &As[sg_r][sg_c + 8u], 32);
+    simdgroup_store(acc10, &As[sg_r + 8u][sg_c], 32);
+    simdgroup_store(acc11, &As[sg_r + 8u][sg_c + 8u], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint el = lid; el < 1024u; el += 128u) {
+      uint r = el >> 5, c = el & 31u;
+      if (r < mlen && n0 + c < I) {
+        ulong out_idx = ulong(tks[r]) * ulong(I) + (n0 + c);
+        float dm = As[r][c] * sws[r];
+        float gv = g_in[out_idx];
+        float uv = u_in[out_idx];
+        dg[out_idx] = dm * uv * tq_dsilu(gv);
+        du[out_idx] = dm * tq_silu(gv);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  dm *= sw;
-  float gv = g_in[idx];
-  float uv = u_in[idx];
-  dg[idx] = dm * uv * tq_dsilu(gv);
-  du[idx] = dm * tq_silu(gv);
 }
 
-// Backward Q4 gate+up -> dx[t, h] += sum_{k, i} (dg * eg + du * eu). p = [T, H, I, K]
+// Expert-Grouped `simdgroup_float8x8` Q4 Gate+Up Backward -> atomic_add into dx[t, h]!
+// Reads each expert ONCE! Dispatch: gx = ((H + 31) / 32) * 128, gy = E, gw = 128. p = [T, H, I, K]
 kernel void bwd_q4_moe_gu_q4(
-    device const float  *dg    [[buffer(0)]],
-    device const float  *du    [[buffer(1)]],
-    device const uint   *eg_w  [[buffer(2)]],
-    device const ushort *eg_s  [[buffer(3)]],
-    device const ushort *eg_b  [[buffer(4)]],
-    device const uint   *eu_w  [[buffer(5)]],
-    device const ushort *eu_s  [[buffer(6)]],
-    device const ushort *eu_b  [[buffer(7)]],
-    device const uint   *sel_i [[buffer(8)]],
-    device float        *dx    [[buffer(9)]],
-    constant uint       *p     [[buffer(30)]],
-    uint idx                   [[thread_position_in_grid]]) {
-  uint T = p[0], H = p[1], I = p[2], K = p[3];
-  if (idx >= T * H) return;
-  uint t = idx / H;
-  uint h = idx % H;
+    device const float   *dg     [[buffer(0)]],
+    device const float   *du     [[buffer(1)]],
+    device const uint    *eg_w   [[buffer(2)]],
+    device const ushort  *eg_s   [[buffer(3)]],
+    device const ushort  *eg_b   [[buffer(4)]],
+    device const uint    *eu_w   [[buffer(5)]],
+    device const ushort  *eu_s   [[buffer(6)]],
+    device const ushort  *eu_b   [[buffer(7)]],
+    device const uint    *x_off  [[buffer(8)]],
+    device const uint    *x_cnt  [[buffer(9)]],
+    device const uint    *x_slot [[buffer(10)]],
+    device atomic<float> *dx     [[buffer(11)]],
+    constant uint        *p      [[buffer(30)]],
+    uint2 tg                     [[threadgroup_position_in_grid]],
+    uint lid                     [[thread_index_in_threadgroup]],
+    uint sg                      [[simdgroup_index_in_threadgroup]]) {
+  uint H = p[1], I = p[2], K = p[3];
+  uint e = tg.y;
+  uint cnt = x_cnt[e];
+  if (cnt == 0u) return;
+  uint base_slot = x_off[e];
+  uint n0 = tg.x * 32u; // col tile along H
+  uint sg_r = (sg >> 1) * 16u, sg_c = (sg & 1u) * 16u;
   uint words_per_row = H >> 3;
   uint groups_per_row = H >> 6;
-  uint widx = h >> 3;
-  uint shift = (h & 7u) * 4u;
-  uint gidx = h >> 6;
-  float acc = 0.0f;
-  for (uint k = 0u; k < K; k++) {
-    uint tk = t * K + k;
-    uint e = sel_i[tk];
-    ulong dgoff = ulong(tk) * ulong(I);
-    for (uint i = 0u; i < I; i++) {
-      ulong row_id = ulong(e) * ulong(I) + ulong(i);
-      ulong goff = row_id * ulong(groups_per_row) + gidx;
-      uint pg = eg_w[row_id * ulong(words_per_row) + widx];
-      uint pu = eu_w[row_id * ulong(words_per_row) + widx];
-      float wg = float((pg >> shift) & 0xFu) * tq_bf(eg_s[goff]) + tq_bf(eg_b[goff]);
-      float wu = float((pu >> shift) & 0xFu) * tq_bf(eu_s[goff]) + tq_bf(eu_b[goff]);
-      acc += dg[dgoff + i] * wg + du[dgoff + i] * wu;
+  uint gidx = n0 >> 6;
+
+  threadgroup uint tks[32];
+  threadgroup uint ts[32];
+  threadgroup float Ag[32][32];
+  threadgroup float Au[32][32];
+  threadgroup float Bg[32][32];
+  threadgroup float Bu[32][32];
+
+  uint i_loc = lid >> 2;          // 0..31 (row of I tile)
+  uint h_blk = (lid & 3u) << 3;   // 0, 8, 16, 24 (1 uint32 word = 8 values!)
+  uint w_blk = lid & 3u;
+
+  for (uint m0 = 0u; m0 < cnt; m0 += 32u) {
+    uint mlen = min(32u, cnt - m0);
+    if (lid < mlen) {
+      uint tk = x_slot[base_slot + m0 + lid];
+      tks[lid] = tk;
+      ts[lid] = tk / K;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < I; k0 += 32u) {
+      for (uint el = lid; el < 1024u; el += 128u) {
+        uint r = el >> 5, c = el & 31u;
+        bool ok = (r < mlen && k0 + c < I);
+        ulong idx_tk = ok ? (ulong(tks[r]) * ulong(I) + (k0 + c)) : 0ul;
+        Ag[r][c] = ok ? dg[idx_tk] : 0.0f;
+        Au[r][c] = ok ? du[idx_tk] : 0.0f;
+      }
+      uint i = k0 + i_loc;
+      if (i < I && n0 + h_blk < H) {
+        ulong row_id = ulong(e) * ulong(I) + ulong(i);
+        ulong goff = row_id * ulong(groups_per_row) + gidx;
+        float scg = tq_bf(eg_s[goff]), big = tq_bf(eg_b[goff]);
+        float scu = tq_bf(eu_s[goff]), biu = tq_bf(eu_b[goff]);
+        ulong woff = row_id * ulong(words_per_row) + (n0 >> 3) + w_blk;
+        uint pg = eg_w[woff];
+        uint pu = eu_w[woff];
+        for (uint n = 0u; n < 8u; n++) {
+          Bg[i_loc][h_blk + n] = float((pg >> (n * 4u)) & 0xFu) * scg + big;
+          Bu[i_loc][h_blk + n] = float((pu >> (n * 4u)) & 0xFu) * scu + biu;
+        }
+      } else {
+        for (uint n = 0u; n < 8u; n++) { Bg[i_loc][h_blk + n] = 0.0f; Bu[i_loc][h_blk + n] = 0.0f; }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint kk = 0u; kk < 32u; kk += 8u) {
+        simdgroup_float8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &Ag[sg_r][kk], 32);
+        simdgroup_load(a1, &Ag[sg_r + 8u][kk], 32);
+        simdgroup_load(b0, &Bg[kk][sg_c], 32);
+        simdgroup_load(b1, &Bg[kk][sg_c + 8u], 32);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        simdgroup_load(a0, &Au[sg_r][kk], 32);
+        simdgroup_load(a1, &Au[sg_r + 8u][kk], 32);
+        simdgroup_load(b0, &Bu[kk][sg_c], 32);
+        simdgroup_load(b1, &Bu[kk][sg_c + 8u], 32);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, &Ag[sg_r][sg_c], 32);
+    simdgroup_store(acc01, &Ag[sg_r][sg_c + 8u], 32);
+    simdgroup_store(acc10, &Ag[sg_r + 8u][sg_c], 32);
+    simdgroup_store(acc11, &Ag[sg_r + 8u][sg_c + 8u], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint el = lid; el < 1024u; el += 128u) {
+      uint r = el >> 5, c = el & 31u;
+      if (r < mlen && n0 + c < H) {
+        atomic_fetch_add_explicit(&dx[ulong(ts[r]) * ulong(H) + (n0 + c)], Ag[r][c], memory_order_relaxed);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  dx[idx] += acc;
 }
 
 // In-batch zero kernel so atomic/sparse gradient buffers can be cleared without ending xg_begin().

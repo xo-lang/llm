@@ -216,28 +216,58 @@ kernel void bwd_linear_bf16_dx(
 }
 
 // ============================================================================
-// 4. LoRA Forward Residual Add: y[t, o] += scale * sum_r h[t, r] * B[o, r]
-//    (Pair with `bwd_lora_h` to compute h = x @ A^T first!)
+// 4. Tiled `simdgroup_float8x8` LoRA Forward Residual Add: y[T, D_out] += scale * (h[T, R] @ B[D_out, R]^T)
 //    p = [T, D_out, R, as_type<uint>(scale)]
+//    Dispatch: gx = ((D_out + 31) / 32) * 128, gy = (T + 31) / 32, gw = 128
 // ============================================================================
 kernel void fwd_lora_add(
     device const float *h [[buffer(0)]],
     device const float *B [[buffer(1)]],
     device float       *y [[buffer(2)]],
     constant uint      *p [[buffer(30)]],
-    uint idx              [[thread_position_in_grid]]) {
-  uint T = p[0], D_out = p[1], R = p[2];
+    uint2 tg              [[threadgroup_position_in_grid]],
+    uint lid              [[thread_index_in_threadgroup]],
+    uint sg               [[simdgroup_index_in_threadgroup]]) {
+  uint M = p[0], N = p[1], K = p[2];
   float scale = as_type<float>(p[3]);
-  if (idx >= T * D_out) return;
-  uint t = idx / D_out;
-  uint o = idx % D_out;
-  ulong hoff = ulong(t) * ulong(R);
-  ulong boff = ulong(o) * ulong(R);
-  float acc = 0.0f;
-  for (uint r = 0u; r < R; r++) {
-    acc += h[hoff + r] * B[boff + r];
+  uint m0 = tg.y * 32u, n0 = tg.x * 32u;
+  uint sg_r = (sg >> 1) * 16u, sg_c = (sg & 1u) * 16u;
+  threadgroup float As[32][32];
+  threadgroup float Bs[32][32];
+  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  for (uint k0 = 0u; k0 < K; k0 += 32u) {
+    for (uint e = lid; e < 1024u; e += 128u) {
+      uint r = e >> 5, c = e & 31u;
+      As[r][c] = (m0 + r < M && k0 + c < K) ? h[ulong(m0 + r) * ulong(K) + (k0 + c)] : 0.0f;
+      Bs[r][c] = (n0 + c < N && k0 + r < K) ? B[ulong(n0 + c) * ulong(K) + (k0 + r)] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint kk = 0u; kk < 32u; kk += 8u) {
+      simdgroup_float8x8 a0, a1, b0, b1;
+      simdgroup_load(a0, &As[sg_r][kk], 32);
+      simdgroup_load(a1, &As[sg_r + 8u][kk], 32);
+      simdgroup_load(b0, &Bs[kk][sg_c], 32);
+      simdgroup_load(b1, &Bs[kk][sg_c + 8u], 32);
+      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  y[idx] += scale * acc;
+  simdgroup_store(acc00, &As[sg_r][sg_c], 32);
+  simdgroup_store(acc01, &As[sg_r][sg_c + 8u], 32);
+  simdgroup_store(acc10, &As[sg_r + 8u][sg_c], 32);
+  simdgroup_store(acc11, &As[sg_r + 8u][sg_c + 8u], 32);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint e = lid; e < 1024u; e += 128u) {
+    uint r = e >> 5, c = e & 31u;
+    if (m0 + r < M && n0 + c < N) y[ulong(m0 + r) * ulong(N) + (n0 + c)] += As[r][c] * scale;
+  }
 }
 
 // ============================================================================

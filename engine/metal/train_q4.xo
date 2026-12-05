@@ -175,6 +175,9 @@ pub struct Q4TrainModel {
   pub s_rsc: Int
   pub s_seli: Int
   pub s_selw: Int
+  pub s_xoff: Int
+  pub s_xcnt: Int
+  pub s_xslot: Int
   pub s_mg: Int
   pub s_mu: Int
   pub s_mm: Int
@@ -397,6 +400,9 @@ pub fn build_q4_train_model(
     s_rsc: gpu_alloc_zero_f32(max_t * cfg.experts)?,
     s_seli: gpu_alloc_zero_f32(max_t * cfg.top_k)?,
     s_selw: gpu_alloc_zero_f32(max_t * cfg.top_k)?,
+    s_xoff: gpu_alloc_zero_f32(cfg.experts)?,
+    s_xcnt: gpu_alloc_zero_f32(cfg.experts)?,
+    s_xslot: gpu_alloc_zero_f32(max_t * cfg.top_k)?,
     s_mg: gpu_alloc_zero_f32(max_t * cfg.top_k * cfg.inter)?,
     s_mu: gpu_alloc_zero_f32(max_t * cfg.top_k * cfg.inter)?,
     s_mm: gpu_alloc_zero_f32(max_t * cfg.top_k * cfg.inter)?,
@@ -629,8 +635,9 @@ fn (m: Q4TrainModel) encode_layer_fwd(l: Int, h_in: Int, h_out: Int, t_len: Int)
       run_plain(m.qks.fwd_moe_dn_f32, [m.s_mm, ed, m.s_seli, m.s_mpart], t_len * c.top_k * h, [u(t_len), u(h), u(c.inter), u(c.top_k)])
     }
     Q4TrainMoE.Q45(eg, eu, ed) => {
-      run_plain(m.qks.fwd_moe_gu_q4, [m.s_xm, eg.w, eg.s, eg.b, eu.w, eu.s, eu.b, m.s_seli, m.s_mg, m.s_mu, m.s_mm], t_len * c.top_k * c.inter, [u(t_len), u(h), u(c.inter), u(c.top_k)])
-      run_plain(m.qks.fwd_moe_dn_q5, [m.s_mm, ed.w, ed.s, ed.b, m.s_seli, m.s_mpart], t_len * c.top_k * h, [u(t_len), u(h), u(c.inter), u(c.top_k)])
+      let _mg0 = mg.xg_add(m.qks.moe_group, view_of([m.s_seli, m.s_xoff, m.s_xcnt, m.s_xslot]), 256, 1, 256, view_of([u(c.experts), u(t_len * c.top_k)]))
+      let _mg1 = mg.xg_add(m.qks.fwd_moe_gu_q4, view_of([m.s_xm, eg.w, eg.s, eg.b, eu.w, eu.s, eu.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_mg, m.s_mu, m.s_mm]), ((c.inter + 31) / 32) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
+      let _mg2 = mg.xg_add(m.qks.fwd_moe_dn_q5, view_of([m.s_mm, ed.w, ed.s, ed.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_mpart]), ((h + 31) / 32) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
     }
   }
   run_plain(m.qks.fwd_moe_red, [m.s_mpart, m.s_selw, m.s_moe_out], t_len * h, [u(t_len), u(h), u(c.top_k)])
@@ -722,8 +729,8 @@ fn (m: Q4TrainModel) encode_full_bwd(t_len: Int) uses ffi {
         run_plain(m.qks.bwd_moe_gu_f32, [m.s_dmg, m.s_dmu, eg, eu, m.s_seli, m.s_dx], t_len * h, [u(t_len), u(h), u(c.inter), u(c.top_k)])
       }
       Q4TrainMoE.Q45(eg, eu, ed) => {
-        run_plain(m.qks.bwd_moe_dn_q5, [m.s_dtot, ed.w, ed.s, ed.b, m.s_seli, m.s_selw, m.s_mg, m.s_mu, m.s_dmg, m.s_dmu], t_len * c.top_k * c.inter, [u(t_len), u(h), u(c.inter), u(c.top_k)])
-        run_plain(m.qks.bwd_moe_gu_q4, [m.s_dmg, m.s_dmu, eg.w, eg.s, eg.b, eu.w, eu.s, eu.b, m.s_seli, m.s_dx], t_len * h, [u(t_len), u(h), u(c.inter), u(c.top_k)])
+        let _m1 = mg.xg_add(m.qks.bwd_moe_dn_q5, view_of([m.s_dtot, ed.w, ed.s, ed.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_selw, m.s_mg, m.s_mu, m.s_dmg, m.s_dmu]), ((c.inter + 31) / 32) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
+        let _m2 = mg.xg_add(m.qks.bwd_moe_gu_q4, view_of([m.s_dmg, m.s_dmu, eg.w, eg.s, eg.b, eu.w, eu.s, eu.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_dx]), ((h + 31) / 32) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
       }
     }
 
@@ -953,6 +960,10 @@ pub fn (m: Q4TrainModel) optimizer_step(lr: Float, wd: Float, max_grad_norm: Flo
     for v in gb { sq_sum += v * v }
   }
   let gnorm = sq_sum.sqrt()
+  if gnorm.is_nan() || gnorm.is_inf() {
+    m.zero_grads()
+    return Ok(gnorm)
+  }
   let grad_scale = if max_grad_norm > 0.0 && gnorm > max_grad_norm { max_grad_norm / (gnorm + 0.000001) } else { 1.0 }
   mg.xg_begin()
   for lp in loras {
@@ -1147,23 +1158,28 @@ pub fn wrap_q4_for_training(q4: Q4, max_t: Int, rank: Int, alpha: Float) -> Q4Tr
 
 /// CLI entrypoint: `bin/metal train-q4-lora --model DIR --data JSONL --out DIR [...]`
 pub fn cmd_train_q4_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
-  let model_dir = parse_flag(args, "--model", "")
-  let data_path = parse_flag(args, "--data", "")
-  let out_dir   = parse_flag(args, "--out", "q4-lora-out")
-  let init_ad   = parse_flag(args, "--init-adapter", "")
-  let rank      = Int.parse(parse_flag(args, "--rank", "32")) ?? 32
-  let alpha     = Float.parse(parse_flag(args, "--alpha", "64.0")) ?? 64.0
-  let lr_max    = Float.parse(parse_flag(args, "--lr", "0.00003")) ?? 0.00003
-  let lr_min    = Float.parse(parse_flag(args, "--min-lr", "0.000004")) ?? 0.000004
-  let steps     = Int.parse(parse_flag(args, "--steps", "50")) ?? 50
-  let accum     = Int.parse(parse_flag(args, "--grad-accum", "4")) ?? 4
-  let max_len   = Int.parse(parse_flag(args, "--max-len", "512")) ?? 512
-  let max_gnorm = Float.parse(parse_flag(args, "--max-grad-norm", "1.0")) ?? 1.0
-  let wd        = Float.parse(parse_flag(args, "--wd", "0.01")) ?? 0.01
-  let warmup    = Int.parse(parse_flag(args, "--warmup", "5")) ?? 5
+  let model_dir  = parse_flag(args, "--model", "")
+  let data_path  = parse_flag(args, "--data", "")
+  let val_path   = parse_flag(args, "--val-data", "")
+  let out_dir    = parse_flag(args, "--out", "q4-lora-out")
+  let init_ad    = parse_flag(args, "--init-adapter", "")
+  let rank       = Int.parse(parse_flag(args, "--rank", "32")) ?? 32
+  let alpha      = Float.parse(parse_flag(args, "--alpha", "64.0")) ?? 64.0
+  let lr_max     = Float.parse(parse_flag(args, "--lr", "0.00003")) ?? 0.00003
+  let lr_min     = Float.parse(parse_flag(args, "--min-lr", "0.000004")) ?? 0.000004
+  let steps      = Int.parse(parse_flag(args, "--steps", "50")) ?? 50
+  let accum      = Int.parse(parse_flag(args, "--grad-accum", "4")) ?? 4
+  let max_len    = Int.parse(parse_flag(args, "--max-len", "512")) ?? 512
+  let max_gnorm  = Float.parse(parse_flag(args, "--max-grad-norm", "1.0")) ?? 1.0
+  let wd         = Float.parse(parse_flag(args, "--wd", "0.01")) ?? 0.01
+  let warmup     = Int.parse(parse_flag(args, "--warmup", "5")) ?? 5
+  let seed       = Int.parse(parse_flag(args, "--seed", "42")) ?? 42
+  let eval_every = Int.parse(parse_flag(args, "--eval-every", "0")) ?? 0
+  let save_every = Int.parse(parse_flag(args, "--save-every", "0")) ?? 0
+  let do_prof    = parse_flag(args, "--prof", "0") == "1"
 
   if model_dir.len() == 0 || data_path.len() == 0 {
-    return Err("usage: metal train-q4-lora --model DIR --data JSONL --out DIR [--rank 32 --alpha 64 --lr 3e-5 --steps 50 --grad-accum 4 --max-len 512]")
+    return Err("usage: metal train-q4-lora --model DIR --data JSONL --out DIR [--val-data JSONL --rank 32 --alpha 64 --lr 3e-5 --steps 50 --grad-accum 4 --max-len 512]")
   }
 
   stdio.println("[metal train-q4-lora] loading Qwen4 model ${model_dir} (rank=${rank}, alpha=${alpha}, max_len=${max_len})...")
@@ -1173,34 +1189,88 @@ pub fn cmd_train_q4_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
     let n = load_lora_safetensors(fs, init_ad, m.all_loras())?
     stdio.println("[metal train-q4-lora] loaded ${n} adapter tensors from ${init_ad}")
   }
-  let samples = load_token_jsonl(fs, data_path, max_len)?
-  if samples.len() == 0 { return Err("no valid token rows in ${data_path}") }
-  stdio.println("[metal train-q4-lora] ${samples.len()} samples | ${m.cfg.layers} layers | ${m.all_loras().len()} LoRA adapters | ${steps} steps (accum=${accum})")
+  let raw_samples = load_training_jsonl(fs, model_dir, data_path, max_len, false)?
+  if raw_samples.len() == 0 { return Err("no valid token rows in ${data_path}") }
+  var samples = shuffle_token_samples(raw_samples, seed)
+  var val_samples: List[TokenSample] = []
+  if val_path.len() > 0 {
+    val_samples = load_training_jsonl(fs, model_dir, val_path, max_len, false)?
+  }
+  stdio.println("[metal train-q4-lora] ${samples.len()} train | ${val_samples.len()} val | ${m.cfg.layers} layers | ${m.all_loras().len()} LoRA adapters | ${steps} steps (accum=${accum})")
 
   var cursor = 0
+  var epoch_idx = 0
+  var opt_step = 0
+  var skipped = 0
+  var best_val = 999999.0
   let t0 = clock.now()
   for step in 1..(steps + 1) {
     let st0 = clock.now()
+    if do_prof && step == steps { let _ = mg.xg_prof(1) }
     m.zero_grads()
     var loss_sum = 0.0
+    var valid_micro = 0
     for _ in 0..accum {
-      let sp = samples[cursor % samples.len()]
+      if cursor >= samples.len() {
+        epoch_idx += 1
+        samples = shuffle_token_samples(raw_samples, seed + epoch_idx * 997)
+        cursor = 0
+      }
+      let sp = samples[cursor]
       cursor += 1
       let lv = m.backward_sft(sp.ids, sp.targets, sp.mask, 1.0 / Float(accum))?
-      loss_sum += lv
+      if !lv.is_nan() && !lv.is_inf() {
+        loss_sum += lv
+        valid_micro += 1
+      }
     }
     let lr = cosine_lr(step - 1, steps, warmup, lr_max, lr_min)
-    let gnorm = m.optimizer_step(lr, wd, max_gnorm, step)?
-    let dt_ms = clock.since(st0).millis()
-    stdio.println("[Q4-SFT ${step}/${steps}] loss=${(loss_sum / Float(accum)).to_fixed(4)} gnorm=${gnorm.to_fixed(3)} lr=${lr.to_exp(2)} dt=${dt_ms}ms")
+    let loss_avg = if valid_micro > 0 { loss_sum / Float(valid_micro) } else { 0.0 / 0.0 }
+    if valid_micro < accum || loss_avg.is_nan() || loss_avg.is_inf() {
+      m.zero_grads()
+      skipped += 1
+      stdio.println("[Q4-SFT ${step}/${steps}] WARN non-finite loss — skipped update (skipped=${skipped})")
+    } else {
+      opt_step += 1
+      let gnorm = m.optimizer_step(lr, wd, max_gnorm, opt_step)?
+      if do_prof && step == steps {
+        stdio.println("=== GPU KERNEL PROFILE (step ${step}) ===\n${mg.xg_prof_report()}")
+        let _ = mg.xg_prof(0)
+      }
+      let dt_ms = clock.since(st0).millis()
+      if gnorm.is_nan() || gnorm.is_inf() {
+        skipped += 1
+        stdio.println("[Q4-SFT ${step}/${steps}] WARN non-finite gnorm — skipped update (skipped=${skipped})")
+      } else {
+        stdio.println("[Q4-SFT ${step}/${steps}] loss=${loss_avg.to_fixed(4)} gnorm=${gnorm.to_fixed(3)} lr=${lr.to_exp(2)} dt=${dt_ms}ms")
+      }
+    }
+
+    if eval_every > 0 && val_samples.len() > 0 && (step % eval_every == 0 || step == steps) {
+      var vs = 0.0
+      for vsp in val_samples {
+        vs += m.eval_sft_loss(vsp.ids, vsp.targets, vsp.mask)?
+      }
+      let vmean = vs / Float(val_samples.len())
+      stdio.println("[Q4-VAL step=${step}] val_loss=${vmean.to_fixed(4)} (best=${best_val.to_fixed(4)})")
+      if vmean < best_val {
+        best_val = vmean
+        let _ = save_lora_safetensors(fs, "${out_dir}/best", m.all_loras(), rank, alpha)?
+      }
+    }
+    if save_every > 0 && step % save_every == 0 && step < steps {
+      let _ = save_lora_safetensors(fs, "${out_dir}/step_${step}", m.all_loras(), rank, alpha)?
+    }
   }
   let saved = save_lora_safetensors(fs, out_dir, m.all_loras(), rank, alpha)?
+  let _ = save_lora_safetensors(fs, "${out_dir}/final", m.all_loras(), rank, alpha)?
   let tot_s = Float(clock.since(t0).millis()) / 1000.0
-  stdio.println("[metal train-q4-lora] saved ${saved} tensors to ${out_dir}/adapters.safetensors in ${tot_s.to_fixed(1)}s")
+  stdio.println("[metal train-q4-lora] saved ${saved} tensors to ${out_dir}/adapters.safetensors (and final/) in ${tot_s.to_fixed(1)}s (skipped=${skipped})")
   Ok(())
 }
 
 /// CLI entrypoint: `bin/metal train-q4-grpo --model DIR --data JSONL --out DIR [...]`
+/// Supports BOTH pre-tokenized rows (`tokens`/`input_ids`) AND raw chat trajectories (`messages` + `tools` + `effort` + `advantage`)!
 pub fn cmd_train_q4_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
   let model_dir = parse_flag(args, "--model", "")
   let data_path = parse_flag(args, "--data", "")
@@ -1216,7 +1286,9 @@ pub fn cmd_train_q4_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   let max_len   = Int.parse(parse_flag(args, "--max-len", "512")) ?? 512
   let clip_eps  = Float.parse(parse_flag(args, "--clip-eps", "0.2")) ?? 0.2
   let kl_beta   = Float.parse(parse_flag(args, "--kl-beta", "0.08")) ?? 0.08
+  let kl_stop   = Float.parse(parse_flag(args, "--kl-stop", "0.0")) ?? 0.0
   let max_gnorm = Float.parse(parse_flag(args, "--max-grad-norm", "1.0")) ?? 1.0
+  let seed      = Int.parse(parse_flag(args, "--seed", "42")) ?? 42
 
   if model_dir.len() == 0 || data_path.len() == 0 {
     return Err("usage: metal train-q4-grpo --model DIR --data JSONL --out DIR [--init-adapter FILE --ref-adapter FILE --kl-beta 0.08]")
@@ -1225,8 +1297,9 @@ pub fn cmd_train_q4_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   let t0 = clock.now()
   let q4 = load_q4(fs, model_dir, max_len)?
   let m = wrap_q4_for_training(q4, max_len, rank, alpha)?
-  let samples = load_token_jsonl(fs, data_path, max_len)?
-  if samples.len() == 0 { return Err("no valid GRPO rows in ${data_path}") }
+  let raw_samples = load_training_jsonl(fs, model_dir, data_path, max_len, true)?
+  if raw_samples.len() == 0 { return Err("no valid GRPO rows in ${data_path}") }
+  let samples = shuffle_token_samples(raw_samples, seed)
 
   if ref_ad.len() > 0 { let _ = load_lora_safetensors(fs, ref_ad, m.all_loras())? }
   var ref_lps: List[List[Float]] = []
@@ -1245,10 +1318,15 @@ pub fn cmd_train_q4_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   stdio.println("[metal train-q4-grpo] ${samples.len()} rows x ${epochs} epochs = ${total_steps} steps | kl_beta=${kl_beta} clip_eps=${clip_eps}")
 
   var step = 0
+  var opt_step = 0
+  var skipped = 0
+  var early_stopped = false
   for ep in 0..epochs {
+    if early_stopped { break }
     var i = 0
     while i < samples.len() {
       step += 1
+      let st0 = clock.now()
       m.zero_grads()
       let batch_end = if i + accum < samples.len() { i + accum } else { samples.len() }
       let bsz = batch_end - i
@@ -1256,22 +1334,46 @@ pub fn cmd_train_q4_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
       var kl_sum = 0.0
       var rat_sum = 0.0
       var clp_sum = 0.0
+      var bad_batch = false
       for j in i..batch_end {
         let sp = samples[j]
         let met = m.backward_grpo(sp.ids, sp.targets, sp.mask, old_lps[j], ref_lps[j], sp.advantage, clip_eps, kl_beta, 1.0 / Float(bsz))?
+        if met.total_loss.is_nan() || met.total_loss.is_inf() {
+          bad_batch = true
+        }
         pg_sum += met.pg_loss
         kl_sum += met.kl
         rat_sum += met.ratio
         clp_sum += met.clipped_frac
       }
       let lr = cosine_lr(step - 1, total_steps, 1, lr_max, lr_min)
-      let gnorm = m.optimizer_step(lr, 0.0, max_gnorm, step)?
-      stdio.println("[Q4-GRPO ep=${ep + 1} ${step}/${total_steps}] pg=${(pg_sum / Float(bsz)).to_fixed(4)} kl=${(kl_sum / Float(bsz)).to_fixed(4)} ratio=${(rat_sum / Float(bsz)).to_fixed(3)} clip=${(clp_sum * 100.0 / Float(bsz)).to_fixed(1)}% gnorm=${gnorm.to_fixed(2)} lr=${lr.to_exp(2)}")
+      let kl_mean = kl_sum / Float(bsz)
+      if bad_batch {
+        m.zero_grads()
+        skipped += 1
+        stdio.println("[Q4-GRPO ep=${ep + 1} ${step}/${total_steps}] WARN non-finite loss — skipped update")
+      } else {
+        opt_step += 1
+        let gnorm = m.optimizer_step(lr, 0.0, max_gnorm, opt_step)?
+        let dt_ms = clock.since(st0).millis()
+        if gnorm.is_nan() || gnorm.is_inf() {
+          skipped += 1
+          stdio.println("[Q4-GRPO ep=${ep + 1} ${step}/${total_steps}] WARN non-finite gnorm — skipped update")
+        } else {
+          stdio.println("[Q4-GRPO ep=${ep + 1} ${step}/${total_steps}] pg=${(pg_sum / Float(bsz)).to_fixed(4)} kl=${kl_mean.to_fixed(4)} ratio=${(rat_sum / Float(bsz)).to_fixed(3)} clip=${(clp_sum * 100.0 / Float(bsz)).to_fixed(1)}% gnorm=${gnorm.to_fixed(2)} lr=${lr.to_exp(2)} dt=${dt_ms}ms")
+        }
+      }
+      if kl_stop > 0.0 && kl_mean > kl_stop {
+        stdio.println("[Q4-GRPO] KL=${kl_mean.to_fixed(4)} > kl_stop=${kl_stop.to_fixed(4)} — early stopping cleanly")
+        early_stopped = true
+        break
+      }
       i = batch_end
     }
   }
   let saved = save_lora_safetensors(fs, out_dir, m.all_loras(), rank, alpha)?
+  let _ = save_lora_safetensors(fs, "${out_dir}/final", m.all_loras(), rank, alpha)?
   let tot_s = Float(clock.since(t0).millis()) / 1000.0
-  stdio.println("[metal train-q4-grpo] saved ${saved} tensors to ${out_dir}/adapters.safetensors in ${tot_s.to_fixed(1)}s")
+  stdio.println("[metal train-q4-grpo] saved ${saved} tensors to ${out_dir}/adapters.safetensors in ${tot_s.to_fixed(1)}s (skipped=${skipped})")
   Ok(())
 }
