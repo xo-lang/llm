@@ -1,0 +1,289 @@
+// Native Xo live multi-turn tool-use agent benchmark (replaces training/eval_xo_agent.py).
+// Evaluates Read/Write/Edit/Bash tool-calling over Anthropic `/v1/messages` in isolated temp workspaces.
+use std/http
+use std/json
+use std/path
+
+fn agent_eval_tools() -> json.Value {
+  jlist([
+    jobj([
+      ("name", jstr("Read")),
+      ("description", jstr("Read a file from the workspace.")),
+      ("input_schema", jobj([
+        ("type", jstr("object")),
+        ("properties", jobj([("file_path", jobj([("type", jstr("string"))]))])),
+        ("required", jlist([jstr("file_path")])),
+      ])),
+    ]),
+    jobj([
+      ("name", jstr("Write")),
+      ("description", jstr("Create or overwrite a file in the workspace.")),
+      ("input_schema", jobj([
+        ("type", jstr("object")),
+        ("properties", jobj([
+          ("file_path", jobj([("type", jstr("string"))])),
+          ("content", jobj([("type", jstr("string"))])),
+        ])),
+        ("required", jlist([jstr("file_path"), jstr("content")])),
+      ])),
+    ]),
+    jobj([
+      ("name", jstr("Edit")),
+      ("description", jstr("Replace an exact contiguous string in an existing file.")),
+      ("input_schema", jobj([
+        ("type", jstr("object")),
+        ("properties", jobj([
+          ("file_path", jobj([("type", jstr("string"))])),
+          ("old_string", jobj([("type", jstr("string"))])),
+          ("new_string", jobj([("type", jstr("string"))])),
+        ])),
+        ("required", jlist([jstr("file_path"), jstr("old_string"), jstr("new_string")])),
+      ])),
+    ]),
+    jobj([
+      ("name", jstr("Bash")),
+      ("description", jstr("Run a shell command in the workspace (`xo doc`, `xo check .`, `xo test .`).")),
+      ("input_schema", jobj([
+        ("type", jstr("object")),
+        ("properties", jobj([("command", jobj([("type", jstr("string"))]))])),
+        ("required", jlist([jstr("command")])),
+      ])),
+    ]),
+  ])
+}
+
+fn eval_agent_exec_tool(os: Os, td: Str, xo_bin: Str, name: Str, inp: json.Value) -> (Str, Bool, Bool) uses (fs, proc) {
+  if name == "Read" {
+    let rel = get_str(inp, "file_path").trim()
+    if rel == "" { return ("error: Read requires file_path", false, false) }
+    let fp = path.join(td, rel)
+    match os.fs.read_text(fp) {
+      Ok(txt) => (truncate_str(txt, 8000), false, false)
+      Err(e) => ("error reading ${rel}: ${e}", false, false)
+    }
+  } else if name == "Write" {
+    let rel = get_str(inp, "file_path").trim()
+    let content = get_str(inp, "content")
+    if rel == "" { return ("error: Write requires file_path", false, false) }
+    let fp = path.join(td, rel)
+    let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("mkdir parent")
+    match os.fs.write(fp, content.bytes()) {
+      Ok(_) => ("Wrote ${rel} (${content.len()} bytes)", false, false)
+      Err(e) => ("error writing ${rel}: ${e}", false, false)
+    }
+  } else if name == "Edit" {
+    let rel = get_str(inp, "file_path").trim()
+    let old_s = get_str(inp, "old_string")
+    let new_s = get_str(inp, "new_string")
+    if rel == "" || old_s == "" { return ("error: Edit requires file_path and old_string", false, false) }
+    let fp = path.join(td, rel)
+    let txt = os.fs.read_text(fp) ?? e => return ("error reading ${rel}: ${e}", false, false)
+    if !txt.contains(old_s) {
+      return ("error: old_string not found in ${rel}", false, false)
+    }
+    let updated = txt.replace_n(old_s, new_s, 1)
+    match os.fs.write(fp, updated.bytes()) {
+      Ok(_) => ("Edited ${rel}", false, false)
+      Err(e) => ("error writing ${rel}: ${e}", false, false)
+    }
+  } else if name == "Bash" {
+    let cmd = get_str(inp, "command").trim()
+    if cmd == "" { return ("error: Bash requires command", false, false) }
+    let used_doc = cmd.contains("xo doc")
+    let used_chk = cmd.contains("xo check") || cmd.contains("xo test")
+    let abs_xo = if xo_bin.contains("/") || xo_bin.contains("\\") {
+      path.abs(os.fs, xo_bin) ?? _ => xo_bin
+    } else {
+      ""
+    }
+    let wrapper = "if [ -n \"$2\" ]; then d=$(dirname \"$2\"); case \"$d\" in \"\"|\".\") ;; *) PATH=\"$d:$PATH\"; export PATH ;; esac; fi; /bin/sh -c \"$1\""
+    match os.proc.cmd("/bin/sh", ["-c", wrapper, "_", cmd, abs_xo]).dir(td).merge_stderr().output() {
+      Ok(o) => {
+        let body = truncate_str(o.stdout.to_str_lossy().trim(), 6000)
+        if o.code == 0 {
+          (if body == "" { "OK (exit 0)" } else { body }, used_doc, used_chk)
+        } else {
+          ("exit ${o.code}\n${body}", used_doc, used_chk)
+        }
+      }
+      Err(e) => ("error running command: ${e}", used_doc, used_chk)
+    }
+  } else {
+    ("error: unknown tool ${name}", false, false)
+  }
+}
+
+pub fn cmd_eval_agent(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, proc, net.dial) {
+  var suite_path = ""
+  var base_url = "http://127.0.0.1:18818/v1"
+  var model = "qwen4"
+  var effort = "high"
+  var max_turns = 8
+  var xo_bin = "xo"
+  var out_path = ""
+
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--suite" {
+      suite_path = flag_val(args, i); i += 2
+    } else if a == "--base-url" {
+      base_url = flag_val(args, i); i += 2
+    } else if a == "--model" {
+      model = flag_val(args, i); i += 2
+    } else if a == "--effort" {
+      effort = flag_val(args, i); i += 2
+    } else if a == "--max-turns" {
+      max_turns = Int.parse(flag_val(args, i)) ?? 8; i += 2
+    } else if a == "--xo" {
+      xo_bin = flag_val(args, i); i += 2
+    } else if a == "--out" {
+      out_path = flag_val(args, i); i += 2
+    } else {
+      i += 1
+    }
+  }
+  if suite_path == "" {
+    os.stdio.eprintln("error: eval-agent requires --suite FILE")
+    return 2
+  }
+  let tasks = read_jsonl_values(os.fs, suite_path)
+  if tasks.is_empty() {
+    os.stdio.eprintln("error: no tasks found in ${suite_path}")
+    return 1
+  }
+
+  let trimmed_base = if base_url.ends_with("/") { base_url[0..(base_url.len() - 1)] } else { base_url }
+  let url = "${trimmed_base}/messages"
+  let tools = agent_eval_tools()
+  let cli = http.client(os.net, 180s)
+  let headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+
+  var comp_n = 0
+  var pass_n = 0
+  var verified_n = 0
+  var total_tools = 0
+  var rep_rows: List[json.Value] = []
+
+  for idx in 0..tasks.len() {
+    let tk = tasks[idx]
+    let tid = get_str(tk, "id")
+    let sys_p = get_str(tk, "system")
+    let prompt = get_str(tk, "prompt")
+    let hidden_test = get_str(tk, "hidden_test")
+    let init_files = get_str_map(tk, "initial_files")
+
+    let td = make_temp_dir(os, "xo_evag", idx + 1) ?? _ => continue
+    let _ = os.fs.write(path.join(td, "xo.mod"), "module example.com/eval_agent\n".bytes()).ignore_err("write xo.mod")
+    for e in init_files.entries() {
+      let fp = path.join(td, e.0)
+      let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("mkdir init parent")
+      let _ = os.fs.write(fp, e.1.bytes()).ignore_err("write init file")
+    }
+
+    var msgs: List[json.Value] = [jobj([("role", jstr("user")), ("content", jstr(prompt))])]
+    var turns = 0
+    var tool_calls = 0
+    var doc_calls = 0
+    var chk_calls = 0
+    let t0 = os.clock.now()
+
+    for _ in 0..max_turns {
+      turns += 1
+      let body = jobj([
+        ("model", jstr(model)),
+        ("system", jstr(sys_p)),
+        ("messages", jlist(msgs)),
+        ("tools", tools),
+        ("xo_effort", jstr(effort)),
+        ("temperature", jfloat(0.0)),
+        ("max_tokens", jint(2048)),
+      ]).encode()
+      let req = http.new_request("POST", url, headers, body.bytes())
+      let resp = match cli.send(req) {
+        Ok(r) => r
+        Err(_) => break
+      }
+      if resp.status < 200 || resp.status >= 300 {
+        break
+      }
+      let v = json.parse_value(resp.body.to_str_lossy()) ?? _ => break
+      let blocks = get_list(v, "content")
+      msgs.push(jobj([("role", jstr("assistant")), ("content", jlist(blocks))]))
+
+      var tool_results: List[json.Value] = []
+      for b in blocks {
+        if get_str(b, "type") == "tool_use" {
+          tool_calls += 1
+          let cid = get_str(b, "id")
+          let cname = get_str(b, "name")
+          let cinp = get_val(b, "input") ?? jobj([])
+          let (out_txt, used_doc, used_chk) = eval_agent_exec_tool(os, td, xo_bin, cname, cinp)
+          if used_doc { doc_calls += 1 }
+          if used_chk { chk_calls += 1 }
+          tool_results.push(jobj([
+            ("type", jstr("tool_result")),
+            ("tool_use_id", jstr(cid)),
+            ("content", jstr(out_txt)),
+          ]))
+        }
+      }
+      if tool_results.is_empty() {
+        break
+      }
+      msgs.push(jobj([("role", jstr("user")), ("content", jlist(tool_results))]))
+    }
+
+    if hidden_test.trim() != "" {
+      let _ = os.fs.write(path.join(td, "hidden_eval_test.xo"), (hidden_test + "\n").bytes()).ignore_err("write hidden test")
+    }
+    let chk = os.proc.cmd(xo_bin, ["check", "."]).dir(td).merge_stderr().output()
+    let comp_ok = match chk {
+      Ok(o) => o.code == 0
+      Err(_) => false
+    }
+    var test_ok = false
+    if comp_ok {
+      let tst = os.proc.cmd(xo_bin, ["test", "--timeout=15s", "."]).dir(td).merge_stderr().output()
+      test_ok = match tst {
+        Ok(o) => o.code == 0
+        Err(_) => false
+      }
+    }
+    let dt = Float(os.clock.since(t0).millis()) / 1000.0
+    let _ = os.fs.remove_all(td).ignore_err("cleanup agent eval dir")
+
+    if comp_ok { comp_n += 1 }
+    if test_ok { pass_n += 1 }
+    if chk_calls > 0 { verified_n += 1 }
+    total_tools += tool_calls
+
+    let st = if test_ok { "PASS" } else if comp_ok { "TEST_FAIL" } else { "FAIL" }
+    os.stdio.println("[${idx + 1}/${tasks.len()}] ${tid} ${st} turns=${turns} tools=${tool_calls} doc=${doc_calls} chk=${chk_calls} (${round4(dt)}s)")
+    rep_rows.push(jobj([
+      ("id", jstr(tid)),
+      ("compile_pass", jbool(comp_ok)),
+      ("test_pass", jbool(test_ok)),
+      ("turns", jint(turns)),
+      ("tool_calls", jint(tool_calls)),
+      ("doc_calls", jint(doc_calls)),
+      ("chk_calls", jint(chk_calls)),
+      ("elapsed_s", jfloat(round4(dt))),
+    ]))
+  }
+
+  os.stdio.println("Compile: ${comp_n}/${tasks.len()} | Pass: ${pass_n}/${tasks.len()} | Tool calls: ${total_tools} | Verified w/ xo check/test: ${verified_n}/${tasks.len()}")
+  if out_path != "" {
+    let report = jobj([
+      ("compile", jint(comp_n)),
+      ("pass", jint(pass_n)),
+      ("total", jint(tasks.len())),
+      ("verified", jint(verified_n)),
+      ("tool_calls", jint(total_tools)),
+      ("results", jlist(rep_rows)),
+    ])
+    let _ = os.fs.create_dir_all(path.dir(out_path)).ignore_err("mkdir out parent")
+    let _ = os.fs.write(out_path, (report.encode() + "\n").bytes()).ignore_err("write agent eval report")
+  }
+  0
+}

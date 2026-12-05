@@ -1,0 +1,382 @@
+// Native Xo FAIL-TO-PASS SWE Commit Miner (replaces training/mine_xo_swebench.py).
+// Scans Xo's git history, verifies C~1 fails with C's tests and C passes `xo check .` + `xo test .`
+// in parallel isolated temp workspaces, and strictly excludes frozen eval commits.
+use std/json
+use std/path
+use std/task
+
+pub struct CommitCand {
+  pub sha: Str
+  pub subject: Str
+  pub kind: Str
+  pub mod_name: Str
+  pub prefix: Str
+  pub xo_mod: Str
+  pub impl_paths: List[Str]
+  pub test_paths: List[Str]
+  pub mod_paths: List[Str]
+}
+
+fn is_std_excluded(mod: Str) -> Bool {
+  mod == "prelude" || mod == "testing" || mod == "internal" || mod == "go" || mod == "debug"
+}
+
+fn is_simple_mod_name(s: Str) -> Bool {
+  if s == "" { return false }
+  for r in s.runes() {
+    let ok = (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_'
+    if !ok { return false }
+  }
+  true
+}
+
+/// Build a clean, concise SWE prompt from a git commit subject, body, and touched file lists.
+pub fn clean_prompt_from_commit(subject: Str, body: Str, impl_files: List[Str], test_files: List[Str]) -> Str {
+  let desc = subject.trim()
+  var extra: List[Str] = []
+  var extra_len = 0
+  for para in body.trim().split("\n\n") {
+    var parts: List[Str] = []
+    for ln in para.split("\n") {
+      let t = ln.trim()
+      if t != "" { parts.push(t) }
+    }
+    let p = parts.join(" ").trim()
+    if p == "" || p.starts_with("Signed-off-by") || p.starts_with("Co-authored") || p.starts_with("Test:") || p.starts_with("Tests:") {
+      continue
+    }
+    extra.push(p)
+    extra_len += p.len()
+    if extra_len > 360 {
+      break
+    }
+  }
+  let full_desc = if !extra.is_empty() && extra[0] != desc {
+    "${desc}\n\n${truncate_str(extra[0], 420)}"
+  } else {
+    desc
+  }
+  var f_fmt: List[Str] = []
+  for f in impl_files { f_fmt.push("`${f}`") }
+  var t_fmt: List[Str] = []
+  for f in test_files { t_fmt.push("`${f}`") }
+  "Implement the following change in this Xo module (relevant implementation file(s): ${f_fmt.join(", ")}; existing test file(s): ${t_fmt.join(", ")}):\n\n${full_desc}\n\nInspect the existing files, make clean surgical edits, and verify with `xo check .` and `xo test .`."
+}
+
+/// Parse `git diff --numstat` output into total added + deleted line count.
+pub fn parse_numstat_changed(numstat: Str) -> Int {
+  var total = 0
+  for ln in numstat.split("\n") {
+    let t = ln.trim()
+    if t == "" { continue }
+    let cols = t.split("\t")
+    if cols.len() >= 2 {
+      match Int.parse(cols[0].trim()) {
+        Some(a) => {
+          match Int.parse(cols[1].trim()) {
+            Some(d) => { total += a + d }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+  }
+  total
+}
+
+fn run_git(proc: Proc, repo: Str, args: List[Str]) -> Str? uses proc {
+  var argv = ["-C", repo]
+  for a in args { argv.push(a) }
+  match proc.cmd("git", argv).output() {
+    Ok(o) => if o.code == 0 { Some(o.stdout.to_str_lossy()) } else { None }
+    Err(_) => None
+  }
+}
+
+fn collect_candidates(proc: Proc, repo: Str, rev: Str) -> List[CommitCand] uses proc {
+  var cands: List[CommitCand] = []
+  let log_std = run_git(proc, repo, ["log", rev, "--no-merges", "-n", "4000", "--pretty=format:%H\t%s", "--", "std/"]) ?? ""
+  for ln in log_std.split("\n") {
+    let tab = match ln.find("\t") {
+      Some(idx) => idx
+      None => continue
+    }
+    let sha = ln[0..tab].trim()
+    let subj = ln[(tab + 1)..ln.len()].trim()
+    if sha == "" { continue }
+    let files_raw = run_git(proc, repo, ["diff-tree", "--no-commit-id", "--name-only", "-r", sha]) ?? ""
+    var impl_mods: Map[Str, Str] = {}
+    var test_files: List[Str] = []
+    for raw_f in files_raw.split("\n") {
+      let f = raw_f.trim()
+      if !f.starts_with("std/") || !f.ends_with(".xo") { continue }
+      let stem = f[4..(f.len() - 3)]
+      if stem.contains("/") { continue }
+      if stem.ends_with("_test") {
+        let mod = stem[0..(stem.len() - 5)]
+        if is_simple_mod_name(mod) && !is_std_excluded(mod) {
+          test_files.push(f)
+        }
+      } else if is_simple_mod_name(stem) && !is_std_excluded(stem) {
+        impl_mods.put(stem, f)
+      }
+    }
+    for tf in test_files {
+      let mod = tf[4..(tf.len() - 8)]
+      match impl_mods.get(mod) {
+        Some(imp) => {
+          cands.push(CommitCand{
+            sha: sha,
+            subject: subj,
+            kind: "std",
+            mod_name: "std/${mod}",
+            prefix: "std/",
+            xo_mod: "module example.com/swe_${mod}\n",
+            impl_paths: [imp],
+            test_paths: [tf],
+            mod_paths: [imp, tf],
+          })
+        }
+        None => {}
+      }
+    }
+  }
+  cands
+}
+
+fn verify_commit_candidate(os: Os, repo: Str, xo_bin: Str, cand: CommitCand, salt: Int) -> json.Value? uses (fs, env, clock, proc) {
+  let parent = "${cand.sha}~1"
+  var diff_args = ["diff", "--numstat", parent, cand.sha, "--"]
+  for p in cand.impl_paths { diff_args.push(p) }
+  let ns = run_git(os.proc, repo, diff_args) ?? return None
+  let changed = parse_numstat_changed(ns)
+  if changed < 2 || changed > 200 {
+    return None
+  }
+
+  var pre_files: Map[Str, Str] = {}
+  var post_files: Map[Str, Str] = {}
+  var hidden_tests: Map[Str, Str] = {}
+  var is_test: Map[Str, Bool] = {}
+  for tp in cand.test_paths { is_test.put(tp, true) }
+
+  for p in cand.mod_paths {
+    let rel = p[cand.prefix.len()..p.len()]
+    let pre_c = run_git(os.proc, repo, ["show", "${parent}:${p}"])
+    let post_c = run_git(os.proc, repo, ["show", "${cand.sha}:${p}"]) ?? continue
+    if is_test.contains(p) {
+      hidden_tests.put(rel, post_c)
+      match pre_c {
+        Some(pc) => pre_files.put(rel, pc)
+        None => {}
+      }
+    } else {
+      match pre_c {
+        Some(pc) => pre_files.put(rel, pc)
+        None => {}
+      }
+      post_files.put(rel, post_c)
+    }
+  }
+  if pre_files.is_empty() || hidden_tests.is_empty() {
+    return None
+  }
+
+  var impl_rels: List[Str] = []
+  for p in cand.impl_paths {
+    let rel = p[cand.prefix.len()..p.len()]
+    impl_rels.push(rel)
+    if (pre_files.get(rel) ?? "").len() > 180000 {
+      return None
+    }
+  }
+
+  let td = make_temp_dir(os, "xo_mine_${truncate_str(cand.sha, 8)}", salt) ?? _ => return None
+  defer {
+    let _ = os.fs.remove_all(td).ignore_err("cleanup mine temp dir")
+  }
+  let _ = os.fs.write(path.join(td, "xo.mod"), cand.xo_mod.bytes()).ignore_err("write xo.mod")
+  for e in pre_files.entries() {
+    let fp = path.join(td, e.0)
+    let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("mkdir pre parent")
+    let _ = os.fs.write(fp, e.1.bytes()).ignore_err("write pre file")
+  }
+  for e in hidden_tests.entries() {
+    let fp = path.join(td, e.0)
+    let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("mkdir test parent")
+    let _ = os.fs.write(fp, e.1.bytes()).ignore_err("write test file")
+  }
+
+  // 1. Pre-fix code + new tests MUST FAIL.
+  let p_pre = os.proc.cmd(xo_bin, ["test", "--timeout=15s", "."]).dir(td).merge_stderr().output()
+  let pre_snip = match p_pre {
+    Ok(o) => {
+      if o.code == 0 { return None }
+      truncate_str(o.stdout.to_str_lossy().trim(), 500)
+    }
+    Err(_) => return None
+  }
+
+  // 2. Post-fix code + new tests MUST compile AND pass.
+  for e in post_files.entries() {
+    let fp = path.join(td, e.0)
+    let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("mkdir post parent")
+    let _ = os.fs.write(fp, e.1.bytes()).ignore_err("write post file")
+  }
+  let p_chk = os.proc.cmd(xo_bin, ["check", "."]).dir(td).merge_stderr().output()
+  match p_chk {
+    Ok(o) => if o.code != 0 { return None }
+    Err(_) => return None
+  }
+  let p_post = os.proc.cmd(xo_bin, ["test", "--timeout=20s", "."]).dir(td).merge_stderr().output()
+  match p_post {
+    Ok(o) => if o.code != 0 { return None }
+    Err(_) => return None
+  }
+
+  var udiff_args = ["diff", "--unified=3", parent, cand.sha, "--"]
+  for p in cand.impl_paths { udiff_args.push(p) }
+  let diff_txt = run_git(os.proc, repo, udiff_args) ?? ""
+  let body = run_git(os.proc, repo, ["show", "-s", "--format=%b", cand.sha]) ?? ""
+  var test_rels: List[Str] = []
+  for p in cand.test_paths { test_rels.push(p[cand.prefix.len()..p.len()]) }
+  let prompt = clean_prompt_from_commit(cand.subject, body, impl_rels, test_rels)
+
+  var j_impls: List[json.Value] = []
+  for r in impl_rels { j_impls.push(jstr(r)) }
+  var j_pre: List[(Str, json.Value)] = []
+  for e in pre_files.entries() { j_pre.push((e.0, jstr(e.1))) }
+  var j_post: List[(Str, json.Value)] = []
+  for e in post_files.entries() { j_post.push((e.0, jstr(e.1))) }
+  var j_hid: List[(Str, json.Value)] = []
+  for e in hidden_tests.entries() { j_hid.push((e.0, jstr(e.1))) }
+
+  let sha10 = truncate_str(cand.sha, 10)
+  Some(jobj([
+    ("id", jstr("swe_${cand.kind}_${sha10}")),
+    ("sha", jstr(sha10)),
+    ("kind", jstr(cand.kind)),
+    ("module", jstr(cand.mod_name)),
+    ("changed_lines", jint(changed)),
+    ("subject", jstr(cand.subject)),
+    ("prompt", jstr(prompt)),
+    ("xo_mod", jstr(cand.xo_mod)),
+    ("impl_files", jlist(j_impls)),
+    ("pre_files", jobj(j_pre)),
+    ("post_files", jobj(j_post)),
+    ("hidden_tests", jobj(j_hid)),
+    ("impl_diff", jstr(truncate_str(diff_txt, 6000))),
+    ("pre_fail_snippet", jstr(pre_snip)),
+  ]))
+}
+
+pub fn cmd_mine_swe(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, proc) {
+  var repo = "."
+  var xo_bin = "xo"
+  var rev = "HEAD"
+  var max_cands = 1200
+  var workers = 8
+  var exclude_eval = ""
+  var existing_train = ""
+  var out_train = ""
+
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--repo" {
+      repo = flag_val(args, i); i += 2
+    } else if a == "--xo" {
+      xo_bin = flag_val(args, i); i += 2
+    } else if a == "--rev" {
+      rev = flag_val(args, i); i += 2
+    } else if a == "--max-cands" {
+      max_cands = Int.parse(flag_val(args, i)) ?? 1200; i += 2
+    } else if a == "--workers" {
+      workers = Int.parse(flag_val(args, i)) ?? 8; i += 2
+    } else if a == "--exclude-eval" {
+      exclude_eval = flag_val(args, i); i += 2
+    } else if a == "--existing-train" {
+      existing_train = flag_val(args, i); i += 2
+    } else if a == "--out-train" {
+      out_train = flag_val(args, i); i += 2
+    } else {
+      i += 1
+    }
+  }
+  if out_train == "" {
+    os.stdio.eprintln("error: mine-swe requires --out-train FILE")
+    return 2
+  }
+
+  let eval_rows = if exclude_eval != "" { read_jsonl_values(os.fs, exclude_eval) } else { [] }
+  let existing_rows = if existing_train != "" { read_jsonl_values(os.fs, existing_train) } else { [] }
+  let clean_existing = filter_pool_b_zero_leak(existing_rows, eval_rows, false, 0)
+
+  var skip_shas: Map[Str, Bool] = {}
+  var skip_keys: Map[Str, Bool] = {}
+  for r in eval_rows {
+    let s10 = truncate_str(get_str(r, "sha"), 10)
+    if s10 != "" { skip_shas.put(s10, true) }
+    skip_keys.put("${get_str(r, "module")}\u{001f}${get_str(r, "subject")}", true)
+  }
+  for r in clean_existing {
+    let s10 = truncate_str(get_str(r, "sha"), 10)
+    if s10 != "" { skip_shas.put(s10, true) }
+    skip_keys.put("${get_str(r, "module")}\u{001f}${get_str(r, "subject")}", true)
+  }
+
+  let all_cands = collect_candidates(os.proc, repo, rev)
+  var cands: List[CommitCand] = []
+  for c in all_cands {
+    let s10 = truncate_str(c.sha, 10)
+    let k = "${c.mod_name}\u{001f}${c.subject}"
+    if skip_shas.contains(s10) || skip_keys.contains(k) {
+      continue
+    }
+    cands.push(c)
+    if cands.len() >= max_cands {
+      break
+    }
+  }
+  os.stdio.println("Verifying ${cands.len()} new SWE candidates with ${workers} workers (existing=${clean_existing.len()}, excluded_eval=${eval_rows.len()})...")
+
+  let sem = task.semaphore(if workers > 0 { workers } else { 4 })
+  let verified_m = Mutex[List[json.Value]].new([])
+  scope s {
+    for idx in 0..cands.len() {
+      let cand = cands[idx]
+      let salt = idx + 1
+      let _ = s.spawn(fn() {
+        sem.with(fn() {
+          match verify_commit_candidate(os, repo, xo_bin, cand, salt) {
+            Some(v) => verified_m.with(fn(var xs) { xs.push(v) })
+            None => {}
+          }
+        })
+      })
+    }
+  }
+  let newly_verified = verified_m.with(fn(xs) { xs })
+  var merged: List[json.Value] = []
+  for r in clean_existing { merged.push(r) }
+  for r in newly_verified { merged.push(r) }
+  let uniq = filter_pool_b_zero_leak(merged, eval_rows, false, 0)
+
+  let _ = os.fs.create_dir_all(path.dir(out_train)).ignore_err("mkdir out_train parent")
+  var buf = StrBuilder.new()
+  for r in uniq {
+    buf.write(r.encode())
+    buf.write("\n")
+  }
+  match os.fs.write(out_train, buf.freeze().bytes()) {
+    Ok(_) => {
+      os.stdio.println("VERIFIED FAIL-TO-PASS TRAIN: ${uniq.len()} total (${clean_existing.len()} existing + ${uniq.len() - clean_existing.len()} new) -> ${out_train}")
+      0
+    }
+    Err(e) => {
+      os.stdio.eprintln("error writing ${out_train}: ${e}")
+      1
+    }
+  }
+}

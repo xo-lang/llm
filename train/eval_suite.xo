@@ -1,0 +1,321 @@
+// Native Xo single-shot & 1-turn compiler-feedback repair evaluation runner.
+// Replaces training/eval_xo.py, training/eval_xo_repair.py, and training/eval_xo_holdout.py.
+use std/http
+use std/json
+use std/path
+use std/regexp
+
+pub struct EvalTask {
+  pub id: Str
+  pub category: Str
+  pub difficulty: Str
+  pub system: Str
+  pub prompt: Str
+  pub test_code: Str
+  pub ref_code: Str
+}
+
+pub struct EvalOutcome {
+  pub compile_pass: Bool
+  pub test_pass: Bool
+  pub diags: List[Str]
+  pub error: Str
+}
+
+/// Extract unique Xo diagnostic codes (e.g. `XO0601`, `XO0401`) in order of appearance.
+pub fn extract_diag_codes(err: Str) -> List[Str] {
+  let re = match regexp.compile("XO[0-9]{4}") {
+    Ok(r) => r
+    Err(_) => return []
+  }
+  var out: List[Str] = []
+  var seen: Map[Str, Bool] = {}
+  for code in re.find_all(err) {
+    if !seen.contains(code) {
+      seen.put(code, true)
+      out.push(code)
+    }
+  }
+  out
+}
+
+/// Strip temp directory prefixes from `solution.xo` / `eval_test.xo` diagnostics and cap to 18 lines.
+pub fn sanitize_compiler_err(err: Str) -> Str {
+  let re = match regexp.compile("/[^\\s:]+/(solution|eval_test)\\.xo") {
+    Ok(r) => r
+    Err(_) => return err.trim()
+  }
+  let clean = re.replace_all(err.trim(), "$1.xo")
+  let lines = clean.split("\n")
+  let lim = if lines.len() > 18 { 18 } else { lines.len() }
+  lines[0..lim].join("\n")
+}
+
+/// Compile and test a generated Xo solution against `test_code` in an isolated temp workspace.
+pub fn run_xo_code_eval(os: Os, xo_bin: Str, code: Str, test_code: Str, salt: Int) -> EvalOutcome uses (fs, env, clock, proc) {
+  if code.trim() == "" {
+    return EvalOutcome{compile_pass: false, test_pass: false, diags: [], error: "empty solution"}
+  }
+  let td = make_temp_dir(os, "xo_eval", salt) ?? e => return EvalOutcome{compile_pass: false, test_pass: false, diags: [], error: "${e}"}
+  defer {
+    let _ = os.fs.remove_all(td).ignore_err("cleanup eval temp dir")
+  }
+  let _ = os.fs.write(path.join(td, "xo.mod"), "module example.com/eval_task\n".bytes()).ignore_err("write xo.mod")
+  let _ = os.fs.write(path.join(td, "solution.xo"), (code.trim() + "\n").bytes()).ignore_err("write solution.xo")
+  if test_code.trim() != "" {
+    let _ = os.fs.write(path.join(td, "eval_test.xo"), (test_code.trim() + "\n").bytes()).ignore_err("write eval_test.xo")
+  }
+
+  let chk = os.proc.cmd(xo_bin, ["check", "."]).dir(td).merge_stderr().output()
+  match chk {
+    Ok(o) => {
+      if o.code != 0 {
+        let err = o.stdout.to_str_lossy().trim()
+        return EvalOutcome{compile_pass: false, test_pass: false, diags: extract_diag_codes(err), error: err}
+      }
+    }
+    Err(e) => return EvalOutcome{compile_pass: false, test_pass: false, diags: [], error: "xo check error: ${e}"}
+  }
+
+  let tst = os.proc.cmd(xo_bin, ["test", "--timeout=15s", "."]).dir(td).merge_stderr().output()
+  match tst {
+    Ok(o) => {
+      if o.code == 0 {
+        return EvalOutcome{compile_pass: true, test_pass: true, diags: [], error: ""}
+      }
+      let err = o.stdout.to_str_lossy().trim()
+      EvalOutcome{compile_pass: true, test_pass: false, diags: extract_diag_codes(err), error: err}
+    }
+    Err(e) => EvalOutcome{compile_pass: true, test_pass: false, diags: [], error: "xo test error: ${e}"}
+  }
+}
+
+fn eval_chat_call(
+  net: Net,
+  clock: Clock,
+  base_url: Str,
+  model: Str,
+  msgs: List[json.Value],
+  max_tokens: Int,
+  temp: Float,
+  effort: Str,
+) -> (Str, Float) ! Str uses (net.dial, clock) {
+  let payload = jobj([
+    ("model", jstr(model)),
+    ("messages", jlist(msgs)),
+    ("temperature", jfloat(temp)),
+    ("max_tokens", jint(max_tokens)),
+    ("reasoning_effort", jstr(effort)),
+  ]).encode()
+  let trimmed = if base_url.ends_with("/") { base_url[0..(base_url.len() - 1)] } else { base_url }
+  let url = "${trimmed}/chat/completions"
+  let req = http.new_request("POST", url, {"Content-Type": "application/json"}, payload.bytes())
+  let cli = http.client(net, 180s)
+  let t0 = clock.now()
+  let resp = cli.send(req) ?? e => return Err("HTTP error: ${e}")
+  let dt = Float(clock.since(t0).millis()) / 1000.0
+  let raw = resp.body.to_str_lossy()
+  if resp.status < 200 || resp.status >= 300 {
+    return Err("HTTP ${resp.status}: ${truncate_str(raw, 300)}")
+  }
+  let v = json.parse_value(raw) ?? e => return Err("JSON parse error: ${e}")
+  let choices = get_list(v, "choices")
+  if choices.is_empty() {
+    return Err("no choices in response")
+  }
+  let msg = match get_val(choices[0], "message") {
+    Some(m) => m
+    None => return Err("missing message in choice")
+  }
+  Ok((get_str(msg, "content").trim(), dt))
+}
+
+fn load_eval_tasks(fs: Fs, suite_path: Str) -> List[EvalTask] uses fs.read {
+  let rows = read_jsonl_values(fs, suite_path)
+  var out: List[EvalTask] = []
+  for r in rows {
+    out.push(EvalTask{
+      id: get_str(r, "id"),
+      category: get_str(r, "category"),
+      difficulty: get_str(r, "difficulty"),
+      system: get_str(r, "system"),
+      prompt: get_str(r, "prompt"),
+      test_code: get_str(r, "test_code"),
+      ref_code: get_str(r, "ref_code"),
+    })
+  }
+  out
+}
+
+fn outcome_to_json(t: EvalTask, ev: EvalOutcome, gen_s: Float) -> json.Value {
+  var j_diags: List[json.Value] = []
+  for d in ev.diags { j_diags.push(jstr(d)) }
+  jobj([
+    ("id", jstr(t.id)),
+    ("category", jstr(t.category)),
+    ("difficulty", jstr(t.difficulty)),
+    ("compile_pass", jbool(ev.compile_pass)),
+    ("test_pass", jbool(ev.test_pass)),
+    ("gen_s", jfloat(round4(gen_s))),
+    ("diags", jlist(j_diags)),
+    ("error", jstr(ev.error)),
+  ])
+}
+
+pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, proc, net.dial) {
+  var suite_path = ""
+  var base_url = "http://127.0.0.1:18818/v1"
+  var model = "qwen4"
+  var xo_bin = "xo"
+  var effort = "none"
+  var max_tokens = 1536
+  var temp = 0.0
+  var repair = false
+  var verify_refs = false
+  var out_path = ""
+
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--suite" {
+      suite_path = flag_val(args, i); i += 2
+    } else if a == "--base-url" {
+      base_url = flag_val(args, i); i += 2
+    } else if a == "--model" {
+      model = flag_val(args, i); i += 2
+    } else if a == "--xo" {
+      xo_bin = flag_val(args, i); i += 2
+    } else if a == "--reasoning-effort" {
+      effort = flag_val(args, i); i += 2
+    } else if a == "--max-tokens" {
+      max_tokens = Int.parse(flag_val(args, i)) ?? 1536; i += 2
+    } else if a == "--temp" {
+      temp = Float.parse(flag_val(args, i)) ?? 0.0; i += 2
+    } else if a == "--repair" {
+      repair = true; i += 1
+    } else if a == "--verify-refs" {
+      verify_refs = true; i += 1
+    } else if a == "--out" {
+      out_path = flag_val(args, i); i += 2
+    } else {
+      i += 1
+    }
+  }
+  if suite_path == "" {
+    os.stdio.eprintln("error: eval requires --suite FILE")
+    return 2
+  }
+  let tasks = load_eval_tasks(os.fs, suite_path)
+  if tasks.is_empty() {
+    os.stdio.eprintln("error: no tasks found in ${suite_path}")
+    return 1
+  }
+
+  if verify_refs {
+    var comp_n = 0
+    var pass_n = 0
+    for idx in 0..tasks.len() {
+      let t = tasks[idx]
+      let ev = run_xo_code_eval(os, xo_bin, t.ref_code, t.test_code, idx + 1)
+      if ev.compile_pass { comp_n += 1 }
+      if ev.test_pass { pass_n += 1 }
+      let st = if ev.test_pass { "PASS" } else if ev.compile_pass { "TEST_FAIL" } else { "COMPILE_FAIL" }
+      os.stdio.println("[${idx + 1}/${tasks.len()}] ${t.id} ${st}")
+      if !ev.test_pass {
+        os.stdio.println("  ${sanitize_compiler_err(ev.error)}")
+      }
+    }
+    os.stdio.println("Refs verified: compile=${comp_n}/${tasks.len()} pass=${pass_n}/${tasks.len()}")
+    return if pass_n == tasks.len() { 0 } else { 1 }
+  }
+
+  var p1_comp = 0
+  var p1_pass = 0
+  var p2_comp = 0
+  var p2_pass = 0
+  var p1_rows: List[json.Value] = []
+  var p2_rows: List[json.Value] = []
+  var repaired_ids: List[json.Value] = []
+
+  for idx in 0..tasks.len() {
+    let t = tasks[idx]
+    let msgs1 = [
+      jobj([("role", jstr("system")), ("content", jstr(t.system))]),
+      jobj([("role", jstr("user")), ("content", jstr(t.prompt))]),
+    ]
+    let (raw1, dt1) = eval_chat_call(os.net, os.clock, base_url, model, msgs1, max_tokens, temp, effort) ?? e => {
+      os.stdio.eprintln("[${idx + 1}/${tasks.len()}] ${t.id} ERROR: ${e}")
+      ("", 0.0)
+    }
+    let code1 = extract_xo_code(raw1)
+    let ev1 = run_xo_code_eval(os, xo_bin, code1, t.test_code, idx * 2 + 1)
+    if ev1.compile_pass { p1_comp += 1 }
+    if ev1.test_pass { p1_pass += 1 }
+    let j1 = outcome_to_json(t, ev1, dt1)
+    p1_rows.push(j1)
+
+    if !repair {
+      let st = if ev1.test_pass { "PASS" } else if ev1.compile_pass { "TEST_FAIL" } else { "COMPILE_FAIL (${ev1.diags.join(",")})" }
+      os.stdio.println("[${idx + 1}/${tasks.len()}] ${t.id} ${st} (${round4(dt1)}s)")
+      continue
+    }
+
+    if ev1.test_pass {
+      p2_comp += 1
+      p2_pass += 1
+      p2_rows.push(j1)
+      os.stdio.println("[${idx + 1}/${tasks.len()}] ${t.id} PASS@1 (${round4(dt1)}s)")
+      continue
+    }
+
+    let phase = if !ev1.compile_pass { "xo check" } else { "xo test" }
+    let err_txt = sanitize_compiler_err(ev1.error)
+    let fix_prompt = "`${phase}` failed on your code with:\n```\n${err_txt}\n```\nFix all errors and output ONLY the corrected Xo code inside a single ```xo ... ``` fenced block."
+    let msgs2 = [
+      jobj([("role", jstr("system")), ("content", jstr(t.system))]),
+      jobj([("role", jstr("user")), ("content", jstr(t.prompt))]),
+      jobj([("role", jstr("assistant")), ("content", jstr("```xo\n${code1}\n```"))]),
+      jobj([("role", jstr("user")), ("content", jstr(fix_prompt))]),
+    ]
+    let (raw2, dt2) = eval_chat_call(os.net, os.clock, base_url, model, msgs2, max_tokens, temp, effort) ?? _ => ("", 0.0)
+    let code2 = extract_xo_code(raw2)
+    let ev2 = run_xo_code_eval(os, xo_bin, code2, t.test_code, idx * 2 + 2)
+    if ev2.compile_pass { p2_comp += 1 }
+    if ev2.test_pass {
+      p2_pass += 1
+      repaired_ids.push(jstr(t.id))
+    }
+    p2_rows.push(outcome_to_json(t, ev2, dt1 + dt2))
+    let st2 = if ev2.test_pass { "FIXED@2" } else if ev2.compile_pass { "TEST_FAIL@2" } else { "FAIL@2 (${ev2.diags.join(",")})" }
+    os.stdio.println("[${idx + 1}/${tasks.len()}] ${t.id} ${st2} (${round4(dt1)}+${round4(dt2)}s)")
+  }
+
+  os.stdio.println("Overall Pass@1: compile=${p1_comp}/${tasks.len()} | pass@1=${p1_pass}/${tasks.len()}")
+  if repair {
+    os.stdio.println("Overall Pass@2: compile=${p2_comp}/${tasks.len()} | pass@2=${p2_pass}/${tasks.len()} (repaired=${repaired_ids.len()})")
+  }
+
+  if out_path != "" {
+    let report = if repair {
+      jobj([
+        ("pass1_compile", jint(p1_comp)),
+        ("pass1_pass", jint(p1_pass)),
+        ("pass2_compile", jint(p2_comp)),
+        ("pass2_pass", jint(p2_pass)),
+        ("total", jint(tasks.len())),
+        ("repaired", jlist(repaired_ids)),
+        ("results", jlist(p2_rows)),
+      ])
+    } else {
+      jobj([
+        ("compile", jint(p1_comp)),
+        ("pass", jint(p1_pass)),
+        ("total", jint(tasks.len())),
+        ("results", jlist(p1_rows)),
+      ])
+    }
+    let _ = os.fs.create_dir_all(path.dir(out_path)).ignore_err("mkdir out parent")
+    let _ = os.fs.write(out_path, (report.encode() + "\n").bytes()).ignore_err("write eval report")
+  }
+  0
+}

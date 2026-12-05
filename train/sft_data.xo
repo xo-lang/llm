@@ -1,0 +1,296 @@
+// Native Xo Qwen4 SFT dataset builder & HTTP throughput benchmarker.
+// Replaces training/build_qwen4_sft_p2.py, training/convert_sft_to_qwen4.py, and training/bench_qwen_tps.py.
+// Uses engine/chat's exact `load_tokenizer` (with `words_qwen`) and `qwen4_prompt` so training and serving
+// share 100% identical tokenization and chat-template boundaries with zero drift!
+use github.com/xo-lang/llm/engine/chat
+use std/http
+use std/json
+use std/path
+
+/// Render a conversation with `chat.qwen4_prompt` (stripping the trailing generation prompt)
+/// and build exact assistant-only token loss masks (`0` for prompt/system/user/tool, `1` for assistant).
+pub fn render_qwen4_sft_text(msgs: List[json.Value], tools: List[json.Value], effort: Str) -> Str {
+  let eff = if effort == "off" || effort == "none" { "off" } else { effort }
+  let full = chat.qwen4_prompt(msgs, tools, eff)
+  let tail = if eff == "off" { "<|im_start|>assistant\n<think></think>" } else { "<|im_start|>assistant\n<think>" }
+  if full.ends_with(tail) {
+    full[0..(full.len() - tail.len())]
+  } else {
+    full
+  }
+}
+
+/// Split rendered Qwen4 conversation text into `(chunk_text, supervised)` spans.
+/// For each assistant turn, prompt boundary `<|im_start|>assistant\n<think>` (or `<think></think>` when `off`)
+/// has `supervised = false`, and the generated reply through `<|im_end|>` has `supervised = true`.
+pub fn split_qwen4_loss_spans(rendered: Str, effort: Str) -> List[(Str, Bool)] {
+  let eff = if effort == "off" || effort == "none" { "off" } else { effort }
+  let im_start = "<|im_start|>assistant\n"
+  let im_end = "<|im_end|>"
+  let prefix_tag = if eff == "off" { im_start + "<think></think>" } else { im_start + "<think>" }
+
+  var spans: List[(Str, Bool)] = []
+  var pos = 0
+  let n = rendered.len()
+  while pos < n {
+    let rest = rendered[pos..n]
+    let a_rel = match rest.find(im_start) {
+      Some(idx) => idx
+      None => {
+        if rest != "" { spans.push((rest, false)) }
+        break
+      }
+    }
+    let a = pos + a_rel
+    let after_start = a + im_start.len()
+    let b_rel = match rendered[after_start..n].find(im_end) {
+      Some(idx) => idx
+      None => {
+        spans.push((rendered[pos..n], false))
+        break
+      }
+    }
+    let b = after_start + b_rel
+    let split_at = if rendered[a..n].starts_with(prefix_tag) {
+      a + prefix_tag.len()
+    } else {
+      after_start
+    }
+    if split_at > pos {
+      spans.push((rendered[pos..split_at], false))
+    }
+    let end_tok = b + im_end.len()
+    if end_tok > split_at {
+      spans.push((rendered[split_at..end_tok], true))
+    }
+    pos = end_tok
+  }
+  spans
+}
+
+/// Tokenize a Qwen4 conversation into `(input_ids, mask)` with exact assistant-only supervision.
+pub fn tokenize_qwen4_sft(
+  tok: chat.Tokenizer,
+  msgs: List[json.Value],
+  tools: List[json.Value],
+  effort: Str,
+  max_len: Int,
+) -> (List[Int], List[Int])? {
+  let rendered = render_qwen4_sft_text(msgs, tools, effort)
+  let spans = split_qwen4_loss_spans(rendered, effort)
+  var ids: List[Int] = []
+  var mask: List[Int] = []
+  for sp in spans {
+    let toks = tok.encode(sp.0)
+    let mval = if sp.1 { 1 } else { 0 }
+    for id in toks {
+      ids.push(id)
+      mask.push(mval)
+      if max_len > 0 && ids.len() >= max_len {
+        break
+      }
+    }
+    if max_len > 0 && ids.len() >= max_len {
+      break
+    }
+  }
+  var sup = 0
+  for m in mask { sup += m }
+  if sup == 0 || ids.len() < 8 {
+    return None
+  }
+  Some((ids, mask))
+}
+
+fn sft_row_json(ids: List[Int], mask: List[Int]) -> Str {
+  var j_ids: List[json.Value] = []
+  for x in ids { j_ids.push(jint(x)) }
+  var j_mask: List[json.Value] = []
+  for x in mask { j_mask.push(jint(x)) }
+  jobj([
+    ("input_ids", jlist(j_ids)),
+    ("mask", jlist(j_mask)),
+    ("len", jint(ids.len())),
+  ]).encode()
+}
+
+pub fn cmd_build_sft_p2(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, proc) {
+  var model_dir = ""
+  var xo_bin = "xo"
+  var drills_path = "train/testdata/sft_drills_058.jsonl"
+  var base_train = ""
+  var out_train = ""
+  var replay_n = 900
+  var drill_repeat = 4
+  var max_len = 4096
+  var seed = 20261205
+
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--model" {
+      model_dir = flag_val(args, i); i += 2
+    } else if a == "--xo" {
+      xo_bin = flag_val(args, i); i += 2
+    } else if a == "--drills" {
+      drills_path = flag_val(args, i); i += 2
+    } else if a == "--base-train" {
+      base_train = flag_val(args, i); i += 2
+    } else if a == "--out-train" {
+      out_train = flag_val(args, i); i += 2
+    } else if a == "--replay-n" {
+      replay_n = Int.parse(flag_val(args, i)) ?? 900; i += 2
+    } else if a == "--drill-repeat" {
+      drill_repeat = Int.parse(flag_val(args, i)) ?? 4; i += 2
+    } else if a == "--max-len" {
+      max_len = Int.parse(flag_val(args, i)) ?? 4096; i += 2
+    } else if a == "--seed" {
+      seed = Int.parse(flag_val(args, i)) ?? 20261205; i += 2
+    } else {
+      i += 1
+    }
+  }
+  if model_dir == "" || out_train == "" {
+    os.stdio.eprintln("error: build-sft-p2 requires --model DIR and --out-train FILE")
+    return 2
+  }
+  let tok = chat.load_tokenizer(os.fs, model_dir) ?? e => {
+    os.stdio.eprintln("error loading tokenizer from ${model_dir}: ${e}")
+    return 1
+  }
+
+  let drills = read_jsonl_values(os.fs, drills_path)
+  var drill_lines: List[Str] = []
+  var ok_drills = 0
+  for idx in 0..drills.len() {
+    let d = drills[idx]
+    let did = get_str(d, "id")
+    let sys_p = get_str(d, "system")
+    let prompt = get_str(d, "prompt")
+    let think = get_str(d, "think")
+    let code = get_str(d, "code").trim()
+    let test_code = get_str(d, "test").trim()
+
+    let ev = run_xo_code_eval(os, xo_bin, code, test_code, idx + 1)
+    if !ev.test_pass {
+      os.stdio.eprintln("  [DRILL FAIL] ${did}: ${sanitize_compiler_err(ev.error)}")
+      continue
+    }
+    ok_drills += 1
+
+    // Dual-effort rendering: both `high` (thinking) and `off` (fast single-shot).
+    let fenced = "```xo\n${code}\n```"
+    let msgs_hi = [
+      jobj([("role", jstr("system")), ("content", jstr(sys_p))]),
+      jobj([("role", jstr("user")), ("content", jstr(prompt))]),
+      jobj([("role", jstr("assistant")), ("reasoning_content", jstr(think)), ("content", jstr(fenced))]),
+    ]
+    match tokenize_qwen4_sft(tok, msgs_hi, [], "high", max_len) {
+      Some((ids, mask)) => drill_lines.push(sft_row_json(ids, mask))
+      None => {}
+    }
+    let msgs_off = [
+      jobj([("role", jstr("system")), ("content", jstr(sys_p))]),
+      jobj([("role", jstr("user")), ("content", jstr(prompt))]),
+      jobj([("role", jstr("assistant")), ("content", jstr(fenced))]),
+    ]
+    match tokenize_qwen4_sft(tok, msgs_off, [], "off", max_len) {
+      Some((ids, mask)) => drill_lines.push(sft_row_json(ids, mask))
+      None => {}
+    }
+  }
+  os.stdio.println("Verified drills: ${ok_drills}/${drills.len()} -> ${drill_lines.len()} dual-effort tokenized rows")
+
+  var combined: List[Str] = []
+  for _ in 0..drill_repeat {
+    for ln in drill_lines { combined.push(ln) }
+  }
+  if base_train != "" {
+    let raw_base = os.fs.read_text(base_train) ?? _ => ""
+    var base_lines: List[Str] = []
+    for ln in raw_base.split("\n") {
+      let t = ln.trim()
+      if t != "" { base_lines.push(t) }
+    }
+    let ord = shuffled_indices(base_lines.len(), seed)
+    let take_n = if replay_n < ord.len() { replay_n } else { ord.len() }
+    for k in 0..take_n {
+      combined.push(base_lines[ord[k]])
+    }
+  }
+
+  let shuf = shuffled_indices(combined.len(), seed ^ 0x517CC1B7)
+  var out_buf = StrBuilder.new()
+  for idx in shuf {
+    out_buf.write(combined[idx])
+    out_buf.write("\n")
+  }
+  let _ = os.fs.create_dir_all(path.dir(out_train)).ignore_err("mkdir out_train parent")
+  match os.fs.write(out_train, out_buf.freeze().bytes()) {
+    Ok(_) => {
+      os.stdio.println("WROTE ${combined.len()} tokenized Qwen4 SFT rows -> ${out_train}")
+      0
+    }
+    Err(e) => {
+      os.stdio.eprintln("error writing ${out_train}: ${e}")
+      1
+    }
+  }
+}
+
+pub fn cmd_bench_tps(os: Os, args: List[Str]) -> Int uses (stdio, clock, net.dial) {
+  var base_url = "http://127.0.0.1:18818/v1"
+  var model = "qwen4"
+  var runs = 3
+  var max_tokens = 256
+  var effort = "none"
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--base-url" {
+      base_url = flag_val(args, i); i += 2
+    } else if a == "--model" {
+      model = flag_val(args, i); i += 2
+    } else if a == "--runs" {
+      runs = Int.parse(flag_val(args, i)) ?? 3; i += 2
+    } else if a == "--max-tokens" {
+      max_tokens = Int.parse(flag_val(args, i)) ?? 256; i += 2
+    } else if a == "--effort" {
+      effort = flag_val(args, i); i += 2
+    } else {
+      i += 1
+    }
+  }
+  let trimmed = if base_url.ends_with("/") { base_url[0..(base_url.len() - 1)] } else { base_url }
+  let url = "${trimmed}/chat/completions"
+  let cli = http.client(os.net, 180s)
+  let prompt = "Write a complete, idiomatic Xo module implementing a bounded ring buffer with push, pop, len, is_empty, and unit tests."
+  var tot_toks = 0
+  var tot_s = 0.0
+  for r in 0..runs {
+    let payload = jobj([
+      ("model", jstr(model)),
+      ("messages", jlist([jobj([("role", jstr("user")), ("content", jstr(prompt))])])),
+      ("temperature", jfloat(0.0)),
+      ("max_tokens", jint(max_tokens)),
+      ("reasoning_effort", jstr(effort)),
+    ]).encode()
+    let req = http.new_request("POST", url, {"Content-Type": "application/json"}, payload.bytes())
+    let t0 = os.clock.now()
+    let resp = cli.send(req) ?? e => {
+      os.stdio.eprintln("run ${r + 1} HTTP error: ${e}")
+      return 1
+    }
+    let dt = Float(os.clock.since(t0).millis()) / 1000.0
+    let v = json.parse_value(resp.body.to_str_lossy()) ?? _ => jobj([])
+    let usage = get_val(v, "usage") ?? jobj([])
+    let ctoks = get_int(usage, "completion_tokens")
+    let tps = if dt > 0.0 { Float(ctoks) / dt } else { 0.0 }
+    os.stdio.println("[run ${r + 1}/${runs}] ${ctoks} tok in ${round4(dt)}s -> ${round4(tps)} tok/s")
+    tot_toks += ctoks
+    tot_s += dt
+  }
+  let avg_tps = if tot_s > 0.0 { Float(tot_toks) / tot_s } else { 0.0 }
+  os.stdio.println("Average: ${tot_toks} tok in ${round4(tot_s)}s -> ${round4(avg_tps)} tok/s")
+  0
+}

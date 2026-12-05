@@ -1,0 +1,485 @@
+// Native Xo port of bench/smallmodel/run_openai.py and bench/smallmodel/score.py.
+// Runs and scores small-model QA, document, tool-call, and sandboxed code tasks.
+use std/http
+use std/json
+use std/path
+use std/regexp
+
+const SANDBOX_PROFILE: Str = "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal \"/dev/null\"))"
+
+/// Extract native OpenAI function-calling tool schemas and request text from a tool task prompt.
+pub fn smallmodel_parse_native_tools(prompt: Str) -> (List[json.Value], Str)? {
+  let a0 = prompt.find("The tools:\n") ?? return None
+  let a = a0 + "The tools:\n".len()
+  let b0 = prompt[a..prompt.len()].find("\nReply with only one JSON object") ?? return None
+  let tools_raw = prompt[a..(a + b0)]
+  let tools_v = json.parse_value(tools_raw) ?? _ => return None
+  let req0 = prompt.find("Request: ") ?? return None
+  let request = prompt[(req0 + "Request: ".len())..prompt.len()].trim()
+
+  var tools: List[json.Value] = []
+  match tools_v {
+    json.Value.List(items) => {
+      for t in items {
+        var props: List[(Str, json.Value)] = []
+        var reqs: List[json.Value] = []
+        for arg_name in get_str_list(t, "args") {
+          props.push((arg_name, jobj([("type", jstr("string"))])))
+          reqs.push(jstr(arg_name))
+        }
+        tools.push(jobj([
+          ("type", jstr("function")),
+          ("function", jobj([
+            ("name", jstr(get_str(t, "name"))),
+            ("description", jstr(get_str(t, "description"))),
+            ("parameters", jobj([
+              ("type", jstr("object")),
+              ("properties", jobj(props)),
+              ("required", jlist(reqs)),
+            ])),
+          ])),
+        ]))
+      }
+    }
+    _ => return None
+  }
+  Some((tools, request))
+}
+
+/// Extract normalized final answer text after the last `ANSWER:` (or last non-empty line).
+pub fn smallmodel_final_answer(text: Str) -> Str {
+  let after = match text.rfind("ANSWER:") {
+    Some(i) => text[(i + 7)..text.len()]
+    None => {
+      var last = ""
+      for ln in text.trim().split("\n") {
+        let t = ln.trim()
+        if t != "" { last = t }
+      }
+      last
+    }
+  }
+  let first_line = match after.trim().find("\n") {
+    Some(nl) => after.trim()[0..nl]
+    None => after.trim()
+  }
+  var s = first_line.trim()
+  while s.len() > 0 && (s.starts_with("`") || s.starts_with("'") || s.starts_with("\"") || s.starts_with("*")) {
+    s = s[1..s.len()]
+  }
+  while s.len() > 0 && (s.ends_with("`") || s.ends_with("'") || s.ends_with("\"") || s.ends_with("*")) {
+    s = s[0..(s.len() - 1)]
+  }
+  while s.ends_with(".") {
+    s = s[0..(s.len() - 1)]
+  }
+  s.trim().to_lower()
+}
+
+/// Lenient answer normalizer: removes thousands commas between digits and one trailing degree sign or unit word.
+pub fn smallmodel_loose_answer(got: Str) -> Str {
+  var s = got
+  // Strip thousands commas between digits (e.g. "1,679,616" -> "1679616") safely over UTF-8 bytes.
+  var bb = BytesBuilder.new()
+  let bs = s.bytes()
+  let n = bs.len()
+  for i in 0..n {
+    let is_comma = bs[i] == 44
+    let prev_dig = i > 0 && bs[i - 1] >= 48 && bs[i - 1] <= 57
+    let next3_dig = i + 3 < n && bs[i + 1] >= 48 && bs[i + 1] <= 57 && bs[i + 2] >= 48 && bs[i + 2] <= 57 && bs[i + 3] >= 48 && bs[i + 3] <= 57
+    let after3_non_dig = i + 4 >= n || bs[i + 4] < 48 || bs[i + 4] > 57
+    if is_comma && prev_dig && next3_dig && after3_non_dig {
+      continue
+    }
+    bb.write_byte(bs[i])
+  }
+  s = bb.freeze().to_str_lossy().trim()
+  if s.ends_with("°") {
+    s = s[0..(s.len() - "°".len())].trim()
+  }
+  match regexp.compile("^(\\S+)\\s+[a-z]+$") {
+    Ok(re) => {
+      match re.captures(s) {
+        Some(caps) => {
+          if caps.len() >= 2 {
+            match caps[1] {
+              Some(v) => return v
+              None => {}
+            }
+          }
+        }
+        None => {}
+      }
+    }
+    Err(_) => {}
+  }
+  s
+}
+
+pub fn smallmodel_qa_ok(task: json.Value, text: Str, lenient: Bool) -> Bool {
+  let got = smallmodel_final_answer(text)
+  let answers = get_str_list(task, "answers")
+  for a in answers {
+    if got == a.to_lower() {
+      return true
+    }
+  }
+  if lenient {
+    let lg = smallmodel_loose_answer(got)
+    for a in answers {
+      if lg == a.to_lower() {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn json_val_to_plain_str(v: json.Value) -> Str {
+  match v {
+    json.Value.Str(s) => s
+    json.Value.Int(n) => "${n}"
+    json.Value.Num(x) => "${x}"
+    json.Value.Bool(b) => if b { "true" } else { "false" }
+    json.Value.Null => ""
+    _ => v.encode()
+  }
+}
+
+pub fn smallmodel_tool_ok(task: json.Value, text: Str) -> Bool {
+  let want_tool = get_str(task, "tool")
+  let want_args = get_str_map(task, "args")
+  let bs = text.bytes()
+  let n = bs.len()
+  for start in 0..n {
+    if bs[start] != 123 { continue } // '{'
+    var depth = 0
+    var j = start
+    while j < n {
+      if bs[j] == 123 {
+        depth += 1
+      } else if bs[j] == 125 {
+        depth -= 1
+      }
+      if depth == 0 {
+        let slice = text[start..(j + 1)]
+        match json.parse_value(slice) {
+          Ok(obj) => {
+            if get_str(obj, "tool") == want_tool {
+              match get_val(obj, "args") {
+                Some(args_v) => {
+                  var all_ok = true
+                  for e in want_args.entries() {
+                    let got_v = match get_val(args_v, e.0) {
+                      Some(v) => json_val_to_plain_str(v)
+                      None => ""
+                    }
+                    let rx = "^(?s:" + e.1 + ")$"
+                    let matched = match regexp.compile(rx) {
+                      Ok(re) => re.is_match(got_v)
+                      Err(_) => got_v == e.1
+                    }
+                    if !matched { all_ok = false }
+                  }
+                  if all_ok { return true }
+                }
+                None => {}
+              }
+            }
+          }
+          Err(_) => {}
+        }
+        break
+      }
+      j += 1
+    }
+  }
+  false
+}
+
+fn smallmodel_code_ok(os: Os, task: json.Value, text: Str, salt: Int) -> Bool uses (fs, env, clock, proc) {
+  let py_src = extract_fenced_lang(text, "python")
+  let src = if py_src != "" {
+    py_src
+  } else {
+    let py2 = extract_fenced_lang(text, "py")
+    if py2 != "" { py2 } else { extract_xo_code(text) }
+  }
+  let tests = get_str_list(task, "tests")
+  let td = make_temp_dir(os, "xo_sm_code", salt) ?? _ => return false
+  defer {
+    let _ = os.fs.remove_all(td).ignore_err("cleanup sm code dir")
+  }
+  for ti in 0..tests.len() {
+    let fp = path.join(td, "t_${ti}.py")
+    let prog = src + "\n\n" + tests[ti] + "\n"
+    let _ = os.fs.write(fp, prog.bytes()).ignore_err("write sandbox py test")
+    let r = os.proc.cmd("/usr/bin/sandbox-exec", ["-p", SANDBOX_PROFILE, "python3", "-I", fp]).dir("/").merge_stderr().output()
+    match r {
+      Ok(o) => if o.code != 0 { return false }
+      Err(_) => return false
+    }
+  }
+  true
+}
+
+fn extract_fenced_lang(text: Str, lang: Str) -> Str {
+  let marker = "```${lang}"
+  match text.find(marker) {
+    None => ""
+    Some(start) => {
+      let rest = text[(start + marker.len())..text.len()]
+      match rest.find("\n") {
+        None => ""
+        Some(nl) => {
+          let body = rest[(nl + 1)..rest.len()]
+          match body.find("```") {
+            None => ""
+            Some(end) => body[0..end].trim()
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn cmd_smallmodel_run(os: Os, args: List[Str]) -> Int uses (stdio, fs, clock, net.dial) {
+  var pos: List[Str] = []
+  var only = ""
+  var nat = false
+  var dry = false
+  var rec = ""
+  var seed = 0
+  var has_seed = false
+
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--only" {
+      only = flag_val(args, i); i += 2
+    } else if a == "--native-tools" {
+      nat = true; i += 1
+    } else if a == "--dry" {
+      dry = true; i += 1
+    } else if a == "--recommended" {
+      rec = flag_val(args, i); i += 2
+    } else if a == "--seed" {
+      seed = Int.parse(flag_val(args, i)) ?? 0; has_seed = true; i += 2
+    } else {
+      pos.push(a); i += 1
+    }
+  }
+  if pos.len() < 3 {
+    os.stdio.eprintln("usage: bin/train smallmodel-run URL TASKS OUT [--only KIND] [--native-tools] [--recommended qwen|inkling --seed N] [--dry]")
+    return 2
+  }
+  if rec != "" && ((rec != "qwen" && rec != "inkling") || !has_seed) {
+    os.stdio.eprintln("--recommended takes qwen or inkling, with --seed N")
+    return 2
+  }
+  let base_url = if pos[0].ends_with("/") { pos[0][0..(pos[0].len() - 1)] } else { pos[0] }
+  let tasks_path = pos[1]
+  let out_path = pos[2]
+  let tasks = read_jsonl_values(os.fs, tasks_path)
+  let cli = http.client(os.net, 1800s)
+  var out_buf = StrBuilder.new()
+  var answered = 0
+
+  for t in tasks {
+    let kind = get_str(t, "kind")
+    if only != "" && kind != only { continue }
+    let tid = get_str(t, "id")
+    let prompt = get_str(t, "prompt")
+    var req_pairs: List[(Str, json.Value)] = [
+      ("messages", jlist([jobj([("role", jstr("user")), ("content", jstr(prompt))])])),
+      ("temperature", jfloat(0.0)),
+      ("max_tokens", jint(4096)),
+      ("stream", jbool(false)),
+    ]
+    if rec == "qwen" {
+      req_pairs = [
+        ("messages", jlist([jobj([("role", jstr("user")), ("content", jstr(prompt))])])),
+        ("temperature", jfloat(1.0)),
+        ("top_p", jfloat(0.95)),
+        ("top_k", jint(20)),
+        ("min_p", jfloat(0.0)),
+        ("presence_penalty", jfloat(0.0)),
+        ("repeat_penalty", jfloat(1.0)),
+        ("max_tokens", jint(8192)),
+        ("seed", jint(seed)),
+        ("stream", jbool(false)),
+      ]
+    } else if rec == "inkling" {
+      req_pairs = [
+        ("messages", jlist([jobj([("role", jstr("user")), ("content", jstr(prompt))])])),
+        ("temperature", jfloat(1.0)),
+        ("top_p", jfloat(1.0)),
+        ("top_k", jint(0)),
+        ("min_p", jfloat(0.0)),
+        ("max_tokens", jint(8192)),
+        ("seed", jint(seed)),
+        ("stream", jbool(false)),
+      ]
+    }
+    if nat && kind == "tool" {
+      match smallmodel_parse_native_tools(prompt) {
+        Some((tools, req_txt)) => {
+          var next_pairs: List[(Str, json.Value)] = []
+          for p in req_pairs {
+            if p.0 == "messages" {
+              next_pairs.push(("messages", jlist([jobj([("role", jstr("user")), ("content", jstr(req_txt))])])))
+            } else {
+              next_pairs.push(p)
+            }
+          }
+          next_pairs.push(("tools", jlist(tools)))
+          req_pairs = next_pairs
+        }
+        None => {}
+      }
+    }
+    let body = jobj(req_pairs).encode()
+    if dry {
+      os.stdio.println(truncate_str(body, 400))
+      continue
+    }
+    let t0 = os.clock.now()
+    let req = http.new_request("POST", "${base_url}/v1/chat/completions", {"Content-Type": "application/json"}, body.bytes())
+    var text = ""
+    var toks = 0
+    var think = 0
+    var fin = "error"
+    match cli.send(req) {
+      Ok(r) => {
+        match json.parse_value(r.body.to_str_lossy()) {
+          Ok(d) => {
+            let choices = get_list(d, "choices")
+            if !choices.is_empty() {
+              let c0 = choices[0]
+              fin = get_str(c0, "finish_reason")
+              match get_val(c0, "message") {
+                Some(msg) => {
+                  text = get_str(msg, "content")
+                  think = get_str(msg, "reasoning_content").len()
+                  let calls = get_list(msg, "tool_calls")
+                  if nat && !calls.is_empty() {
+                    match get_val(calls[0], "function") {
+                      Some(fn_obj) => {
+                        let fn_name = get_str(fn_obj, "name")
+                        let args_v = match get_val(fn_obj, "arguments") {
+                          Some(json.Value.Str(s)) => json.parse_value(s) ?? _ => jobj([])
+                          Some(v) => v
+                          None => jobj([])
+                        }
+                        text = jobj([("tool", jstr(fn_name)), ("args", args_v)]).encode()
+                      }
+                      None => {}
+                    }
+                  }
+                }
+                None => {}
+              }
+            }
+            match get_val(d, "usage") {
+              Some(u) => { toks = get_int(u, "completion_tokens") }
+              None => {}
+            }
+          }
+          Err(e) => os.stdio.eprintln("error ${tid}: ${e}")
+        }
+      }
+      Err(e) => os.stdio.eprintln("error ${tid}: ${e}")
+    }
+    let dt = Float(os.clock.since(t0).millis()) / 1000.0
+    let row = jobj([
+      ("id", jstr(tid)),
+      ("text", jstr(text)),
+      ("seconds", jfloat(round4(dt))),
+      ("completion_tokens", jint(toks)),
+      ("thinking_chars", jint(think)),
+      ("finish", jstr(fin)),
+    ])
+    out_buf.write(row.encode())
+    out_buf.write("\n")
+    answered += 1
+  }
+  if !dry {
+    let _ = os.fs.write(out_path, out_buf.freeze().bytes()).ignore_err("write smallmodel replies")
+  }
+  os.stdio.println("answered ${answered}")
+  0
+}
+
+pub fn cmd_smallmodel_score(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, proc) {
+  var detail = false
+  var lenient = false
+  var pos: List[Str] = []
+  for a in args {
+    if a == "--detail" {
+      detail = true
+    } else if a == "--lenient" {
+      lenient = true
+    } else {
+      pos.push(a)
+    }
+  }
+  if pos.len() < 2 {
+    os.stdio.eprintln("usage: bin/train smallmodel-score TASKS RESPONSES [--detail] [--lenient]")
+    return 2
+  }
+  let tasks = read_jsonl_values(os.fs, pos[0])
+  let responses = read_jsonl_values(os.fs, pos[1])
+  var resp_map: Map[Str, Str] = {}
+  var cut = 0
+  var toks = 0
+  var secs = 0.0
+  var think = 0
+  for r in responses {
+    resp_map.put(get_str(r, "id"), get_str(r, "text"))
+    if get_str(r, "finish") == "length" { cut += 1 }
+    toks += get_int(r, "completion_tokens")
+    think += get_int(r, "thinking_chars")
+    match get_val(r, "seconds") {
+      Some(json.Value.Num(x)) => { secs += x }
+      Some(json.Value.Int(n)) => { secs += Float(n) }
+      _ => {}
+    }
+  }
+
+  var by_n: Map[Str, Int] = {}
+  var by_k: Map[Str, Int] = {}
+  var tot_n = 0
+  var tot_k = 0
+  for idx in 0..tasks.len() {
+    let t = tasks[idx]
+    let tid = get_str(t, "id")
+    let kind = get_str(t, "kind")
+    let has_ans = resp_map.contains(tid)
+    let text = resp_map.get(tid) ?? ""
+    let ok = if !has_ans {
+      false
+    } else if kind == "code" {
+      smallmodel_code_ok(os, t, text, idx + 1)
+    } else if kind == "tool" {
+      smallmodel_tool_ok(t, text)
+    } else {
+      smallmodel_qa_ok(t, text, lenient)
+    }
+    by_n.put(kind, (by_n.get(kind) ?? 0) + 1)
+    by_k.put(kind, (by_k.get(kind) ?? 0) + (if ok { 1 } else { 0 }))
+    tot_n += 1
+    if ok { tot_k += 1 }
+    if detail {
+      let note = if !has_ans { " (no answer)" } else { "" }
+      let st = if ok { "pass" } else { "FAIL" }
+      os.stdio.println("${tid} ${st}${note}")
+    }
+  }
+  for kind in by_n.keys().sort() {
+    os.stdio.println("${kind}: ${by_k.get(kind) ?? 0} of ${by_n.get(kind) ?? 0}")
+  }
+  let suffix = if lenient { " (value correct: --lenient)" } else { "" }
+  os.stdio.println("total ${tot_k} of ${tot_n}${suffix}")
+  os.stdio.println("cost: ${toks} completion tokens, ${think} characters of thinking, ${Int(secs)} seconds; ${cut} replies cut at the token limit")
+  0
+}

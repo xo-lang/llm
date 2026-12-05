@@ -1,0 +1,184 @@
+// Unit & regression tests for the native Xo `train` module.
+use std/json
+use std/path
+use std/testing
+
+fn make_traj_row(tool_outputs: List[Str]) -> List[json.Value] {
+  // Mirrors bin/agent export_trajectory_jsonl: every row ends with role == "assistant".
+  var msgs: List[json.Value] = [
+    jobj([("role", jstr("system")), ("content", jstr("sys"))]),
+    jobj([("role", jstr("user")), ("content", jstr("fix bug"))]),
+  ]
+  for tc in tool_outputs {
+    msgs.push(jobj([("role", jstr("assistant")), ("content", jstr("")), ("tool_calls", jlist([jobj([("id", jstr("c1"))])]))]))
+    msgs.push(jobj([("role", jstr("tool")), ("content", jstr(tc))]))
+  }
+  msgs.push(jobj([("role", jstr("assistant")), ("content", jstr("Done."))]))
+  [jobj([("messages", jlist(msgs))])]
+}
+
+test "extract_xo_code extracts xo, xolang, generic fenced, and bare code" {
+  expect(extract_xo_code("Here:\n```xo\npub fn f() -> Int { 1 }\n```\nDone.")) == "pub fn f() -> Int { 1 }"
+  expect(extract_xo_code("```xolang\nlet x = 2\n```")) == "let x = 2"
+  expect(extract_xo_code("```\nlet y = 3\n```")) == "let y = 3"
+  expect(extract_xo_code("  let z = 4  ")) == "let z = 4"
+}
+
+test "count_successful_edits scans full trajectory row instead of only last message" {
+  let rows = make_traj_row(["File: a.xo\n1: fn f() {}", "Edited a.xo\nxo check: OK", "ok: 5 passed"])
+  expect(count_successful_edits(rows)) == 1
+  let rows_two = make_traj_row(["Edited a.xo\nxo check: OK", "Wrote a_test.xo\nxo check: OK"])
+  expect(count_successful_edits(rows_two)) == 2
+  let rows_none = make_traj_row(["File: a.xo\n1: fn f() {}", "ok: 35 passed"])
+  expect(count_successful_edits(rows_none)) == 0
+}
+
+test "compute_pool_b_reward zeroes unedited completions and penalizes loop aborts" {
+  // Unedited repo compiling and passing 35/36 pre-existing tests MUST receive 0.0 reward.
+  let no_edit = make_traj_row(["ok: 35 passed, 0 failed"])
+  expect(compute_pool_b_reward(no_edit, true, false, 4, 20, 3, 35, 36, "")) == 0.0
+
+  // Edited + passing rollout receives >= 0.99.
+  let pass_rows = make_traj_row(["Edited a.xo\nxo check: OK", "ok: 9 passed"])
+  let r_pass = compute_pool_b_reward(pass_rows, true, true, 8, 20, 6, 9, 9, "")
+  expect(r_pass >= 0.99) == true
+
+  // Loop abort reduces non-passing reward by 0.12.
+  let edit_rows = make_traj_row(["Edited a.xo\nxo check: OK"])
+  let r_clean = compute_pool_b_reward(edit_rows, true, false, 12, 20, 12, 8, 10, "")
+  let r_abort = compute_pool_b_reward(edit_rows, true, false, 12, 20, 12, 8, 10, "aborted after 5 consecutive duplicate Edit calls")
+  expect(round4(r_clean - r_abort)) == 0.12
+}
+
+test "compute_group_advantages skips uniform groups and normalizes mixed groups" {
+  let (keep_same, _) = compute_group_advantages([0.5, 0.5, 0.5, 0.5])
+  expect(keep_same) == false
+
+  let (keep_low, _) = compute_group_advantages([0.0, 0.04, 0.04, 0.0])
+  expect(keep_low) == false
+
+  let (keep_mix, advs) = compute_group_advantages([1.0, 1.0, 0.0, 0.0])
+  expect(keep_mix) == true
+  expect(advs.len()) == 4
+  expect(advs[0] > 0.9) == true
+  expect(advs[2] < -0.9) == true
+}
+
+test "filter_pool_b_zero_leak strictly excludes eval ids, shas, subjects, and oversized repos" {
+  let eval_rows = [
+    jobj([("id", jstr("swe_std_1111111111")), ("sha", jstr("1111111111")), ("module", jstr("std/jwt")), ("subject", jstr("fix jwt"))]),
+  ]
+  let cands = [
+    // Exact ID match -> excluded
+    jobj([("id", jstr("swe_std_1111111111")), ("sha", jstr("9999999999")), ("module", jstr("std/other")), ("subject", jstr("x")), ("pre_files", jobj([("a.xo", jstr("hi"))]))]),
+    // SHA match -> excluded
+    jobj([("id", jstr("swe_std_other")), ("sha", jstr("1111111111abcdef")), ("module", jstr("std/other")), ("subject", jstr("y")), ("pre_files", jobj([("a.xo", jstr("hi"))]))]),
+    // Module+subject match -> excluded
+    jobj([("id", jstr("swe_std_dup")), ("sha", jstr("2222222222")), ("module", jstr("std/jwt")), ("subject", jstr("fix jwt")), ("pre_files", jobj([("a.xo", jstr("hi"))]))]),
+    // Trivial var_to_let -> excluded when skip_trivial=true
+    jobj([("id", jstr("cur_var_to_let_1")), ("sha", jstr("")), ("module", jstr("std/cron")), ("subject", jstr("mut")), ("pre_files", jobj([("a.xo", jstr("hi"))]))]),
+    // Clean disjoint task -> kept
+    jobj([("id", jstr("swe_std_3333333333")), ("sha", jstr("3333333333")), ("module", jstr("std/cron")), ("subject", jstr("fix cron")), ("pre_files", jobj([("a.xo", jstr("hi"))]))]),
+  ]
+  let kept = filter_pool_b_zero_leak(cands, eval_rows, true, 1000)
+  expect(kept.len()) == 1
+  expect(get_str(kept[0], "id")) == "swe_std_3333333333"
+}
+
+test "parse_numstat_changed and clean_prompt_from_commit format cleanly" {
+  expect(parse_numstat_changed("12\t4\tstd/cron.xo\n3\t1\tstd/cron_test.xo\n")) == 20
+  let p = clean_prompt_from_commit("std/cron: fix step overflow", "Guard step overflow cleanly.\n\nSigned-off-by: Test", ["cron.xo"], ["cron_test.xo"])
+  expect(p.contains("`cron.xo`")) == true
+  expect(p.contains("`cron_test.xo`")) == true
+  expect(p.contains("Guard step overflow cleanly.")) == true
+  expect(p.contains("Signed-off-by")) == false
+}
+
+test "extract_diag_codes and sanitize_compiler_err clean compiler output" {
+  let raw = "/tmp/xo_eval_123/solution.xo:5:10: error XO0601: foo\n/tmp/xo_eval_123/eval_test.xo:2:1: error XO0401: bar\n/tmp/xo_eval_123/solution.xo:9:1: error XO0601: dup"
+  expect(extract_diag_codes(raw)) == ["XO0601", "XO0401"]
+  let clean = sanitize_compiler_err(raw)
+  expect(clean.contains("/tmp/xo_eval_123/")) == false
+  expect(clean.contains("solution.xo:5:10")) == true
+  expect(clean.contains("eval_test.xo:2:1")) == true
+}
+
+test "eval_agent_exec_tool handles Write, Read, Edit, and Bash PATH pinning" uses fs, env, clock, proc {
+  let td = path.join(host_temp_dir(os.env), "xo_train_ag_test_${os.clock.now().unix_millis()}")
+  let bin_dir = path.join(td, "bin")
+  let ws = path.join(td, "ws")
+  let _ = os.fs.create_dir_all(bin_dir)?
+  let _ = os.fs.create_dir_all(ws)?
+  let stub_xo = path.join(bin_dir, "xo")
+  os.fs.write(stub_xo, "#!/bin/sh\necho \"TRAIN_STUB:$*\"\n".bytes())?
+  let chmod_out = os.proc.cmd("chmod", ["+x", stub_xo]).output()?
+  expect(chmod_out.code) == 0
+
+  testing.run_main(fn(o: Os) -> () ! Error {
+    let (w_out, _, _) = eval_agent_exec_tool(o, ws, stub_xo, "Write", jobj([("file_path", jstr("a.xo")), ("content", jstr("let x = 1\n"))]))
+    expect(w_out.starts_with("Wrote a.xo")) == true
+    let (e_out, _, _) = eval_agent_exec_tool(o, ws, stub_xo, "Edit", jobj([("file_path", jstr("a.xo")), ("old_string", jstr("1")), ("new_string", jstr("2"))]))
+    expect(e_out) == "Edited a.xo"
+    let (r_out, _, _) = eval_agent_exec_tool(o, ws, stub_xo, "Read", jobj([("file_path", jstr("a.xo"))]))
+    expect(r_out.trim()) == "let x = 2"
+    let (b_out, used_doc, used_chk) = eval_agent_exec_tool(o, ws, stub_xo, "Bash", jobj([("command", jstr("xo doc std/path && xo test ."))]))
+    expect(used_doc) == true
+    expect(used_chk) == true
+    expect(b_out.contains("TRAIN_STUB:doc std/path")) == true
+    expect(b_out.contains("TRAIN_STUB:test .")) == true
+  }, os)
+
+  let _ = os.fs.remove_all(td).ignore_err("cleanup eval_agent test dir")
+}
+
+test "render_qwen4_sft_text and split_qwen4_loss_spans supervise only assistant spans for high and off effort" {
+  let msgs_hi = [
+    jobj([("role", jstr("system")), ("content", jstr("You write Xo."))]),
+    jobj([("role", jstr("user")), ("content", jstr("Write add"))]),
+    jobj([("role", jstr("assistant")), ("reasoning_content", jstr("simple sum")), ("content", jstr("fn add(a: Int, b: Int) -> Int { a + b }"))]),
+  ]
+  let txt_hi = render_qwen4_sft_text(msgs_hi, [], "high")
+  expect(txt_hi.contains("Reasoning effort is set to high.")) == true
+  expect(txt_hi.ends_with("<|im_start|>assistant\n<think>")) == false
+  let spans_hi = split_qwen4_loss_spans(txt_hi, "high")
+  var sup_hi = ""
+  for sp in spans_hi {
+    if sp.1 { sup_hi = sup_hi + sp.0 }
+  }
+  expect(sup_hi.starts_with("simple sum</think>")) == true
+  expect(sup_hi.contains("fn add")) == true
+  expect(sup_hi.ends_with("<|im_end|>")) == true
+
+  let msgs_off = [
+    jobj([("role", jstr("system")), ("content", jstr("You write Xo."))]),
+    jobj([("role", jstr("user")), ("content", jstr("Write add"))]),
+    jobj([("role", jstr("assistant")), ("content", jstr("fn add(a: Int, b: Int) -> Int { a + b }"))]),
+  ]
+  let txt_off = render_qwen4_sft_text(msgs_off, [], "off")
+  expect(txt_off.contains("Reasoning effort is set to off.")) == true
+  let spans_off = split_qwen4_loss_spans(txt_off, "off")
+  var sup_off = ""
+  for sp in spans_off {
+    if sp.1 { sup_off = sup_off + sp.0 }
+  }
+  expect(sup_off.starts_with("fn add")) == true
+  expect(sup_off.contains("<think>")) == false
+  expect(sup_off.ends_with("<|im_end|>")) == true
+}
+
+test "smallmodel scoring helpers handle QA, lenient units, tool JSON, and snapcompose answers" {
+  expect(smallmodel_final_answer("Thinking...\nANSWER: **42.**\n")) == "42"
+  expect(smallmodel_loose_answer("1,679,616")) == "1679616"
+  expect(smallmodel_loose_answer("205 minutes")) == "205"
+  expect(smallmodel_loose_answer("720°")) == "720"
+
+  let qa_task = jobj([("answers", jlist([jstr("1679616")]))])
+  expect(smallmodel_qa_ok(qa_task, "ANSWER: 1,679,616", false)) == false
+  expect(smallmodel_qa_ok(qa_task, "ANSWER: 1,679,616", true)) == true
+
+  let tool_task = jobj([("tool", jstr("lookup")), ("args", jobj([("city", jstr("Lyon|Paris"))]))])
+  expect(smallmodel_tool_ok(tool_task, "Sure: {\"tool\":\"lookup\",\"args\":{\"city\":\"Lyon\"}}")) == true
+  expect(smallmodel_tool_ok(tool_task, "{\"tool\":\"lookup\",\"args\":{\"city\":\"Rome\"}}")) == false
+
+  expect(snapcompose_extract_answer("Reasoning...\nANSWER: 4821<|im_end|>")) == "4821"
+}

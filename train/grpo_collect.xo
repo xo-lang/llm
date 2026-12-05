@@ -1,0 +1,627 @@
+// Native Xo G=4 Thinking-Mode GRPO Rollout Collector (replaces training/collect_qwen38_think_grpo.py).
+// Collects strictly zero-contamination, on-policy thinking trajectories over native `bin/metal serve`
+// across Pool B (real disjoint std/ SWE commits via `bin/agent bench-swe`) and Pool C (single-file Xo drills).
+use std/http
+use std/json
+use std/path
+
+pub struct GrpoCollectConfig {
+  pub base_url: Str = "http://127.0.0.1:18819/v1"
+  pub model: Str = "qwen4"
+  pub agent_bin: Str = "bin/agent"
+  pub xo_bin: Str = "xo"
+  pub data_dir: Str = ""
+  pub swe_train_path: Str = ""
+  pub swe_eval_path: Str = ""
+  pub pools: Str = "BC"
+  pub real_swe_only: Bool = false
+  pub skip_trivial: Bool = false
+  pub pool_c_per_b: Int = 1
+  pub group_size: Int = 4
+  pub max_turns_b: Int = 20
+  pub max_pre_bytes: Int = 90000
+  pub thinking_budget: Int = 3072
+  pub repeat_breaker: Bool = true
+  pub tdd: Bool = true
+  pub max_tasks: Int = 40
+  pub max_minutes: Float = 50.0
+  pub round: Int = 1
+  pub seed: Int = 20261205
+  pub out_path: Str = ""
+}
+
+pub struct PoolCTask {
+  pub id: Str
+  pub system: Str
+  pub prompt: Str
+  pub test_code: Str
+}
+
+pub struct RolloutResult {
+  pub reward: Float
+  pub compile_pass: Bool
+  pub test_pass: Bool
+  pub turns: Int
+  pub think_chars: Int
+  pub rows: List[json.Value]
+}
+
+/// Count successful Edit/Write tool results across all messages in the final trajectory row.
+/// (Each exported trajectory row ends with `role == "assistant"`, so scanning only `msgs[-1]` misses edits.)
+pub fn count_successful_edits(rows: List[json.Value]) -> Int {
+  if rows.is_empty() {
+    return 0
+  }
+  let last_row = rows[rows.len() - 1]
+  let msgs = get_list(last_row, "messages")
+  var edits_ok = 0
+  for m in msgs {
+    if get_str(m, "role") == "tool" {
+      let c = get_str(m, "content")
+      if c.starts_with("Edited ") || c.starts_with("Wrote ") {
+        edits_ok += 1
+      }
+    }
+  }
+  edits_ok
+}
+
+/// Compute scalar GRPO reward for a Pool B SWE rollout.
+/// Strictly returns 0.0 for unedited-file completions (`edits_ok == 0`) even if the unmodified repo
+/// compiles and passes pre-existing tests, and penalizes loop aborts by -0.12.
+pub fn compute_pool_b_reward(
+  rows: List[json.Value],
+  comp_ok: Bool,
+  test_ok: Bool,
+  turns: Int,
+  max_turns: Int,
+  tool_calls: Int,
+  tests_passed: Int,
+  tests_total: Int,
+  err_txt: Str,
+) -> Float {
+  let edits_ok = count_successful_edits(rows)
+  if rows.is_empty() || turns == 0 || tool_calls == 0 || edits_ok == 0 {
+    return 0.0
+  }
+  var reward = if comp_ok && test_ok {
+    let extra = if turns > 8 { turns - 8 } else { 0 }
+    let r = 1.0 - 0.01 * Float(extra)
+    if r < 0.88 { 0.88 } else { r }
+  } else if comp_ok {
+    if tests_total > 0 {
+      var frac = Float(tests_passed) / Float(tests_total)
+      if frac < 0.0 { frac = 0.0 }
+      if frac > 1.0 { frac = 1.0 }
+      0.15 + 0.50 * frac
+    } else {
+      if turns < max_turns { 0.28 } else { 0.18 }
+    }
+  } else {
+    0.04
+  }
+  if err_txt.contains("aborted after ") && !test_ok {
+    reward = reward - 0.12
+    if reward < 0.0 {
+      reward = 0.0
+    }
+  }
+  reward
+}
+
+/// Compute normalized GRPO advantages for a group of rollout rewards.
+/// Returns `(keep_group, advantages)`. Skips uniform or low-signal groups (`std <= 0.05` or `max < 0.25`).
+pub fn compute_group_advantages(rewards: List[Float]) -> (Bool, List[Float]) {
+  if rewards.is_empty() {
+    return (false, [])
+  }
+  var sum = 0.0
+  var max_r = rewards[0]
+  for r in rewards {
+    sum = sum + r
+    if r > max_r { max_r = r }
+  }
+  let mean_r = sum / Float(rewards.len())
+  var var_sum = 0.0
+  for r in rewards {
+    let d = r - mean_r
+    var_sum = var_sum + d * d
+  }
+  let std_r = (var_sum / Float(rewards.len())).sqrt()
+  if std_r <= 0.05 || max_r < 0.25 {
+    return (false, [])
+  }
+  var advs: List[Float] = []
+  for r in rewards {
+    var adv = (r - mean_r) / (std_r + 0.000001)
+    if adv > 2.0 { adv = 2.0 }
+    if adv < -2.0 { adv = -2.0 }
+    advs.push(adv)
+  }
+  (true, advs)
+}
+
+/// Strictly filter Pool B candidate tasks against the frozen eval set (zero leakage by id, sha, or module+subject).
+pub fn filter_pool_b_zero_leak(
+  candidates: List[json.Value],
+  eval_rows: List[json.Value],
+  skip_trivial: Bool,
+  max_pre_bytes: Int,
+) -> List[json.Value] {
+  var eval_ids: Map[Str, Bool] = {}
+  var eval_shas: Map[Str, Bool] = {}
+  var eval_keys: Map[Str, Bool] = {}
+  for r in eval_rows {
+    let tid = get_str(r, "id")
+    if tid != "" { eval_ids.put(tid, true) }
+    let raw_sha = get_str(r, "sha")
+    let sha = if raw_sha != "" { raw_sha } else { get_str(r, "commit") }
+    if sha != "" { eval_shas.put(truncate_str(sha, 10), true) }
+    let mod_s = get_str(r, "module")
+    let subj = get_str(r, "subject")
+    if mod_s != "" || subj != "" {
+      eval_keys.put("${mod_s}\u{001f}${subj}", true)
+    }
+  }
+
+  var out: List[json.Value] = []
+  var seen: Map[Str, Bool] = {}
+  for t in candidates {
+    let tid = get_str(t, "id")
+    let raw_sha = get_str(t, "sha")
+    let sha10 = truncate_str(if raw_sha != "" { raw_sha } else { get_str(t, "commit") }, 10)
+    let key = "${get_str(t, "module")}\u{001f}${get_str(t, "subject")}"
+    if eval_ids.contains(tid) || (sha10 != "" && eval_shas.contains(sha10)) || eval_keys.contains(key) || seen.contains(tid) {
+      continue
+    }
+    if skip_trivial && tid.contains("var_to_let") {
+      continue
+    }
+    var tot_bytes = 0
+    for e in get_str_map(t, "pre_files").entries() {
+      tot_bytes += e.1.len()
+    }
+    if max_pre_bytes <= 0 || tot_bytes <= max_pre_bytes {
+      seen.put(tid, true)
+      out.push(t)
+    }
+  }
+  out
+}
+
+fn read_jsonl_values(fs: Fs, p: Str) -> List[json.Value] uses fs.read {
+  let raw = fs.read_text(p) ?? _ => return []
+  var out: List[json.Value] = []
+  for ln in raw.split("\n") {
+    let t = ln.trim()
+    if t == "" { continue }
+    match json.parse_value(t) {
+      Ok(v) => out.push(v)
+      Err(_) => {}
+    }
+  }
+  out
+}
+
+fn load_pool_b(fs: Fs, cfg: GrpoCollectConfig, seed: Int) -> List[json.Value] uses fs.read {
+  let eval_p = if cfg.swe_eval_path != "" { cfg.swe_eval_path } else { path.join(cfg.data_dir, "xo_swebench_eval.jsonl") }
+  let train_p = if cfg.swe_train_path != "" { cfg.swe_train_path } else { path.join(cfg.data_dir, "xo_swebench_train.jsonl") }
+  let eval_rows = read_jsonl_values(fs, eval_p)
+  var cands = read_jsonl_values(fs, train_p)
+  if !cfg.real_swe_only && cfg.data_dir != "" {
+    let cur = read_jsonl_values(fs, path.join(cfg.data_dir, "xo_curriculum_train.jsonl"))
+    for c in cur { cands.push(c) }
+  }
+  let filtered = filter_pool_b_zero_leak(cands, eval_rows, cfg.skip_trivial, cfg.max_pre_bytes)
+  let order = shuffled_indices(filtered.len(), seed)
+  var shuffled: List[json.Value] = []
+  for idx in order {
+    shuffled.push(filtered[idx])
+  }
+  shuffled
+}
+
+fn load_pool_c(fs: Fs, data_dir: Str, seed: Int) -> List[PoolCTask] uses fs.read {
+  if data_dir == "" {
+    return []
+  }
+  let sources = [("drill", "v2_drills.jsonl"), ("stdm", "v3_stdlib_mined.jsonl"), ("targ", "v2_targeted.jsonl")]
+  var tasks: List[PoolCTask] = []
+  for src in sources {
+    let rows = read_jsonl_values(fs, path.join(data_dir, src.1))
+    var idx = 0
+    for r in rows {
+      let msgs = get_list(r, "messages")
+      var sys_p = ""
+      var usr_p = ""
+      for m in msgs {
+        let role = get_str(m, "role")
+        if role == "system" && sys_p == "" {
+          sys_p = get_str(m, "content")
+        } else if role == "user" && usr_p == "" {
+          usr_p = get_str(m, "content")
+        }
+      }
+      if usr_p != "" {
+        tasks.push(PoolCTask{
+          id: "${src.0}_${idx}",
+          system: sys_p,
+          prompt: usr_p,
+          test_code: get_str(r, "test_code"),
+        })
+      }
+      idx += 1
+    }
+  }
+  let order = shuffled_indices(tasks.len(), seed ^ 0x9E3779B9)
+  var shuffled: List[PoolCTask] = []
+  for i in order {
+    shuffled.push(tasks[i])
+  }
+  shuffled
+}
+
+fn call_messages_think(
+  net: Net,
+  base_url: Str,
+  model: Str,
+  system_prompt: Str,
+  user_prompt: Str,
+  temp: Float,
+  seed: Int,
+  max_tokens: Int,
+) -> (Str, Str) ! Str uses net.dial {
+  var pairs: List[(Str, json.Value)] = [
+    ("model", jstr(model)),
+    ("messages", jlist([jobj([("role", jstr("user")), ("content", jstr(user_prompt))])])),
+    ("xo_effort", jstr("high")),
+    ("temperature", jfloat(temp)),
+    ("top_p", jfloat(0.95)),
+    ("seed", jint(seed)),
+    ("max_tokens", jint(max_tokens)),
+  ]
+  if system_prompt != "" {
+    pairs.push(("system", jstr(system_prompt)))
+  }
+  let trimmed_base = if base_url.ends_with("/") { base_url[0..(base_url.len() - 1)] } else { base_url }
+  let url = "${trimmed_base}/messages"
+  let body = jobj(pairs).encode()
+  let headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+  let req = http.new_request("POST", url, headers, body.bytes())
+  let cli = http.client(net, 180s)
+  let resp = cli.send(req) ?? e => return Err("HTTP error: ${e}")
+  let raw = resp.body.to_str_lossy()
+  if resp.status < 200 || resp.status >= 300 {
+    return Err("HTTP ${resp.status}: ${truncate_str(raw, 300)}")
+  }
+  let v = json.parse_value(raw) ?? e => return Err("JSON parse error: ${e}")
+  var thinks: List[Str] = []
+  var texts: List[Str] = []
+  for b in get_list(v, "content") {
+    let bt = get_str(b, "type")
+    if bt == "thinking" {
+      let t = get_str(b, "thinking")
+      if t != "" { thinks.push(t) }
+    } else if bt == "text" {
+      let t = get_str(b, "text")
+      if t != "" { texts.push(t) }
+    }
+  }
+  Ok((thinks.join("\n").trim(), texts.join("\n").trim()))
+}
+
+fn run_pool_b_native(os: Os, cfg: GrpoCollectConfig, task: json.Value, temp: Float, seed: Int) -> RolloutResult uses (fs, env, clock, proc) {
+  let empty = RolloutResult{reward: 0.0, compile_pass: false, test_pass: false, turns: 0, think_chars: 0, rows: []}
+  let td = make_temp_dir(os, "xo_grpo_b", seed) ?? _ => return empty
+  defer {
+    let _ = os.fs.remove_all(td).ignore_err("cleanup pool b temp dir")
+  }
+  let tk_path = path.join(td, "task.jsonl")
+  let out_path = path.join(td, "res.json")
+  let traj_path = path.join(td, "traj.jsonl")
+  let _ = os.fs.write(tk_path, (task.encode() + "\n").bytes()).ignore_err("write task jsonl")
+
+  var argv: List[Str] = [
+    "bench-swe",
+    "--data", tk_path,
+    "--out", out_path,
+    "--traj", traj_path,
+    "--traj-all",
+    "--llm", cfg.base_url,
+    "--model", cfg.model,
+    "--effort", "high",
+    "--temp", "${temp}",
+    "--seed", "${seed}",
+    "--max-turns", "${cfg.max_turns_b}",
+    "--max-tokens", "4096",
+    "--retries", "0",
+    "--tools", "coding",
+    "--xo", cfg.xo_bin,
+  ]
+  if cfg.thinking_budget > 0 {
+    argv.push("--thinking-budget")
+    argv.push("${cfg.thinking_budget}")
+  }
+  if cfg.repeat_breaker {
+    argv.push("--repeat-breaker")
+  }
+  if cfg.tdd {
+    argv.push("--tdd")
+  }
+
+  let _ = os.proc.cmd(cfg.agent_bin, argv).merge_stderr().output().ignore_err("run agent bench-swe")
+  let rep_txt = os.fs.read_text(out_path) ?? _ => return empty
+  let rep = json.parse_value(rep_txt) ?? _ => return empty
+  let results = get_list(rep, "results")
+  if results.is_empty() {
+    return empty
+  }
+  let res = results[0]
+  let comp_ok = get_bool(res, "compile_pass")
+  let test_ok = get_bool(res, "test_pass")
+  let turns = get_int(res, "turns")
+  let tool_calls = get_int(res, "tool_calls")
+  let tests_passed = get_int(res, "tests_passed")
+  let tests_total = get_int(res, "tests_total")
+  let err_txt = get_str(res, "error")
+
+  let rows = read_jsonl_values(os.fs, traj_path)
+  var think_chars = 0
+  for r in rows {
+    let msgs = get_list(r, "messages")
+    if !msgs.is_empty() {
+      let last = msgs[msgs.len() - 1]
+      if get_str(last, "role") == "assistant" {
+        think_chars += get_str(last, "reasoning_content").trim().len()
+      }
+    }
+  }
+
+  let reward = compute_pool_b_reward(rows, comp_ok, test_ok, turns, cfg.max_turns_b, tool_calls, tests_passed, tests_total, err_txt)
+  RolloutResult{
+    reward: reward,
+    compile_pass: comp_ok,
+    test_pass: test_ok,
+    turns: turns,
+    think_chars: think_chars,
+    rows: rows,
+  }
+}
+
+fn run_pool_c_think(os: Os, cfg: GrpoCollectConfig, task: PoolCTask, temp: Float, seed: Int) -> RolloutResult uses (fs, env, clock, proc, net.dial) {
+  let empty = RolloutResult{reward: 0.0, compile_pass: false, test_pass: false, turns: 0, think_chars: 0, rows: []}
+  let (thinking, reply) = call_messages_think(os.net, cfg.base_url, cfg.model, task.system, task.prompt, temp, seed, 2048) ?? _ => return empty
+  let code = extract_xo_code(reply)
+  if code.trim() == "" {
+    return RolloutResult{reward: 0.0, compile_pass: false, test_pass: false, turns: 1, think_chars: thinking.len(), rows: []}
+  }
+  let td = make_temp_dir(os, "xo_grpo_c", seed) ?? _ => return empty
+  defer {
+    let _ = os.fs.remove_all(td).ignore_err("cleanup pool c temp dir")
+  }
+  let _ = os.fs.write(path.join(td, "xo.mod"), "module example.com/grpo_c\n".bytes()).ignore_err("write xo.mod")
+  let _ = os.fs.write(path.join(td, "solution.xo"), (code + "\n").bytes()).ignore_err("write solution.xo")
+  var has_test = false
+  if task.test_code != "" {
+    let _ = os.fs.write(path.join(td, "solution_test.xo"), (task.test_code + "\n").bytes()).ignore_err("write solution_test.xo")
+    has_test = true
+  } else if code.contains("test \"") || code.contains("test '") {
+    has_test = true
+  }
+
+  let chk = os.proc.cmd(cfg.xo_bin, ["check", "."]).dir(td).merge_stderr().output()
+  let comp_ok = match chk {
+    Ok(o) => o.code == 0
+    Err(_) => false
+  }
+  var test_ok = false
+  if comp_ok {
+    if has_test {
+      let tst = os.proc.cmd(cfg.xo_bin, ["test", "."]).dir(td).merge_stderr().output()
+      test_ok = match tst {
+        Ok(o) => o.code == 0
+        Err(_) => false
+      }
+    } else {
+      test_ok = true
+    }
+  }
+  let reward = if comp_ok && test_ok { 1.0 } else if comp_ok { 0.25 } else { 0.0 }
+
+  var asst_pairs: List[(Str, json.Value)] = [
+    ("role", jstr("assistant")),
+    ("content", jstr(reply)),
+  ]
+  if thinking != "" {
+    asst_pairs.push(("reasoning_content", jstr(thinking)))
+  }
+  let oa_msgs = jlist([
+    jobj([("role", jstr("system")), ("content", jstr(task.system))]),
+    jobj([("role", jstr("user")), ("content", jstr(task.prompt))]),
+    jobj(asst_pairs),
+  ])
+  let row = jobj([("effort", jstr("high")), ("tools", jlist([])), ("messages", oa_msgs)])
+  RolloutResult{
+    reward: reward,
+    compile_pass: comp_ok,
+    test_pass: test_ok,
+    turns: 1,
+    think_chars: thinking.len(),
+    rows: [row],
+  }
+}
+
+pub fn cmd_collect_grpo(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, proc, net.dial) {
+  var cfg = GrpoCollectConfig{}
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--base-url" {
+      cfg.base_url = flag_val(args, i); i += 2
+    } else if a == "--model" {
+      cfg.model = flag_val(args, i); i += 2
+    } else if a == "--agent" {
+      cfg.agent_bin = flag_val(args, i); i += 2
+    } else if a == "--xo" {
+      cfg.xo_bin = flag_val(args, i); i += 2
+    } else if a == "--data-dir" {
+      cfg.data_dir = flag_val(args, i); i += 2
+    } else if a == "--swe-train" {
+      cfg.swe_train_path = flag_val(args, i); i += 2
+    } else if a == "--swe-eval" {
+      cfg.swe_eval_path = flag_val(args, i); i += 2
+    } else if a == "--pools" {
+      cfg.pools = flag_val(args, i); i += 2
+    } else if a == "--real-swe-only" {
+      cfg.real_swe_only = true; i += 1
+    } else if a == "--skip-trivial" {
+      cfg.skip_trivial = true; i += 1
+    } else if a == "--pool-c-per-b" {
+      cfg.pool_c_per_b = Int.parse(flag_val(args, i)) ?? 1; i += 2
+    } else if a == "--group-size" {
+      cfg.group_size = Int.parse(flag_val(args, i)) ?? 4; i += 2
+    } else if a == "--max-turns-b" {
+      cfg.max_turns_b = Int.parse(flag_val(args, i)) ?? 20; i += 2
+    } else if a == "--max-pre-bytes" {
+      cfg.max_pre_bytes = Int.parse(flag_val(args, i)) ?? 90000; i += 2
+    } else if a == "--thinking-budget" {
+      cfg.thinking_budget = Int.parse(flag_val(args, i)) ?? 3072; i += 2
+    } else if a == "--repeat-breaker" {
+      cfg.repeat_breaker = true; i += 1
+    } else if a == "--no-repeat-breaker" {
+      cfg.repeat_breaker = false; i += 1
+    } else if a == "--tdd" {
+      cfg.tdd = true; i += 1
+    } else if a == "--no-tdd" {
+      cfg.tdd = false; i += 1
+    } else if a == "--max-tasks" {
+      cfg.max_tasks = Int.parse(flag_val(args, i)) ?? 40; i += 2
+    } else if a == "--max-minutes" {
+      cfg.max_minutes = Float.parse(flag_val(args, i)) ?? 50.0; i += 2
+    } else if a == "--round" {
+      cfg.round = Int.parse(flag_val(args, i)) ?? 1; i += 2
+    } else if a == "--seed" {
+      cfg.seed = Int.parse(flag_val(args, i)) ?? 20261205; i += 2
+    } else if a == "--out" {
+      cfg.out_path = flag_val(args, i); i += 2
+    } else {
+      i += 1
+    }
+  }
+  if cfg.out_path == "" {
+    os.stdio.eprintln("error: collect-grpo requires --out FILE")
+    return 2
+  }
+  let _ = os.fs.create_dir_all(path.dir(cfg.out_path)).ignore_err("mkdir out parent")
+  let _ = os.fs.write(cfg.out_path, "".bytes()).ignore_err("truncate out file")
+
+  let mix_seed = cfg.seed + cfg.round * 997
+  let pool_b = if cfg.pools.contains("B") { load_pool_b(os.fs, cfg, mix_seed) } else { [] }
+  let pool_c = if cfg.pools.contains("C") { load_pool_c(os.fs, cfg.data_dir, mix_seed) } else { [] }
+
+  // Interleave 1 Pool B : pool_c_per_b Pool C
+  var plan_pool: List[Str] = []
+  var plan_idx: List[Int] = []
+  var ib = 0
+  var ic = 0
+  while plan_pool.len() < cfg.max_tasks && (ib < pool_b.len() || ic < pool_c.len()) {
+    if ib < pool_b.len() {
+      plan_pool.push("B")
+      plan_idx.push(ib)
+      ib += 1
+    }
+    var k = 0
+    while k < cfg.pool_c_per_b && ic < pool_c.len() && plan_pool.len() < cfg.max_tasks {
+      plan_pool.push("C")
+      plan_idx.push(ic)
+      ic += 1
+      k += 1
+    }
+  }
+
+  let all_temps = [0.55, 0.70, 0.85, 1.00]
+  let g_sz = if cfg.group_size > 4 { 4 } else if cfg.group_size < 1 { 1 } else { cfg.group_size }
+  let t0 = os.clock.now()
+  var groups_kept = 0
+  var kept_b = 0
+  var kept_c = 0
+  var total_turns_saved = 0
+  var pass_rollouts = 0
+  var total_rollouts = 0
+  var out_buf = StrBuilder.new()
+
+  os.stdio.println("[xo-train GRPO R${cfg.round}] ${plan_pool.len()} tasks (B=${pool_b.len()} avail, C=${pool_c.len()} avail), G=${g_sz}, cap=${cfg.max_minutes}m")
+
+  for ti in 0..plan_pool.len() {
+    let elapsed_m = Float(os.clock.since(t0).millis()) / 60000.0
+    if elapsed_m >= cfg.max_minutes {
+      os.stdio.println("Reached time cap (${elapsed_m}m >= ${cfg.max_minutes}m); stopping cleanly.")
+      break
+    }
+    let pool = plan_pool[ti]
+    let pidx = plan_idx[ti]
+    let tid = if pool == "B" { get_str(pool_b[pidx], "id") } else { pool_c[pidx].id }
+
+    var group: List[RolloutResult] = []
+    var rewards: List[Float] = []
+    var n_pass = 0
+    for gi in 0..g_sz {
+      let temp = all_temps[gi]
+      let sd = cfg.seed * 100 + cfg.round * 5000 + (ti + 1) * 53 + gi * 11
+      let res = if pool == "B" {
+        run_pool_b_native(os, cfg, pool_b[pidx], temp, sd)
+      } else {
+        run_pool_c_think(os, cfg, pool_c[pidx], temp, sd)
+      }
+      group.push(res)
+      rewards.push(res.reward)
+      total_rollouts += 1
+      if res.test_pass {
+        pass_rollouts += 1
+        n_pass += 1
+      }
+    }
+
+    let (keep, advs) = compute_group_advantages(rewards)
+    if keep {
+      groups_kept += 1
+      if pool == "B" { kept_b += 1 } else { kept_c += 1 }
+      var saved_here = 0
+      for gi in 0..group.len() {
+        let g = group[gi]
+        let adv = advs[gi]
+        if g.rows.is_empty() || (adv > -0.05 && adv < 0.05) {
+          continue
+        }
+        for r in g.rows {
+          let row = jobj([
+            ("group_id", jstr("xo_think_r${cfg.round}_${pool}_${tid}")),
+            ("rollout_idx", jint(gi)),
+            ("pool", jstr(pool)),
+            ("reward", jfloat(round4(g.reward))),
+            ("advantage", jfloat(round4(adv))),
+            ("test_pass", jbool(g.test_pass)),
+            ("effort", jstr("high")),
+            ("tools", jlist(get_list(r, "tools"))),
+            ("messages", jlist(get_list(r, "messages"))),
+          ])
+          out_buf.write(row.encode())
+          out_buf.write("\n")
+          saved_here += 1
+        }
+      }
+      total_turns_saved += saved_here
+      let snapshot = out_buf.freeze()
+      let _ = os.fs.write(cfg.out_path, snapshot.bytes()).ignore_err("flush grpo jsonl")
+      out_buf = StrBuilder.new()
+      out_buf.write(snapshot)
+      os.stdio.println("[${ti + 1}/${plan_pool.len()}] KEEP (${pool}:${tid}) pass=${n_pass}/${g_sz} +${saved_here}t | kept=${groups_kept} (B=${kept_b}, C=${kept_c}) total_t=${total_turns_saved}")
+    } else {
+      os.stdio.println("[${ti + 1}/${plan_pool.len()}] skip (${pool}:${tid}) pass=${n_pass}/${g_sz}")
+    }
+  }
+
+  let total_m = Float(os.clock.since(t0).millis()) / 60000.0
+  os.stdio.println("DONE xo-train GRPO R${cfg.round} in ${total_m}m: pass_rate=${pass_rollouts}/${total_rollouts} | groups_kept=${groups_kept} (B=${kept_b}, C=${kept_c}) | turns_saved=${total_turns_saved} -> ${cfg.out_path}")
+  0
+}
