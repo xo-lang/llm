@@ -1,0 +1,487 @@
+// Universal checkpoint loader (F32 / BF16 / MLX Q4, single or sharded safetensors)
+// and pure-Xo CLI trainers: `bin/metal train-lora` (SFT) and `bin/metal train-grpo` (GRPO).
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+use std/safetensors
+
+struct ShardIndex {
+  files: Map[Str, safetensors.File]
+  weight_map: Map[Str, Str]
+  single: safetensors.File?
+}
+
+fn fs_has(fs: Fs, path: Str) -> Bool uses fs.read {
+  match fs.exists(path) {
+    Ok(b) => b
+    Err(_) => false
+  }
+}
+
+fn open_shard_index(fs: Fs, dir: Str) -> ShardIndex ! Str uses fs.read {
+  let idx_path = "${dir}/model.safetensors.index.json"
+  if fs_has(fs, idx_path) {
+    let raw = match fs.read_text(idx_path) {
+      Ok(s) => s
+      Err(e) => return Err("read ${idx_path}: ${e}")
+    }
+    let root = match json.parse_value(raw) {
+      Ok(v) => v
+      Err(e) => return Err("parse ${idx_path}: ${e}")
+    }
+    let wm_val = match root.get("weight_map") {
+      Some(v) => v
+      None => return Err("missing weight_map in ${idx_path}")
+    }
+    var wmap: Map[Str, Str] = {}
+    var files: Map[Str, safetensors.File] = {}
+    match wm_val {
+      json.Value.Object(obj) => {
+        for (k, v) in obj {
+          match v {
+            json.Value.Str(fname) => {
+              wmap.put(k, fname)
+              if !files.contains(fname) {
+                let sf = match safetensors.load(fs, "${dir}/${fname}") {
+                  Ok(f) => f
+                  Err(e) => return Err("load shard ${fname}: ${e.display()}")
+                }
+                files.put(fname, sf)
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+      _ => return Err("weight_map is not an object")
+    }
+    return Ok(ShardIndex{files: files, weight_map: wmap, single: None})
+  }
+
+  let single_path = "${dir}/model.safetensors"
+  let sf = match safetensors.load(fs, single_path) {
+    Ok(f) => f
+    Err(e) => return Err("load ${single_path}: ${e.display()}")
+  }
+  Ok(ShardIndex{files: {}, weight_map: {}, single: Some(sf)})
+}
+
+fn (si: ShardIndex) find_tensor(name: Str) -> (safetensors.File, safetensors.Tensor)? {
+  match si.single {
+    Some(sf) => match sf.get(name) {
+      Some(t) => Some((sf, t))
+      None => None
+    }
+    None => match si.weight_map.get(name) {
+      Some(fname) => match si.files.get(fname) {
+        Some(sf) => match sf.get(name) {
+          Some(t) => Some((sf, t))
+          None => None
+        }
+        None => None
+      }
+      None => None
+    }
+  }
+}
+
+fn upload_raw_tensor(fs: Fs, sf: safetensors.File, t: safetensors.Tensor) -> Int ! Str uses (fs.read, ffi) {
+  let bs = match sf.mapped(fs, t) {
+    Ok(b) => b
+    Err(e) => return Err("map tensor ${t.name}: ${e.display()}")
+  }
+  let buf = mg.xg_buffer(bs)
+  if buf == 0 {
+    return Err("xg_buffer ${t.name}: ${mg.xg_last_error()}")
+  }
+  Ok(buf)
+}
+
+fn load_f32_vec(fs: Fs, si: ShardIndex, name: Str) -> Int ! Str uses (fs.read, ffi) {
+  let (sf, t) = match si.find_tensor(name) {
+    Some(pair) => pair
+    None => return Err("missing tensor ${name}")
+  }
+  let vals = match sf.floats(t) {
+    Ok(v) => v
+    Err(e) => return Err("read floats ${name}: ${e.display()}")
+  }
+  var fs_list: List[Float] = []
+  for v in vals { fs_list.push(Float(v)) }
+  gpu_alloc_f32(fs_list)
+}
+
+fn load_base_weight(fs: Fs, si: ShardIndex, prefix: Str) -> BaseWeight ! Str uses (fs.read, ffi) {
+  let (sf_w, tw) = match si.find_tensor("${prefix}.weight") {
+    Some(pair) => pair
+    None => return Err("missing ${prefix}.weight")
+  }
+  // Check for MLX 4-bit quantized triplet (.weight + .scales + .biases)
+  match si.find_tensor("${prefix}.scales") {
+    Some((sf_s, ts)) => {
+      let (sf_b, tb) = match si.find_tensor("${prefix}.biases") {
+        Some(pair) => pair
+        None => return Err("missing ${prefix}.biases for quantized ${prefix}")
+      }
+      let bw = upload_raw_tensor(fs, sf_w, tw)?
+      let bs = upload_raw_tensor(fs, sf_s, ts)?
+      let bb = upload_raw_tensor(fs, sf_b, tb)?
+      return Ok(BaseWeight.Q4(w: bw, scales: bs, biases: bb))
+    }
+    None => {}
+  }
+  if tw.dtype == "BF16" {
+    let bw = upload_raw_tensor(fs, sf_w, tw)?
+    return Ok(BaseWeight.BF16(bw))
+  }
+  if tw.dtype == "F32" {
+    let bw = upload_raw_tensor(fs, sf_w, tw)?
+    return Ok(BaseWeight.F32(bw))
+  }
+  let vals = match sf_w.floats(tw) {
+    Ok(v) => v
+    Err(e) => return Err("read ${prefix}.weight (${tw.dtype}): ${e.display()}")
+  }
+  var fs_list: List[Float] = []
+  for v in vals { fs_list.push(Float(v)) }
+  let bw = gpu_alloc_f32(fs_list)?
+  Ok(BaseWeight.F32(bw))
+}
+
+fn j_int(obj: json.Value, key: Str, def: Int) -> Int {
+  match obj.get(key) {
+    Some(json.Value.Int(n)) => n
+    Some(json.Value.Num(f)) => Int(f)
+    _ => def
+  }
+}
+
+fn j_float(obj: json.Value, key: Str, def: Float) -> Float {
+  match obj.get(key) {
+    Some(json.Value.Num(f)) => f
+    Some(json.Value.Int(n)) => Float(n)
+    _ => def
+  }
+}
+
+fn j_bool(obj: json.Value, key: Str, def: Bool) -> Bool {
+  match obj.get(key) {
+    Some(json.Value.Bool(b)) => b
+    _ => def
+  }
+}
+
+fn j_str(obj: json.Value, key: Str, def: Str) -> Str {
+  match obj.get(key) {
+    Some(json.Value.Str(s)) => s
+    _ => def
+  }
+}
+
+/// Load any HuggingFace / MLX dense causal Transformer checkpoint (F32, BF16, or 4-bit MLX Q4)
+/// into a trainable `DenseTrainModel` with fresh LoRA adapters on all 7 projections per layer.
+pub fn load_dense_checkpoint(
+  fs: Fs,
+  model_dir: Str,
+  max_t: Int,
+  rank: Int,
+  alpha: Float,
+) -> DenseTrainModel ! Str uses (fs.read, ffi) {
+  let cfg_txt = match fs.read_text("${model_dir}/config.json") {
+    Ok(s) => s
+    Err(e) => return Err("read config.json: ${e}")
+  }
+  let root = match json.parse_value(cfg_txt) {
+    Ok(v) => v
+    Err(e) => return Err("parse config.json: ${e}")
+  }
+  let tc = match root.get("text_config") {
+    Some(sub) => sub
+    None => root
+  }
+  let hidden = j_int(tc, "hidden_size", 0)
+  let n_layers = j_int(tc, "num_hidden_layers", 0)
+  let heads = j_int(tc, "num_attention_heads", 0)
+  let kv_heads = j_int(tc, "num_key_value_heads", heads)
+  let head_dim = j_int(tc, "head_dim", if heads > 0 { hidden / heads } else { 0 })
+  let inter = j_int(tc, "intermediate_size", 0)
+  let vocab = j_int(tc, "vocab_size", 0)
+  let rot_dim = j_int(tc, "rotary_dim", head_dim)
+  let eps = j_float(tc, "rms_norm_eps", 0.00001)
+  let theta = j_float(tc, "rope_theta", 10000.0)
+  let model_type = j_str(tc, "model_type", j_str(root, "model_type", ""))
+  let plus_one = model_type.contains("gemma") || j_bool(tc, "plus_one_norm", false)
+  let tie_emb = j_bool(tc, "tie_word_embeddings", j_bool(root, "tie_word_embeddings", false))
+
+  if hidden <= 0 || n_layers <= 0 || heads <= 0 || vocab <= 0 {
+    return Err("invalid config.json dimensions: hidden=${hidden} layers=${n_layers} heads=${heads} vocab=${vocab}")
+  }
+
+  let cfg = DenseTrainConfig{
+    hidden: hidden,
+    layers: n_layers,
+    heads: heads,
+    kv_heads: kv_heads,
+    head_dim: head_dim,
+    inter: inter,
+    vocab: vocab,
+    rot_dim: rot_dim,
+    eps: eps,
+    theta: theta,
+    plus_one_norm: plus_one,
+  }
+
+  let si = open_shard_index(fs, model_dir)?
+  let emb = load_base_weight(fs, si, "model.embed_tokens")?
+  let final_norm = load_f32_vec(fs, si, "model.norm.weight")?
+  let lm_head = if tie_emb && si.find_tensor("lm_head.weight").is_none() {
+    emb
+  } else {
+    load_base_weight(fs, si, "lm_head")?
+  }
+
+  let q_dim = heads * head_dim
+  let kv_dim = kv_heads * head_dim
+  var layers: List[DenseTrainLayer] = []
+  for l in 0..n_layers {
+    let pfx = "model.layers.${l}"
+    let s = 10000 + l * 100
+    let ly = DenseTrainLayer{
+      norm1: load_f32_vec(fs, si, "${pfx}.input_layernorm.weight")?,
+      norm2: load_f32_vec(fs, si, "${pfx}.post_attention_layernorm.weight")?,
+      wq:    load_base_weight(fs, si, "${pfx}.self_attn.q_proj")?,
+      wk:    load_base_weight(fs, si, "${pfx}.self_attn.k_proj")?,
+      wv:    load_base_weight(fs, si, "${pfx}.self_attn.v_proj")?,
+      wo:    load_base_weight(fs, si, "${pfx}.self_attn.o_proj")?,
+      wgate: load_base_weight(fs, si, "${pfx}.mlp.gate_proj")?,
+      wup:   load_base_weight(fs, si, "${pfx}.mlp.up_proj")?,
+      wdown: load_base_weight(fs, si, "${pfx}.mlp.down_proj")?,
+      lq:    new_lora_param("${pfx}.self_attn.q_proj", hidden, q_dim, rank, alpha, s + 1, false)?,
+      lk:    new_lora_param("${pfx}.self_attn.k_proj", hidden, kv_dim, rank, alpha, s + 2, false)?,
+      lv:    new_lora_param("${pfx}.self_attn.v_proj", hidden, kv_dim, rank, alpha, s + 3, false)?,
+      lo:    new_lora_param("${pfx}.self_attn.o_proj", q_dim, hidden, rank, alpha, s + 4, false)?,
+      lgate: new_lora_param("${pfx}.mlp.gate_proj", hidden, inter, rank, alpha, s + 5, false)?,
+      lup:   new_lora_param("${pfx}.mlp.up_proj", hidden, inter, rank, alpha, s + 6, false)?,
+      ldown: new_lora_param("${pfx}.mlp.down_proj", inter, hidden, rank, alpha, s + 7, false)?,
+    }
+    layers.push(ly)
+  }
+
+  build_dense_train_model(cfg, max_t, rank, emb, final_norm, lm_head, layers)
+}
+
+struct TokenSample {
+  ids: List[Int]
+  targets: List[Int]
+  mask: List[Float]
+  advantage: Float
+}
+
+fn load_token_jsonl(fs: Fs, path: Str, max_len: Int) -> List[TokenSample] ! Str uses fs.read {
+  let raw = match fs.read_text(path) {
+    Ok(s) => s
+    Err(e) => return Err("read ${path}: ${e}")
+  }
+  var out: List[TokenSample] = []
+  for line in raw.split("\n") {
+    let ln = line.trim()
+    if ln.len() == 0 { continue }
+    let obj = match json.parse_value(ln) {
+      Ok(v) => v
+      Err(_) => continue
+    }
+    var toks: List[Int] = []
+    match obj.get("tokens") {
+      Some(json.Value.List(xs)) => {
+        for x in xs {
+          match x {
+            json.Value.Int(n) => toks.push(n)
+            json.Value.Num(f) => toks.push(Int(f))
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
+    if toks.len() < 2 { continue }
+    let lim = if toks.len() > max_len + 1 { max_len + 1 } else { toks.len() }
+    var raw_mask: List[Float] = []
+    match obj.get("mask") {
+      Some(json.Value.List(xs)) => {
+        for x in xs {
+          match x {
+            json.Value.Num(f) => raw_mask.push(f)
+            json.Value.Int(n) => raw_mask.push(Float(n))
+            _ => raw_mask.push(0.0)
+          }
+        }
+      }
+      _ => {}
+    }
+    var ids: List[Int] = []
+    var targets: List[Int] = []
+    var mask: List[Float] = []
+    for i in 0..(lim - 1) {
+      ids.push(toks[i])
+      targets.push(toks[i + 1])
+      let mval = if i + 1 < raw_mask.len() { raw_mask[i + 1] } else { 1.0 }
+      mask.push(mval)
+    }
+    let adv = j_float(obj, "advantage", 0.0)
+    out.push(TokenSample{ids: ids, targets: targets, mask: mask, advantage: adv})
+  }
+  Ok(out)
+}
+
+fn parse_flag(args: List[Str], key: Str, def: Str) -> Str {
+  var i = 0
+  while i + 1 < args.len() {
+    if args[i] == key { return args[i + 1] }
+    i += 1
+  }
+  def
+}
+
+/// CLI entrypoint: `bin/metal train-lora --model DIR --data JSONL --out DIR [--rank 16 --alpha 32 --lr 1e-4 --steps 100 ...]`
+pub fn cmd_train_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
+  let model_dir = parse_flag(args, "--model", "")
+  let data_path = parse_flag(args, "--data", "")
+  let out_dir   = parse_flag(args, "--out", "lora-out")
+  let init_ad   = parse_flag(args, "--init-adapter", "")
+  let rank      = Int.parse(parse_flag(args, "--rank", "16")) ?? 16
+  let alpha     = Float.parse(parse_flag(args, "--alpha", "32.0")) ?? 32.0
+  let lr_max    = Float.parse(parse_flag(args, "--lr", "0.0001")) ?? 0.0001
+  let lr_min    = Float.parse(parse_flag(args, "--min-lr", "0.00001")) ?? 0.00001
+  let steps     = Int.parse(parse_flag(args, "--steps", "50")) ?? 50
+  let accum     = Int.parse(parse_flag(args, "--grad-accum", "4")) ?? 4
+  let max_len   = Int.parse(parse_flag(args, "--max-len", "1024")) ?? 1024
+  let max_gnorm = Float.parse(parse_flag(args, "--max-grad-norm", "1.0")) ?? 1.0
+  let wd        = Float.parse(parse_flag(args, "--wd", "0.01")) ?? 0.01
+  let warmup    = Int.parse(parse_flag(args, "--warmup", "5")) ?? 5
+
+  if model_dir.len() == 0 || data_path.len() == 0 {
+    return Err("usage: metal train-lora --model DIR --data JSONL --out DIR [--rank 16 --alpha 32 --lr 1e-4 --steps 50 --grad-accum 4 --max-len 1024]")
+  }
+
+  stdio.println("[metal train-lora] loading ${model_dir} (rank=${rank}, alpha=${alpha}, max_len=${max_len})...")
+  let m = load_dense_checkpoint(fs, model_dir, max_len, rank, alpha)?
+  if init_ad.len() > 0 {
+    let n = load_lora_safetensors(fs, init_ad, m.all_loras())?
+    stdio.println("[metal train-lora] loaded ${n} adapter tensors from ${init_ad}")
+  }
+  let samples = load_token_jsonl(fs, data_path, max_len)?
+  if samples.len() == 0 {
+    return Err("no valid token rows found in ${data_path}")
+  }
+  stdio.println("[metal train-lora] ${samples.len()} samples | ${m.cfg.layers} layers | ${m.all_loras().len()} LoRA adapters | ${steps} steps (accum=${accum})")
+
+  var cursor = 0
+  let t0 = clock.now()
+  for step in 1..(steps + 1) {
+    let st0 = clock.now()
+    m.zero_grads()
+    var loss_sum = 0.0
+    for _ in 0..accum {
+      let sp = samples[cursor % samples.len()]
+      cursor += 1
+      let lv = m.backward_sft(sp.ids, sp.targets, sp.mask, 1.0 / Float(accum))?
+      loss_sum += lv
+    }
+    let lr = cosine_lr(step - 1, steps, warmup, lr_max, lr_min)
+    let gnorm = m.optimizer_step(lr, wd, max_gnorm, step)?
+    let dt_ms = clock.since(st0).millis()
+    stdio.println("[SFT ${step}/${steps}] loss=${(loss_sum / Float(accum)).to_fixed(4)} gnorm=${gnorm.to_fixed(3)} lr=${lr.to_exp(2)} dt=${dt_ms}ms")
+  }
+
+  let saved = save_lora_safetensors(fs, out_dir, m.all_loras(), rank, alpha)?
+  let tot_s = Float(clock.since(t0).millis()) / 1000.0
+  stdio.println("[metal train-lora] saved ${saved} tensors to ${out_dir}/adapters.safetensors in ${tot_s.to_fixed(1)}s")
+  Ok(())
+}
+
+/// CLI entrypoint: `bin/metal train-grpo --model DIR --data JSONL --out DIR [--init-adapter FILE --ref-adapter FILE ...]`
+pub fn cmd_train_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
+  let model_dir = parse_flag(args, "--model", "")
+  let data_path = parse_flag(args, "--data", "")
+  let out_dir   = parse_flag(args, "--out", "grpo-out")
+  let init_ad   = parse_flag(args, "--init-adapter", "")
+  let ref_ad    = parse_flag(args, "--ref-adapter", init_ad)
+  let rank      = Int.parse(parse_flag(args, "--rank", "16")) ?? 16
+  let alpha     = Float.parse(parse_flag(args, "--alpha", "32.0")) ?? 32.0
+  let lr_max    = Float.parse(parse_flag(args, "--lr", "0.000005")) ?? 0.000005
+  let lr_min    = Float.parse(parse_flag(args, "--min-lr", "0.000001")) ?? 0.000001
+  let epochs    = Int.parse(parse_flag(args, "--epochs", "1")) ?? 1
+  let accum     = Int.parse(parse_flag(args, "--grad-accum", "4")) ?? 4
+  let max_len   = Int.parse(parse_flag(args, "--max-len", "1024")) ?? 1024
+  let clip_eps  = Float.parse(parse_flag(args, "--clip-eps", "0.2")) ?? 0.2
+  let kl_beta   = Float.parse(parse_flag(args, "--kl-beta", "0.08")) ?? 0.08
+  let max_gnorm = Float.parse(parse_flag(args, "--max-grad-norm", "1.0")) ?? 1.0
+
+  if model_dir.len() == 0 || data_path.len() == 0 {
+    return Err("usage: metal train-grpo --model DIR --data JSONL --out DIR [--init-adapter FILE --ref-adapter FILE --kl-beta 0.08]")
+  }
+
+  let t0 = clock.now()
+  let m = load_dense_checkpoint(fs, model_dir, max_len, rank, alpha)?
+  let samples = load_token_jsonl(fs, data_path, max_len)?
+  if samples.len() == 0 {
+    return Err("no valid GRPO rows found in ${data_path}")
+  }
+
+  // 1. Precompute reference log-probs under ref_adapter (or base model if empty)
+  if ref_ad.len() > 0 {
+    let _ = load_lora_safetensors(fs, ref_ad, m.all_loras())?
+  }
+  var ref_lps: List[List[Float]] = []
+  for sp in samples {
+    ref_lps.push(m.compute_token_logps(sp.ids, sp.targets)?)
+  }
+
+  // 2. Load init_adapter and precompute old_logp
+  var old_lps: List[List[Float]] = []
+  if init_ad == ref_ad {
+    old_lps = ref_lps
+  } else {
+    if init_ad.len() > 0 {
+      let _ = load_lora_safetensors(fs, init_ad, m.all_loras())?
+    }
+    for sp in samples {
+      old_lps.push(m.compute_token_logps(sp.ids, sp.targets)?)
+    }
+  }
+
+  let total_rows = samples.len() * epochs
+  let total_steps = (total_rows + accum - 1) / accum
+  stdio.println("[metal train-grpo] ${samples.len()} rows x ${epochs} epochs = ${total_steps} steps | kl_beta=${kl_beta} clip_eps=${clip_eps}")
+
+  var step = 0
+  for ep in 0..epochs {
+    var i = 0
+    while i < samples.len() {
+      step += 1
+      m.zero_grads()
+      let batch_end = if i + accum < samples.len() { i + accum } else { samples.len() }
+      let bsz = batch_end - i
+      var pg_sum = 0.0
+      var kl_sum = 0.0
+      var rat_sum = 0.0
+      var clp_sum = 0.0
+      for j in i..batch_end {
+        let sp = samples[j]
+        let met = m.backward_grpo(sp.ids, sp.targets, sp.mask, old_lps[j], ref_lps[j], sp.advantage, clip_eps, kl_beta, 1.0 / Float(bsz))?
+        pg_sum += met.pg_loss
+        kl_sum += met.kl
+        rat_sum += met.ratio
+        clp_sum += met.clipped_frac
+      }
+      let lr = cosine_lr(step - 1, total_steps, 1, lr_max, lr_min)
+      let gnorm = m.optimizer_step(lr, 0.0, max_gnorm, step)?
+      stdio.println("[GRPO ep=${ep + 1} ${step}/${total_steps}] pg=${(pg_sum / Float(bsz)).to_fixed(4)} kl=${(kl_sum / Float(bsz)).to_fixed(4)} ratio=${(rat_sum / Float(bsz)).to_fixed(3)} clip=${(clp_sum * 100.0 / Float(bsz)).to_fixed(1)}% gnorm=${gnorm.to_fixed(2)} lr=${lr.to_exp(2)}")
+      i = batch_end
+    }
+  }
+
+  let saved = save_lora_safetensors(fs, out_dir, m.all_loras(), rank, alpha)?
+  let tot_s = Float(clock.since(t0).millis()) / 1000.0
+  stdio.println("[metal train-grpo] saved ${saved} tensors to ${out_dir}/adapters.safetensors in ${tot_s.to_fixed(1)}s")
+  Ok(())
+}

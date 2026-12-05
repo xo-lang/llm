@@ -1,0 +1,406 @@
+// Universal architecture-agnostic Metal forward & linear-backward kernels for native Xo LoRA/GRPO training.
+// Pairs with `train_bwd.metal` to form a complete pure-Xo GPU autograd engine (F32, BF16, and MLX Q4).
+#include <metal_stdlib>
+using namespace metal;
+
+static inline float tf_bf(ushort h) {
+  return as_type<float>(uint(h) << 16);
+}
+
+static inline float tf_silu(float x) {
+  return x / (1.0f + exp(-x));
+}
+
+// ============================================================================
+// 1. Token Embedding Lookup: ids [T] -> out [T, H]
+// ============================================================================
+
+// p = [T, H]
+kernel void fwd_embed_f32(
+    device const uint  *ids [[buffer(0)]],
+    device const float *emb [[buffer(1)]],
+    device float       *out [[buffer(2)]],
+    constant uint      *p   [[buffer(30)]],
+    uint idx                [[thread_position_in_grid]]) {
+  uint T = p[0], H = p[1];
+  if (idx >= T * H) return;
+  uint t = idx / H;
+  uint d = idx % H;
+  out[idx] = emb[ulong(ids[t]) * ulong(H) + d];
+}
+
+// p = [T, H]
+kernel void fwd_embed_bf16(
+    device const uint   *ids [[buffer(0)]],
+    device const ushort *emb [[buffer(1)]],
+    device float        *out [[buffer(2)]],
+    constant uint       *p   [[buffer(30)]],
+    uint idx                 [[thread_position_in_grid]]) {
+  uint T = p[0], H = p[1];
+  if (idx >= T * H) return;
+  uint t = idx / H;
+  uint d = idx % H;
+  out[idx] = tf_bf(emb[ulong(ids[t]) * ulong(H) + d]);
+}
+
+// MLX 4-bit affine embedding (group_size = 64): p = [T, H]
+kernel void fwd_embed_q4(
+    device const uint   *ids    [[buffer(0)]],
+    device const uint   *w_q4   [[buffer(1)]],
+    device const ushort *scales [[buffer(2)]],
+    device const ushort *biases [[buffer(3)]],
+    device float        *out    [[buffer(4)]],
+    constant uint       *p      [[buffer(30)]],
+    uint idx                    [[thread_position_in_grid]]) {
+  uint T = p[0], H = p[1];
+  if (idx >= T * H) return;
+  uint t = idx / H;
+  uint d = idx % H;
+  uint tok = ids[t];
+  uint words_per_row = H >> 3;
+  uint groups_per_row = H >> 6;
+  uint word = w_q4[ulong(tok) * ulong(words_per_row) + (d >> 3)];
+  float q = float((word >> ((d & 7u) * 4u)) & 0xFu);
+  ulong goff = ulong(tok) * ulong(groups_per_row) + (d >> 6);
+  out[idx] = q * tf_bf(scales[goff]) + tf_bf(biases[goff]);
+}
+
+// ============================================================================
+// 2. RMSNorm Forward (standard `w` and Gemma/Qwen `(1 + w)` modes)
+//    x: [T, D], w: [D], y: [T, D]
+//    p = [T, D, as_type<uint>(eps), plus_one]
+//    Dispatch: grid = (T * 32, 1, 1), tg = (32, 1, 1)
+// ============================================================================
+kernel void fwd_rmsnorm(
+    device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device float       *y [[buffer(2)]],
+    constant uint      *p [[buffer(30)]],
+    uint gid              [[threadgroup_position_in_grid]],
+    uint lane             [[thread_index_in_simdgroup]]) {
+  uint T = p[0], D = p[1];
+  float eps = as_type<float>(p[2]);
+  uint plus_one = p[3];
+  if (gid >= T) return;
+
+  ulong row = ulong(gid) * ulong(D);
+  float ss = 0.0f;
+  for (uint d = lane; d < D; d += 32u) {
+    float xv = x[row + d];
+    ss += xv * xv;
+  }
+  ss = simd_sum(ss);
+  float inv_rms = rsqrt(ss / float(D) + eps);
+  for (uint d = lane; d < D; d += 32u) {
+    float g = plus_one ? (1.0f + w[d]) : w[d];
+    y[row + d] = x[row + d] * inv_rms * g;
+  }
+}
+
+// ============================================================================
+// 3. Universal Frozen Base Linear Forward (`y = x @ W^T`) & Backward (`dx += dy @ W`)
+//    Supports F32, BF16, and MLX 4-bit affine weights (group_size = 64).
+//    x: [T, D_in], W: [D_out, D_in], y: [T, D_out]
+//    p = [T, D_out, D_in, accumulate]
+// ============================================================================
+
+kernel void fwd_linear_f32(
+    device const float *x [[buffer(0)]],
+    device const float *W [[buffer(1)]],
+    device float       *y [[buffer(2)]],
+    constant uint      *p [[buffer(30)]],
+    uint idx              [[thread_position_in_grid]]) {
+  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
+  if (idx >= T * D_out) return;
+  uint t = idx / D_out;
+  uint o = idx % D_out;
+  ulong xoff = ulong(t) * ulong(D_in);
+  ulong woff = ulong(o) * ulong(D_in);
+  float acc = 0.0f;
+  for (uint k = 0u; k < D_in; k++) {
+    acc += x[xoff + k] * W[woff + k];
+  }
+  y[idx] = accum ? (y[idx] + acc) : acc;
+}
+
+kernel void fwd_linear_bf16(
+    device const float  *x [[buffer(0)]],
+    device const ushort *W [[buffer(1)]],
+    device float        *y [[buffer(2)]],
+    constant uint       *p [[buffer(30)]],
+    uint idx               [[thread_position_in_grid]]) {
+  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
+  if (idx >= T * D_out) return;
+  uint t = idx / D_out;
+  uint o = idx % D_out;
+  ulong xoff = ulong(t) * ulong(D_in);
+  ulong woff = ulong(o) * ulong(D_in);
+  float acc = 0.0f;
+  for (uint k = 0u; k < D_in; k++) {
+    acc += x[xoff + k] * tf_bf(W[woff + k]);
+  }
+  y[idx] = accum ? (y[idx] + acc) : acc;
+}
+
+kernel void fwd_linear_q4(
+    device const float  *x      [[buffer(0)]],
+    device const uint   *w_q4   [[buffer(1)]],
+    device const ushort *scales [[buffer(2)]],
+    device const ushort *biases [[buffer(3)]],
+    device float        *y      [[buffer(4)]],
+    constant uint       *p      [[buffer(30)]],
+    uint idx                    [[thread_position_in_grid]]) {
+  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
+  if (idx >= T * D_out) return;
+  uint t = idx / D_out;
+  uint o = idx % D_out;
+  uint words_per_row = D_in >> 3;
+  uint groups_per_row = D_in >> 6;
+  ulong xoff = ulong(t) * ulong(D_in);
+  ulong wrow = ulong(o) * ulong(words_per_row);
+  ulong grow = ulong(o) * ulong(groups_per_row);
+  float acc = 0.0f;
+  for (uint g = 0u; g < groups_per_row; g++) {
+    float sc = tf_bf(scales[grow + g]);
+    float bi = tf_bf(biases[grow + g]);
+    uint base_k = g << 6;
+    uint base_w = g << 3;
+    for (uint w = 0u; w < 8u; w++) {
+      uint pack = w_q4[wrow + base_w + w];
+      uint k0 = base_k + (w << 3);
+      for (uint n = 0u; n < 8u; n++) {
+        float val = float((pack >> (n * 4u)) & 0xFu) * sc + bi;
+        acc += x[xoff + k0 + n] * val;
+      }
+    }
+  }
+  y[idx] = accum ? (y[idx] + acc) : acc;
+}
+
+// Backward dx = dy @ W for F32 & BF16 (Q4 version is `bwd_q4_dx` in train_bwd.metal)
+// p = [T, D_out, D_in, accumulate]
+kernel void bwd_linear_f32_dx(
+    device const float *dy [[buffer(0)]],
+    device const float *W  [[buffer(1)]],
+    device float       *dx [[buffer(2)]],
+    constant uint      *p  [[buffer(30)]],
+    uint idx               [[thread_position_in_grid]]) {
+  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
+  if (idx >= T * D_in) return;
+  uint t = idx / D_in;
+  uint k = idx % D_in;
+  ulong dyoff = ulong(t) * ulong(D_out);
+  float acc = 0.0f;
+  for (uint o = 0u; o < D_out; o++) {
+    acc += dy[dyoff + o] * W[ulong(o) * ulong(D_in) + k];
+  }
+  dx[idx] = accum ? (dx[idx] + acc) : acc;
+}
+
+kernel void bwd_linear_bf16_dx(
+    device const float  *dy [[buffer(0)]],
+    device const ushort *W  [[buffer(1)]],
+    device float        *dx [[buffer(2)]],
+    constant uint       *p  [[buffer(30)]],
+    uint idx                [[thread_position_in_grid]]) {
+  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
+  if (idx >= T * D_in) return;
+  uint t = idx / D_in;
+  uint k = idx % D_in;
+  ulong dyoff = ulong(t) * ulong(D_out);
+  float acc = 0.0f;
+  for (uint o = 0u; o < D_out; o++) {
+    acc += dy[dyoff + o] * tf_bf(W[ulong(o) * ulong(D_in) + k]);
+  }
+  dx[idx] = accum ? (dx[idx] + acc) : acc;
+}
+
+// ============================================================================
+// 4. LoRA Forward Residual Add: y[t, o] += scale * sum_r h[t, r] * B[o, r]
+//    (Pair with `bwd_lora_h` to compute h = x @ A^T first!)
+//    p = [T, D_out, R, as_type<uint>(scale)]
+// ============================================================================
+kernel void fwd_lora_add(
+    device const float *h [[buffer(0)]],
+    device const float *B [[buffer(1)]],
+    device float       *y [[buffer(2)]],
+    constant uint      *p [[buffer(30)]],
+    uint idx              [[thread_position_in_grid]]) {
+  uint T = p[0], D_out = p[1], R = p[2];
+  float scale = as_type<float>(p[3]);
+  if (idx >= T * D_out) return;
+  uint t = idx / D_out;
+  uint o = idx % D_out;
+  ulong hoff = ulong(t) * ulong(R);
+  ulong boff = ulong(o) * ulong(R);
+  float acc = 0.0f;
+  for (uint r = 0u; r < R; r++) {
+    acc += h[hoff + r] * B[boff + r];
+  }
+  y[idx] += scale * acc;
+}
+
+// ============================================================================
+// 5. Half-Split RoPE Forward (exact inverse of `bwd_rope`, supports rot_dim <= D)
+//    x, y layout: [T, H, D]
+//    p = [T, H, D, rot_dim, as_type<uint>(theta)]
+// ============================================================================
+kernel void fwd_rope(
+    device const float *x [[buffer(0)]],
+    device float       *y [[buffer(1)]],
+    constant uint      *p [[buffer(30)]],
+    uint idx              [[thread_position_in_grid]]) {
+  uint T = p[0], H = p[1], D = p[2], rot = p[3];
+  float theta = as_type<float>(p[4]);
+  uint half_r = rot >> 1;
+  uint total_pairs = T * H * half_r;
+  if (idx >= total_pairs) return;
+
+  uint j = idx % half_r;
+  uint th = idx / half_r;
+  uint h = th % H;
+  uint t = th / H;
+
+  float inv_freq = pow(theta, -float(2u * j) / float(rot));
+  float ang = float(t) * inv_freq;
+  float c = cos(ang);
+  float s = sin(ang);
+
+  ulong base = (ulong(t) * ulong(H) + ulong(h)) * ulong(D);
+  float x0 = x[base + j];
+  float x1 = x[base + j + half_r];
+  y[base + j]          = x0 * c - x1 * s;
+  y[base + j + half_r] = x0 * s + x1 * c;
+  if (j == 0u && rot < D) {
+    for (uint d = rot; d < D; d++) {
+      y[base + d] = x[base + d];
+    }
+  }
+}
+
+// ============================================================================
+// 6. Causal GQA Attention Forward
+//    Q: [T, Hq, Hd], K: [T, Hkv, Hd], V: [T, Hkv, Hd] -> O: [T, Hq, Hd]
+//    p = [T, Hq, Hkv, Hd, as_type<uint>(scale)]
+//    Dispatch: grid = (T * Hq * 32, 1, 1), tg = (32, 1, 1)
+// ============================================================================
+kernel void fwd_attn(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device float       *O [[buffer(3)]],
+    constant uint      *p [[buffer(30)]],
+    uint gid              [[threadgroup_position_in_grid]],
+    uint lane             [[thread_index_in_simdgroup]]) {
+  uint T = p[0], Hq = p[1], Hkv = p[2], Hd = p[3];
+  float scale = as_type<float>(p[4]);
+  if (gid >= T * Hq) return;
+
+  uint t = gid / Hq;
+  uint h = gid % Hq;
+  uint kh = h / (Hq / Hkv);
+  ulong qbase = (ulong(t) * ulong(Hq) + ulong(h)) * ulong(Hd);
+
+  // Pass 1: find max score over causal positions s = 0..t
+  float mx = -INFINITY;
+  for (uint s = 0u; s <= t; s++) {
+    ulong kbase = (ulong(s) * ulong(Hkv) + ulong(kh)) * ulong(Hd);
+    float dot = 0.0f;
+    for (uint d = lane; d < Hd; d += 32u) {
+      dot += Q[qbase + d] * K[kbase + d];
+    }
+    float sc = simd_sum(dot) * scale;
+    mx = max(mx, sc);
+  }
+
+  // Pass 2: sum exp(sc - mx) and accumulate weighted V
+  float sum_e = 0.0f;
+  for (uint d = lane; d < Hd; d += 32u) {
+    O[qbase + d] = 0.0f;
+  }
+  for (uint s = 0u; s <= t; s++) {
+    ulong kbase = (ulong(s) * ulong(Hkv) + ulong(kh)) * ulong(Hd);
+    float dot = 0.0f;
+    for (uint d = lane; d < Hd; d += 32u) {
+      dot += Q[qbase + d] * K[kbase + d];
+    }
+    float w = exp(simd_sum(dot) * scale - mx);
+    sum_e += w;
+    for (uint d = lane; d < Hd; d += 32u) {
+      O[qbase + d] += w * V[kbase + d];
+    }
+  }
+  float inv_sum = 1.0f / sum_e;
+  for (uint d = lane; d < Hd; d += 32u) {
+    O[qbase + d] *= inv_sum;
+  }
+}
+
+// ============================================================================
+// 7. SwiGLU Forward & Elementwise Utilities
+// ============================================================================
+
+// m[i] = silu(g[i]) * u[i], p = [N]
+kernel void fwd_swiglu(
+    device const float *g [[buffer(0)]],
+    device const float *u [[buffer(1)]],
+    device float       *m [[buffer(2)]],
+    constant uint      *p [[buffer(30)]],
+    uint idx              [[thread_position_in_grid]]) {
+  uint N = p[0];
+  if (idx >= N) return;
+  m[idx] = tf_silu(g[idx]) * u[idx];
+}
+
+// out[i] = a[i] + b[i], p = [N]
+kernel void vec_add(
+    device const float *a   [[buffer(0)]],
+    device const float *b   [[buffer(1)]],
+    device float       *out [[buffer(2)]],
+    constant uint      *p   [[buffer(30)]],
+    uint idx                [[thread_position_in_grid]]) {
+  uint N = p[0];
+  if (idx >= N) return;
+  out[idx] = a[idx] + b[idx];
+}
+
+// dst[i] += src[i], p = [N]
+kernel void vec_add_inplace(
+    device float       *dst [[buffer(0)]],
+    device const float *src [[buffer(1)]],
+    constant uint      *p   [[buffer(30)]],
+    uint idx                [[thread_position_in_grid]]) {
+  uint N = p[0];
+  if (idx >= N) return;
+  dst[idx] += src[idx];
+}
+
+// Extract exact per-token log-probabilities for GRPO old_logp / ref_logp:
+//   logits: [T, V], targets: [T], out_lp: [T]
+//   p = [T, V]
+//   Dispatch: grid = (T * 32, 1, 1), tg = (32, 1, 1)
+kernel void fwd_token_logp(
+    device const float *logits  [[buffer(0)]],
+    device const uint  *targets [[buffer(1)]],
+    device float       *out_lp  [[buffer(2)]],
+    constant uint      *p       [[buffer(30)]],
+    uint gid                    [[threadgroup_position_in_grid]],
+    uint lane                   [[thread_index_in_simdgroup]]) {
+  uint T = p[0], V = p[1];
+  if (gid >= T) return;
+  ulong row = ulong(gid) * ulong(V);
+  float mx = -INFINITY;
+  for (uint v = lane; v < V; v += 32u) {
+    mx = max(mx, logits[row + v]);
+  }
+  mx = simd_max(mx);
+  float sum_e = 0.0f;
+  for (uint v = lane; v < V; v += 32u) {
+    sum_e += exp(logits[row + v] - mx);
+  }
+  float lse = mx + log(simd_sum(sum_e));
+  if (lane == 0u) {
+    uint tgt = targets[gid];
+    out_lp[gid] = ((tgt < V) ? logits[row + tgt] : 0.0f) - lse;
+  }
+}

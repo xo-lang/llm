@@ -1,0 +1,924 @@
+// Universal pure-Xo native Metal LoRA + GRPO training engine.
+// Supports F32, BF16, and 4-bit MLX affine quantized frozen base weights with
+// activation-checkpointed full-sequence forward+backward, masked SFT cross-entropy,
+// clipped-ratio + Schulman-K3 KL GRPO, global grad-norm clipping, cosine LR,
+// GPU AdamW, and MLX/PEFT-compatible `adapters.safetensors` export/import.
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/safetensors
+
+const K_TRAIN_FWD: Str = embed("kernels/train_fwd.metal")
+
+pub struct TrainFwdKernels {
+  pub embed_f32: Int
+  pub embed_bf16: Int
+  pub embed_q4: Int
+  pub rmsnorm: Int
+  pub linear_f32: Int
+  pub linear_bf16: Int
+  pub linear_q4: Int
+  pub bwd_lin_f32: Int
+  pub bwd_lin_bf16: Int
+  pub lora_add: Int
+  pub rope: Int
+  pub attn: Int
+  pub swiglu: Int
+  pub vec_add: Int
+  pub vec_add_ip: Int
+  pub token_logp: Int
+}
+
+pub fn train_fwd_src() -> Str {
+  metal_src(K_TRAIN_FWD, "train_fwd.metal", [])
+}
+
+pub fn load_train_fwd_kernels() -> TrainFwdKernels ! Str uses ffi {
+  let src = train_fwd_src()
+  Ok(TrainFwdKernels{
+    embed_f32:    mk_kernel(src, "fwd_embed_f32")?,
+    embed_bf16:   mk_kernel(src, "fwd_embed_bf16")?,
+    embed_q4:     mk_kernel(src, "fwd_embed_q4")?,
+    rmsnorm:      mk_kernel(src, "fwd_rmsnorm")?,
+    linear_f32:   mk_kernel(src, "fwd_linear_f32")?,
+    linear_bf16:  mk_kernel(src, "fwd_linear_bf16")?,
+    linear_q4:    mk_kernel(src, "fwd_linear_q4")?,
+    bwd_lin_f32:  mk_kernel(src, "bwd_linear_f32_dx")?,
+    bwd_lin_bf16: mk_kernel(src, "bwd_linear_bf16_dx")?,
+    lora_add:     mk_kernel(src, "fwd_lora_add")?,
+    rope:         mk_kernel(src, "fwd_rope")?,
+    attn:         mk_kernel(src, "fwd_attn")?,
+    swiglu:       mk_kernel(src, "fwd_swiglu")?,
+    vec_add:      mk_kernel(src, "vec_add")?,
+    vec_add_ip:   mk_kernel(src, "vec_add_inplace")?,
+    token_logp:   mk_kernel(src, "fwd_token_logp")?,
+  })
+}
+
+/// Frozen base weight representation (architecture & precision agnostic).
+pub enum BaseWeight {
+  F32(w: Int)
+  BF16(w: Int)
+  Q4(w: Int, scales: Int, biases: Int)
+}
+
+/// One trainable LoRA adapter pair (`y += scale * ((x @ A^T) @ B^T)`).
+/// Internal GPU layout: `A: [rank, d_in]`, `B: [d_out, rank]` (F32).
+pub struct LoraParam {
+  pub name: Str
+  pub d_in: Int
+  pub d_out: Int
+  pub rank: Int
+  pub scale: Float
+  pub a: Int
+  pub b: Int
+  pub da: Int
+  pub db: Int
+  pub ma: Int
+  pub va: Int
+  pub mb: Int
+  pub vb: Int
+}
+
+pub struct DenseTrainConfig {
+  pub hidden: Int
+  pub layers: Int
+  pub heads: Int
+  pub kv_heads: Int
+  pub head_dim: Int
+  pub inter: Int
+  pub vocab: Int
+  pub rot_dim: Int
+  pub eps: Float
+  pub theta: Float
+  pub plus_one_norm: Bool
+}
+
+pub struct DenseTrainLayer {
+  pub norm1: Int
+  pub norm2: Int
+  pub wq: BaseWeight
+  pub wk: BaseWeight
+  pub wv: BaseWeight
+  pub wo: BaseWeight
+  pub wgate: BaseWeight
+  pub wup: BaseWeight
+  pub wdown: BaseWeight
+  pub lq: LoraParam
+  pub lk: LoraParam
+  pub lv: LoraParam
+  pub lo: LoraParam
+  pub lgate: LoraParam
+  pub lup: LoraParam
+  pub ldown: LoraParam
+}
+
+pub struct GrpoStepMetrics {
+  pub pg_loss: Float
+  pub kl: Float
+  pub ratio: Float
+  pub clipped_frac: Float
+  pub total_loss: Float
+}
+
+pub struct DenseTrainModel {
+  pub cfg: DenseTrainConfig
+  pub max_t: Int
+  pub max_rank: Int
+  pub fks: TrainFwdKernels
+  pub bks: TrainBwdKernels
+  pub emb: BaseWeight
+  pub final_norm: Int
+  pub lm_head: BaseWeight
+  pub layers: List[DenseTrainLayer]
+  // Activation checkpoints: x_in[l] for l in 0..layers, plus final x_L
+  pub x_ckpt: List[Int]
+  pub x_final: Int
+  // Shared single-layer forward scratchpad (reused across all layers!)
+  pub s_ids: Int
+  pub s_targets: Int
+  pub s_mask: Int
+  pub s_old_lp: Int
+  pub s_ref_lp: Int
+  pub s_xn1: Int
+  pub s_q_pre: Int
+  pub s_q: Int
+  pub s_k_pre: Int
+  pub s_k: Int
+  pub s_v: Int
+  pub s_o: Int
+  pub s_xmid: Int
+  pub s_xn2: Int
+  pub s_g: Int
+  pub s_u: Int
+  pub s_m: Int
+  pub s_xf: Int
+  pub s_logits: Int
+  pub s_losses: Int
+  pub s_grpo_met: Int
+  // Shared single-layer backward scratchpad
+  pub s_dlogits: Int
+  pub s_dx: Int
+  pub s_dx_mid: Int
+  pub s_tmp_h: Int
+  pub s_dxn: Int
+  pub s_do: Int
+  pub s_dq_rot: Int
+  pub s_dk_rot: Int
+  pub s_dq: Int
+  pub s_dk: Int
+  pub s_dv: Int
+  pub s_dvec: Int
+  pub s_lse: Int
+  pub s_dm: Int
+  pub s_dg: Int
+  pub s_du: Int
+  pub s_lora_h: Int
+  pub s_lora_dh: Int
+}
+
+fn lcg_next(state: Int) -> Int {
+  (state * 1103515245 + 12345) % 2147483648
+}
+
+/// Create a LoRA parameter with standard Kaiming uniform `A` and zero `B`.
+/// If `init_b_nonzero` is true (useful for gradient checks), `B` also gets small deterministic values.
+pub fn new_lora_param(
+  name: Str,
+  d_in: Int,
+  d_out: Int,
+  rank: Int,
+  alpha: Float,
+  seed: Int,
+  init_b_nonzero: Bool,
+) -> LoraParam ! Str uses ffi {
+  let scale = alpha / Float(rank)
+  let bound = (1.0 / Float(d_in)).sqrt()
+  var st = if seed == 0 { 1337 } else { seed }
+  var a_vals: List[Float] = []
+  for _ in 0..(rank * d_in) {
+    st = lcg_next(st)
+    let u01 = Float(st & 0xFFFFFF) / Float(0x1000000)
+    a_vals.push((u01 * 2.0 - 1.0) * bound)
+  }
+  var b_vals: List[Float] = []
+  for _ in 0..(d_out * rank) {
+    if init_b_nonzero {
+      st = lcg_next(st)
+      let u01 = Float(st & 0xFFFFFF) / Float(0x1000000)
+      b_vals.push((u01 * 2.0 - 1.0) * 0.05)
+    } else {
+      b_vals.push(0.0)
+    }
+  }
+  Ok(LoraParam{
+    name: name,
+    d_in: d_in,
+    d_out: d_out,
+    rank: rank,
+    scale: scale,
+    a: gpu_alloc_f32(a_vals)?,
+    b: gpu_alloc_f32(b_vals)?,
+    da: gpu_alloc_zero_f32(rank * d_in)?,
+    db: gpu_alloc_zero_f32(d_out * rank)?,
+    ma: gpu_alloc_zero_f32(rank * d_in)?,
+    va: gpu_alloc_zero_f32(rank * d_in)?,
+    mb: gpu_alloc_zero_f32(d_out * rank)?,
+    vb: gpu_alloc_zero_f32(d_out * rank)?,
+  })
+}
+
+pub fn dispatch_base_embed(
+  fks: TrainFwdKernels,
+  ids: Int,
+  emb: BaseWeight,
+  out: Int,
+  t_len: Int,
+  hidden: Int,
+) uses ffi {
+  match emb {
+    BaseWeight.F32(w) =>
+      run_plain(fks.embed_f32, [ids, w, out], t_len * hidden, [u(t_len), u(hidden)])
+    BaseWeight.BF16(w) =>
+      run_plain(fks.embed_bf16, [ids, w, out], t_len * hidden, [u(t_len), u(hidden)])
+    BaseWeight.Q4(w, sc, bi) =>
+      run_plain(fks.embed_q4, [ids, w, sc, bi, out], t_len * hidden, [u(t_len), u(hidden)])
+  }
+}
+
+pub fn dispatch_base_linear_fwd(
+  fks: TrainFwdKernels,
+  x: Int,
+  w: BaseWeight,
+  y: Int,
+  t_len: Int,
+  d_out: Int,
+  d_in: Int,
+  accum: Bool,
+) uses ffi {
+  let ps = [u(t_len), u(d_out), u(d_in), u(if accum { 1 } else { 0 })]
+  match w {
+    BaseWeight.F32(wb) =>
+      run_plain(fks.linear_f32, [x, wb, y], t_len * d_out, ps)
+    BaseWeight.BF16(wb) =>
+      run_plain(fks.linear_bf16, [x, wb, y], t_len * d_out, ps)
+    BaseWeight.Q4(wb, sc, bi) =>
+      run_plain(fks.linear_q4, [x, wb, sc, bi, y], t_len * d_out, ps)
+  }
+}
+
+pub fn dispatch_base_linear_bwd_dx(
+  fks: TrainFwdKernels,
+  bks: TrainBwdKernels,
+  dy: Int,
+  w: BaseWeight,
+  dx: Int,
+  t_len: Int,
+  d_out: Int,
+  d_in: Int,
+  accum: Bool,
+) uses ffi {
+  let ps = [u(t_len), u(d_out), u(d_in), u(if accum { 1 } else { 0 })]
+  match w {
+    BaseWeight.F32(wb) =>
+      run_plain(fks.bwd_lin_f32, [dy, wb, dx], t_len * d_in, ps)
+    BaseWeight.BF16(wb) =>
+      run_plain(fks.bwd_lin_bf16, [dy, wb, dx], t_len * d_in, ps)
+    BaseWeight.Q4(wb, sc, bi) =>
+      dispatch_bwd_q4_dx(bks, dy, wb, sc, bi, dx, t_len, d_out, d_in, accum)
+  }
+}
+
+pub fn dispatch_fwd_lora_add(
+  fks: TrainFwdKernels,
+  bks: TrainBwdKernels,
+  x: Int,
+  lp: LoraParam,
+  h_scratch: Int,
+  y: Int,
+  t_len: Int,
+) uses ffi {
+  run_plain(bks.lora_h, [x, lp.a, h_scratch], t_len * lp.rank, [u(t_len), u(lp.d_in), u(lp.rank)])
+  run_plain(fks.lora_add, [h_scratch, lp.b, y], t_len * lp.d_out, [u(t_len), u(lp.d_out), u(lp.rank), fbits(lp.scale)])
+}
+
+pub fn dispatch_fwd_rmsnorm(
+  fks: TrainFwdKernels,
+  x: Int,
+  w: Int,
+  y: Int,
+  t_len: Int,
+  dim: Int,
+  eps: Float,
+  plus_one: Bool,
+) uses ffi {
+  run_simd1d(fks.rmsnorm, [x, w, y], t_len, [u(t_len), u(dim), fbits(eps), u(if plus_one { 1 } else { 0 })])
+}
+
+pub fn dispatch_fwd_rope(
+  fks: TrainFwdKernels,
+  x: Int,
+  y: Int,
+  t_len: Int,
+  heads: Int,
+  hd: Int,
+  rot_dim: Int,
+  theta: Float,
+) uses ffi {
+  let pairs = t_len * heads * (rot_dim / 2)
+  run_plain(fks.rope, [x, y], pairs, [u(t_len), u(heads), u(hd), u(rot_dim), fbits(theta)])
+}
+
+pub fn dispatch_fwd_attn(
+  fks: TrainFwdKernels,
+  q: Int,
+  k: Int,
+  v: Int,
+  o: Int,
+  t_len: Int,
+  hq: Int,
+  hkv: Int,
+  hd: Int,
+  scale: Float,
+) uses ffi {
+  run_simd1d(fks.attn, [q, k, v, o], t_len * hq, [u(t_len), u(hq), u(hkv), u(hd), fbits(scale)])
+}
+
+pub fn dispatch_fwd_swiglu(fks: TrainFwdKernels, g: Int, u_buf: Int, m: Int, n: Int) uses ffi {
+  run_plain(fks.swiglu, [g, u_buf, m], n, [u(n)])
+}
+
+pub fn dispatch_vec_add(fks: TrainFwdKernels, a: Int, b: Int, out: Int, n: Int) uses ffi {
+  run_plain(fks.vec_add, [a, b, out], n, [u(n)])
+}
+
+pub fn dispatch_vec_add_ip(fks: TrainFwdKernels, dst: Int, src: Int, n: Int) uses ffi {
+  run_plain(fks.vec_add_ip, [dst, src], n, [u(n)])
+}
+
+/// Allocate scratchpad & activation-checkpoint buffers for a DenseTrainModel.
+pub fn build_dense_train_model(
+  cfg: DenseTrainConfig,
+  max_t: Int,
+  max_rank: Int,
+  emb: BaseWeight,
+  final_norm: Int,
+  lm_head: BaseWeight,
+  layers: List[DenseTrainLayer],
+) -> DenseTrainModel ! Str uses ffi {
+  let fks = load_train_fwd_kernels()?
+  let bks = load_train_bwd_kernels()?
+  let q_dim = cfg.heads * cfg.head_dim
+  let kv_dim = cfg.kv_heads * cfg.head_dim
+
+  var x_ckpt: List[Int] = []
+  for _ in 0..cfg.layers {
+    x_ckpt.push(gpu_alloc_zero_f32(max_t * cfg.hidden)?)
+  }
+
+  Ok(DenseTrainModel{
+    cfg: cfg,
+    max_t: max_t,
+    max_rank: max_rank,
+    fks: fks,
+    bks: bks,
+    emb: emb,
+    final_norm: final_norm,
+    lm_head: lm_head,
+    layers: layers,
+    x_ckpt: x_ckpt,
+    x_final: gpu_alloc_zero_f32(max_t * cfg.hidden)?,
+    s_ids: gpu_alloc_zero_f32(max_t)?,
+    s_targets: gpu_alloc_zero_f32(max_t)?,
+    s_mask: gpu_alloc_zero_f32(max_t)?,
+    s_old_lp: gpu_alloc_zero_f32(max_t)?,
+    s_ref_lp: gpu_alloc_zero_f32(max_t)?,
+    s_xn1: gpu_alloc_zero_f32(max_t * cfg.hidden)?,
+    s_q_pre: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_q: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_k_pre: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_k: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_v: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_o: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_xmid: gpu_alloc_zero_f32(max_t * cfg.hidden)?,
+    s_xn2: gpu_alloc_zero_f32(max_t * cfg.hidden)?,
+    s_g: gpu_alloc_zero_f32(max_t * cfg.inter)?,
+    s_u: gpu_alloc_zero_f32(max_t * cfg.inter)?,
+    s_m: gpu_alloc_zero_f32(max_t * cfg.inter)?,
+    s_xf: gpu_alloc_zero_f32(max_t * cfg.hidden)?,
+    s_logits: gpu_alloc_zero_f32(max_t * cfg.vocab)?,
+    s_losses: gpu_alloc_zero_f32(max_t)?,
+    s_grpo_met: gpu_alloc_zero_f32(max_t * 4)?,
+    s_dlogits: gpu_alloc_zero_f32(max_t * cfg.vocab)?,
+    s_dx: gpu_alloc_zero_f32(max_t * cfg.hidden)?,
+    s_dx_mid: gpu_alloc_zero_f32(max_t * cfg.hidden)?,
+    s_tmp_h: gpu_alloc_zero_f32(max_t * cfg.hidden)?,
+    s_dxn: gpu_alloc_zero_f32(max_t * cfg.hidden)?,
+    s_do: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_dq_rot: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_dk_rot: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_dq: gpu_alloc_zero_f32(max_t * q_dim)?,
+    s_dk: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_dv: gpu_alloc_zero_f32(max_t * kv_dim)?,
+    s_dvec: gpu_alloc_zero_f32(max_t * cfg.heads)?,
+    s_lse: gpu_alloc_zero_f32(max_t * cfg.heads)?,
+    s_dm: gpu_alloc_zero_f32(max_t * cfg.inter)?,
+    s_dg: gpu_alloc_zero_f32(max_t * cfg.inter)?,
+    s_du: gpu_alloc_zero_f32(max_t * cfg.inter)?,
+    s_lora_h: gpu_alloc_zero_f32(max_t * max_rank)?,
+    s_lora_dh: gpu_alloc_zero_f32(max_t * max_rank)?,
+  })
+}
+
+/// Return a flat list of all trainable LoRA parameters across every layer.
+pub fn (m: DenseTrainModel) all_loras() -> List[LoraParam] {
+  var out: List[LoraParam] = []
+  for ly in m.layers {
+    out.push(ly.lq)
+    out.push(ly.lk)
+    out.push(ly.lv)
+    out.push(ly.lo)
+    out.push(ly.lgate)
+    out.push(ly.lup)
+    out.push(ly.ldown)
+  }
+  out
+}
+
+/// Zero all LoRA gradient accumulators (call before starting a new gradient-accumulation batch).
+pub fn (m: DenseTrainModel) zero_grads() uses ffi {
+  for lp in m.all_loras() {
+    mg.xg_zero(lp.da)
+    mg.xg_zero(lp.db)
+  }
+}
+
+/// Encode layer `l` forward pass into the open Metal batch, populating the shared scratchpad
+/// (`s_xn1`, `s_q`, `s_k`, `s_v`, `s_o`, `s_xmid`, `s_xn2`, `s_g`, `s_u`, `s_m`) and writing `x_out`.
+fn (m: DenseTrainModel) encode_layer_fwd(l: Int, x_in: Int, x_out: Int, t_len: Int) uses ffi {
+  let ly = m.layers[l]
+  let c = m.cfg
+  let q_dim = c.heads * c.head_dim
+  let kv_dim = c.kv_heads * c.head_dim
+  let attn_scale = 1.0 / Float(c.head_dim).sqrt()
+
+  // 1. Pre-attn RMSNorm
+  dispatch_fwd_rmsnorm(m.fks, x_in, ly.norm1, m.s_xn1, t_len, c.hidden, c.eps, c.plus_one_norm)
+
+  // 2. Q, K, V projections + LoRA
+  dispatch_base_linear_fwd(m.fks, m.s_xn1, ly.wq, m.s_q_pre, t_len, q_dim, c.hidden, false)
+  dispatch_fwd_lora_add(m.fks, m.bks, m.s_xn1, ly.lq, m.s_lora_h, m.s_q_pre, t_len)
+
+  dispatch_base_linear_fwd(m.fks, m.s_xn1, ly.wk, m.s_k_pre, t_len, kv_dim, c.hidden, false)
+  dispatch_fwd_lora_add(m.fks, m.bks, m.s_xn1, ly.lk, m.s_lora_h, m.s_k_pre, t_len)
+
+  dispatch_base_linear_fwd(m.fks, m.s_xn1, ly.wv, m.s_v, t_len, kv_dim, c.hidden, false)
+  dispatch_fwd_lora_add(m.fks, m.bks, m.s_xn1, ly.lv, m.s_lora_h, m.s_v, t_len)
+
+  // 3. RoPE on Q and K
+  dispatch_fwd_rope(m.fks, m.s_q_pre, m.s_q, t_len, c.heads, c.head_dim, c.rot_dim, c.theta)
+  dispatch_fwd_rope(m.fks, m.s_k_pre, m.s_k, t_len, c.kv_heads, c.head_dim, c.rot_dim, c.theta)
+
+  // 4. Causal GQA Attention
+  dispatch_fwd_attn(m.fks, m.s_q, m.s_k, m.s_v, m.s_o, t_len, c.heads, c.kv_heads, c.head_dim, attn_scale)
+
+  // 5. Output projection + LoRA + residual add
+  dispatch_base_linear_fwd(m.fks, m.s_o, ly.wo, m.s_tmp_h, t_len, c.hidden, q_dim, false)
+  dispatch_fwd_lora_add(m.fks, m.bks, m.s_o, ly.lo, m.s_lora_h, m.s_tmp_h, t_len)
+  dispatch_vec_add(m.fks, x_in, m.s_tmp_h, m.s_xmid, t_len * c.hidden)
+
+  // 6. Pre-MLP RMSNorm
+  dispatch_fwd_rmsnorm(m.fks, m.s_xmid, ly.norm2, m.s_xn2, t_len, c.hidden, c.eps, c.plus_one_norm)
+
+  // 7. SwiGLU MLP + LoRA + residual add
+  dispatch_base_linear_fwd(m.fks, m.s_xn2, ly.wgate, m.s_g, t_len, c.inter, c.hidden, false)
+  dispatch_fwd_lora_add(m.fks, m.bks, m.s_xn2, ly.lgate, m.s_lora_h, m.s_g, t_len)
+
+  dispatch_base_linear_fwd(m.fks, m.s_xn2, ly.wup, m.s_u, t_len, c.inter, c.hidden, false)
+  dispatch_fwd_lora_add(m.fks, m.bks, m.s_xn2, ly.lup, m.s_lora_h, m.s_u, t_len)
+
+  dispatch_fwd_swiglu(m.fks, m.s_g, m.s_u, m.s_m, t_len * c.inter)
+
+  dispatch_base_linear_fwd(m.fks, m.s_m, ly.wdown, m.s_tmp_h, t_len, c.hidden, c.inter, false)
+  dispatch_fwd_lora_add(m.fks, m.bks, m.s_m, ly.ldown, m.s_lora_h, m.s_tmp_h, t_len)
+  dispatch_vec_add(m.fks, m.s_xmid, m.s_tmp_h, x_out, t_len * c.hidden)
+}
+
+/// Encode full forward pass through all layers + final RMSNorm + LM head into open batch.
+fn (m: DenseTrainModel) encode_full_fwd(t_len: Int) uses ffi {
+  let c = m.cfg
+  dispatch_base_embed(m.fks, m.s_ids, m.emb, m.x_ckpt[0], t_len, c.hidden)
+  for l in 0..c.layers {
+    let x_out = if l + 1 < c.layers { m.x_ckpt[l + 1] } else { m.x_final }
+    m.encode_layer_fwd(l, m.x_ckpt[l], x_out, t_len)
+  }
+  dispatch_fwd_rmsnorm(m.fks, m.x_final, m.final_norm, m.s_xf, t_len, c.hidden, c.eps, c.plus_one_norm)
+  dispatch_base_linear_fwd(m.fks, m.s_xf, m.lm_head, m.s_logits, t_len, c.vocab, c.hidden, false)
+}
+
+/// Encode full activation-checkpointed backward pass starting from `s_dlogits`.
+fn (m: DenseTrainModel) encode_full_bwd(t_len: Int) uses ffi {
+  let c = m.cfg
+  let q_dim = c.heads * c.head_dim
+  let kv_dim = c.kv_heads * c.head_dim
+  let attn_scale = 1.0 / Float(c.head_dim).sqrt()
+
+  // LM head backward: dxf = dlogits @ W_head
+  dispatch_base_linear_bwd_dx(m.fks, m.bks, m.s_dlogits, m.lm_head, m.s_tmp_h, t_len, c.vocab, c.hidden, false)
+  // Final RMSNorm backward: dx = bwd_rmsnorm(x_final, final_norm, dxf)
+  dispatch_bwd_rmsnorm(m.bks, m.x_final, m.final_norm, m.s_tmp_h, m.s_dx, t_len, c.hidden, c.eps, c.plus_one_norm)
+
+  // Reverse layer loop with activation checkpointing
+  var l = c.layers - 1
+  while l >= 0 {
+    let ly = m.layers[l]
+    // Recompute layer `l` activations into shared scratchpad (discards output into s_xf)
+    m.encode_layer_fwd(l, m.x_ckpt[l], m.s_xf, t_len)
+
+    // --- MLP backward ---
+    // Down proj: dm = dx @ W_down + bwd_lora(m, dx, down)
+    dispatch_base_linear_bwd_dx(m.fks, m.bks, m.s_dx, ly.wdown, m.s_dm, t_len, c.hidden, c.inter, false)
+    dispatch_bwd_lora(m.bks, m.s_m, m.s_dx, ly.ldown.a, ly.ldown.b, m.s_lora_h, m.s_lora_dh, ly.ldown.da, ly.ldown.db, m.s_dm, t_len, c.inter, c.hidden, ly.ldown.rank, ly.ldown.scale)
+
+    // SwiGLU backward
+    dispatch_bwd_swiglu(m.bks, m.s_g, m.s_u, m.s_dm, m.s_dg, m.s_du, t_len * c.inter)
+
+    // Gate & Up projections -> accumulate into s_dxn
+    dispatch_base_linear_bwd_dx(m.fks, m.bks, m.s_dg, ly.wgate, m.s_dxn, t_len, c.inter, c.hidden, false)
+    dispatch_bwd_lora(m.bks, m.s_xn2, m.s_dg, ly.lgate.a, ly.lgate.b, m.s_lora_h, m.s_lora_dh, ly.lgate.da, ly.lgate.db, m.s_dxn, t_len, c.hidden, c.inter, ly.lgate.rank, ly.lgate.scale)
+
+    dispatch_base_linear_bwd_dx(m.fks, m.bks, m.s_du, ly.wup, m.s_dxn, t_len, c.inter, c.hidden, true)
+    dispatch_bwd_lora(m.bks, m.s_xn2, m.s_du, ly.lup.a, ly.lup.b, m.s_lora_h, m.s_lora_dh, ly.lup.da, ly.lup.db, m.s_dxn, t_len, c.hidden, c.inter, ly.lup.rank, ly.lup.scale)
+
+    // Pre-MLP RMSNorm backward + residual add: dx_mid = dx + bwd_rmsnorm(x_mid, norm2, dxn)
+    dispatch_bwd_rmsnorm(m.bks, m.s_xmid, ly.norm2, m.s_dxn, m.s_tmp_h, t_len, c.hidden, c.eps, c.plus_one_norm)
+    dispatch_vec_add(m.fks, m.s_dx, m.s_tmp_h, m.s_dx_mid, t_len * c.hidden)
+
+    // --- Attention backward ---
+    // O proj: do = dx_mid @ W_o + bwd_lora(o, dx_mid, lo)
+    dispatch_base_linear_bwd_dx(m.fks, m.bks, m.s_dx_mid, ly.wo, m.s_do, t_len, c.hidden, q_dim, false)
+    dispatch_bwd_lora(m.bks, m.s_o, m.s_dx_mid, ly.lo.a, ly.lo.b, m.s_lora_h, m.s_lora_dh, ly.lo.da, ly.lo.db, m.s_do, t_len, q_dim, c.hidden, ly.lo.rank, ly.lo.scale)
+
+    // Causal GQA attention backward: (q, k, v, o, do) -> (dq_rot, dk_rot, dv)
+    dispatch_bwd_attn(m.bks, m.s_q, m.s_k, m.s_v, m.s_o, m.s_do, m.s_dq_rot, m.s_dk_rot, m.s_dv, m.s_dvec, m.s_lse, t_len, c.heads, c.kv_heads, c.head_dim, attn_scale)
+
+    // RoPE backward on dq_rot and dk_rot
+    dispatch_bwd_rope(m.bks, m.s_dq_rot, m.s_dq, t_len, c.heads, c.head_dim, c.rot_dim, c.theta)
+    dispatch_bwd_rope(m.bks, m.s_dk_rot, m.s_dk, t_len, c.kv_heads, c.head_dim, c.rot_dim, c.theta)
+
+    // Q, K, V projections -> accumulate into s_dxn
+    dispatch_base_linear_bwd_dx(m.fks, m.bks, m.s_dq, ly.wq, m.s_dxn, t_len, q_dim, c.hidden, false)
+    dispatch_bwd_lora(m.bks, m.s_xn1, m.s_dq, ly.lq.a, ly.lq.b, m.s_lora_h, m.s_lora_dh, ly.lq.da, ly.lq.db, m.s_dxn, t_len, c.hidden, q_dim, ly.lq.rank, ly.lq.scale)
+
+    dispatch_base_linear_bwd_dx(m.fks, m.bks, m.s_dk, ly.wk, m.s_dxn, t_len, kv_dim, c.hidden, true)
+    dispatch_bwd_lora(m.bks, m.s_xn1, m.s_dk, ly.lk.a, ly.lk.b, m.s_lora_h, m.s_lora_dh, ly.lk.da, ly.lk.db, m.s_dxn, t_len, c.hidden, kv_dim, ly.lk.rank, ly.lk.scale)
+
+    dispatch_base_linear_bwd_dx(m.fks, m.bks, m.s_dv, ly.wv, m.s_dxn, t_len, kv_dim, c.hidden, true)
+    dispatch_bwd_lora(m.bks, m.s_xn1, m.s_dv, ly.lv.a, ly.lv.b, m.s_lora_h, m.s_lora_dh, ly.lv.da, ly.lv.db, m.s_dxn, t_len, c.hidden, kv_dim, ly.lv.rank, ly.lv.scale)
+
+    // Pre-attn RMSNorm backward + residual add: dx = dx_mid + bwd_rmsnorm(x_in[l], norm1, dxn)
+    dispatch_bwd_rmsnorm(m.bks, m.x_ckpt[l], ly.norm1, m.s_dxn, m.s_tmp_h, t_len, c.hidden, c.eps, c.plus_one_norm)
+    dispatch_vec_add(m.fks, m.s_dx_mid, m.s_tmp_h, m.s_dx, t_len * c.hidden)
+
+    l = l - 1
+  }
+}
+
+/// Forward-only: compute exact per-token log-probabilities `log softmax(logits[t])[targets[t]]` on GPU.
+pub fn (m: DenseTrainModel) compute_token_logps(ids: List[Int], targets: List[Int]) -> List[Float] ! Str uses ffi {
+  let t_len = ids.len()
+  if t_len == 0 || t_len > m.max_t || targets.len() != t_len {
+    return Err("invalid sequence length ${t_len} (max_t=${m.max_t})")
+  }
+  mg.xg_write_at(m.s_ids, 0, u32_to_bytes(ids))
+  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
+  mg.xg_begin()
+  m.encode_full_fwd(t_len)
+  run_simd1d(m.fks.token_logp, [m.s_logits, m.s_targets, m.s_losses], t_len, [u(t_len), u(m.cfg.vocab)])
+  if mg.xg_commit() < 0 {
+    return Err("compute_token_logps commit failed: ${mg.xg_last_error()}")
+  }
+  Ok(gpu_read_f32(m.s_losses, t_len))
+}
+
+/// Forward-only SFT masked cross-entropy loss (for evaluation and finite-difference checks).
+pub fn (m: DenseTrainModel) eval_sft_loss(ids: List[Int], targets: List[Int], mask: List[Float]) -> Float ! Str uses ffi {
+  let t_len = ids.len()
+  if t_len == 0 || t_len > m.max_t {
+    return Err("invalid sequence length ${t_len}")
+  }
+  var sup = 0.0
+  for mv in mask { sup += mv }
+  if sup <= 0.0 { return Ok(0.0) }
+  let inv_sup = 1.0 / sup
+  mg.xg_write_at(m.s_ids, 0, u32_to_bytes(ids))
+  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
+  mg.xg_write_at(m.s_mask, 0, f32_to_bytes(mask))
+  mg.xg_begin()
+  m.encode_full_fwd(t_len)
+  dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, t_len, m.cfg.vocab, inv_sup)
+  if mg.xg_commit() < 0 {
+    return Err("eval_sft_loss commit failed: ${mg.xg_last_error()}")
+  }
+  let losses = gpu_read_f32(m.s_losses, t_len)
+  var tot = 0.0
+  for lv in losses { tot += lv }
+  Ok(tot * inv_sup)
+}
+
+/// Forward + Backward for one SFT sequence; accumulates gradients into all LoRA `da`/`db` buffers.
+/// Multiply `loss_scale` by `1.0 / grad_accum_steps` when accumulating multiple sequences.
+pub fn (m: DenseTrainModel) backward_sft(
+  ids: List[Int],
+  targets: List[Int],
+  mask: List[Float],
+  loss_scale: Float,
+) -> Float ! Str uses ffi {
+  let t_len = ids.len()
+  if t_len == 0 || t_len > m.max_t {
+    return Err("invalid sequence length ${t_len}")
+  }
+  var sup = 0.0
+  for mv in mask { sup += mv }
+  if sup <= 0.0 { return Ok(0.0) }
+  let inv_sup = loss_scale / sup
+  mg.xg_write_at(m.s_ids, 0, u32_to_bytes(ids))
+  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
+  mg.xg_write_at(m.s_mask, 0, f32_to_bytes(mask))
+
+  mg.xg_begin()
+  m.encode_full_fwd(t_len)
+  dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, t_len, m.cfg.vocab, inv_sup)
+  m.encode_full_bwd(t_len)
+  if mg.xg_commit() < 0 {
+    return Err("backward_sft commit failed: ${mg.xg_last_error()}")
+  }
+  let losses = gpu_read_f32(m.s_losses, t_len)
+  var tot = 0.0
+  for lv in losses { tot += lv }
+  Ok(tot / sup)
+}
+
+/// Forward-only GRPO objective (for evaluation and finite-difference checks).
+pub fn (m: DenseTrainModel) eval_grpo_loss(
+  ids: List[Int],
+  targets: List[Int],
+  mask: List[Float],
+  old_lp: List[Float],
+  ref_lp: List[Float],
+  adv: Float,
+  clip_eps: Float,
+  kl_beta: Float,
+) -> GrpoStepMetrics ! Str uses ffi {
+  let t_len = ids.len()
+  var sup = 0.0
+  for mv in mask { sup += mv }
+  if sup <= 0.0 {
+    return Ok(GrpoStepMetrics{pg_loss: 0.0, kl: 0.0, ratio: 1.0, clipped_frac: 0.0, total_loss: 0.0})
+  }
+  let inv_sup = 1.0 / sup
+  mg.xg_write_at(m.s_ids, 0, u32_to_bytes(ids))
+  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
+  mg.xg_write_at(m.s_mask, 0, f32_to_bytes(mask))
+  mg.xg_write_at(m.s_old_lp, 0, f32_to_bytes(old_lp))
+  mg.xg_write_at(m.s_ref_lp, 0, f32_to_bytes(ref_lp))
+
+  mg.xg_begin()
+  m.encode_full_fwd(t_len)
+  dispatch_bwd_grpo(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, t_len, m.cfg.vocab, inv_sup, adv, clip_eps, kl_beta)
+  if mg.xg_commit() < 0 {
+    return Err("eval_grpo_loss commit failed: ${mg.xg_last_error()}")
+  }
+  let met = gpu_read_f32(m.s_grpo_met, t_len * 4)
+  var pg = 0.0
+  var kl = 0.0
+  var rat = 0.0
+  var clp = 0.0
+  for t in 0..t_len {
+    if mask[t] > 0.0 {
+      pg += met[t * 4 + 0] * mask[t]
+      kl += met[t * 4 + 1] * mask[t]
+      rat += met[t * 4 + 2] * mask[t]
+      clp += met[t * 4 + 3] * mask[t]
+    }
+  }
+  let pg_m = pg / sup
+  let kl_m = kl / sup
+  Ok(GrpoStepMetrics{
+    pg_loss: pg_m,
+    kl: kl_m,
+    ratio: rat / sup,
+    clipped_frac: clp / sup,
+    total_loss: pg_m + kl_beta * kl_m,
+  })
+}
+
+/// Forward + Backward for one GRPO trajectory; accumulates gradients into all LoRA `da`/`db` buffers.
+pub fn (m: DenseTrainModel) backward_grpo(
+  ids: List[Int],
+  targets: List[Int],
+  mask: List[Float],
+  old_lp: List[Float],
+  ref_lp: List[Float],
+  adv: Float,
+  clip_eps: Float,
+  kl_beta: Float,
+  loss_scale: Float,
+) -> GrpoStepMetrics ! Str uses ffi {
+  let t_len = ids.len()
+  var sup = 0.0
+  for mv in mask { sup += mv }
+  if sup <= 0.0 {
+    return Ok(GrpoStepMetrics{pg_loss: 0.0, kl: 0.0, ratio: 1.0, clipped_frac: 0.0, total_loss: 0.0})
+  }
+  let inv_sup = loss_scale / sup
+  mg.xg_write_at(m.s_ids, 0, u32_to_bytes(ids))
+  mg.xg_write_at(m.s_targets, 0, u32_to_bytes(targets))
+  mg.xg_write_at(m.s_mask, 0, f32_to_bytes(mask))
+  mg.xg_write_at(m.s_old_lp, 0, f32_to_bytes(old_lp))
+  mg.xg_write_at(m.s_ref_lp, 0, f32_to_bytes(ref_lp))
+
+  mg.xg_begin()
+  m.encode_full_fwd(t_len)
+  dispatch_bwd_grpo(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, t_len, m.cfg.vocab, inv_sup, adv, clip_eps, kl_beta)
+  m.encode_full_bwd(t_len)
+  if mg.xg_commit() < 0 {
+    return Err("backward_grpo commit failed: ${mg.xg_last_error()}")
+  }
+  let met = gpu_read_f32(m.s_grpo_met, t_len * 4)
+  var pg = 0.0
+  var kl = 0.0
+  var rat = 0.0
+  var clp = 0.0
+  for t in 0..t_len {
+    if mask[t] > 0.0 {
+      pg += met[t * 4 + 0] * mask[t]
+      kl += met[t * 4 + 1] * mask[t]
+      rat += met[t * 4 + 2] * mask[t]
+      clp += met[t * 4 + 3] * mask[t]
+    }
+  }
+  let pg_m = pg / sup
+  let kl_m = kl / sup
+  Ok(GrpoStepMetrics{
+    pg_loss: pg_m,
+    kl: kl_m,
+    ratio: rat / sup,
+    clipped_frac: clp / sup,
+    total_loss: pg_m + kl_beta * kl_m,
+  })
+}
+
+/// Global L2 grad-norm clipping + GPU AdamW step across all LoRA parameters.
+/// Zeros gradients after stepping and returns the pre-clip global gradient norm.
+pub fn (m: DenseTrainModel) optimizer_step(
+  lr: Float,
+  wd: Float,
+  max_grad_norm: Float,
+  step: Int,
+) -> Float ! Str uses ffi {
+  let loras = m.all_loras()
+  var sq_sum = 0.0
+  for lp in loras {
+    let ga = gpu_read_f32(lp.da, lp.rank * lp.d_in)
+    for v in ga { sq_sum += v * v }
+    let gb = gpu_read_f32(lp.db, lp.d_out * lp.rank)
+    for v in gb { sq_sum += v * v }
+  }
+  let gnorm = sq_sum.sqrt()
+  let grad_scale = if max_grad_norm > 0.0 && gnorm > max_grad_norm { max_grad_norm / (gnorm + 0.000001) } else { 1.0 }
+
+  mg.xg_begin()
+  for lp in loras {
+    dispatch_adamw(m.bks, lp.a, lp.da, lp.ma, lp.va, lp.rank * lp.d_in, lr, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
+    dispatch_adamw(m.bks, lp.b, lp.db, lp.mb, lp.vb, lp.d_out * lp.rank, lr, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
+  }
+  if mg.xg_commit() < 0 {
+    return Err("optimizer_step commit failed: ${mg.xg_last_error()}")
+  }
+  m.zero_grads()
+  Ok(gnorm)
+}
+
+/// Cosine learning rate schedule with linear warmup.
+pub fn cosine_lr(step: Int, total_steps: Int, warmup_steps: Int, lr_max: Float, lr_min: Float) -> Float {
+  if warmup_steps > 0 && step < warmup_steps {
+    return lr_max * Float(step + 1) / Float(warmup_steps)
+  }
+  let denom = if total_steps > warmup_steps { total_steps - warmup_steps } else { 1 }
+  let prog = Float(step - warmup_steps) / Float(denom)
+  let p = if prog < 0.0 { 0.0 } else if prog > 1.0 { 1.0 } else { prog }
+  let pi = 3.141592653589793
+  lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (pi * p).cos())
+}
+
+/// Save all LoRA adapters to MLX/PEFT-compatible `adapters.safetensors` + `adapter_config.json`.
+/// Transposes internal `A [R, D_in]` -> `[D_in, R]` and `B [D_out, R]` -> `[R, D_out]`
+/// so the output loads directly into `bin/metal serve --lora` and `mlx_lm.fuse`.
+pub fn save_lora_safetensors(
+  fs: Fs,
+  out_dir: Str,
+  loras: List[LoraParam],
+  rank: Int,
+  alpha: Float,
+) -> Int ! Str uses (fs.write, ffi) {
+  let _ = fs.create_dir_all(out_dir).ignore_err("ensure adapter output dir")
+  var header_entries: List[Str] = []
+  var payload = BytesBuilder.new()
+  var offset = 0
+
+  for lp in loras {
+    // 1. lora_a: transpose [R, D_in] -> [D_in, R]
+    let a_vals = gpu_read_f32(lp.a, lp.rank * lp.d_in)
+    var a_t: List[Float] = []
+    for k in 0..lp.d_in {
+      for r in 0..lp.rank {
+        a_t.push(a_vals[r * lp.d_in + k])
+      }
+    }
+    let a_bytes = f32_to_bytes(a_t)
+    let a_end = offset + a_bytes.len()
+    header_entries.push("\"${lp.name}.lora_a\":{\"dtype\":\"F32\",\"shape\":[${lp.d_in},${lp.rank}],\"data_offsets\":[${offset},${a_end}]}")
+    payload.write(a_bytes)
+    offset = a_end
+
+    // 2. lora_b: transpose [D_out, R] -> [R, D_out]
+    let b_vals = gpu_read_f32(lp.b, lp.d_out * lp.rank)
+    var b_t: List[Float] = []
+    for r in 0..lp.rank {
+      for o in 0..lp.d_out {
+        b_t.push(b_vals[o * lp.rank + r])
+      }
+    }
+    let b_bytes = f32_to_bytes(b_t)
+    let b_end = offset + b_bytes.len()
+    header_entries.push("\"${lp.name}.lora_b\":{\"dtype\":\"F32\",\"shape\":[${lp.rank},${lp.d_out}],\"data_offsets\":[${offset},${b_end}]}")
+    payload.write(b_bytes)
+    offset = b_end
+  }
+
+  let header_str = "{${header_entries.join(",")}}"
+  let header_bytes = header_str.bytes()
+  var out = BytesBuilder.with_capacity(8 + header_bytes.len() + offset)
+  out.write_le(header_bytes.len(), 8)
+  out.write(header_bytes)
+  out.write(payload.freeze())
+
+  match fs.write("${out_dir}/adapters.safetensors", out.freeze()) {
+    Ok(_) => {}
+    Err(e) => return Err("write adapters.safetensors: ${e}")
+  }
+  let scale = alpha / Float(rank)
+  let cfg_json = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":${rank},\"alpha\":${alpha},\"scale\":${scale},\"dropout\":0.0}}\n"
+  match fs.write("${out_dir}/adapter_config.json", cfg_json.bytes()) {
+    Ok(_) => {}
+    Err(e) => return Err("write adapter_config.json: ${e}")
+  }
+  Ok(loras.len() * 2)
+}
+
+/// Load existing MLX/PEFT `adapters.safetensors` weights into matching `LoraParam` buffers.
+pub fn load_lora_safetensors(fs: Fs, adapter_path: Str, loras: List[LoraParam]) -> Int ! Str uses (fs.read, ffi) {
+  let sf = match safetensors.load(fs, adapter_path) {
+    Ok(f) => f
+    Err(e) => return Err("load safetensors ${adapter_path}: ${e.display()}")
+  }
+  var loaded = 0
+  for lp in loras {
+    match sf.get("${lp.name}.lora_a") {
+      Some(ta) => {
+        let vals = match sf.floats(ta) {
+          Ok(v) => v
+          Err(e) => return Err("read ${lp.name}.lora_a: ${e.display()}")
+        }
+        // Transpose [D_in, R] -> internal [R, D_in]
+        var a_int: List[Float] = []
+        for r in 0..lp.rank {
+          for k in 0..lp.d_in {
+            a_int.push(Float(vals[k * lp.rank + r]))
+          }
+        }
+        mg.xg_write_at(lp.a, 0, f32_to_bytes(a_int))
+        loaded += 1
+      }
+      None => {}
+    }
+    match sf.get("${lp.name}.lora_b") {
+      Some(tb) => {
+        let vals = match sf.floats(tb) {
+          Ok(v) => v
+          Err(e) => return Err("read ${lp.name}.lora_b: ${e.display()}")
+        }
+        // Transpose [R, D_out] -> internal [D_out, R]
+        var b_int: List[Float] = []
+        for o in 0..lp.d_out {
+          for r in 0..lp.rank {
+            b_int.push(Float(vals[r * lp.d_out + o]))
+          }
+        }
+        mg.xg_write_at(lp.b, 0, f32_to_bytes(b_int))
+        loaded += 1
+      }
+      None => {}
+    }
+  }
+  Ok(loaded)
+}

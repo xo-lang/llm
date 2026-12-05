@@ -1,0 +1,345 @@
+// End-to-end real-GPU tests for the universal pure-Xo Metal LoRA + GRPO trainer (`train_lora.xo`).
+// Verifies full 2-layer transformer SFT & GRPO finite-difference gradient parity (<1e-3),
+// multi-step GPU AdamW convergence, and MLX-compatible `adapters.safetensors` round-trip.
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/safetensors
+
+const TRAIN_LORA_XO: Str = embed("train_lora.xo")
+
+fn det_floats(n: Int, seed: Int, scale: Float) -> List[Float] {
+  var st = seed % 2147483648
+  var out: List[Float] = []
+  for _ in 0..n {
+    st = (st * 1103515245 + 12345) % 2147483648
+    let u01 = Float(st & 0xFFFFFF) / Float(0x1000000)
+    out.push((u01 * 2.0 - 1.0) * scale)
+  }
+  out
+}
+
+fn make_tiny_2layer_model(init_b_nonzero: Bool, plus_one_norm: Bool) -> DenseTrainModel ! Str uses ffi {
+  let cfg = DenseTrainConfig{
+    hidden: 8,
+    layers: 2,
+    heads: 2,
+    kv_heads: 1,
+    head_dim: 4,
+    inter: 12,
+    vocab: 10,
+    rot_dim: 4,
+    eps: 0.000001,
+    theta: 10000.0,
+    plus_one_norm: plus_one_norm,
+  }
+  let q_dim = cfg.heads * cfg.head_dim
+  let kv_dim = cfg.kv_heads * cfg.head_dim
+  let rank = 2
+  let alpha = 4.0
+
+  let emb = BaseWeight.F32(gpu_alloc_f32(det_floats(cfg.vocab * cfg.hidden, 101, 0.35))?)
+  let final_norm = gpu_alloc_f32(det_floats(cfg.hidden, 102, 0.15))?
+  let lm_head = BaseWeight.F32(gpu_alloc_f32(det_floats(cfg.vocab * cfg.hidden, 103, 0.3))?)
+
+  var layers: List[DenseTrainLayer] = []
+  for l in 0..cfg.layers {
+    let s = 1000 + l * 100
+    let pfx = "model.layers.${l}"
+    let ly = DenseTrainLayer{
+      norm1: gpu_alloc_f32(det_floats(cfg.hidden, s + 1, 0.15))?,
+      norm2: gpu_alloc_f32(det_floats(cfg.hidden, s + 2, 0.15))?,
+      wq:    BaseWeight.F32(gpu_alloc_f32(det_floats(q_dim * cfg.hidden, s + 3, 0.25))?),
+      wk:    BaseWeight.F32(gpu_alloc_f32(det_floats(kv_dim * cfg.hidden, s + 4, 0.25))?),
+      wv:    BaseWeight.F32(gpu_alloc_f32(det_floats(kv_dim * cfg.hidden, s + 5, 0.25))?),
+      wo:    BaseWeight.F32(gpu_alloc_f32(det_floats(cfg.hidden * q_dim, s + 6, 0.25))?),
+      wgate: BaseWeight.F32(gpu_alloc_f32(det_floats(cfg.inter * cfg.hidden, s + 7, 0.25))?),
+      wup:   BaseWeight.F32(gpu_alloc_f32(det_floats(cfg.inter * cfg.hidden, s + 8, 0.25))?),
+      wdown: BaseWeight.F32(gpu_alloc_f32(det_floats(cfg.hidden * cfg.inter, s + 9, 0.25))?),
+      lq:    new_lora_param("${pfx}.self_attn.q_proj", cfg.hidden, q_dim, rank, alpha, s + 21, init_b_nonzero)?,
+      lk:    new_lora_param("${pfx}.self_attn.k_proj", cfg.hidden, kv_dim, rank, alpha, s + 22, init_b_nonzero)?,
+      lv:    new_lora_param("${pfx}.self_attn.v_proj", cfg.hidden, kv_dim, rank, alpha, s + 23, init_b_nonzero)?,
+      lo:    new_lora_param("${pfx}.self_attn.o_proj", q_dim, cfg.hidden, rank, alpha, s + 24, init_b_nonzero)?,
+      lgate: new_lora_param("${pfx}.mlp.gate_proj", cfg.hidden, cfg.inter, rank, alpha, s + 25, init_b_nonzero)?,
+      lup:   new_lora_param("${pfx}.mlp.up_proj", cfg.hidden, cfg.inter, rank, alpha, s + 26, init_b_nonzero)?,
+      ldown: new_lora_param("${pfx}.mlp.down_proj", cfg.inter, cfg.hidden, rank, alpha, s + 27, init_b_nonzero)?,
+    }
+    layers.push(ly)
+  }
+
+  build_dense_train_model(cfg, 16, rank, emb, final_norm, lm_head, layers)
+}
+
+fn check_buf_fd_sft(
+  m: DenseTrainModel,
+  param_buf: Int,
+  grad_buf: Int,
+  n: Int,
+  ids: List[Int],
+  targets: List[Int],
+  mask: List[Float],
+  check_idx: Int,
+) -> Float ! Str uses ffi {
+  let vals = gpu_read_f32(param_buf, n)
+  let grads = gpu_read_f32(grad_buf, n)
+  let eps = 0.001
+  var vp = vals.clone()
+  vp[check_idx] = vp[check_idx] + eps
+  mg.xg_write_at(param_buf, 0, f32_to_bytes(vp))
+  let lp = m.eval_sft_loss(ids, targets, mask)?
+
+  var vm = vals.clone()
+  vm[check_idx] = vm[check_idx] - eps
+  mg.xg_write_at(param_buf, 0, f32_to_bytes(vm))
+  let lm = m.eval_sft_loss(ids, targets, mask)?
+
+  // Restore original parameter values
+  mg.xg_write_at(param_buf, 0, f32_to_bytes(vals))
+  let fd = (lp - lm) / (2.0 * eps)
+  abs_f(grads[check_idx] - fd)
+}
+
+fn check_buf_fd_grpo(
+  m: DenseTrainModel,
+  param_buf: Int,
+  grad_buf: Int,
+  n: Int,
+  ids: List[Int],
+  targets: List[Int],
+  mask: List[Float],
+  old_lp: List[Float],
+  ref_lp: List[Float],
+  adv: Float,
+  clip_eps: Float,
+  kl_beta: Float,
+  check_idx: Int,
+) -> Float ! Str uses ffi {
+  let vals = gpu_read_f32(param_buf, n)
+  let grads = gpu_read_f32(grad_buf, n)
+  let eps = 0.001
+  var vp = vals.clone()
+  vp[check_idx] = vp[check_idx] + eps
+  mg.xg_write_at(param_buf, 0, f32_to_bytes(vp))
+  let mp = m.eval_grpo_loss(ids, targets, mask, old_lp, ref_lp, adv, clip_eps, kl_beta)?
+
+  var vm = vals.clone()
+  vm[check_idx] = vm[check_idx] - eps
+  mg.xg_write_at(param_buf, 0, f32_to_bytes(vm))
+  let mm_res = m.eval_grpo_loss(ids, targets, mask, old_lp, ref_lp, adv, clip_eps, kl_beta)?
+
+  mg.xg_write_at(param_buf, 0, f32_to_bytes(vals))
+  let fd = (mp.total_loss - mm_res.total_loss) / (2.0 * eps)
+  abs_f(grads[check_idx] - fd)
+}
+
+test "train_fwd.metal declares exact kernels train_lora.xo loads and all compile on Metal" {
+  expect(kernel_names(K_TRAIN_FWD).sort()) == asked_names(TRAIN_LORA_XO).sort()
+  let fks = load_train_fwd_kernels()?
+  expect(fks.embed_f32 > 0) == true
+  expect(fks.token_logp > 0) == true
+}
+
+test "GPU 2-layer transformer end-to-end SFT backward matches finite differences across layers 0 and 1" {
+  let m = make_tiny_2layer_model(true, true)?
+  let ids = [1, 4, 2, 7]
+  let targets = [4, 2, 7, 3]
+  let mask = [0.0, 1.0, 1.0, 1.0]
+
+  m.zero_grads()
+  let loss = m.backward_sft(ids, targets, mask, 1.0)?
+  expect(loss > 0.5) == true
+
+  // Check Layer 1 (closest to loss) AND Layer 0 (full chain through Layer 1 Attn + MLP + RMSNorm + RoPE!)
+  let ly0 = m.layers[0]
+  let ly1 = m.layers[1]
+  expect(check_buf_fd_sft(m, ly1.ldown.b, ly1.ldown.db, ly1.ldown.d_out * ly1.ldown.rank, ids, targets, mask, 3)? < 0.001) == true
+  expect(check_buf_fd_sft(m, ly1.lgate.a, ly1.lgate.da, ly1.lgate.rank * ly1.lgate.d_in, ids, targets, mask, 5)? < 0.001) == true
+  expect(check_buf_fd_sft(m, ly1.lo.b,    ly1.lo.db,    ly1.lo.d_out * ly1.lo.rank, ids, targets, mask, 2)? < 0.001) == true
+  expect(check_buf_fd_sft(m, ly1.lq.a,    ly1.lq.da,    ly1.lq.rank * ly1.lq.d_in, ids, targets, mask, 7)? < 0.001) == true
+  expect(check_buf_fd_sft(m, ly0.ldown.a, ly0.ldown.da, ly0.ldown.rank * ly0.ldown.d_in, ids, targets, mask, 4)? < 0.001) == true
+  expect(check_buf_fd_sft(m, ly0.lup.b,   ly0.lup.db,   ly0.lup.d_out * ly0.lup.rank, ids, targets, mask, 6)? < 0.001) == true
+  expect(check_buf_fd_sft(m, ly0.lo.a,    ly0.lo.da,    ly0.lo.rank * ly0.lo.d_in, ids, targets, mask, 3)? < 0.001) == true
+  expect(check_buf_fd_sft(m, ly0.lq.b,    ly0.lq.db,    ly0.lq.d_out * ly0.lq.rank, ids, targets, mask, 1)? < 0.001) == true
+  expect(check_buf_fd_sft(m, ly0.lk.a,    ly0.lk.da,    ly0.lk.rank * ly0.lk.d_in, ids, targets, mask, 2)? < 0.001) == true
+  expect(check_buf_fd_sft(m, ly0.lv.b,    ly0.lv.db,    ly0.lv.d_out * ly0.lv.rank, ids, targets, mask, 5)? < 0.001) == true
+}
+
+test "GPU 2-layer transformer end-to-end GRPO backward matches finite differences across layers 0 and 1" {
+  let m = make_tiny_2layer_model(true, true)?
+  let ids = [2, 5, 1, 8]
+  let targets = [5, 1, 8, 6]
+  let mask = [0.0, 1.0, 1.0, 1.0]
+
+  let base_lp = m.compute_token_logps(ids, targets)?
+  var old_lp: List[Float] = []
+  var ref_lp: List[Float] = []
+  for i in 0..base_lp.len() {
+    old_lp.push(base_lp[i] - 0.04)
+    ref_lp.push(base_lp[i] + 0.07)
+  }
+  let adv = 1.15
+  let clip_eps = 0.2
+  let kl_beta = 0.08
+
+  m.zero_grads()
+  let met = m.backward_grpo(ids, targets, mask, old_lp, ref_lp, adv, clip_eps, kl_beta, 1.0)?
+  expect(met.kl >= 0.0) == true
+  expect(met.ratio > 0.9 && met.ratio < 1.2) == true
+
+  let ly0 = m.layers[0]
+  let ly1 = m.layers[1]
+  expect(check_buf_fd_grpo(m, ly1.ldown.b, ly1.ldown.db, ly1.ldown.d_out * ly1.ldown.rank, ids, targets, mask, old_lp, ref_lp, adv, clip_eps, kl_beta, 2)? < 0.001) == true
+  expect(check_buf_fd_grpo(m, ly1.lq.a,    ly1.lq.da,    ly1.lq.rank * ly1.lq.d_in, ids, targets, mask, old_lp, ref_lp, adv, clip_eps, kl_beta, 4)? < 0.001) == true
+  expect(check_buf_fd_grpo(m, ly0.lgate.b, ly0.lgate.db, ly0.lgate.d_out * ly0.lgate.rank, ids, targets, mask, old_lp, ref_lp, adv, clip_eps, kl_beta, 3)? < 0.001) == true
+  expect(check_buf_fd_grpo(m, ly0.lk.a,    ly0.lk.da,    ly0.lk.rank * ly0.lk.d_in, ids, targets, mask, old_lp, ref_lp, adv, clip_eps, kl_beta, 1)? < 0.001) == true
+}
+
+test "GPU native Metal SFT and GRPO training loops converge and safetensors round-trip is bit-exact" {
+  let m = make_tiny_2layer_model(false, true)?
+  let ids = [1, 3, 5, 7, 2]
+  let targets = [3, 5, 7, 2, 9]
+  let mask = [0.0, 1.0, 1.0, 1.0, 1.0]
+
+  // 1. SFT multi-step GPU AdamW convergence
+  let loss0 = m.eval_sft_loss(ids, targets, mask)?
+  var last_loss = loss0
+  for step in 1..21 {
+    m.zero_grads()
+    last_loss = m.backward_sft(ids, targets, mask, 1.0)?
+    let gnorm = m.optimizer_step(0.05, 0.0, 1.0, step)?
+    expect(gnorm >= 0.0) == true
+  }
+  expect(last_loss < loss0 * 0.5) == true
+
+  // 2. GRPO shifts positive-advantage logp UP and negative-advantage logp DOWN
+  let pos_ids = [2, 4, 6]
+  let pos_tgt = [4, 6, 8]
+  let neg_ids = [1, 2, 3]
+  let neg_tgt = [2, 3, 4]
+  let m3 = [1.0, 1.0, 1.0]
+  let ref_pos = m.compute_token_logps(pos_ids, pos_tgt)?
+  let ref_neg = m.compute_token_logps(neg_ids, neg_tgt)?
+  let pos_lp0 = ref_pos[0] + ref_pos[1] + ref_pos[2]
+  let neg_lp0 = ref_neg[0] + ref_neg[1] + ref_neg[2]
+
+  for step in 21..31 {
+    m.zero_grads()
+    let _ = m.backward_grpo(pos_ids, pos_tgt, m3, ref_pos, ref_pos, 1.0, 0.2, 0.05, 0.5)?
+    let _ = m.backward_grpo(neg_ids, neg_tgt, m3, ref_neg, ref_neg, -1.0, 0.2, 0.05, 0.5)?
+    let _ = m.optimizer_step(0.02, 0.0, 1.0, step)?
+  }
+  let pos_after = m.compute_token_logps(pos_ids, pos_tgt)?
+  let neg_after = m.compute_token_logps(neg_ids, neg_tgt)?
+  expect((pos_after[0] + pos_after[1] + pos_after[2]) > pos_lp0) == true
+  expect((neg_after[0] + neg_after[1] + neg_after[2]) < neg_lp0) == true
+
+  // 3. MLX/PEFT-compatible adapters.safetensors save -> reload round-trip
+  let tmp_dir = "/tmp/xo_metal_lora_rt_test"
+  let saved = save_lora_safetensors(os.fs, tmp_dir, m.all_loras(), 2, 4.0)?
+  expect(saved) == 28
+  let sf = match safetensors.load(os.fs, "${tmp_dir}/adapters.safetensors") {
+    Ok(f) => f
+    Err(e) => fault("load failed: ${e.display()}")
+  }
+  // Verify MLX transposed shapes: lora_a = [D_in, R], lora_b = [R, D_out]
+  match sf.get("model.layers.0.self_attn.q_proj.lora_a") {
+    Some(ta) => expect(ta.shape) == [8, 2]
+    None => fault("missing layer 0 q_proj.lora_a")
+  }
+  match sf.get("model.layers.1.mlp.down_proj.lora_b") {
+    Some(tb) => expect(tb.shape) == [2, 8]
+    None => fault("missing layer 1 down_proj.lora_b")
+  }
+
+  let m2 = make_tiny_2layer_model(false, true)?
+  let loaded = load_lora_safetensors(os.fs, "${tmp_dir}/adapters.safetensors", m2.all_loras())?
+  expect(loaded) == 28
+  let lp1 = m.compute_token_logps(ids, targets)?
+  let lp2 = m2.compute_token_logps(ids, targets)?
+  expect(max_abs_diff(lp1, lp2) < 0.00001) == true
+}
+
+fn write_bf16_safetensors_ckpt(fs: Fs, dir: Str) -> () ! Str uses fs.write {
+  let _ = fs.create_dir_all(dir).ignore_err("mkdir synthetic bf16 ckpt")
+  let cfg = "{\"model_type\":\"llama\",\"hidden_size\":8,\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":4,\"intermediate_size\":12,\"vocab_size\":10,\"rms_norm_eps\":1e-6,\"rope_theta\":10000.0,\"tie_word_embeddings\":true}\n"
+  match fs.write("${dir}/config.json", cfg.bytes()) {
+    Ok(_) => {}
+    Err(e) => return Err("write config.json: ${e}")
+  }
+
+  let specs: List[(Str, Str, List[Int], Int)] = [
+    ("model.embed_tokens.weight", "BF16", [10, 8], 201),
+    ("model.norm.weight", "F32", [8], 202),
+    ("model.layers.0.input_layernorm.weight", "F32", [8], 203),
+    ("model.layers.0.post_attention_layernorm.weight", "F32", [8], 204),
+    ("model.layers.0.self_attn.q_proj.weight", "BF16", [8, 8], 205),
+    ("model.layers.0.self_attn.k_proj.weight", "BF16", [4, 8], 206),
+    ("model.layers.0.self_attn.v_proj.weight", "BF16", [4, 8], 207),
+    ("model.layers.0.self_attn.o_proj.weight", "BF16", [8, 8], 208),
+    ("model.layers.0.mlp.gate_proj.weight", "BF16", [12, 8], 209),
+    ("model.layers.0.mlp.up_proj.weight", "BF16", [12, 8], 210),
+    ("model.layers.0.mlp.down_proj.weight", "BF16", [8, 12], 211),
+  ]
+
+  var headers: List[Str] = []
+  var payload = BytesBuilder.new()
+  var off = 0
+  for (name, dtype, shape, seed) in specs {
+    var cnt = 1
+    var sh_parts: List[Str] = []
+    for d in shape {
+      cnt = cnt * d
+      sh_parts.push("${d}")
+    }
+    let vals = det_floats(cnt, seed, 0.25)
+    let raw = if dtype == "BF16" {
+      var u16s: List[Int] = []
+      for v in vals { u16s.push(f32_to_bf16_u16(v)) }
+      u16_to_bytes(u16s)
+    } else {
+      f32_to_bytes(vals)
+    }
+    let end = off + raw.len()
+    headers.push("\"${name}\":{\"dtype\":\"${dtype}\",\"shape\":[${sh_parts.join(",")}],\"data_offsets\":[${off},${end}]}")
+    payload.write(raw)
+    off = end
+  }
+  let hstr = "{${headers.join(",")}}"
+  let hb = hstr.bytes()
+  var out = BytesBuilder.with_capacity(8 + hb.len() + off)
+  out.write_le(hb.len(), 8)
+  out.write(hb)
+  out.write(payload.freeze())
+  match fs.write("${dir}/model.safetensors", out.freeze()) {
+    Ok(_) => Ok(())
+    Err(e) => Err("write model.safetensors: ${e}")
+  }
+}
+
+test "GPU load_dense_checkpoint loads BF16 tied-embedding HF model and runs end-to-end SFT + GRPO CLI" {
+  let ckpt_dir = "/tmp/xo_metal_bf16_ckpt_test"
+  write_bf16_safetensors_ckpt(os.fs, ckpt_dir)?
+  let m = load_dense_checkpoint(os.fs, ckpt_dir, 16, 2, 4.0)?
+  expect(m.cfg.hidden) == 8
+  expect(m.cfg.layers) == 1
+  expect(m.all_loras().len()) == 7
+
+  // Write tiny SFT + GRPO token JSONL datasets and drive cmd_train_lora + cmd_train_grpo!
+  let sft_data = "${ckpt_dir}/sft.jsonl"
+  let sft_rows = "{\"tokens\":[1,2,3,4,5],\"mask\":[0,1,1,1,1]}\n{\"tokens\":[2,4,6,8,1],\"mask\":[0,1,1,1,1]}\n"
+  match os.fs.write(sft_data, sft_rows.bytes()) {
+    Ok(_) => {}
+    Err(e) => fault("write sft.jsonl: ${e}")
+  }
+  let sft_out = "${ckpt_dir}/sft_adapter"
+  cmd_train_lora(os.fs, os.stdio, os.clock, ["train-lora", "--model", ckpt_dir, "--data", sft_data, "--out", sft_out, "--rank", "2", "--alpha", "4.0", "--lr", "0.05", "--steps", "4", "--grad-accum", "2", "--max-len", "16"])?
+  expect(os.fs.exists("${sft_out}/adapters.safetensors")?) == true
+
+  let grpo_data = "${ckpt_dir}/grpo.jsonl"
+  let grpo_rows = "{\"tokens\":[1,2,3,4,5],\"mask\":[0,1,1,1,1],\"advantage\":1.0}\n{\"tokens\":[2,4,6,8,1],\"mask\":[0,1,1,1,1],\"advantage\":-1.0}\n"
+  match os.fs.write(grpo_data, grpo_rows.bytes()) {
+    Ok(_) => {}
+    Err(e) => fault("write grpo.jsonl: ${e}")
+  }
+  let grpo_out = "${ckpt_dir}/grpo_adapter"
+  cmd_train_grpo(os.fs, os.stdio, os.clock, ["train-grpo", "--model", ckpt_dir, "--data", grpo_data, "--out", grpo_out, "--init-adapter", "${sft_out}/adapters.safetensors", "--ref-adapter", "${sft_out}/adapters.safetensors", "--rank", "2", "--alpha", "4.0", "--lr", "0.01", "--epochs", "1", "--grad-accum", "2", "--max-len", "16"])?
+  expect(os.fs.exists("${grpo_out}/adapters.safetensors")?) == true
+}
