@@ -113,7 +113,7 @@ Set `XO_VULKAN_DEVICE` to pick a specific GPU index on multi-GPU systems (discre
 Both `metal serve` and `vulkan serve` expose the same HTTP server (`engine/chat/`):
 
 - **OpenAI:** `POST /v1/chat/completions` (streaming, tool calling, `reasoning_content`), `GET /v1/models`
-- **Anthropic:** `POST /v1/messages` (streaming, tool use, thinking blocks)
+- **Anthropic:** `POST /v1/messages` and `POST /v1/messages/count_tokens` (streaming, tool use, thinking blocks, prompt KV-cache reuse)
 - **Dynamic LoRA hot-loading:** `POST /v1/lora` with `{"dir": "/path/to/adapter"}` (or `{"dir": ""}` to unload)
 - **Diagnostics:** `GET /stats`
 
@@ -157,13 +157,74 @@ Qwen3-Coder (XML), and Gemma 4 (`call:NAME{...}`), activating only inside
 `"strict_tools": false`, or require strictly with `"strict_tools": true` /
 `xo-agent --strict-tools`).
 
-### Coding Agent (`agent/`)
+## Using with Claude Code and other harnesses
 
-Run the native Xo agent against either `metal serve`, `vulkan serve`, or any
-OpenAI/Anthropic-compatible server:
+Start the local server once (Metal on macOS or Vulkan on Windows/Linux). For multi-turn coding agents, give the model enough context (`XO_QWEN_POS=65536` on Metal or `XO_VULKAN_CTX=32768` on Vulkan):
 
 ```sh
-./bin/agent run --workspace /path/to/project --api openai --llm http://127.0.0.1:8089/v1 --model qwen3 --xo xo "Fix the failing test and run xo test ./..."
+# macOS (Metal):
+XO_QWEN_POS=65536 ./bin/metal serve MODEL_DIR 127.0.0.1:8089
+
+# Linux (Vulkan):
+XO_VULKAN_CTX=32768 ./bin/vulkan serve /path/to/model.gguf 127.0.0.1:8089 1
+```
+
+Optional server-side guards for thinking models in long agent loops: `XO_THINKING_BUDGET=3072` (caps `<think>` tokens per turn) and `XO_REPEAT_BREAKER=1` (breaks repetition loops).
+
+### Claude Code (Anthropic Messages API)
+
+Because `metal serve` and `vulkan serve` natively implement `POST /v1/messages` and `POST /v1/messages/count_tokens` (including SSE streaming, tool use, thinking blocks, and prompt KV-cache reuse), Claude Code connects directly with no proxy:
+
+```sh
+ANTHROPIC_BASE_URL=http://127.0.0.1:8089 \
+ANTHROPIC_AUTH_TOKEN=local \
+ANTHROPIC_API_KEY=local \
+  claude --model local
+```
+
+Or run a single non-interactive prompt:
+
+```sh
+ANTHROPIC_BASE_URL=http://127.0.0.1:8089 ANTHROPIC_AUTH_TOKEN=local \
+  claude --model local -p "Summarize the architecture of this repo."
+```
+
+The server ignores the auth token value and serves the loaded local model regardless of the `--model` string (you can also set `ANTHROPIC_MODEL=local` or `ANTHROPIC_DEFAULT_SONNET_MODEL=local` in your shell).
+
+### OpenAI-compatible harnesses (Codex, Aider, OpenCode, Cline, Continue, Cursor)
+
+Point any OpenAI-compatible coding harness or editor extension at `http://127.0.0.1:8089/v1` with any dummy API key and the model ID returned by `GET /v1/models`:
+
+```sh
+# OpenAI env-based CLIs (generic):
+OPENAI_BASE_URL=http://127.0.0.1:8089/v1 OPENAI_API_KEY=local ...
+
+# Aider:
+OPENAI_API_BASE=http://127.0.0.1:8089/v1 OPENAI_API_KEY=local \
+  aider --model openai/local
+
+# OpenAI Codex CLI (using a custom provider pointing to 127.0.0.1:8089/v1):
+codex -c model_provider=local \
+  -c model_providers.local.name=local \
+  -c model_providers.local.base_url=http://127.0.0.1:8089/v1 \
+  -c model_providers.local.env_key=OPENAI_API_KEY \
+  -m local
+```
+
+For GUI harnesses (**Cline**, **Roo Code**, **Continue**, **OpenCode**, **Cursor**), select **OpenAI Compatible** as the provider, set **Base URL** to `http://127.0.0.1:8089/v1`, **API Key** to `local`, and **Model** to `local` (or the model ID from `curl http://127.0.0.1:8089/v1/models`).
+
+### Built-in Coding Agent (`agent/`)
+
+Run the native pure-Xo agent (`bin/agent`, see [agent/README.md](agent/README.md)) against `metal serve`, `vulkan serve`, or any external Anthropic/OpenAI-compatible server (`llama-server`, Ollama, vLLM):
+
+```sh
+# Against bin/metal serve or bin/vulkan serve (Anthropic /v1/messages, default):
+./bin/agent run --workspace /path/to/project --llm http://127.0.0.1:8089/v1 --model local --xo xo \
+  "Fix the failing test and run xo test ./..."
+
+# Using the OpenAI /v1/chat/completions endpoint instead:
+./bin/agent run --workspace /path/to/project --api openai --llm http://127.0.0.1:8089/v1 --model local --xo xo \
+  "Fix the failing test and run xo test ./..."
 ```
 
 ## Native Metal Training & Fusion vs. Python / MLX
