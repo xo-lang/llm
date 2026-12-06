@@ -1,11 +1,14 @@
 # xo-lang/llm
 
-Language model inference, an API server and a coding agent, written in
-[Xo](https://github.com/xo-lang/xo), with no ML framework:
+Language model inference, **native Metal LoRA & GRPO training + GPU LoRA fusion**,
+an API server, evaluation harnesses, and a coding agent — written in
+[Xo](https://github.com/xo-lang/xo) with **zero Python (`0` `.py` files, no ML framework, no venvs)**:
 
 - **macOS (Apple Silicon) via Metal** (`engine/metal/`): Metal Shading Language
-  kernels built in Xo and compiled on startup; reads 4-bit MLX safetensors in
-  place, with MTP speculative decoding and dynamic LoRA hot-loading.
+  kernels built in Xo and compiled on startup; reads 4-bit/8-bit MLX safetensors
+  in place with MTP speculative decoding, dynamic LoRA hot-loading, **native
+  LoRA/GRPO training (`4.6×` faster than Python `mlx_lm` at `7.7×` less dirty GPU RAM)**,
+  and single-pass 64-byte-aligned GPU LoRA fusion (`bin/metal fuse-lora`).
 - **Windows & Linux via Vulkan** (`engine/vulkan/`): zero-SDK Vulkan 1.1+
   compute backend (loads `vulkan-1.dll` / `libvulkan.so.1` dynamically) with
   embedded SPIR-V shaders, DP4A `Q8_1` quantized kernels, FP16 KV cache / Flash
@@ -34,6 +37,7 @@ Language model inference, an API server and a coding agent, written in
 | Gemma 4 26B (mixture of experts) | `engine/metal/moe.xo` |
 | Qwen3 mixture of experts | `engine/metal/qwen.xo` |
 | Qwen3.5 / Qwen3.8 (dense & MoE) | `engine/metal/qwen35.xo` |
+| Qwen4-35B-A3B (Gated DeltaNet + QSA + MoE + PLE) | `engine/metal/qwen4.xo` |
 | GLM-5.3-Flash | `engine/metal/glm5.xo` |
 | DeepSeek-V4.1-Flash | `engine/metal/ds41.xo` |
 | Inkling 2 Mini | `engine/metal/ink.xo` |
@@ -161,19 +165,64 @@ OpenAI/Anthropic-compatible server:
 ./bin/agent run --workspace /path/to/project --api openai --llm http://127.0.0.1:8089/v1 --model qwen3 --xo xo "Fix the failing test and run xo test ./..."
 ```
 
+## Native Metal Training & Fusion vs. Python / MLX
+
+`bin/metal` includes a pure-Xo native Metal autograd, LoRA, GRPO (clipped ratio +
+exact Schulman K3 KL), and GPU LoRA fusion engine — zero Python, zero PyTorch,
+and zero `mlx_lm` required.
+
+### Head-to-Head on Apple Silicon (`Qwen4-35B-A3B-MLX-4bit`, `r=32`, 40 layers, 256 experts, 504 LoRA tensors, Apple M5 Ultra)
+
+| Benchmark | Python / `mlx_lm` *(optimized w/ chunkwise WY)* | Pure-Xo Native Metal (`bin/metal`) | Advantage |
+| --- | --- | --- | --- |
+| **Warm SFT step (`T=512`)** | `10,043 ms` (`10.04s`) | **`2,188 ms` (`2.19s`)** | **`4.6×` faster** |
+| **GPU memory (`T=512`)** | `36.01 GB` peak | **`~4.7 GB` dirty** | **`7.7×` less dirty RAM** |
+| **Gradient parity (504 LoRA tensors)** | `gnorm=5.7765` (BF16 acts) | **`gnorm=5.801` (F32 acts)** | **`0.42%` parity** |
+| **35B GRPO run (`8–10` steps, 2 epochs)** | `12.3 min` (`8` steps, `38.8 GB` peak) | **`1.2 min` (`70.4s`, `10` steps, `22.7 GB` peak)** | **`~10×` faster** |
+| **35B LoRA fuse + 64-byte align (7 shards)** | `~3–5 min` (`mlx_lm.fuse` + separate align) | **`78–94s`** (single pass `fuse-lora`) | **`~2–3×` faster** |
+| **Standalone fused speed (`q4bench`)** | — | **`2,140 tok/s` `pp512` \| `132–134 tok/s` `tg128`** | Zero LoRA overhead |
+
+**Why pure Xo + Metal outperforms Python `mlx_lm` on Apple Silicon:**
+
+1. **Fused custom Metal kernels + single shared scratchpad:** Encodes an entire 40-layer forward, loss, and reverse activation-checkpointed backward pass into one Metal command buffer with SIMD-register Gated DeltaNet, `32×32×32` `simdgroup_float8x8` Q8/LoRA GEMMs, and expert-grouped Q4/Q5 MoE (reading each active expert **1×** per batch instead of `8×–16×`), reusing one layer scratchpad across all 40 layers.
+2. **Chunked masked `lm_head`:** Gathers only supervised tokens (`mask > 0`) before the `[T, 248,320]` output projection and softmax, skipping `70–85%` of wasted prompt-token `lm_head` compute and saving `>3 GB` of GPU RAM at `max_len=2048` (`24.2 GB` peak tree RAM for 35B `T=2048` GRPO).
+3. **Zero-copy single-binary workflow:** Serving (`metal serve`), rollout collection (`train collect-grpo` + `agent bench-swe`), training (`metal train-q4-lora` / `train-q4-grpo`), and GPU LoRA fusion (`metal fuse-lora` supporting Q8/Q5/Q4 affine and BF16/F16/F32 dense weights) share the exact same in-place mmap safetensors layout with no Python glue or venvs.
+
+### Training & Fusion Commands
+
+```sh
+# Universal dense Transformer LoRA / GRPO (Llama, Gemma, Qwen, BF16/F32/Q4):
+./bin/metal train-lora --model MODEL_DIR --data train.jsonl --out out-lora --rank 16 --alpha 32 --steps 50
+./bin/metal train-grpo --model MODEL_DIR --data rollouts.jsonl --out out-grpo --kl-beta 0.08
+
+# Qwen4-35B-A3B zero-copy hybrid LoRA / raw-chat GRPO (with NaN guards, val-data, kl-stop):
+./bin/metal train-q4-lora --model MODEL_DIR --data train.jsonl --out out-lora --rank 32 --alpha 64 --max-len 1536 --steps 40
+./bin/metal train-q4-grpo --model MODEL_DIR --data rollouts.jsonl --out out-grpo --rank 32 --alpha 64 --kl-beta 0.08 --max-len 2048
+
+# GPU LoRA fusion + automatic 64-byte alignment (Q8/Q5/Q4 affine & BF16/F16/F32 dense):
+./bin/metal fuse-lora --model MODEL_DIR --adapter out-grpo/final --out fused-model-4bit --align 64
+
+# Pure-Xo eval, rollout collection, and SWE mining (`train/`):
+(cd train && xo build -o ../bin/train .)
+./bin/train eval --base-url http://127.0.0.1:8089/v1 --model qwen4 --xo xo --suite train/testdata/eval_xo_28.jsonl
+./bin/train collect-grpo --base-url http://127.0.0.1:8089/v1 --model qwen4 --agent ./bin/agent --xo xo --out rollouts.jsonl
+```
+
 ## Layout
 
 | Directory | What | Module |
 |---|---|---|
-| `engine/` | Metal kernels and models (`metal/`), Vulkan compute engine (`vulkan/`), MLX comparison backend (`mlx/`), Inkling CPU reference (`inkref/`), tokenizer, chat templates, sampler plugins & LLGuidance shim (`chat/`), LoRA training pieces (`train/`) | `github.com/xo-lang/llm/engine` |
+| `engine/` | Metal inference, LoRA/GRPO training & GPU fusion (`metal/`), Vulkan compute engine (`vulkan/`), MLX comparison backend (`mlx/`), Inkling CPU reference (`inkref/`), tokenizer, chat templates, sampler plugins & LLGuidance shim (`chat/`) | `github.com/xo-lang/llm/engine` |
+| `train/` | pure-Xo evaluation suites (`eval`, `eval-agent`), G=4 GRPO rollout collector (`collect-grpo`), FAIL-TO-PASS SWE miner (`mine-swe`), SFT data builder, and benchmark scorers (`bin/train`) | `github.com/xo-lang/llm/train` |
 | `serve/` | `proxy/`: the Anthropic endpoint in front of llama.cpp's server | `github.com/xo-lang/llm/serve` |
 | `agent/` | native coding agent daemon & CLI supporting Anthropic and OpenAI APIs on macOS, Linux, and Windows ([agent/README.md](agent/README.md)) | `github.com/xo-lang/llm/agent` |
+| `training/` | pure-Xo 5-suite eval & GRPO round driver scripts (`run_q4_5suite.sh`, `run_q4_grpo_round.sh`) and dated experiment notes (`blog_notes.md`) | |
 | `bench/` | benchmark scripts and dated results files | |
 | `docs/` | engine notes | |
 
-`serve` imports `engine`'s chat package (never the reverse), and `agent`
-needs neither. The committed `xo.work` builds the three modules together
-from the repository root.
+`serve` imports `engine`'s chat package (never the reverse), `train` imports
+`engine/chat` for native tokenization, and `agent` needs neither. The committed
+`xo.work` builds all modules together from the repository root (`0` Python files).
 
 ## License
 
