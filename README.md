@@ -1,19 +1,20 @@
 # xo-lang/llm
 
-Language model inference, **native Metal LoRA & GRPO training + GPU LoRA fusion**,
-an API server, evaluation harnesses, and a coding agent — written in
-[Xo](https://github.com/xo-lang/xo) with **zero Python (`0` `.py` files, no ML framework, no venvs)**:
+The end-to-end pure-[Xo](https://github.com/xo-lang/xo) LLM stack (**zero Python — `0` `.py` files, no ML framework, no venvs**). This repository is a monorepo covering four layers that work together:
 
-- **macOS (Apple Silicon) via Metal** (`engine/metal/`): Metal Shading Language
-  kernels built in Xo and compiled on startup; reads 4-bit/8-bit MLX safetensors
-  in place with MTP speculative decoding, dynamic LoRA hot-loading, **native
-  LoRA/GRPO training (`4.6×` faster than Python `mlx_lm` at `7.7×` less dirty GPU RAM)**,
-  and single-pass 64-byte-aligned GPU LoRA fusion (`bin/metal fuse-lora`).
-- **Windows & Linux via Vulkan** (`engine/vulkan/`): zero-SDK Vulkan 1.1+
-  compute backend (loads `vulkan-1.dll` / `libvulkan.so.1` dynamically) with
-  embedded SPIR-V shaders, DP4A `Q8_1` quantized kernels, FP16 KV cache / Flash
-  Attention 2, GGUF (`Q4_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`) and safetensors
-  loading, and dynamic LoRA hot-loading.
+## What’s in this repository
+
+1. **Inference, Training & Fusion Engines (`engine/`)**
+   - **macOS (Apple Silicon) via Metal (`engine/metal/`):** Metal Shading Language kernels built in Xo and compiled on startup; reads 4-bit/8-bit MLX safetensors in place with continuous batched decode (`Q4Slot` + `Q4.step_many`), MTP speculative decoding, dynamic LoRA hot-loading, **native LoRA/GRPO training (`4.6×` faster than Python `mlx_lm` at `7.7×` less dirty GPU RAM)**, and single-pass 64-byte-aligned GPU LoRA fusion (`bin/metal fuse-lora`).
+   - **Windows & Linux via Vulkan (`engine/vulkan/`):** zero-SDK Vulkan 1.1+ compute backend (loads `vulkan-1.dll` / `libvulkan.so.1` dynamically) with embedded SPIR-V shaders, DP4A `Q8_1` quantized kernels, FP16 KV cache / Flash Attention 2, GGUF (`Q4_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`) and safetensors loading, and dynamic LoRA hot-loading.
+   - **Shared API Server, Tokenizers & Constrained Decoding (`engine/chat/`, `serve/`):** OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) HTTP server, chat templates, tool-call parsers, sampler plugins, optional LLGuidance grammar constraining, and `serve/proxy/` for `llama.cpp`.
+2. **Coding-Agent Harness & Daemon (`agent/`)**
+   - A standalone, model-agnostic coding-agent CLI and background daemon (`bin/agent`, see [agent/README.md](agent/README.md)) with workspace-confined tools (`Read`, `Grep`, `Glob`, `Edit` with auto `xo check`/`xo test`, `Write`, `Bash`, `Checkpoint`, `Scratchpad`, `Memory`, `MCP`, subagents).
+   - **Why it lives in `xo-lang/llm`:** it runs against `bin/metal serve`, `bin/vulkan serve`, or any OpenAI/Anthropic server (`llama-server`, Ollama, vLLM), and doubles as the SWE-bench evaluation & multi-turn GRPO trajectory harness (`bin/agent bench-swe`) for training Xo coding models in one zero-Python loop. It has no dependency on `engine/` or `serve/` and can be built and used independently.
+3. **Evaluation, Rollout Collection & SWE Mining (`train/`, `training/`)**
+   - Pure-Xo benchmark runners (`eval`, `eval-agent`), parallel `G=4` GRPO rollout collector (`collect-grpo`), FAIL-TO-PASS SWE commit miner (`mine-swe`), verified Xo drill/eval suites (`train/testdata/`), 5-suite eval scripts (`training/run_q4_5suite.sh`), and experiment logs ([training/blog_notes.md](training/blog_notes.md)).
+4. **Benchmarks & Playbook (`bench/`, `docs/`)**
+   - Throughput/precision benchmarks and dated results (`bench/`), plus our distilled training, Metal, and agent-harness learnings ([docs/training-and-harness-playbook.md](docs/training-and-harness-playbook.md)).
 
 ## Requirements
 
