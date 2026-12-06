@@ -17,9 +17,14 @@ Whenever a bug is fixed in the inference engine, tokenizer, chat template, sampl
 - **Metal / Vulkan engines (`engine/metal/kernels_test.xo`, `engine/vulkan/`):** verify kernel declarations/bindings (e.g., 256-dim `q35flash` vs 128-dim `qwflash`), batching contracts (`feed()` uses batched `read()`, `ahead()` returns one prediction per stepped token), and deterministic math helpers (`q4_ngram_mults`).
 - **Model parity:** before trusting any new engine or prefill path on benchmarks, verify exact greedy token parity against `mlx_lm` on both short prompts and long prompts (`>256` tokens, base + dynamic LoRA).
 
-## 3. Verification & Git Hygiene
+## 3. Documenting Experiment, Engine & Harness Learnings (Required)
+After every training round, engine optimization, harness change, or benchmark evaluation:
+1. **Chronological experiment log (`training/blog_notes.md`):** Append a dated Update entry with the exact commands/hyperparameters, 5-suite scores (`eval_xo`, `repair`, `holdout`, `agent`, `SWE-20`), server-log audit (`stop`/`length`/`errors`, peak RAM), and key failure takeaways—including failed/overfit ablations.
+2. **Distilled playbook (`docs/training-and-harness-playbook.md`):** Read this before designing new training rounds or harness edits, and update it whenever a run establishes a new benchmark record, confirms a generalizable lesson, or uncovers a new failure mode/anti-pattern.
+3. **Component docs (`agent/README.md`, `training/README.md`, `README.md`):** Keep architecture notes, CLI flags, and headline benchmark tables synchronized whenever harness behavior, training commands, or champion records change.
+
+## 4. Verification & Git Hygiene
 - Run `./scripts/check.sh <path-to-xo>` (with `MLX_DIR` set on macOS) before every push. Never rebuild `libxometal.dylib` while a live `bin/metal serve` process is running.
 - Keep `main` history linear; never force-push or rewrite `main`.
 - Keep machine-specific paths, home-directory paths, credentials, and secrets out of tracked files and commit messages.
-- Log every benchmark, engine optimization, and training round (with exact commands/hyperparameters, metrics, and takeaways) in `training/blog_notes.md`.
 - Keep temporary model downloads, adapters, datasets, and eval outputs inside gitignored `training/work/`.

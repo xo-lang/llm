@@ -217,9 +217,9 @@ and zero `mlx_lm` required.
 | `train/` | pure-Xo evaluation suites (`eval`, `eval-agent`), G=4 GRPO rollout collector (`collect-grpo`), FAIL-TO-PASS SWE miner (`mine-swe`), SFT data builder, and benchmark scorers (`bin/train`) | `github.com/xo-lang/llm/train` |
 | `serve/` | `proxy/`: the Anthropic endpoint in front of llama.cpp's server | `github.com/xo-lang/llm/serve` |
 | `agent/` | native coding agent daemon & CLI supporting Anthropic and OpenAI APIs on macOS, Linux, and Windows ([agent/README.md](agent/README.md)) | `github.com/xo-lang/llm/agent` |
-| `training/` | pure-Xo 5-suite eval & GRPO round driver scripts (`run_q4_5suite.sh`, `run_q4_grpo_round.sh`) and dated experiment notes (`blog_notes.md`) | |
+| `training/` | pure-Xo 5-suite eval & GRPO round driver scripts (`run_q4_5suite.sh`, `run_q4_grpo_round.sh`), workflow guide ([training/README.md](training/README.md)), and chronological experiment log ([blog_notes.md](training/blog_notes.md)) | |
 | `bench/` | benchmark scripts and dated results files | |
-| `docs/` | engine notes | |
+| `docs/` | distilled training, Metal & harness playbook ([training-and-harness-playbook.md](docs/training-and-harness-playbook.md)) and engine notes | |
 
 `serve` imports `engine`'s chat package (never the reverse), `train` imports
 `engine/chat` for native tokenization, and `agent` needs neither. The committed
