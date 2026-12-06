@@ -3,12 +3,9 @@
 use std/json
 use std/path
 
-/// Automatically snapshot a file's pre-edit contents into SQLite checkpoints.
+/// Automatically snapshot a file's pre-edit contents into SQLite checkpoints
+/// (or the in-memory checkpoint ring buffer when running without SQLite).
 pub fn snapshot_file_before_edit(clock: Clock, fs: Fs, st: Store, sid: Str, workspace: Str, raw_path: Str, label: Str) uses (clock, fs, net.dial) {
-  let adb = match st.db {
-    Some(db) => db
-    None => return
-  }
   let fp = resolve_workspace_path(fs, workspace, raw_path) ?? _ => return
   let root = path.clean(path.eval_symlinks(fs, workspace) ?? _ => workspace)
   let rel = rel_display(root, fp)
@@ -22,19 +19,65 @@ pub fn snapshot_file_before_edit(clock: Clock, fs: Fs, st: Store, sid: Str, work
     ("content", jstr(content)),
   ]).encode()
   let now = clock.now().unix_millis()
-  let _ = adb.save_checkpoint(sid, label, rel, payload, now).ignore_err("save checkpoint")
+  match st.db {
+    Some(adb) => {
+      let _ = adb.save_checkpoint(sid, label, rel, payload, now).ignore_err("save checkpoint")
+    }
+    None => {
+      let cid = st.mem_cp_seq.add(1)
+      let rec = MemCheckpoint{id: cid, label: label, file_path: rel, payload: payload, created_ms: now}
+      st.mem_checkpoints.with(fn(var m) {
+        var cur = m.get(sid) ?? []
+        cur.push(rec)
+        if cur.len() > 64 {
+          cur = cur[(cur.len() - 64)..cur.len()]
+        }
+        m.put(sid, cur)
+        0
+      })
+    }
+  }
 }
 
 /// Restore a saved checkpoint by ID (or the latest checkpoint for `file_path`).
 pub fn restore_checkpoint(fs: Fs, st: Store, sid: Str, workspace: Str, checkpoint_id: Int, file_path: Str) -> Str uses (fs, net.dial) {
-  let adb = match st.db {
-    Some(db) => db
-    None => return "error: checkpoints require SQLite store"
-  }
-  let maybe_row = if checkpoint_id > 0 {
-    adb.load_checkpoint_by_id(sid, checkpoint_id) ?? e => return "error: ${e}"
-  } else {
-    adb.load_latest_checkpoint(sid, file_path) ?? e => return "error: ${e}"
+  let maybe_row = match st.db {
+    Some(adb) => {
+      if checkpoint_id > 0 {
+        adb.load_checkpoint_by_id(sid, checkpoint_id) ?? e => return "error: ${e}"
+      } else {
+        adb.load_latest_checkpoint(sid, file_path) ?? e => return "error: ${e}"
+      }
+    }
+    None => {
+      let target_rel = if file_path != "" {
+        match resolve_workspace_path(fs, workspace, file_path) {
+          Ok(fp) => {
+            let root = path.clean(path.eval_symlinks(fs, workspace) ?? _ => workspace)
+            rel_display(root, fp)
+          }
+          Err(_) => file_path
+        }
+      } else {
+        ""
+      }
+      st.mem_checkpoints.with(fn(m) -> (Int, Str, Str)? {
+        let cur = m.get(sid) ?? []
+        var i = cur.len() - 1
+        while i >= 0 {
+          let cp = cur[i]
+          if checkpoint_id > 0 {
+            if cp.id == checkpoint_id {
+              return Some((cp.id, cp.label, cp.payload))
+            }
+          } else if target_rel == "" || cp.file_path == target_rel || cp.file_path == file_path {
+            return Some((cp.id, cp.label, cp.payload))
+          }
+          i = i - 1
+        }
+        None
+      })
+    }
   }
   let (cid, label, payload_raw) = match maybe_row {
     Some(t) => t
@@ -74,17 +117,31 @@ pub fn exec_checkpoint_tool(clock: Clock, fs: Fs, st: Store, sid: Str, workspace
     return restore_checkpoint(fs, st, sid, workspace, cid, fp)
   }
   // default: list
-  let adb = match st.db {
-    Some(db) => db
-    None => return "No checkpoints (in-memory store)"
+  match st.db {
+    Some(adb) => {
+      let list = adb.list_checkpoints(sid) ?? e => return "error: ${e}"
+      if list.is_empty() {
+        return "No checkpoints recorded in this session yet."
+      }
+      var lines: List[Str] = []
+      for cp in list {
+        lines.push("#${cp.id} ${cp.file_path} (${cp.label})")
+      }
+      lines.join("\n")
+    }
+    None => {
+      let lines = st.mem_checkpoints.with(fn(m) -> List[Str] {
+        let cur = m.get(sid) ?? []
+        var out: List[Str] = []
+        for cp in cur {
+          out.push("#${cp.id} ${cp.file_path} (${cp.label})")
+        }
+        out
+      })
+      if lines.is_empty() {
+        return "No checkpoints recorded in this session yet."
+      }
+      lines.join("\n")
+    }
   }
-  let list = adb.list_checkpoints(sid) ?? e => return "error: ${e}"
-  if list.is_empty() {
-    return "No checkpoints recorded in this session yet."
-  }
-  var lines: List[Str] = []
-  for cp in list {
-    lines.push("#${cp.id} ${cp.file_path} (${cp.label})")
-  }
-  lines.join("\n")
 }

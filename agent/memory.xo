@@ -47,10 +47,34 @@ pub struct LoopGuard {
   pub history: List[Str] = []
   pub consecutive_dups: Int = 0
   pub unchanged_bash_dups: Int = 0
+  pub verify_test_runs: Int = 0
+  pub verify_check_runs: Int = 0
+  pub allow_next_read: Bool = false
 }
 
 pub fn call_signature(name: Str, inp: json.Value) -> Str {
   "${name}:${inp.encode()}"
+}
+
+/// Classify read-only Xo verification Bash commands (`xo test` vs `xo check`) so
+/// slightly varied flags (e.g. `xo test .` -> `xo test --count=1 .`) with zero
+/// intervening workspace edits are caught by LoopGuard without false-positiving
+/// on a legitimate `xo check .` followed by `xo test .`.
+pub fn xo_verify_kind(name: Str, inp: json.Value) -> Str {
+  if name != "Bash" {
+    return ""
+  }
+  let cmd = get_str(inp, "command").trim()
+  if cmd == "" || cmd.contains(">") || cmd.contains("sed -i") || cmd.contains("mv ") || cmd.contains("rm ") || cmd.contains("cp ") {
+    return ""
+  }
+  if cmd.contains("xo test") {
+    return "xo_test"
+  }
+  if cmd.contains("xo check") {
+    return "xo_check"
+  }
+  ""
 }
 
 /// Record a tool call and return an optional intervention warning if the
@@ -75,8 +99,19 @@ pub fn (var g: LoopGuard) observe_result(name: Str, inp: json.Value, succeeded: 
   if mutates_ws && succeeded {
     g.consecutive_dups = 0
     g.unchanged_bash_dups = 0
+    g.verify_test_runs = 0
+    g.verify_check_runs = 0
+    g.allow_next_read = false
     g.history = [call_signature(name, inp)]
     return ""
+  }
+  if name == "Read" && g.allow_next_read {
+    g.allow_next_read = false
+    g.consecutive_dups = 0
+    return ""
+  }
+  if name == "Edit" && !succeeded {
+    g.allow_next_read = true
   }
   let sig = call_signature(name, inp)
   var seen_count = 0
@@ -86,14 +121,28 @@ pub fn (var g: LoopGuard) observe_result(name: Str, inp: json.Value, succeeded: 
     }
   }
   g.history.push(sig)
-  if seen_count >= 1 {
+  let vkind = xo_verify_kind(name, inp)
+  var repeat_verify = false
+  if vkind == "xo_test" {
+    if g.verify_test_runs >= 1 {
+      repeat_verify = true
+    }
+    g.verify_test_runs = g.verify_test_runs + 1
+  } else if vkind == "xo_check" {
+    if g.verify_check_runs >= 1 {
+      repeat_verify = true
+    }
+    g.verify_check_runs = g.verify_check_runs + 1
+  }
+  if seen_count >= 1 || repeat_verify {
     g.consecutive_dups = g.consecutive_dups + 1
     if name == "Bash" {
       g.unchanged_bash_dups = g.unchanged_bash_dups + 1
+      let runs_n = if seen_count >= 1 { seen_count + 1 } else if vkind == "xo_test" { g.verify_test_runs } else { g.verify_check_runs }
       if g.unchanged_bash_dups >= 2 || g.consecutive_dups >= 2 || seen_count >= 2 {
-        return "\n\n[HARNESS INTERVENTION: You have run this exact Bash command ${seen_count + 1} times with NO intervening Edit or Write. Re-running without editing will produce the exact same result every time. STOP calling Bash now — examine the failing assertion/error above and apply a concrete Edit to fix the root cause before running tests again.]"
+        return "\n\n[HARNESS INTERVENTION: You have run this Bash/test command ${runs_n} times with NO intervening Edit or Write. Re-running without editing will produce the exact same result every time. STOP calling Bash now — if all tests already pass and your regression test is added, stop calling tools and give your concise final answer; otherwise inspect the failure/missing edge case and apply a concrete Edit before running tests again.]"
       }
-      return "\n\n[HARNESS WARNING: You re-ran the exact same Bash command with NO intervening Edit or Write, so the output cannot change. Do NOT repeat this Bash command until you apply an Edit or Write.]"
+      return "\n\n[HARNESS WARNING: You re-ran Bash/xo test with NO intervening Edit or Write, so the result cannot change. Do NOT repeat Bash — apply a concrete Edit to fix the root cause (or if all tests already pass and your regression test is in place, stop calling tools and give your final answer).]"
     }
     if g.consecutive_dups >= 2 || seen_count >= 2 {
       return "\n\n[HARNESS INTERVENTION: You have repeated this exact ${name} call ${seen_count + 1} times. STOP repeating searches. Call Scratchpad to summarize what you know and what failed, then inspect a DIFFERENT file/line range or apply a concrete Edit and run `xo test .`.]"

@@ -613,3 +613,116 @@ test "LoopGuard catches non-consecutive repeated Bash calls across Read/Scratchp
   expect(lg.unchanged_bash_dups) == 0
   expect(lg.observe_result("Bash", bash_test, true)) == ""
 }
+
+test "LoopGuard catches varied xo test flags with no intervening edits without flagging check-then-test" {
+  var lg = LoopGuard{}
+  let check_cmd = jobj([("command", jstr("xo check ."))])
+  let test1 = jobj([("command", jstr("xo test ."))])
+  let test2 = jobj([("command", jstr("xo test --count=1 ."))])
+  let test3 = jobj([("command", jstr("xo test -v ."))])
+  let edit_inp = jobj([("file_path", jstr("migrate.xo")), ("old_string", jstr("a")), ("new_string", jstr("b"))])
+
+  // Legitimate `xo check .` followed by `xo test .` must NOT warn.
+  expect(lg.observe_result("Bash", check_cmd, true)) == ""
+  expect(lg.observe_result("Bash", test1, true)) == ""
+  expect(lg.unchanged_bash_dups) == 0
+
+  // Running a different `xo test` invocation with zero intervening edits warns immediately.
+  let w1 = lg.observe_result("Bash", test2, true)
+  expect(w1.contains("HARNESS WARNING")) == true
+  expect(w1.contains("NO intervening Edit or Write")) == true
+  expect(lg.unchanged_bash_dups) == 1
+
+  // A third `xo test` variant escalates to HARNESS INTERVENTION.
+  let w2 = lg.observe_result("Bash", test3, true)
+  expect(w2.contains("HARNESS INTERVENTION")) == true
+  expect(w2.contains("STOP calling Bash")) == true
+  expect(lg.unchanged_bash_dups) == 2
+
+  // Successful Edit clears verify_test_runs and unchanged_bash_dups.
+  expect(lg.observe_result("Edit", edit_inp, true)) == ""
+  expect(lg.unchanged_bash_dups) == 0
+  expect(lg.observe_result("Bash", test2, true)) == ""
+}
+
+test "API guard flags *_test.xo edits after an implementation edit breaks existing test compilation" {
+  let broke_out = "Edited safetensors.xo\nxo check FAILED:\nsafetensors_test.xo:20: expected Map[Str, Str]"
+  expect(impl_edit_broke_existing_tests("safetensors.xo", broke_out)) == true
+  expect(impl_edit_broke_existing_tests("safetensors_test.xo", broke_out)) == false
+  expect(impl_edit_broke_existing_tests("safetensors.xo", "Edited safetensors.xo")) == false
+
+  let w = api_guard_warning("Edit", "safetensors_test.xo", true)
+  expect(w.contains("HARNESS API GUARD")) == true
+  expect(w.contains("Checkpoint restore")) == true
+  expect(api_guard_warning("Edit", "safetensors.xo", true)) == ""
+  expect(api_guard_warning("Edit", "safetensors_test.xo", false)) == ""
+  expect(CODING_SYSTEM_PROMPT.contains("Never alter existing public struct fields")) == true
+}
+
+test "Checkpoint save, list, and restore work on pure in-memory Store without SQLite" uses fs, clock, net.dial, env {
+  let tmp = path.join(host_temp_dir(os.env), "xo_mem_cp_test_${os.clock.now().unix_millis()}")
+  let _ = os.fs.create_dir_all(tmp)?
+  defer {
+    let _ = os.fs.remove_all(tmp).ignore_err("cleanup mem cp test")
+  }
+  let fp = path.join(tmp, "mod.xo")
+  os.fs.write(fp, "pub fn v() -> Int { 1 }\n".bytes())?
+
+  let st = new_store("")
+  snapshot_file_before_edit(os.clock, os.fs, st, "s-mem", tmp, "mod.xo", "pre-Edit:t1")
+  let listed = exec_checkpoint_tool(os.clock, os.fs, st, "s-mem", tmp, jobj([("action", jstr("list"))]))
+  expect(listed.contains("mod.xo")) == true
+  expect(listed.contains("pre-Edit:t1")) == true
+
+  os.fs.write(fp, "BROKEN\n".bytes())?
+  let restored = exec_checkpoint_tool(os.clock, os.fs, st, "s-mem", tmp, jobj([("action", jstr("restore")), ("file_path", jstr("mod.xo"))]))
+  expect(restored.contains("Restored checkpoint #")) == true
+  expect(restored.contains("reverted mod.xo")) == true
+  expect(os.fs.read_text(fp)?) == "pub fn v() -> Int { 1 }\n"
+}
+
+test "LoopGuard permits a fresh Read immediately after a failed Edit" {
+  var lg = LoopGuard{}
+  let read_inp = jobj([("file_path", jstr("htmltok.xo")), ("start_line", jint(1418)), ("end_line", jint(1440))])
+  let bad_edit = jobj([("file_path", jstr("htmltok.xo")), ("old_string", jstr("stale")), ("new_string", jstr("new"))])
+  expect(lg.observe_result("Read", read_inp, true)) == ""
+  // Repeating Read without a failed Edit still warns.
+  expect(lg.observe_result("Read", read_inp, true).contains("HARNESS WARNING")) == true
+  // After a failed Edit, one fresh Read of the same range is allowed so the agent can copy exact lines.
+  expect(lg.observe_result("Edit", bad_edit, false)) == ""
+  expect(lg.observe_result("Read", read_inp, true)) == ""
+  // A second repeated Read without another failed Edit warns again.
+  expect(lg.observe_result("Read", read_inp, true).contains("HARNESS")) == true
+}
+
+test "exec_edit automatically runs xo test when xo check passes in a module with *_test.xo" uses fs, env, proc, clock {
+  if target.os == Windows {
+    return
+  }
+  let tmp = path.join(host_temp_dir(os.env), "xo_autotest_edit_${os.clock.now().unix_millis()}")
+  let ws = path.join(tmp, "ws")
+  let bin_dir = path.join(tmp, "bin")
+  let _ = os.fs.create_dir_all(ws)?
+  let _ = os.fs.create_dir_all(bin_dir)?
+  defer {
+    let _ = os.fs.remove_all(tmp).ignore_err("cleanup autotest edit")
+  }
+  let stub_xo = path.join(bin_dir, "xo")
+  os.fs.write(stub_xo, "#!/bin/sh\nif [ \"$1\" = \"check\" ]; then exit 0; fi\nif [ \"$1\" = \"test\" ]; then echo \"ok: 3 passed, 0 failed, 0 skipped\"; exit 0; fi\nexit 0\n".bytes())?
+  let chmod_res = os.proc.cmd("chmod", ["+x", stub_xo]).output()?
+  expect(chmod_res.code) == 0
+
+  os.fs.write(path.join(ws, "lib.xo"), "pub fn v() -> Int { 1 }\n".bytes())?
+  os.fs.write(path.join(ws, "lib_test.xo"), "test \"v\" { expect(v()) == 2 }\n".bytes())?
+
+  testing.run_main(fn(o: Os) -> () ! Error {
+    let out = exec_edit(o, ws, stub_xo, jobj([
+      ("file_path", jstr("lib.xo")),
+      ("old_string", jstr("1")),
+      ("new_string", jstr("2")),
+    ]))
+    expect(out.contains("Edited lib.xo")) == true
+    expect(out.contains("xo check: OK (0 errors)")) == true
+    expect(out.contains("xo test: ok: 3 passed, 0 failed, 0 skipped")) == true
+  }, os)
+}

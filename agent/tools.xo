@@ -6,7 +6,7 @@ use std/regexp
 
 pub const SYSTEM_PROMPT: Str = "You are an expert Xo 0.56 software engineering agent running inside a real workspace.\n\nWorkflow:\n1. Use Glob and Grep to locate relevant files and functions; use Read with start_line/end_line for large files.\n2. Use `xo doc <sym>` via Bash whenever unsure of exact prelude or stdlib APIs.\n3. For multi-step work, keep Scratchpad and Todo updated so you never repeat searches or lose track. Use Memory to save durable repo conventions or decisions across sessions.\n4. Prefer minimal surgical Edit calls (Edit and Write automatically snapshot a Checkpoint and run `xo check .` on .xo files; use Checkpoint restore if an edit goes wrong).\n5. For parallel research or delegation, use SpawnAgent, SendMessage, and ListAgents to coordinate subagents.\n6. Always verify with `xo test .` (and `git diff` if in a git repo) before giving a concise final answer."
 
-pub const CODING_SYSTEM_PROMPT: Str = "You are an expert Xo software engineering agent working inside a real Xo module.\n\nWorkflow:\n1. Start from the `[WORKSPACE SYMBOL MAP]` (and Grep) to jump straight to ALL relevant functions and parallel code paths (e.g. both top-level wrappers and locked/streaming helpers) using Read with start_line/end_line.\n2. Use `xo doc <sym>` via Bash whenever unsure of exact prelude or stdlib APIs.\n3. Keep Scratchpad updated on complex multi-file bugs so you never repeat searches. Edit and Write automatically snapshot a Checkpoint and run `xo check .` on `.xo` files (use Checkpoint restore if an edit goes wrong).\n4. Make minimal, surgical Edit calls covering every code path required by the issue.\n5. Always verify with `xo check .` and `xo test .` before giving a concise final answer."
+pub const CODING_SYSTEM_PROMPT: Str = "You are an expert Xo software engineering agent working inside a real Xo module.\n\nWorkflow:\n1. Start from the `[WORKSPACE SYMBOL MAP]` (and Grep) to jump straight to ALL relevant functions and parallel code paths (e.g. both top-level wrappers and locked/streaming helpers) using Read with start_line/end_line.\n2. Use `xo doc <sym>` via Bash whenever unsure of exact prelude or stdlib APIs.\n3. Keep Scratchpad updated on complex multi-file bugs so you never repeat searches. Edit and Write automatically snapshot a Checkpoint and run `xo check .` (plus `xo test .` when check passes) on `.xo` files — use Checkpoint restore if an edit goes wrong, and skip redundant Bash `xo test .` calls when Edit already reported the test result.\n4. Make minimal, surgical Edit calls covering every code path required by the issue.\n5. Never alter existing public struct fields or function/method signatures, and never weaken or rewrite existing test assertions to make a broken edit compile; fix the implementation to stay backwards-compatible with existing tests and only ADD new regression tests for the bug fix.\n6. Always confirm all tests (including your regression test) pass before giving a concise final answer."
 
 pub fn system_prompt_for_profile(profile: Str) -> Str {
   if profile == "coding" {
@@ -57,7 +57,7 @@ pub fn anthropic_tools() -> json.Value {
     ]),
     jobj([
       ("name", jstr("Edit")),
-      ("description", jstr("Replace an exact contiguous old_string with new_string in an existing file. Automatically saves a Checkpoint and runs `xo check .` for .xo files.")),
+      ("description", jstr("Replace an exact contiguous old_string with new_string in an existing file. Automatically saves a Checkpoint and runs `xo check .` (plus `xo test .` when check passes) for .xo files.")),
       ("input_schema", jobj([
         ("type", jstr("object")),
         ("properties", jobj([
@@ -70,7 +70,7 @@ pub fn anthropic_tools() -> json.Value {
     ]),
     jobj([
       ("name", jstr("Write")),
-      ("description", jstr("Create or overwrite a file in the workspace. Automatically saves a Checkpoint and runs `xo check .` for .xo files.")),
+      ("description", jstr("Create or overwrite a file in the workspace. Automatically saves a Checkpoint and runs `xo check .` (plus `xo test .` when check passes) for .xo files.")),
       ("input_schema", jobj([
         ("type", jstr("object")),
         ("properties", jobj([
@@ -678,8 +678,9 @@ pub fn apply_resilient_edit(txt: Str, old_s: Str, new_s: Str) -> (Str, Str) ! St
   if anchor != "" {
     for (idx, sl) in src_lines.indexed() {
       if sl.contains(anchor) {
-        let lo = if idx > 2 { idx - 2 } else { 0 }
-        let hi = if idx + 5 < src_lines.len() { idx + 5 } else { src_lines.len() }
+        let lo = if idx > 4 { idx - 4 } else { 0 }
+        let span = if old_lines.len() + 6 > 16 { old_lines.len() + 6 } else { 16 }
+        let hi = if idx + span < src_lines.len() { idx + span } else { src_lines.len() }
         var sb = StrBuilder.new()
         sb.write("old_string not found verbatim. Closest lines around line ${idx + 1}:\n")
         for j in lo..hi {
@@ -690,6 +691,48 @@ pub fn apply_resilient_edit(txt: Str, old_s: Str, new_s: Str) -> (Str, Str) ! St
     }
   }
   Err("old_string not found verbatim. Use Read to inspect the exact lines first.")
+}
+
+/// Run `quick_xo_check`, and if it passes in a workspace with `*_test.xo` files,
+/// immediately run bounded `xo test --count=1 --timeout=8s .` so the agent gets
+/// test pass/fail feedback in the same tool turn without spending a separate Bash turn.
+pub fn quick_xo_check_and_test(os: Os, workspace: Str, xo_bin: Str) -> Str uses (fs.read, proc) {
+  let chk = quick_xo_check(os, workspace, xo_bin)
+  if chk != "xo check: OK (0 errors)" {
+    return chk
+  }
+  var has_tests = false
+  match os.fs.read_dir(workspace) {
+    Ok(ents) => {
+      for e in ents {
+        if !e.is_dir && e.name.ends_with("_test.xo") {
+          has_tests = true
+          break
+        }
+      }
+    }
+    Err(_) => {}
+  }
+  if !has_tests {
+    return chk
+  }
+  let resolved_xo = resolve_xo_bin(os.fs, xo_bin)
+  let (tcode, tbody) = run_bounded_shell(os, workspace, "\"${xo_bin}\" test --count=1 --timeout=8s .", 12, 4194304, resolved_xo)
+  let trimmed = tbody.trim()
+  if tcode == 0 {
+    var summary = "PASS (exit 0)"
+    for ln in trimmed.split("\n") {
+      let t = ln.trim()
+      if t.starts_with("ok:") || t.starts_with("PASS") {
+        summary = t
+      }
+    }
+    return "${chk}\nxo test: ${summary}"
+  }
+  let lines = trimmed.split("\n")
+  let lim = if lines.len() > 24 { 24 } else { lines.len() }
+  let snippet = truncate_str(lines[0..lim].join("\n"), 2400)
+  "${chk}\nxo test FAILED (exit ${tcode}):\n${snippet}"
 }
 
 pub fn exec_edit(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str uses (fs.read, fs.write, proc) {
@@ -706,7 +749,7 @@ pub fn exec_edit(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str us
   let root = path.clean(path.eval_symlinks(os.fs, workspace) ?? _ => workspace)
   let rel = rel_display(root, fp)
   if rel.ends_with(".xo") {
-    let chk = quick_xo_check(os, root, xo_bin)
+    let chk = quick_xo_check_and_test(os, root, xo_bin)
     return "Edited ${rel}${match_note}\n${chk}"
   }
   "Edited ${rel}${match_note}"
@@ -727,7 +770,7 @@ pub fn exec_write(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str u
   let root = path.clean(path.eval_symlinks(os.fs, workspace) ?? _ => workspace)
   let rel = rel_display(root, fp)
   if rel.ends_with(".xo") {
-    let chk = quick_xo_check(os, root, xo_bin)
+    let chk = quick_xo_check_and_test(os, root, xo_bin)
     return "Wrote ${rel}\n${chk}"
   }
   "Wrote ${rel}"
@@ -824,7 +867,7 @@ pub fn build_workspace_symbol_map(fs: Fs, workspace: Str) -> Str uses fs.read {
   }
   var sb = StrBuilder.new()
   sb.write("[WORKSPACE SYMBOL MAP]\n")
-  var budget = 3200
+  var budget = 4800
   for full in xo_files {
     if budget <= 120 {
       sb.write("... (additional files omitted)\n")
@@ -843,7 +886,7 @@ pub fn build_workspace_symbol_map(fs: Fs, workspace: Str) -> Str uses fs.read {
         break
       }
       if is_test {
-        if raw_ln.starts_with("test ") && shown < 8 {
+        if raw_ln.starts_with("test ") && shown < 12 {
           let entry = "  L${i + 1}: ${compact_symbol_sig(raw_ln)}\n"
           sb.write(entry)
           budget = budget - entry.len()
