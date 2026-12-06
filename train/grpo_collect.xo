@@ -11,6 +11,9 @@ pub struct GrpoCollectConfig {
   pub agent_bin: Str = "bin/agent"
   pub xo_bin: Str = "xo"
   pub data_dir: Str = ""
+  pub pool_c_file: Str = ""
+  pub effort_c: Str = "high"
+  pub inject_ref: Bool = false
   pub swe_train_path: Str = ""
   pub swe_eval_path: Str = ""
   pub pools: Str = "BC"
@@ -37,6 +40,8 @@ pub struct PoolCTask {
   pub system: Str
   pub prompt: Str
   pub test_code: Str
+  pub ref_code: Str = ""
+  pub ref_think: Str = ""
 }
 
 pub struct RolloutResult {
@@ -223,36 +228,62 @@ fn load_pool_b(fs: Fs, cfg: GrpoCollectConfig, seed: Int) -> List[json.Value] us
   shuffled
 }
 
-fn load_pool_c(fs: Fs, data_dir: Str, seed: Int) -> List[PoolCTask] uses fs.read {
-  if data_dir == "" {
-    return []
-  }
-  let sources = [("drill", "v2_drills.jsonl"), ("stdm", "v3_stdlib_mined.jsonl"), ("targ", "v2_targeted.jsonl")]
+fn load_pool_c(fs: Fs, cfg: GrpoCollectConfig, seed: Int) -> List[PoolCTask] uses fs.read {
   var tasks: List[PoolCTask] = []
-  for src in sources {
-    let rows = read_jsonl_values(fs, path.join(data_dir, src.1))
+  if cfg.pool_c_file != "" {
+    let rows = read_jsonl_values(fs, cfg.pool_c_file)
     var idx = 0
     for r in rows {
-      let msgs = get_list(r, "messages")
-      var sys_p = ""
-      var usr_p = ""
-      for m in msgs {
-        let role = get_str(m, "role")
-        if role == "system" && sys_p == "" {
-          sys_p = get_str(m, "content")
-        } else if role == "user" && usr_p == "" {
-          usr_p = get_str(m, "content")
+      var sys_p = get_str(r, "system")
+      var usr_p = get_str(r, "prompt")
+      if usr_p == "" {
+        for m in get_list(r, "messages") {
+          let role = get_str(m, "role")
+          if role == "system" && sys_p == "" { sys_p = get_str(m, "content") } else if role == "user" && usr_p == "" { usr_p = get_str(m, "content") }
         }
       }
       if usr_p != "" {
+        let tid = get_str(r, "id")
+        let tc = get_str(r, "test_code")
+        let rc = get_str(r, "ref_code")
         tasks.push(PoolCTask{
-          id: "${src.0}_${idx}",
+          id: if tid != "" { tid } else { "c_${idx}" },
           system: sys_p,
           prompt: usr_p,
-          test_code: get_str(r, "test_code"),
+          test_code: if tc != "" { tc } else { get_str(r, "test") },
+          ref_code: if rc != "" { rc } else { get_str(r, "code") },
+          ref_think: get_str(r, "think"),
         })
       }
       idx += 1
+    }
+  } else if cfg.data_dir != "" {
+    let sources = [("drill", "v2_drills.jsonl"), ("stdm", "v3_stdlib_mined.jsonl"), ("targ", "v2_targeted.jsonl")]
+    for src in sources {
+      let rows = read_jsonl_values(fs, path.join(cfg.data_dir, src.1))
+      var idx = 0
+      for r in rows {
+        let msgs = get_list(r, "messages")
+        var sys_p = ""
+        var usr_p = ""
+        for m in msgs {
+          let role = get_str(m, "role")
+          if role == "system" && sys_p == "" {
+            sys_p = get_str(m, "content")
+          } else if role == "user" && usr_p == "" {
+            usr_p = get_str(m, "content")
+          }
+        }
+        if usr_p != "" {
+          tasks.push(PoolCTask{
+            id: "${src.0}_${idx}",
+            system: sys_p,
+            prompt: usr_p,
+            test_code: get_str(r, "test_code"),
+          })
+        }
+        idx += 1
+      }
     }
   }
   let order = shuffled_indices(tasks.len(), seed ^ 0x9E3779B9)
@@ -272,11 +303,12 @@ fn call_messages_think(
   temp: Float,
   seed: Int,
   max_tokens: Int,
+  effort: Str = "high",
 ) -> (Str, Str) ! Str uses net.dial {
   var pairs: List[(Str, json.Value)] = [
     ("model", jstr(model)),
     ("messages", jlist([jobj([("role", jstr("user")), ("content", jstr(user_prompt))])])),
-    ("xo_effort", jstr("high")),
+    ("xo_effort", jstr(effort)),
     ("temperature", jfloat(temp)),
     ("top_p", jfloat(0.95)),
     ("seed", jint(seed)),
@@ -392,7 +424,7 @@ fn run_pool_b_native(os: Os, cfg: GrpoCollectConfig, task: json.Value, temp: Flo
 
 fn run_pool_c_think(os: Os, cfg: GrpoCollectConfig, task: PoolCTask, temp: Float, seed: Int) -> RolloutResult uses (fs, env, clock, proc, net.dial) {
   let empty = RolloutResult{reward: 0.0, compile_pass: false, test_pass: false, turns: 0, think_chars: 0, rows: []}
-  let (thinking, reply) = call_messages_think(os.net, cfg.base_url, cfg.model, task.system, task.prompt, temp, seed, 2048) ?? _ => return empty
+  let (thinking, reply) = call_messages_think(os.net, cfg.base_url, cfg.model, task.system, task.prompt, temp, seed, 2048, cfg.effort_c) ?? _ => return empty
   let code = extract_xo_code(reply)
   if code.trim() == "" {
     return RolloutResult{reward: 0.0, compile_pass: false, test_pass: false, turns: 1, think_chars: thinking.len(), rows: []}
@@ -442,7 +474,8 @@ fn run_pool_c_think(os: Os, cfg: GrpoCollectConfig, task: PoolCTask, temp: Float
     jobj([("role", jstr("user")), ("content", jstr(task.prompt))]),
     jobj(asst_pairs),
   ])
-  let row = jobj([("effort", jstr("high")), ("tools", jlist([])), ("messages", oa_msgs)])
+  let eff_out = if cfg.effort_c == "none" { "off" } else { cfg.effort_c }
+  let row = jobj([("effort", jstr(eff_out)), ("tools", jlist([])), ("messages", oa_msgs)])
   RolloutResult{
     reward: reward,
     compile_pass: comp_ok,
@@ -468,6 +501,12 @@ pub fn cmd_collect_grpo(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, cl
       cfg.xo_bin = flag_val(args, i); i += 2
     } else if a == "--data-dir" {
       cfg.data_dir = flag_val(args, i); i += 2
+    } else if a == "--pool-c-file" {
+      cfg.pool_c_file = flag_val(args, i); i += 2
+    } else if a == "--effort-c" {
+      cfg.effort_c = flag_val(args, i); i += 2
+    } else if a == "--inject-ref" {
+      cfg.inject_ref = true; i += 1
     } else if a == "--swe-train" {
       cfg.swe_train_path = flag_val(args, i); i += 2
     } else if a == "--swe-eval" {
@@ -523,7 +562,7 @@ pub fn cmd_collect_grpo(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, cl
 
   let mix_seed = cfg.seed + cfg.round * 997
   let pool_b = if cfg.pools.contains("B") { load_pool_b(os.fs, cfg, mix_seed) } else { [] }
-  let pool_c = if cfg.pools.contains("C") { load_pool_c(os.fs, cfg.data_dir, mix_seed) } else { [] }
+  let pool_c = if cfg.pools.contains("C") { load_pool_c(os.fs, cfg, mix_seed) } else { [] }
 
   // Interleave 1 Pool B : pool_c_per_b Pool C
   var plan_pool: List[Str] = []
@@ -588,6 +627,30 @@ pub fn cmd_collect_grpo(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, cl
       }
     }
 
+    // Reference-anchored GRPO for 0/G groups on Pool C: replace 1 failed rollout with
+    // the verified reference so deep bad habits get negative advantage while the verified
+    // idiom gets positive advantage.
+    if pool == "C" && cfg.inject_ref && n_pass == 0 && group.len() > 1 && pool_c[pidx].ref_code != "" {
+      let tk = pool_c[pidx]
+      let eff_out = if cfg.effort_c == "none" { "off" } else { cfg.effort_c }
+      var ap: List[(Str, json.Value)] = [
+        ("role", jstr("assistant")),
+        ("content", jstr("```xo\n${tk.ref_code}\n```")),
+      ]
+      if eff_out != "off" && tk.ref_think != "" {
+        ap.push(("reasoning_content", jstr(tk.ref_think)))
+      }
+      let ref_msgs = jlist([
+        jobj([("role", jstr("system")), ("content", jstr(tk.system))]),
+        jobj([("role", jstr("user")), ("content", jstr(tk.prompt))]),
+        jobj(ap),
+      ])
+      let ref_row = jobj([("effort", jstr(eff_out)), ("tools", jlist([])), ("messages", ref_msgs)])
+      let last_i = group.len() - 1
+      group[last_i] = RolloutResult{reward: 1.0, compile_pass: true, test_pass: true, turns: 1, think_chars: tk.ref_think.len(), rows: [ref_row]}
+      rewards[last_i] = 1.0
+    }
+
     let (keep, advs) = compute_group_advantages(rewards)
     if keep {
       groups_kept += 1
@@ -606,6 +669,7 @@ pub fn cmd_collect_grpo(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, cl
         }
         for ri in row_start..g.rows.len() {
           let r = g.rows[ri]
+          let row_eff = get_str(r, "effort")
           let row = jobj([
             ("group_id", jstr("xo_think_r${cfg.round}_${pool}_${tid}")),
             ("rollout_idx", jint(gi)),
@@ -613,7 +677,7 @@ pub fn cmd_collect_grpo(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, cl
             ("reward", jfloat(round4(g.reward))),
             ("advantage", jfloat(round4(adv))),
             ("test_pass", jbool(g.test_pass)),
-            ("effort", jstr("high")),
+            ("effort", jstr(if row_eff != "" { row_eff } else { "high" })),
             ("tools", jlist(get_list(r, "tools"))),
             ("messages", jlist(get_list(r, "messages"))),
           ])
