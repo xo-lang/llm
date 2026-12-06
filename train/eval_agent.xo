@@ -113,6 +113,15 @@ fn eval_agent_exec_tool(os: Os, td: Str, xo_bin: Str, name: Str, inp: json.Value
   }
 }
 
+struct EvalAgentResult {
+  idx: Int
+  comp_ok: Bool
+  test_ok: Bool
+  chk_calls: Int
+  tool_calls: Int
+  row: json.Value
+}
+
 pub fn cmd_eval_agent(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, proc, net.dial) {
   var suite_path = ""
   var base_url = "http://127.0.0.1:18818/v1"
@@ -120,6 +129,7 @@ pub fn cmd_eval_agent(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, cloc
   var effort = "high"
   var max_turns = 8
   var xo_bin = "xo"
+  var workers = 1
   var out_path = ""
 
   var i = 0
@@ -137,12 +147,15 @@ pub fn cmd_eval_agent(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, cloc
       max_turns = Int.parse(flag_val(args, i)) ?? 8; i += 2
     } else if a == "--xo" {
       xo_bin = flag_val(args, i); i += 2
+    } else if a == "--workers" {
+      workers = Int.parse(flag_val(args, i)) ?? 1; i += 2
     } else if a == "--out" {
       out_path = flag_val(args, i); i += 2
     } else {
       i += 1
     }
   }
+  if workers < 1 { workers = 1 }
   if suite_path == "" {
     os.stdio.eprintln("error: eval-agent requires --suite FILE")
     return 2
@@ -156,7 +169,6 @@ pub fn cmd_eval_agent(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, cloc
   let trimmed_base = if base_url.ends_with("/") { base_url[0..(base_url.len() - 1)] } else { base_url }
   let url = "${trimmed_base}/messages"
   let tools = agent_eval_tools()
-  let cli = http.client(os.net, 180s)
   let headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
 
   var comp_n = 0
@@ -165,111 +177,144 @@ pub fn cmd_eval_agent(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, cloc
   var total_tools = 0
   var rep_rows: List[json.Value] = []
 
-  for idx in 0..tasks.len() {
-    let tk = tasks[idx]
-    let tid = get_str(tk, "id")
-    let sys_p = get_str(tk, "system")
-    let prompt = get_str(tk, "prompt")
-    let hidden_test = get_str(tk, "hidden_test")
-    let init_files = get_str_map(tk, "initial_files")
+  let n_tasks = tasks.len()
+  let n_workers = if workers > n_tasks { n_tasks } else { workers }
+  let jobs = Chan[Int].new(n_tasks)
+  for idx in 0..n_tasks {
+    jobs.send(idx)
+  }
+  jobs.close()
 
-    let td = make_temp_dir(os, "xo_evag", idx + 1) ?? _ => continue
-    let _ = os.fs.write(path.join(td, "xo.mod"), "module example.com/eval_agent\n".bytes()).ignore_err("write xo.mod")
-    for e in init_files.entries() {
-      let fp = path.join(td, e.0)
-      let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("mkdir init parent")
-      let _ = os.fs.write(fp, e.1.bytes()).ignore_err("write init file")
-    }
+  let init_res: Map[Int, EvalAgentResult] = {}
+  let res_mu = Mutex.new(init_res)
 
-    var msgs: List[json.Value] = [jobj([("role", jstr("user")), ("content", jstr(prompt))])]
-    var turns = 0
-    var tool_calls = 0
-    var doc_calls = 0
-    var chk_calls = 0
-    let t0 = os.clock.now()
+  scope s {
+    for _w in 0..n_workers {
+      let _ = s.spawn(fn() {
+        let wcli = http.client(os.net, 180s)
+        while true {
+          let idx = match jobs.recv() {
+            Some(i) => i
+            None => break
+          }
+          let tk = tasks[idx]
+          let tid = get_str(tk, "id")
+          let sys_p = get_str(tk, "system")
+          let prompt = get_str(tk, "prompt")
+          let hidden_test = get_str(tk, "hidden_test")
+          let init_files = get_str_map(tk, "initial_files")
 
-    for _ in 0..max_turns {
-      turns += 1
-      let body = jobj([
-        ("model", jstr(model)),
-        ("system", jstr(sys_p)),
-        ("messages", jlist(msgs)),
-        ("tools", tools),
-        ("xo_effort", jstr(effort)),
-        ("temperature", jfloat(0.0)),
-        ("max_tokens", jint(2048)),
-      ]).encode()
-      let req = http.new_request("POST", url, headers, body.bytes())
-      let resp = match cli.send(req) {
-        Ok(r) => r
-        Err(_) => break
-      }
-      if resp.status < 200 || resp.status >= 300 {
-        break
-      }
-      let v = json.parse_value(resp.body.to_str_lossy()) ?? _ => break
-      let blocks = get_list(v, "content")
-      msgs.push(jobj([("role", jstr("assistant")), ("content", jlist(blocks))]))
+          let td = make_temp_dir(os, "xo_evag", idx + 1) ?? _ => continue
+          let _ = os.fs.write(path.join(td, "xo.mod"), "module example.com/eval_agent\n".bytes()).ignore_err("write xo.mod")
+          for e in init_files.entries() {
+            let fp = path.join(td, e.0)
+            let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("mkdir init parent")
+            let _ = os.fs.write(fp, e.1.bytes()).ignore_err("write init file")
+          }
 
-      var tool_results: List[json.Value] = []
-      for b in blocks {
-        if get_str(b, "type") == "tool_use" {
-          tool_calls += 1
-          let cid = get_str(b, "id")
-          let cname = get_str(b, "name")
-          let cinp = get_val(b, "input") ?? jobj([])
-          let (out_txt, used_doc, used_chk) = eval_agent_exec_tool(os, td, xo_bin, cname, cinp)
-          if used_doc { doc_calls += 1 }
-          if used_chk { chk_calls += 1 }
-          tool_results.push(jobj([
-            ("type", jstr("tool_result")),
-            ("tool_use_id", jstr(cid)),
-            ("content", jstr(out_txt)),
-          ]))
+          var msgs: List[json.Value] = [jobj([("role", jstr("user")), ("content", jstr(prompt))])]
+          var turns = 0
+          var tool_calls = 0
+          var doc_calls = 0
+          var chk_calls = 0
+          let t0 = os.clock.now()
+
+          for _ in 0..max_turns {
+            turns += 1
+            let body = jobj([
+              ("model", jstr(model)),
+              ("system", jstr(sys_p)),
+              ("messages", jlist(msgs)),
+              ("tools", tools),
+              ("xo_effort", jstr(effort)),
+              ("temperature", jfloat(0.0)),
+              ("max_tokens", jint(2048)),
+            ]).encode()
+            let req = http.new_request("POST", url, headers, body.bytes())
+            let resp = match wcli.send(req) {
+              Ok(r) => r
+              Err(_) => break
+            }
+            if resp.status < 200 || resp.status >= 300 {
+              break
+            }
+            let v = json.parse_value(resp.body.to_str_lossy()) ?? _ => break
+            let blocks = get_list(v, "content")
+            msgs.push(jobj([("role", jstr("assistant")), ("content", jlist(blocks))]))
+
+            var tool_results: List[json.Value] = []
+            for b in blocks {
+              if get_str(b, "type") == "tool_use" {
+                tool_calls += 1
+                let cid = get_str(b, "id")
+                let cname = get_str(b, "name")
+                let cinp = get_val(b, "input") ?? jobj([])
+                let (out_txt, used_doc, used_chk) = eval_agent_exec_tool(os, td, xo_bin, cname, cinp)
+                if used_doc { doc_calls += 1 }
+                if used_chk { chk_calls += 1 }
+                tool_results.push(jobj([
+                  ("type", jstr("tool_result")),
+                  ("tool_use_id", jstr(cid)),
+                  ("content", jstr(out_txt)),
+                ]))
+              }
+            }
+            if tool_results.is_empty() {
+              break
+            }
+            msgs.push(jobj([("role", jstr("user")), ("content", jlist(tool_results))]))
+          }
+
+          if hidden_test.trim() != "" {
+            let _ = os.fs.write(path.join(td, "hidden_eval_test.xo"), (hidden_test + "\n").bytes()).ignore_err("write hidden test")
+          }
+          let chk = os.proc.cmd(xo_bin, ["check", "."]).dir(td).merge_stderr().output()
+          let comp_ok = match chk {
+            Ok(o) => o.code == 0
+            Err(_) => false
+          }
+          var test_ok = false
+          if comp_ok {
+            let tst = os.proc.cmd(xo_bin, ["test", "--count=1", "--timeout=15s", "."]).dir(td).merge_stderr().output()
+            test_ok = match tst {
+              Ok(o) => o.code == 0
+              Err(_) => false
+            }
+          }
+          let dt = Float(os.clock.since(t0).millis()) / 1000.0
+          let _ = os.fs.remove_all(td).ignore_err("cleanup agent eval dir")
+
+          let st = if test_ok { "PASS" } else if comp_ok { "TEST_FAIL" } else { "FAIL" }
+          os.stdio.println("[${idx + 1}/${n_tasks}] ${tid} ${st} turns=${turns} tools=${tool_calls} doc=${doc_calls} chk=${chk_calls} (${round4(dt)}s)")
+          let row = jobj([
+            ("id", jstr(tid)),
+            ("compile_pass", jbool(comp_ok)),
+            ("test_pass", jbool(test_ok)),
+            ("turns", jint(turns)),
+            ("tool_calls", jint(tool_calls)),
+            ("doc_calls", jint(doc_calls)),
+            ("chk_calls", jint(chk_calls)),
+            ("elapsed_s", jfloat(round4(dt))),
+          ])
+          let r = EvalAgentResult{idx: idx, comp_ok: comp_ok, test_ok: test_ok, chk_calls: chk_calls, tool_calls: tool_calls, row: row}
+          res_mu.with(fn(var m: Map[Int, EvalAgentResult]) { m.put(idx, r) })
         }
-      }
-      if tool_results.is_empty() {
-        break
-      }
-      msgs.push(jobj([("role", jstr("user")), ("content", jlist(tool_results))]))
+      })
     }
+  }
 
-    if hidden_test.trim() != "" {
-      let _ = os.fs.write(path.join(td, "hidden_eval_test.xo"), (hidden_test + "\n").bytes()).ignore_err("write hidden test")
-    }
-    let chk = os.proc.cmd(xo_bin, ["check", "."]).dir(td).merge_stderr().output()
-    let comp_ok = match chk {
-      Ok(o) => o.code == 0
-      Err(_) => false
-    }
-    var test_ok = false
-    if comp_ok {
-      let tst = os.proc.cmd(xo_bin, ["test", "--timeout=15s", "."]).dir(td).merge_stderr().output()
-      test_ok = match tst {
-        Ok(o) => o.code == 0
-        Err(_) => false
+  for idx in 0..n_tasks {
+    let maybe_r = res_mu.with(fn(m: Map[Int, EvalAgentResult]) -> EvalAgentResult? { m.get(idx) })
+    match maybe_r {
+      Some(r) => {
+        if r.comp_ok { comp_n += 1 }
+        if r.test_ok { pass_n += 1 }
+        if r.chk_calls > 0 { verified_n += 1 }
+        total_tools += r.tool_calls
+        rep_rows.push(r.row)
       }
+      None => {}
     }
-    let dt = Float(os.clock.since(t0).millis()) / 1000.0
-    let _ = os.fs.remove_all(td).ignore_err("cleanup agent eval dir")
-
-    if comp_ok { comp_n += 1 }
-    if test_ok { pass_n += 1 }
-    if chk_calls > 0 { verified_n += 1 }
-    total_tools += tool_calls
-
-    let st = if test_ok { "PASS" } else if comp_ok { "TEST_FAIL" } else { "FAIL" }
-    os.stdio.println("[${idx + 1}/${tasks.len()}] ${tid} ${st} turns=${turns} tools=${tool_calls} doc=${doc_calls} chk=${chk_calls} (${round4(dt)}s)")
-    rep_rows.push(jobj([
-      ("id", jstr(tid)),
-      ("compile_pass", jbool(comp_ok)),
-      ("test_pass", jbool(test_ok)),
-      ("turns", jint(turns)),
-      ("tool_calls", jint(tool_calls)),
-      ("doc_calls", jint(doc_calls)),
-      ("chk_calls", jint(chk_calls)),
-      ("elapsed_s", jfloat(round4(dt))),
-    ]))
   }
 
   os.stdio.println("Compile: ${comp_n}/${tasks.len()} | Pass: ${pass_n}/${tasks.len()} | Tool calls: ${total_tools} | Verified w/ xo check/test: ${verified_n}/${tasks.len()}")

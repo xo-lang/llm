@@ -9,23 +9,25 @@ const Q4_BACK = 8
 
 struct Q4Run {
   m: Q4
-  held: List[Int]
-  taken: Bool
+  held: List[List[Int]]
 }
 
 struct Q4Lm {
   cell: Mutex[Q4Run]
+  open: Mutex[List[Int]]
+  slots: Int
   eos: List[Int]
   cap: Int
   chunk: Int
   name: Str
 }
 
-fn load_q4lm(os: Os, dir: Str) -> Q4Lm ! Str {
+fn load_q4lm(os: Os, dir: Str, req_slots: Int) -> Q4Lm ! Str {
   if os.env.get("XO_METAL_CONC").is_none() {
     mg.xg_conc_set(7)
   }
   let mp = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 16384
+  let slots = if req_slots < 1 { 1 } else { req_slots }
   var m = load_q4(os.fs, dir, if mp < 64 { 64 } else { mp })?
   if (os.env.get("XO_Q4_QSA") ?? "") != "1" && m.max_pos <= 65536 {
     // Use hardware Metal 4 FlashAttention (q35flash / q35flseg) across the full <=64K window
@@ -43,9 +45,20 @@ fn load_q4lm(os: Os, dir: Str) -> Q4Lm ! Str {
     return Err("q4 first run: ${mg.xg_last_error()}")
   }
   m.reset()
+  if !m.ensure_slots(slots) {
+    return Err("q4 allocate ${slots} slots: ${mg.xg_last_error()}")
+  }
+  var all: List[Int] = []
+  var held: List[List[Int]] = []
+  for i in 0..slots {
+    all.push(slots - 1 - i)
+    held.push([])
+  }
   let cap = m.max_pos
   Ok(Q4Lm{
-    cell: Mutex.new(Q4Run{m: m, held: [], taken: false}),
+    cell: Mutex.new(Q4Run{m: m, held: held}),
+    open: Mutex.new(all),
+    slots: slots,
     eos: [248046, 248044],
     cap: cap,
     chunk: chunk,
@@ -53,17 +66,40 @@ fn load_q4lm(os: Os, dir: Str) -> Q4Lm ! Str {
   })
 }
 
+fn (n: Q4Lm) take() -> Int {
+  n.open.with(fn(var l) {
+    if l.is_empty() { return -1 }
+    let s = l[l.len() - 1]
+    l = l[0..l.len() - 1]
+    s
+  })
+}
+
+fn (n: Q4Lm) give(slot: Int) {
+  if slot < 0 || slot >= n.slots { return }
+  n.open.with(fn(var l) {
+    if !l.contains(slot) {
+      l.push(slot)
+    }
+    0
+  })
+}
+
 fn (n: Q4Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
   let start = cache.len
+  let is_new = cache.keys.is_empty()
+  let slot = if is_new { n.take() } else { cache.keys[0] }
+  if slot < 0 {
+    return (-1, cache)
+  }
   let tok = n.cell.with(fn(var r) {
-    if cache.keys.is_empty() {
-      if r.taken { return -1 }
-      r.taken = true
-      r.held = []
+    r.m.bind(slot)
+    if is_new {
+      r.held[slot] = []
       r.m.reset()
       r.m.mark = -1
     }
-    if start != r.held.len() {
+    if start != r.held[slot].len() {
       return -1
     }
     var t = -1
@@ -87,15 +123,15 @@ fn (n: Q4Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
       }
     }
     if t >= 0 {
-      for id in ids { r.held.push(id) }
+      for id in ids { r.held[slot].push(id) }
     }
     t
   })
   if tok < 0 {
+    if is_new { n.give(slot) }
     return (-1, cache)
   }
-  let keys = if cache.keys.is_empty() { [0] } else { cache.keys }
-  (tok, Cache{keys: keys, values: [], len: start + ids.len()})
+  (tok, Cache{keys: [slot], values: [], len: start + ids.len()})
 }
 
 fn (n: Q4Lm) read(ids: List[Int], cache: Cache) -> (Int, Cache) {
@@ -153,8 +189,10 @@ fn (n: Q4Lm) sample_last(opts: SampleOpts) -> Int {
 
 fn (n: Q4Lm) truncate(cache: Cache, k: Int) -> Cache {
   if cache.keys.is_empty() { return cache }
+  let slot = cache.keys[0]
   let ok = n.cell.with(fn(var r) {
-    if k >= r.held.len() { return true }
+    r.m.bind(slot)
+    if k >= r.held[slot].len() { return true }
     let from = if r.m.mark >= 0 && k >= r.m.mark {
       r.m.restore_mark()
       r.m.mark
@@ -162,13 +200,13 @@ fn (n: Q4Lm) truncate(cache: Cache, k: Int) -> Cache {
       r.m.reset()
       0
     }
-    let keep = r.held[0..k]
+    let keep = r.held[slot][0..k]
     var ok = true
     if k > from {
       ok = r.m.run_many(keep[from..k], from, n.chunk) >= 0
     }
     if ok {
-      r.held = keep
+      r.held[slot] = keep
     }
     ok
   })
@@ -176,7 +214,32 @@ fn (n: Q4Lm) truncate(cache: Cache, k: Int) -> Cache {
   Cache{keys: cache.keys, values: [], len: k}
 }
 
-fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache { Cache{keys: [], values: [], len: 0} }
+fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache {
+  if cache.keys.is_empty() || k <= 0 || n.slots <= 1 {
+    return Cache{keys: [], values: [], len: 0}
+  }
+  let src = cache.keys[0]
+  let dst = n.take()
+  if dst < 0 {
+    return Cache{keys: [], values: [], len: 0}
+  }
+  let ok = n.cell.with(fn(var r) {
+    if k > r.held[src].len() { return false }
+    let keep = r.held[src][0..k]
+    r.m.bind(dst)
+    r.m.reset()
+    let t = r.m.run_many(keep, 0, n.chunk)
+    if t < 0 { return false }
+    r.m.save_mark(k)
+    r.held[dst] = keep
+    true
+  })
+  if !ok {
+    n.give(dst)
+    return Cache{keys: [], values: [], len: 0}
+  }
+  Cache{keys: [dst], values: [], len: k}
+}
 
 fn (n: Q4Lm) mark(cache: Cache) {}
 
@@ -184,11 +247,14 @@ fn (n: Q4Lm) resume(ids: List[Int], marks: List[Int], cache: Cache) -> (Cache, I
 
 fn (n: Q4Lm) free(cache: Cache) {
   if cache.keys.is_empty() { return }
+  let slot = cache.keys[0]
   n.cell.with(fn(var r) {
-    r.taken = false
-    r.held = []
+    if slot >= 0 && slot < r.held.len() {
+      r.held[slot] = []
+    }
     0
   })
+  n.give(slot)
 }
 
 fn (n: Q4Lm) is_eos(tok: Int) -> Bool { n.eos.contains(tok) }
@@ -199,7 +265,7 @@ fn (n: Q4Lm) last_error() -> Str { mg.xg_last_error() }
 
 fn (n: Q4Lm) stats() -> Str {
   let (lr, ldir) = n.cell.with(fn(var r) { (r.m.lora_rank, r.m.lora_dir) })
-  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)}"
+  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"slots\":${n.slots},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)}"
 }
 
 fn (n: Q4Lm) id() -> Str { n.name }
@@ -209,10 +275,12 @@ fn (n: Q4Lm) room() -> Int { n.cap }
 fn (n: Q4Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str {
   let (ok, msg) = n.cell.with(fn(var r) {
     let res = r.m.load_lora(fs, dir)
-    r.held = []
-    r.taken = false
-    r.m.reset()
-    r.m.mark = -1
+    for s in 0..r.held.len() {
+      r.m.bind(s)
+      r.m.reset()
+      r.m.mark = -1
+      r.held[s] = []
+    }
     match res {
       Err(e) => (false, e)
       Ok(loaded) => {
@@ -223,6 +291,11 @@ fn (n: Q4Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str {
         }
       }
     }
+  })
+  n.open.with(fn(var l) {
+    l = []
+    for i in 0..n.slots { l.push(n.slots - 1 - i) }
+    0
   })
   if ok { Ok(msg) } else { Err(msg) }
 }

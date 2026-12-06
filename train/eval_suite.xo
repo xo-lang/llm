@@ -162,6 +162,18 @@ fn outcome_to_json(t: EvalTask, ev: EvalOutcome, gen_s: Float) -> json.Value {
   ])
 }
 
+struct EvalTaskResult {
+  idx: Int
+  p1_comp: Bool
+  p1_pass: Bool
+  p2_comp: Bool
+  p2_pass: Bool
+  repaired: Bool
+  tid: Str
+  j1: json.Value
+  j2: json.Value
+}
+
 pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, proc, net.dial) {
   var suite_path = ""
   var base_url = "http://127.0.0.1:18818/v1"
@@ -172,6 +184,7 @@ pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, pro
   var temp = 0.0
   var repair = false
   var verify_refs = false
+  var workers = 1
   var out_path = ""
 
   var i = 0
@@ -195,12 +208,15 @@ pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, pro
       repair = true; i += 1
     } else if a == "--verify-refs" {
       verify_refs = true; i += 1
+    } else if a == "--workers" {
+      workers = Int.parse(flag_val(args, i)) ?? 1; i += 2
     } else if a == "--out" {
       out_path = flag_val(args, i); i += 2
     } else {
       i += 1
     }
   }
+  if workers < 1 { workers = 1 }
   if suite_path == "" {
     os.stdio.eprintln("error: eval requires --suite FILE")
     return 2
@@ -237,57 +253,89 @@ pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, pro
   var p2_rows: List[json.Value] = []
   var repaired_ids: List[json.Value] = []
 
-  for idx in 0..tasks.len() {
-    let t = tasks[idx]
-    let msgs1 = [
-      jobj([("role", jstr("system")), ("content", jstr(t.system))]),
-      jobj([("role", jstr("user")), ("content", jstr(t.prompt))]),
-    ]
-    let (raw1, dt1) = eval_chat_call(os.net, os.clock, base_url, model, msgs1, max_tokens, temp, effort) ?? e => {
-      os.stdio.eprintln("[${idx + 1}/${tasks.len()}] ${t.id} ERROR: ${e}")
-      ("", 0.0)
-    }
-    let code1 = extract_xo_code(raw1)
-    let ev1 = run_xo_code_eval(os, xo_bin, code1, t.test_code, idx * 2 + 1)
-    if ev1.compile_pass { p1_comp += 1 }
-    if ev1.test_pass { p1_pass += 1 }
-    let j1 = outcome_to_json(t, ev1, dt1)
-    p1_rows.push(j1)
+  let n_tasks = tasks.len()
+  let n_workers = if workers > n_tasks { n_tasks } else { workers }
+  let jobs = Chan[Int].new(n_tasks)
+  for idx in 0..n_tasks {
+    jobs.send(idx)
+  }
+  jobs.close()
 
-    if !repair {
-      let st = if ev1.test_pass { "PASS" } else if ev1.compile_pass { "TEST_FAIL" } else { "COMPILE_FAIL (${ev1.diags.join(",")})" }
-      os.stdio.println("[${idx + 1}/${tasks.len()}] ${t.id} ${st} (${round4(dt1)}s)")
-      continue
-    }
+  let init_res: Map[Int, EvalTaskResult] = {}
+  let res_mu = Mutex.new(init_res)
 
-    if ev1.test_pass {
-      p2_comp += 1
-      p2_pass += 1
-      p2_rows.push(j1)
-      os.stdio.println("[${idx + 1}/${tasks.len()}] ${t.id} PASS@1 (${round4(dt1)}s)")
-      continue
-    }
+  scope s {
+    for _w in 0..n_workers {
+      let _ = s.spawn(fn() {
+        while true {
+          let idx = match jobs.recv() {
+            Some(i) => i
+            None => break
+          }
+          let t = tasks[idx]
+          let msgs1 = [
+            jobj([("role", jstr("system")), ("content", jstr(t.system))]),
+            jobj([("role", jstr("user")), ("content", jstr(t.prompt))]),
+          ]
+          let (raw1, dt1) = eval_chat_call(os.net, os.clock, base_url, model, msgs1, max_tokens, temp, effort) ?? e => {
+            os.stdio.eprintln("[${idx + 1}/${n_tasks}] ${t.id} ERROR: ${e}")
+            ("", 0.0)
+          }
+          let code1 = extract_xo_code(raw1)
+          let ev1 = run_xo_code_eval(os, xo_bin, code1, t.test_code, idx * 2 + 1)
+          let j1 = outcome_to_json(t, ev1, dt1)
 
-    let phase = if !ev1.compile_pass { "xo check" } else { "xo test" }
-    let err_txt = sanitize_compiler_err(ev1.error)
-    let fix_prompt = "`${phase}` failed on your code with:\n```\n${err_txt}\n```\nFix all errors and output ONLY the corrected Xo code inside a single ```xo ... ``` fenced block."
-    let msgs2 = [
-      jobj([("role", jstr("system")), ("content", jstr(t.system))]),
-      jobj([("role", jstr("user")), ("content", jstr(t.prompt))]),
-      jobj([("role", jstr("assistant")), ("content", jstr("```xo\n${code1}\n```"))]),
-      jobj([("role", jstr("user")), ("content", jstr(fix_prompt))]),
-    ]
-    let (raw2, dt2) = eval_chat_call(os.net, os.clock, base_url, model, msgs2, max_tokens, temp, effort) ?? _ => ("", 0.0)
-    let code2 = extract_xo_code(raw2)
-    let ev2 = run_xo_code_eval(os, xo_bin, code2, t.test_code, idx * 2 + 2)
-    if ev2.compile_pass { p2_comp += 1 }
-    if ev2.test_pass {
-      p2_pass += 1
-      repaired_ids.push(jstr(t.id))
+          if !repair {
+            let st = if ev1.test_pass { "PASS" } else if ev1.compile_pass { "TEST_FAIL" } else { "COMPILE_FAIL (${ev1.diags.join(",")})" }
+            os.stdio.println("[${idx + 1}/${n_tasks}] ${t.id} ${st} (${round4(dt1)}s)")
+            let r = EvalTaskResult{idx: idx, p1_comp: ev1.compile_pass, p1_pass: ev1.test_pass, p2_comp: ev1.compile_pass, p2_pass: ev1.test_pass, repaired: false, tid: t.id, j1: j1, j2: j1}
+            res_mu.with(fn(var m: Map[Int, EvalTaskResult]) { m.put(idx, r) })
+            continue
+          }
+
+          if ev1.test_pass {
+            os.stdio.println("[${idx + 1}/${n_tasks}] ${t.id} PASS@1 (${round4(dt1)}s)")
+            let r = EvalTaskResult{idx: idx, p1_comp: true, p1_pass: true, p2_comp: true, p2_pass: true, repaired: false, tid: t.id, j1: j1, j2: j1}
+            res_mu.with(fn(var m: Map[Int, EvalTaskResult]) { m.put(idx, r) })
+            continue
+          }
+
+          let phase = if !ev1.compile_pass { "xo check" } else { "xo test" }
+          let err_txt = sanitize_compiler_err(ev1.error)
+          let fix_prompt = "`${phase}` failed on your code with:\n```\n${err_txt}\n```\nFix all errors and output ONLY the corrected Xo code inside a single ```xo ... ``` fenced block."
+          let msgs2 = [
+            jobj([("role", jstr("system")), ("content", jstr(t.system))]),
+            jobj([("role", jstr("user")), ("content", jstr(t.prompt))]),
+            jobj([("role", jstr("assistant")), ("content", jstr("```xo\n${code1}\n```"))]),
+            jobj([("role", jstr("user")), ("content", jstr(fix_prompt))]),
+          ]
+          let (raw2, dt2) = eval_chat_call(os.net, os.clock, base_url, model, msgs2, max_tokens, temp, effort) ?? _ => ("", 0.0)
+          let code2 = extract_xo_code(raw2)
+          let ev2 = run_xo_code_eval(os, xo_bin, code2, t.test_code, idx * 2 + 2)
+          let j2 = outcome_to_json(t, ev2, dt1 + dt2)
+          let st2 = if ev2.test_pass { "FIXED@2" } else if ev2.compile_pass { "TEST_FAIL@2" } else { "FAIL@2 (${ev2.diags.join(",")})" }
+          os.stdio.println("[${idx + 1}/${n_tasks}] ${t.id} ${st2} (${round4(dt1)}+${round4(dt2)}s)")
+          let r = EvalTaskResult{idx: idx, p1_comp: ev1.compile_pass, p1_pass: ev1.test_pass, p2_comp: ev2.compile_pass, p2_pass: ev2.test_pass, repaired: ev2.test_pass, tid: t.id, j1: j1, j2: j2}
+          res_mu.with(fn(var m: Map[Int, EvalTaskResult]) { m.put(idx, r) })
+        }
+      })
     }
-    p2_rows.push(outcome_to_json(t, ev2, dt1 + dt2))
-    let st2 = if ev2.test_pass { "FIXED@2" } else if ev2.compile_pass { "TEST_FAIL@2" } else { "FAIL@2 (${ev2.diags.join(",")})" }
-    os.stdio.println("[${idx + 1}/${tasks.len()}] ${t.id} ${st2} (${round4(dt1)}+${round4(dt2)}s)")
+  }
+
+  for idx in 0..n_tasks {
+    let maybe_r = res_mu.with(fn(m: Map[Int, EvalTaskResult]) -> EvalTaskResult? { m.get(idx) })
+    match maybe_r {
+      Some(r) => {
+        if r.p1_comp { p1_comp += 1 }
+        if r.p1_pass { p1_pass += 1 }
+        if r.p2_comp { p2_comp += 1 }
+        if r.p2_pass { p2_pass += 1 }
+        if r.repaired { repaired_ids.push(jstr(r.tid)) }
+        p1_rows.push(r.j1)
+        p2_rows.push(r.j2)
+      }
+      None => {}
+    }
   }
 
   os.stdio.println("Overall Pass@1: compile=${p1_comp}/${tasks.len()} | pass@1=${p1_pass}/${tasks.len()}")

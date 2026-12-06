@@ -116,6 +116,28 @@ struct Q4PleTables {
   sprev1: Int
 }
 
+struct Q4LayerSlot {
+  ple_cst: Int
+  ple_scst: Int
+  state: Int
+  cst: Int
+  sstate: Int
+  scst: Int
+  k16: Int
+  v16: Int
+  idx_k: Int
+  idx_bk: Int
+}
+
+struct Q4Slot {
+  layers: List[Q4LayerSlot]
+  prev0: Int
+  prev1: Int
+  sprev0: Int
+  sprev1: Int
+  mark: Int
+}
+
 /// @kernel_source: K_Q4, K_Q35, K_QWEN, K_GEMMA
 struct Q4 {
   hidden: Int
@@ -329,6 +351,8 @@ struct Q4 {
   lora_t: Int = 0
   // Mark & timing
   mark: Int = -1
+  slots: List[Q4Slot] = []
+  active_slot: Int = 0
   gpu_us: Int = 0
   b_gpu_us: Int = 0
   runs: Int = 0
@@ -971,6 +995,123 @@ fn (var m: Q4) restore_mark() {
   }
   m.ple_tabs.prev0 = m.ple_tabs.sprev0
   m.ple_tabs.prev1 = m.ple_tabs.sprev1
+}
+
+// Allocate per-conversation KV + DeltaNet state buffers for `want` slots (>= 1).
+// Slot 0 wraps the buffers already allocated in `load_q4`; additional slots allocate
+// independent per-layer state buffers so multiple conversations stay resident on GPU.
+fn (var m: Q4) ensure_slots(want: Int) -> Bool {
+  let target = if want < 1 { 1 } else { want }
+  if m.slots.is_empty() {
+    var ls0: List[Q4LayerSlot] = []
+    for ly in m.layers {
+      ls0.push(Q4LayerSlot{
+        ple_cst: ly.ple_cst, ple_scst: ly.ple_scst,
+        state: ly.state, cst: ly.cst, sstate: ly.sstate, scst: ly.scst,
+        k16: ly.k16, v16: ly.v16, idx_k: ly.idx_k, idx_bk: ly.idx_bk,
+      })
+    }
+    m.slots.push(Q4Slot{
+      layers: ls0,
+      prev0: m.ple_tabs.prev0, prev1: m.ple_tabs.prev1,
+      sprev0: m.ple_tabs.sprev0, sprev1: m.ple_tabs.sprev1,
+      mark: m.mark,
+    })
+    m.active_slot = 0
+  }
+  let hc_dim = m.hc * m.hidden
+  let cdim = 2 * m.hk * m.dk + m.hv * m.dv
+  let kv_bytes = m.kvh * m.max_pos * m.hd * 2
+  let idx_bytes = m.max_pos * m.idx_hd * 2
+  while m.slots.len() < target {
+    var ls: List[Q4LayerSlot] = []
+    for ly in m.layers {
+      var ple_cst = 0
+      var ple_scst = 0
+      if ly.has_ple {
+        ple_cst = mg.xg_alloc(9 * hc_dim * 4)
+        ple_scst = mg.xg_alloc(9 * hc_dim * 4)
+        if ple_cst == 0 || ple_scst == 0 { return false }
+        mg.xg_zero(ple_cst)
+        mg.xg_zero(ple_scst)
+      }
+      var state = 0
+      var cst = 0
+      var sstate = 0
+      var scst = 0
+      var k16 = 0
+      var v16 = 0
+      var idx_k = 0
+      var idx_bk = 0
+      if ly.linear {
+        state = mg.xg_alloc(m.hv * m.dv * m.dk * 4)
+        cst = mg.xg_alloc(3 * cdim * 4)
+        sstate = mg.xg_alloc(m.hv * m.dv * m.dk * 4)
+        scst = mg.xg_alloc(3 * cdim * 4)
+        if state == 0 || cst == 0 || sstate == 0 || scst == 0 { return false }
+        mg.xg_zero(state)
+        mg.xg_zero(cst)
+        mg.xg_zero(sstate)
+        mg.xg_zero(scst)
+      } else {
+        k16 = mg.xg_alloc(kv_bytes)
+        v16 = mg.xg_alloc(kv_bytes)
+        idx_k = mg.xg_alloc(idx_bytes)
+        idx_bk = mg.xg_alloc(idx_bytes)
+        if k16 == 0 || v16 == 0 || idx_k == 0 || idx_bk == 0 { return false }
+      }
+      ls.push(Q4LayerSlot{
+        ple_cst: ple_cst, ple_scst: ple_scst,
+        state: state, cst: cst, sstate: sstate, scst: scst,
+        k16: k16, v16: v16, idx_k: idx_k, idx_bk: idx_bk,
+      })
+    }
+    m.slots.push(Q4Slot{
+      layers: ls,
+      prev0: m.ple_tabs.eos, prev1: m.ple_tabs.eos,
+      sprev0: m.ple_tabs.eos, sprev1: m.ple_tabs.eos,
+      mark: -1,
+    })
+  }
+  true
+}
+
+// Switch active conversation slot via O(layers) handle swap (0 bytes copied).
+fn (var m: Q4) bind(slot: Int) {
+  if slot < 0 || slot >= m.slots.len() || slot == m.active_slot {
+    return
+  }
+  let cur = m.active_slot
+  var cs = m.slots[cur]
+  cs.prev0 = m.ple_tabs.prev0
+  cs.prev1 = m.ple_tabs.prev1
+  cs.sprev0 = m.ple_tabs.sprev0
+  cs.sprev1 = m.ple_tabs.sprev1
+  cs.mark = m.mark
+  m.slots[cur] = cs
+
+  let s = m.slots[slot]
+  for i in 0..m.layers.len() {
+    let ls = s.layers[i]
+    var ly = m.layers[i]
+    ly.ple_cst = ls.ple_cst
+    ly.ple_scst = ls.ple_scst
+    ly.state = ls.state
+    ly.cst = ls.cst
+    ly.sstate = ls.sstate
+    ly.scst = ls.scst
+    ly.k16 = ls.k16
+    ly.v16 = ls.v16
+    ly.idx_k = ls.idx_k
+    ly.idx_bk = ls.idx_bk
+    m.layers[i] = ly
+  }
+  m.ple_tabs.prev0 = s.prev0
+  m.ple_tabs.prev1 = s.prev1
+  m.ple_tabs.sprev0 = s.sprev0
+  m.ple_tabs.sprev1 = s.sprev1
+  m.mark = s.mark
+  m.active_slot = slot
 }
 
 // Compute exact Qwen4 PLE n-gram embeddings for `ids` on CPU directly from mmap'd safetensors

@@ -301,6 +301,7 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
   var base_seed = 100
   var limit = 0
   var retries = 0
+  var workers = 1
   var i = 0
   while i < args.len() {
     let a = args[i]
@@ -407,6 +408,9 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
     } else if a == "--limit" {
       limit = Int.parse(flag_val(args, i)) ?? 0
       i = i + 2
+    } else if a == "--workers" {
+      workers = Int.parse(flag_val(args, i)) ?? 1
+      i = i + 2
     } else {
       i = i + 1
     }
@@ -431,7 +435,8 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
   if limit > 0 && tasks.len() > limit {
     tasks = tasks[0..limit]
   }
-  os.stdio.println("[xo-agent bench-swe] ${tasks.len()} tasks | model=${cfg.model} effort=${cfg.effort} max_turns=${cfg.max_turns} verify=${cfg.verify_xo} escalate=${cfg.escalate_thinking} retries=${retries}")
+  if workers < 1 { workers = 1 }
+  os.stdio.println("[xo-agent bench-swe] ${tasks.len()} tasks | workers=${workers} model=${cfg.model} effort=${cfg.effort} max_turns=${cfg.max_turns} verify=${cfg.verify_xo} escalate=${cfg.escalate_thinking} retries=${retries}")
   var comp_n = 0
   var pass_n = 0
   var total_tools = 0
@@ -440,117 +445,151 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
   let st = new_store("")
   let run_id = os.clock.now().unix_millis()
 
-  for (idx, tk) in tasks.indexed() {
-    let tid = get_str(tk, "id")
-    let mod = get_str(tk, "module")
-    let td = path.join(host_temp_dir(os.env), "xo_agent_swe_${run_id}_${idx}")
-    let t0 = os.clock.now().unix_millis()
+  let n_tasks = tasks.len()
+  let n_workers = if workers > n_tasks { n_tasks } else { workers }
+  let jobs = Chan[Int].new(n_tasks)
+  for idx in 0..n_tasks {
+    jobs.send(idx)
+  }
+  jobs.close()
 
-    var best_sid = ""
-    var outcome = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, canceled: false, error: ""}
-    var attempt = 0
-    while attempt <= retries {
-      reset_swe_workspace(os, td, tk)
-      // Attempt 0: deterministic (cfg.temp, default 0.0). Retry attempts: fresh rollback with thinking/sampling (T=0.35).
-      let att_effort = if attempt == 0 { cfg.effort } else if cfg.effort == "" { "high" } else { cfg.effort }
-      let att_temp = if attempt == 0 { cfg.temp } else if cfg.temp > 0.0 { cfg.temp } else { 0.35 }
-      let scfg = AgentConfig{
-        llm_url: cfg.llm_url,
-        api_format: cfg.api_format,
-        model: cfg.model,
-        effort: att_effort,
-        xo_bin: cfg.xo_bin,
-        max_turns: cfg.max_turns,
-        max_tokens: cfg.max_tokens,
-        temp: att_temp,
-        seed: base_seed + idx + attempt * 1000,
-        state_dir: "",
-        tool_profile: cfg.tool_profile,
-        verify_xo: cfg.verify_xo,
-        require_edit: cfg.require_edit,
-        require_test_edit: cfg.require_test_edit,
-        inject_symbol_map: cfg.inject_symbol_map,
-        escalate_thinking: cfg.escalate_thinking,
-        compact_budget_chars: cfg.compact_budget_chars,
-        roll_max_msgs: cfg.roll_max_msgs,
-        read_max_lines: cfg.read_max_lines,
-        read_max_bytes: cfg.read_max_bytes,
-        grep_max_bytes: cfg.grep_max_bytes,
-        bash_max_bytes: cfg.bash_max_bytes,
-        thinking_budget: cfg.thinking_budget,
-        repeat_breaker: cfg.repeat_breaker,
-        xo_syntax_guard: cfg.xo_syntax_guard,
-        verbatim_edit: cfg.verbatim_edit,
-        strict_tools: cfg.strict_tools,
-      }
-      let sum = st.create_session(os.clock, td, scfg, "")
-      best_sid = sum.id
-      outcome = run_session_turn(os, st, sum.id, build_swe_prompt(tk), cfg.xo_bin, scfg)
-      // Check strictly local (non-hidden) workspace verification to decide whether to retry!
-      let (local_ok, _) = verify_xo_workspace(os, td, cfg.xo_bin)
-      if local_ok && outcome.edits_made > 0 {
-        break
-      }
-      attempt = attempt + 1
-    }
+  let init_res: Map[Int, (Bool, Bool, Int, Str, json.Value)] = {}
+  let res_mu = Mutex.new(init_res)
 
-    // Restore pristine hidden tests before grading (prevents test weakening!)
-    match tk.get("hidden_tests") {
-      Some(json.Value.Object(hts)) => {
-        for (rel, fv) in hts {
-          match fv {
-            json.Value.Str(content) => {
-              let fp = path.join(td, rel)
-              let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("create test parent dir")
-              let _ = os.fs.write(fp, content.bytes()).ignore_err("restore hidden test")
+  scope sw {
+    for _w in 0..n_workers {
+      let _ = sw.spawn(fn() {
+        while true {
+          let idx = match jobs.recv() {
+            Some(j) => j
+            None => break
+          }
+          let tk = tasks[idx]
+          let tid = get_str(tk, "id")
+          let mod = get_str(tk, "module")
+          let td = path.join(host_temp_dir(os.env), "xo_agent_swe_${run_id}_${idx}")
+          let t0 = os.clock.now().unix_millis()
+
+          var best_sid = ""
+          var outcome = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, canceled: false, error: ""}
+          var attempt = 0
+          while attempt <= retries {
+            reset_swe_workspace(os, td, tk)
+            let att_effort = if attempt == 0 { cfg.effort } else if cfg.effort == "" { "high" } else { cfg.effort }
+            let att_temp = if attempt == 0 { cfg.temp } else if cfg.temp > 0.0 { cfg.temp } else { 0.35 }
+            let scfg = AgentConfig{
+              llm_url: cfg.llm_url,
+              api_format: cfg.api_format,
+              model: cfg.model,
+              effort: att_effort,
+              xo_bin: cfg.xo_bin,
+              max_turns: cfg.max_turns,
+              max_tokens: cfg.max_tokens,
+              temp: att_temp,
+              seed: base_seed + idx + attempt * 1000,
+              state_dir: "",
+              tool_profile: cfg.tool_profile,
+              verify_xo: cfg.verify_xo,
+              require_edit: cfg.require_edit,
+              require_test_edit: cfg.require_test_edit,
+              inject_symbol_map: cfg.inject_symbol_map,
+              escalate_thinking: cfg.escalate_thinking,
+              compact_budget_chars: cfg.compact_budget_chars,
+              roll_max_msgs: cfg.roll_max_msgs,
+              read_max_lines: cfg.read_max_lines,
+              read_max_bytes: cfg.read_max_bytes,
+              grep_max_bytes: cfg.grep_max_bytes,
+              bash_max_bytes: cfg.bash_max_bytes,
+              thinking_budget: cfg.thinking_budget,
+              repeat_breaker: cfg.repeat_breaker,
+              xo_syntax_guard: cfg.xo_syntax_guard,
+              verbatim_edit: cfg.verbatim_edit,
+              strict_tools: cfg.strict_tools,
+            }
+            let sum = st.create_session(os.clock, td, scfg, "")
+            best_sid = sum.id
+            outcome = run_session_turn(os, st, sum.id, build_swe_prompt(tk), cfg.xo_bin, scfg)
+            let (local_ok, _) = verify_xo_workspace(os, td, cfg.xo_bin)
+            if local_ok && outcome.edits_made > 0 {
+              break
+            }
+            attempt = attempt + 1
+          }
+
+          match tk.get("hidden_tests") {
+            Some(json.Value.Object(hts)) => {
+              for (rel, fv) in hts {
+                match fv {
+                  json.Value.Str(content) => {
+                    let fp = path.join(td, rel)
+                    let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("create test parent dir")
+                    let _ = os.fs.write(fp, content.bytes()).ignore_err("restore hidden test")
+                  }
+                  _ => {}
+                }
+              }
             }
             _ => {}
           }
+          let chk = os.proc.cmd(cfg.xo_bin, ["check", "."]).dir(td).merge_stderr().output()
+          let comp_ok = match chk {
+            Ok(o) => o.code == 0
+            Err(_) => false
+          }
+          var test_ok = false
+          var tests_passed = 0
+          var tests_total = 0
+          if comp_ok {
+            let resolved_xo = resolve_xo_bin(os.fs, cfg.xo_bin)
+            let (tcode, tbody) = run_bounded_shell(os, td, "\"${cfg.xo_bin}\" test --count=1 --timeout=12s .", 20, 4194304, resolved_xo)
+            test_ok = tcode == 0
+            let (tp, tt) = parse_xo_test_counts(tbody)
+            tests_passed = tp
+            tests_total = tt
+          }
+          var traj_str = ""
+          if traj_path != "" && (test_ok || traj_all) {
+            match st.sessions.with(fn(m) { m.get(best_sid) }) {
+              Some(sess) => { traj_str = export_trajectory_jsonl_for_profile(sess, "xo_agent_swe:${tid}", cfg.tool_profile) }
+              None => {}
+            }
+          }
+          let dt_s = Float(os.clock.now().unix_millis() - t0) / 1000.0
+          let st_label = if test_ok { "PASS" } else if comp_ok { "TEST_FAIL" } else { "FAIL" }
+          os.stdio.println("[${idx + 1}/${n_tasks}] ${tid} (${mod}) ${st_label} turns=${outcome.turns} tools=${outcome.tool_calls} (${dt_s}s)")
+          let row = jobj([
+            ("id", jstr(tid)),
+            ("module", jstr(mod)),
+            ("compile_pass", jbool(comp_ok)),
+            ("test_pass", jbool(test_ok)),
+            ("tests_passed", jint(tests_passed)),
+            ("tests_total", jint(tests_total)),
+            ("turns", jint(outcome.turns)),
+            ("tool_calls", jint(outcome.tool_calls)),
+            ("elapsed_s", json.Value.Num(dt_s)),
+            ("error", jstr(outcome.error)),
+          ])
+          let _ = os.fs.remove_all(td).ignore_err("cleanup temp workspace")
+          res_mu.with(fn(var m: Map[Int, (Bool, Bool, Int, Str, json.Value)]) {
+            m.put(idx, (comp_ok, test_ok, outcome.tool_calls, traj_str, row))
+          })
         }
+      })
+    }
+  }
+
+  for idx in 0..n_tasks {
+    let maybe_r = res_mu.with(fn(m: Map[Int, (Bool, Bool, Int, Str, json.Value)]) -> (Bool, Bool, Int, Str, json.Value)? { m.get(idx) })
+    match maybe_r {
+      Some(r) => {
+        if r.0 { comp_n = comp_n + 1 }
+        if r.1 { pass_n = pass_n + 1 }
+        total_tools = total_tools + r.2
+        if r.3 != "" { all_trajs.write(r.3) }
+        res_vals.push(r.4)
       }
-      _ => {}
+      None => {}
     }
-    let chk = os.proc.cmd(cfg.xo_bin, ["check", "."]).dir(td).merge_stderr().output()
-    let comp_ok = match chk {
-      Ok(o) => o.code == 0
-      Err(_) => false
-    }
-    var test_ok = false
-    var tests_passed = 0
-    var tests_total = 0
-    if comp_ok {
-      let resolved_xo = resolve_xo_bin(os.fs, cfg.xo_bin)
-      let (tcode, tbody) = run_bounded_shell(os, td, "\"${cfg.xo_bin}\" test --timeout=12s .", 20, 4194304, resolved_xo)
-      test_ok = tcode == 0
-      let (tp, tt) = parse_xo_test_counts(tbody)
-      tests_passed = tp
-      tests_total = tt
-    }
-    if comp_ok { comp_n = comp_n + 1 }
-    if test_ok { pass_n = pass_n + 1 }
-    if traj_path != "" && (test_ok || traj_all) {
-      match st.sessions.with(fn(m) { m.get(best_sid) }) {
-        Some(sess) => all_trajs.write(export_trajectory_jsonl_for_profile(sess, "xo_agent_swe:${tid}", cfg.tool_profile))
-        None => {}
-      }
-    }
-    total_tools = total_tools + outcome.tool_calls
-    let dt_s = Float(os.clock.now().unix_millis() - t0) / 1000.0
-    let st_label = if test_ok { "PASS" } else if comp_ok { "TEST_FAIL" } else { "FAIL" }
-    os.stdio.println("[${idx + 1}/${tasks.len()}] ${tid} (${mod}) ${st_label} turns=${outcome.turns} tools=${outcome.tool_calls} (${dt_s}s)")
-    res_vals.push(jobj([
-      ("id", jstr(tid)),
-      ("module", jstr(mod)),
-      ("compile_pass", jbool(comp_ok)),
-      ("test_pass", jbool(test_ok)),
-      ("tests_passed", jint(tests_passed)),
-      ("tests_total", jint(tests_total)),
-      ("turns", jint(outcome.turns)),
-      ("tool_calls", jint(outcome.tool_calls)),
-      ("elapsed_s", json.Value.Num(dt_s)),
-      ("error", jstr(outcome.error)),
-    ]))
-    let _ = os.fs.remove_all(td).ignore_err("cleanup temp workspace")
   }
   os.stdio.println("\n=== Native Xo Agent Harness SWE-bench (${tasks.len()} commits) ===")
   os.stdio.println("Compile: ${comp_n}/${tasks.len()} | Pass: ${pass_n}/${tasks.len()} | Tool calls: ${total_tools}")
