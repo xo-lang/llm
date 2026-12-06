@@ -179,8 +179,9 @@ and zero `mlx_lm` required.
 | **GPU memory (`T=512`)** | `36.01 GB` peak | **`~4.7 GB` dirty** | **`7.7×` less dirty RAM** |
 | **Gradient parity (504 LoRA tensors)** | `gnorm=5.7765` (BF16 acts) | **`gnorm=5.801` (F32 acts)** | **`0.42%` parity** |
 | **35B GRPO run (`8–10` steps, 2 epochs)** | `12.3 min` (`8` steps, `38.8 GB` peak) | **`1.2 min` (`70.4s`, `10` steps, `22.7 GB` peak)** | **`~10×` faster** |
-| **35B LoRA fuse + 64-byte align (7 shards)** | `~3–5 min` (`mlx_lm.fuse` + separate align) | **`78–94s`** (single pass `fuse-lora`) | **`~2–3×` faster** |
-| **Standalone fused speed (`q4bench`)** | — | **`2,140 tok/s` `pp512` \| `132–134 tok/s` `tg128`** | Zero LoRA overhead |
+| **35B LoRA fuse + 64-byte align (7 shards)** | `~3–5 min` (`mlx_lm.fuse` + separate align) | **`67–94s`** (single pass `fuse-lora`) | **`~2–3×` faster** |
+| **Standalone fused speed (`q4bench` / `q4batch`)** | — | **`2,151 tok/s` `pp512` \| `134 tok/s` `B=1` \| `281.4 agg tok/s` `B=4`** | **`2.09×` batched decode** |
+| **Full 98-task 5-suite + SWE-20 eval (`64K` ctx)** | — | **`11.8–12.25 min`** (`Q4Slot` + `B=4` batched decode, `24–26 GB` peak) | **`2.80×–2.90×` vs serial (`34.3 min`)** |
 
 **Why pure Xo + Metal outperforms Python `mlx_lm` on Apple Silicon:**
 

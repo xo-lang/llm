@@ -1243,3 +1243,471 @@ kernel void q4_f2h4(device const float *src [[buffer(0)]], device half *dst [[bu
                     constant uint *p [[buffer(30)]], uint i [[thread_position_in_grid]]) {
   *(device packed_half4 *)(dst + ulong(i) * 4ul) = packed_half4(half4(ld4(src + ulong(i) * 4ul)));
 }
+
+// ---- Multi-sequence continuous-batched decode helpers (slot-indexed) ----
+
+// Offset-aware q4_ple_conv for sequence b_idx in a multi-sequence decode batch.
+// Grid: gx = C (= hc * D). p = [C, pos, b_idx]
+kernel void q4_ple_conv_at(device const float *gated [[buffer(0)]], device const float *normed [[buffer(1)]],
+                           device float *st [[buffer(2)]], device const ushort *cw [[buffer(3)]],
+                           device float *H [[buffer(4)]], constant uint *p [[buffer(30)]],
+                           uint c [[thread_position_in_grid]]) {
+  uint C = p[0], pos = p[1], b_idx = p[2];
+  ulong off = ulong(b_idx) * C;
+  uint s0 = pos % 9u, s1 = (pos + 3u) % 9u, s2 = (pos + 6u) % 9u;
+  float x0 = pos >= 9u ? st[ulong(s0) * C + c] : 0.0f;
+  float x1 = pos >= 6u ? st[ulong(s1) * C + c] : 0.0f;
+  float x2 = pos >= 3u ? st[ulong(s2) * C + c] : 0.0f;
+  float x3 = normed[off + c];
+  float v = bf(cw[c * 4u]) * x0 + bf(cw[c * 4u + 1u]) * x1
+          + bf(cw[c * 4u + 2u]) * x2 + bf(cw[c * 4u + 3u]) * x3;
+  st[ulong(s0) * C + c] = x3;
+  H[off + c] += gated[off + c] + v / (1.0f + exp(-v));
+}
+
+// Offset-aware DeltaNet depthwise conv1d for sequence b_idx.
+// Grid: gx = C (= cdim). p = [C, b_idx]
+kernel void q4_conv_at(device const float *qkv [[buffer(0)]], device float *st [[buffer(1)]],
+                       device const ushort *w [[buffer(2)]], device float *out [[buffer(3)]],
+                       constant uint *p [[buffer(30)]], uint c [[thread_position_in_grid]]) {
+  uint C = p[0], b_idx = p[1];
+  ulong off = ulong(b_idx) * C;
+  float x0 = st[c], x1 = st[C + c], x2 = st[2u * C + c], x3 = qkv[off + c];
+  float v = bf(w[c * 4u]) * x0 + bf(w[c * 4u + 1u]) * x1
+          + bf(w[c * 4u + 2u]) * x2 + bf(w[c * 4u + 3u]) * x3;
+  out[off + c] = v / (1.0f + exp(-v));
+  st[c] = x1;
+  st[C + c] = x2;
+  st[2u * C + c] = x3;
+}
+
+// Offset-aware DeltaNet state update for sequence b_idx.
+// Grid: gx = 32, gy = Hv * Dv, gw = 32. p = [Dk, Hk, Hv, Dv, v_off, b_idx, cdim]
+kernel void q4_delta_at(device const float *qn [[buffer(0)]], device const float *kn [[buffer(1)]],
+                        device const float *c [[buffer(2)]], device const float *a [[buffer(3)]],
+                        device const float *b [[buffer(4)]], device const float *alog [[buffer(5)]],
+                        device const ushort *dtb [[buffer(6)]], device float *state [[buffer(7)]],
+                        device float *y [[buffer(8)]], constant uint *p [[buffer(30)]],
+                        uint2 t [[thread_position_in_grid]]) {
+  uint Dk = p[0], Hk = p[1], Hv = p[2], Dv = p[3], v_off = p[4], b_idx = p[5], cdim = p[6];
+  uint hv = t.y / Dv, dv = t.y % Dv, hk = hv / (Hv / Hk);
+  const device float *ab = a + ulong(b_idx) * Hv;
+  const device float *bb = b + ulong(b_idx) * Hv;
+  const device float *cb = c + ulong(b_idx) * cdim;
+  const device float *qnb = qn + ulong(b_idx) * Hk * Dk;
+  const device float *knb = kn + ulong(b_idx) * Hk * Dk;
+  device float *yb = y + ulong(b_idx) * Hv * Dv;
+  float sp = ab[hv] + bf(dtb[hv]);
+  sp = sp > 20.0f ? sp : log(1.0f + exp(sp));
+  float g = exp(-exp(alog[hv]) * sp);
+  float beta = 1.0f / (1.0f + exp(-bb[hv]));
+  device float *S = state + ulong(hv * Dv + dv) * Dk;
+  const device float *k = knb + ulong(hk) * Dk;
+  const device float *q = qnb + ulong(hk) * Dk;
+  float mem = 0.0f;
+  for (uint i = t.x * 4u; i < Dk; i += 128u) mem += dot(ld4(S + i) * g, ld4(k + i));
+  mem = simd_sum(mem);
+  float delta = (cb[v_off + hv * Dv + dv] - mem) * beta;
+  float o = 0.0f;
+  for (uint i = t.x * 4u; i < Dk; i += 128u) {
+    float4 s = ld4(S + i) * g + ld4(k + i) * delta;
+    *(device packed_float4 *)(S + i) = packed_float4(s);
+    o += dot(s, ld4(q + i));
+  }
+  o = simd_sum(o);
+  if (t.x == 0u) yb[t.y] = o;
+}
+
+// Offset-aware QKV norm + RoPE + KV cache write for sequence b_idx at pos.
+// Grid: gx = 32, gy = heads + 2 * kvh, gw = 32.
+// p = [hd, heads, kvh, eps, pos, theta, max_pos, scale, R, b_idx]
+kernel void q4_qkv_at(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]],
+                      device const float *vraw [[buffer(2)]], device const ushort *wq [[buffer(3)]],
+                      device const ushort *wk [[buffer(4)]], device float *q [[buffer(5)]],
+                      device float *gate [[buffer(6)]], device half *k16 [[buffer(7)]],
+                      device half *v16 [[buffer(8)]], constant uint *p [[buffer(30)]],
+                      uint2 t [[thread_position_in_grid]]) {
+  uint hd = p[0], heads = p[1], kvh = p[2], R = p[8], hf = R / 2u, b_idx = p[9];
+  const device float *qr = qraw + ulong(b_idx) * 2ul * heads * hd;
+  const device float *kr = kraw + ulong(b_idx) * kvh * hd;
+  const device float *vr = vraw + ulong(b_idx) * kvh * hd;
+  device float *qo = q + ulong(b_idx) * heads * hd;
+  device float *go = gate + ulong(b_idx) * heads * hd;
+  if (t.y >= heads + kvh) {
+    uint vh = t.y - heads - kvh;
+    for (uint i = t.x; i < hd; i += 32u) v16[(ulong(vh) * p[6] + p[4]) * hd + i] = half(vr[vh * hd + i]);
+    return;
+  }
+  bool isq = t.y < heads;
+  uint hi = isq ? t.y : t.y - heads;
+  const device float *v = isq ? qr + ulong(hi) * 2ul * hd : kr + ulong(hi) * hd;
+  const device ushort *w = isq ? wq : wk;
+  float ss = 0.0f;
+  for (uint i = t.x; i < hd; i += 32u) ss += v[i] * v[i];
+  ss = simd_sum(ss);
+  float r = rsqrt(ss / float(hd) + as_type<float>(p[3]));
+  float pos = float(p[4]), scale = isq ? as_type<float>(p[7]) : 1.0f;
+  for (uint i = t.x; i < hd; i += 32u) {
+    float x = v[i] * r * bf(w[i]);
+    if (i < R) {
+      uint lo = i < hf ? i : i - hf;
+      float a = v[lo] * r * bf(w[lo]), b = v[lo + hf] * r * bf(w[lo + hf]);
+      float ang = pos * pow(as_type<float>(p[5]), -float(lo) / float(hf));
+      float cs = cos(ang), sn = sin(ang);
+      x = i < hf ? a * cs - b * sn : a * sn + b * cs;
+    }
+    if (isq) qo[hi * hd + i] = x * scale; else k16[(ulong(hi) * p[6] + p[4]) * hd + i] = half(x);
+    if (isq) go[hi * hd + i] = v[hd + i];
+  }
+}
+
+// Convert float32 row b_idx of length D (multiple of 4) to fp16 dst[0..D].
+// Grid: gx = D / 4. p = [D, b_idx]
+kernel void q4_slice_toh(device const float *src [[buffer(0)]], device half *dst [[buffer(1)]],
+                         constant uint *p [[buffer(30)]], uint i [[thread_position_in_grid]]) {
+  uint D = p[0], b_idx = p[1];
+  *(device packed_half4 *)(dst + ulong(i) * 4ul) = packed_half4(half4(ld4(src + ulong(b_idx) * D + ulong(i) * 4ul)));
+}
+
+// Copy float32 src[0..D] into dst row b_idx of length D.
+// Grid: gx = D. p = [D, b_idx]
+kernel void q4_copy_to(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                       constant uint *p [[buffer(30)]], uint i [[thread_position_in_grid]]) {
+  uint D = p[0], b_idx = p[1];
+  dst[ulong(b_idx) * D + i] = src[i];
+}
+
+// ---- Fused Multi-Vector (2 <= n <= 8) FP32-accumulated decode kernels ----
+// Reads each Q8 weight row ONCE into registers and multiplies against all n input vectors
+// with ZERO shared memory, ZERO threadgroup barriers, and bit-identical FP32 math to B=1.
+
+static inline void q4_dot8_mv(const device uint *w, const device ushort *s, const device ushort *b,
+                              const device float *X, uint K, uint n, uint lane, thread float out[8]) {
+  uint words = K >> 2;
+  uint nq = words >> 2;
+  if (n == 2u) {
+    float a0 = 0.0f, a1 = 0.0f;
+    const device float *x0p = X;
+    const device float *x1p = X + K;
+    for (uint q = lane; q < nq; q += 32u) {
+      uint4 v = ((const device uint4 *)w)[q];
+      uint g = q >> 2;
+      float sc = bf(s[g]), bi_v = bf(b[g]);
+      float4 u0 = float4(float(v.x & 255u), float((v.x >> 8) & 255u), float((v.x >> 16) & 255u), float(v.x >> 24));
+      float4 u1 = float4(float(v.y & 255u), float((v.y >> 8) & 255u), float((v.y >> 16) & 255u), float(v.y >> 24));
+      float4 u2 = float4(float(v.z & 255u), float((v.z >> 8) & 255u), float((v.z >> 16) & 255u), float(v.z >> 24));
+      float4 u3 = float4(float(v.w & 255u), float((v.w >> 8) & 255u), float((v.w >> 16) & 255u), float(v.w >> 24));
+      uint base = q << 4;
+      float4 p0 = ld4(x0p + base), p1 = ld4(x0p + base + 4u), p2 = ld4(x0p + base + 8u), p3 = ld4(x0p + base + 12u);
+      float4 ps0 = p0 + p1 + p2 + p3;
+      a0 += (dot(u0, p0) + dot(u1, p1) + dot(u2, p2) + dot(u3, p3)) * sc + (ps0.x + ps0.y + ps0.z + ps0.w) * bi_v;
+      float4 q0 = ld4(x1p + base), q1 = ld4(x1p + base + 4u), q2 = ld4(x1p + base + 8u), q3 = ld4(x1p + base + 12u);
+      float4 qs0 = q0 + q1 + q2 + q3;
+      a1 += (dot(u0, q0) + dot(u1, q1) + dot(u2, q2) + dot(u3, q3)) * sc + (qs0.x + qs0.y + qs0.z + qs0.w) * bi_v;
+    }
+    out[0] = simd_sum(a0);
+    out[1] = simd_sum(a1);
+    return;
+  }
+  if (n == 3u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    const device float *x0p = X;
+    const device float *x1p = X + K;
+    const device float *x2p = X + 2ul * K;
+    for (uint q = lane; q < nq; q += 32u) {
+      uint4 v = ((const device uint4 *)w)[q];
+      uint g = q >> 2;
+      float sc = bf(s[g]), bi_v = bf(b[g]);
+      float4 u0 = float4(float(v.x & 255u), float((v.x >> 8) & 255u), float((v.x >> 16) & 255u), float(v.x >> 24));
+      float4 u1 = float4(float(v.y & 255u), float((v.y >> 8) & 255u), float((v.y >> 16) & 255u), float(v.y >> 24));
+      float4 u2 = float4(float(v.z & 255u), float((v.z >> 8) & 255u), float((v.z >> 16) & 255u), float(v.z >> 24));
+      float4 u3 = float4(float(v.w & 255u), float((v.w >> 8) & 255u), float((v.w >> 16) & 255u), float(v.w >> 24));
+      uint base = q << 4;
+      float4 p0 = ld4(x0p + base), p1 = ld4(x0p + base + 4u), p2 = ld4(x0p + base + 8u), p3 = ld4(x0p + base + 12u);
+      float4 ps0 = p0 + p1 + p2 + p3;
+      a0 += (dot(u0, p0) + dot(u1, p1) + dot(u2, p2) + dot(u3, p3)) * sc + (ps0.x + ps0.y + ps0.z + ps0.w) * bi_v;
+      p0 = ld4(x1p + base); p1 = ld4(x1p + base + 4u); p2 = ld4(x1p + base + 8u); p3 = ld4(x1p + base + 12u);
+      ps0 = p0 + p1 + p2 + p3;
+      a1 += (dot(u0, p0) + dot(u1, p1) + dot(u2, p2) + dot(u3, p3)) * sc + (ps0.x + ps0.y + ps0.z + ps0.w) * bi_v;
+      p0 = ld4(x2p + base); p1 = ld4(x2p + base + 4u); p2 = ld4(x2p + base + 8u); p3 = ld4(x2p + base + 12u);
+      ps0 = p0 + p1 + p2 + p3;
+      a2 += (dot(u0, p0) + dot(u1, p1) + dot(u2, p2) + dot(u3, p3)) * sc + (ps0.x + ps0.y + ps0.z + ps0.w) * bi_v;
+    }
+    out[0] = simd_sum(a0);
+    out[1] = simd_sum(a1);
+    out[2] = simd_sum(a2);
+    return;
+  }
+  if (n == 4u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    const device float *x0p = X;
+    const device float *x1p = X + K;
+    const device float *x2p = X + 2ul * K;
+    const device float *x3p = X + 3ul * K;
+    for (uint q = lane; q < nq; q += 32u) {
+      uint4 v = ((const device uint4 *)w)[q];
+      uint g = q >> 2;
+      float sc = bf(s[g]), bi_v = bf(b[g]);
+      float4 u0 = float4(float(v.x & 255u), float((v.x >> 8) & 255u), float((v.x >> 16) & 255u), float(v.x >> 24));
+      float4 u1 = float4(float(v.y & 255u), float((v.y >> 8) & 255u), float((v.y >> 16) & 255u), float(v.y >> 24));
+      float4 u2 = float4(float(v.z & 255u), float((v.z >> 8) & 255u), float((v.z >> 16) & 255u), float(v.z >> 24));
+      float4 u3 = float4(float(v.w & 255u), float((v.w >> 8) & 255u), float((v.w >> 16) & 255u), float(v.w >> 24));
+      uint base = q << 4;
+      float4 p0 = ld4(x0p + base), p1 = ld4(x0p + base + 4u), p2 = ld4(x0p + base + 8u), p3 = ld4(x0p + base + 12u);
+      float4 ps0 = p0 + p1 + p2 + p3;
+      a0 += (dot(u0, p0) + dot(u1, p1) + dot(u2, p2) + dot(u3, p3)) * sc + (ps0.x + ps0.y + ps0.z + ps0.w) * bi_v;
+      p0 = ld4(x1p + base); p1 = ld4(x1p + base + 4u); p2 = ld4(x1p + base + 8u); p3 = ld4(x1p + base + 12u);
+      ps0 = p0 + p1 + p2 + p3;
+      a1 += (dot(u0, p0) + dot(u1, p1) + dot(u2, p2) + dot(u3, p3)) * sc + (ps0.x + ps0.y + ps0.z + ps0.w) * bi_v;
+      p0 = ld4(x2p + base); p1 = ld4(x2p + base + 4u); p2 = ld4(x2p + base + 8u); p3 = ld4(x2p + base + 12u);
+      ps0 = p0 + p1 + p2 + p3;
+      a2 += (dot(u0, p0) + dot(u1, p1) + dot(u2, p2) + dot(u3, p3)) * sc + (ps0.x + ps0.y + ps0.z + ps0.w) * bi_v;
+      p0 = ld4(x3p + base); p1 = ld4(x3p + base + 4u); p2 = ld4(x3p + base + 8u); p3 = ld4(x3p + base + 12u);
+      ps0 = p0 + p1 + p2 + p3;
+      a3 += (dot(u0, p0) + dot(u1, p1) + dot(u2, p2) + dot(u3, p3)) * sc + (ps0.x + ps0.y + ps0.z + ps0.w) * bi_v;
+    }
+    out[0] = simd_sum(a0);
+    out[1] = simd_sum(a1);
+    out[2] = simd_sum(a2);
+    out[3] = simd_sum(a3);
+    return;
+  }
+  for (uint bi = 0u; bi < n; bi++) out[bi] = 0.0f;
+  for (uint q = lane; q < nq; q += 32u) {
+    uint4 v = ((const device uint4 *)w)[q];
+    uint g = q >> 2;
+    float sc = bf(s[g]), bi_v = bf(b[g]);
+    float4 u0 = float4(float(v.x & 255u), float((v.x >> 8) & 255u), float((v.x >> 16) & 255u), float(v.x >> 24));
+    float4 u1 = float4(float(v.y & 255u), float((v.y >> 8) & 255u), float((v.y >> 16) & 255u), float(v.y >> 24));
+    float4 u2 = float4(float(v.z & 255u), float((v.z >> 8) & 255u), float((v.z >> 16) & 255u), float(v.z >> 24));
+    float4 u3 = float4(float(v.w & 255u), float((v.w >> 8) & 255u), float((v.w >> 16) & 255u), float(v.w >> 24));
+    uint base = q << 4;
+    for (uint bi = 0u; bi < n; bi++) {
+      const device float *xb = X + ulong(bi) * K + base;
+      float4 p0 = ld4(xb), p1 = ld4(xb + 4u), p2 = ld4(xb + 8u), p3 = ld4(xb + 12u);
+      float4 ps0 = p0 + p1 + p2 + p3;
+      out[bi] += (dot(u0, p0) + dot(u1, p1) + dot(u2, p2) + dot(u3, p3)) * sc + (ps0.x + ps0.y + ps0.z + ps0.w) * bi_v;
+    }
+  }
+  for (uint bi = 0u; bi < n; bi++) out[bi] = simd_sum(out[bi]);
+}
+
+// Multi-vector 8-bit linear: Out[n, R] = X[n, K] @ W[R, K]^T.
+// Grid: gx = 128, gy = (R + 3) / 4, gw = 128. p = [K, R, n]
+kernel void q4_lin8_mv(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                       device const ushort *b [[buffer(2)]], device const float *X [[buffer(3)]],
+                       device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
+                       uint2 gt [[thread_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  uint K = p[0], R = p[1], n = p[2];
+  uint row = gt.y * 4u + sg;
+  if (row >= R) return;
+  uint words = K >> 2, grp = K >> 6;
+  float acc[8];
+  q4_dot8_mv(w + ulong(row) * words, s + ulong(row) * grp, b + ulong(row) * grp, X, K, n, lane, acc);
+  if (lane == 0u) {
+    for (uint bi = 0u; bi < n; bi++) out[ulong(bi) * R + row] = acc[bi];
+  }
+}
+
+// Multi-vector 8-bit linear + fused _inject into H[n, hc, R].
+// Grid: gx = 128, gy = (R + 3) / 4, gw = 128. p = [K, R, hc, n]
+kernel void q4_lin8_inject_mv(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                              device const ushort *b [[buffer(2)]], device const float *X [[buffer(3)]],
+                              device const float *inj [[buffer(4)]], device float *H [[buffer(5)]],
+                              constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  uint K = p[0], R = p[1], hc = p[2], n = p[3];
+  uint row = gt.y * 4u + sg;
+  if (row >= R) return;
+  uint words = K >> 2, grp = K >> 6;
+  float acc[8];
+  q4_dot8_mv(w + ulong(row) * words, s + ulong(row) * grp, b + ulong(row) * grp, X, K, n, lane, acc);
+  if (lane == 0u) {
+    for (uint bi = 0u; bi < n; bi++) {
+      float v = acc[bi];
+      for (uint c = 0u; c < hc; c++) H[(ulong(bi) * hc + c) * R + row] += v * inj[bi * hc + c];
+    }
+  }
+}
+
+// Multi-vector fused DeltaNet 4-way projection (qkv, z, a, b) in 1 dispatch!
+// Grid: gx = 128, gy = (tot + 3) / 4, gw = 128. p = [K, r0, r1, r2, tot, n]
+kernel void q4_lin8_4_mv(device const uint *w0 [[buffer(0)]], device const ushort *s0 [[buffer(1)]], device const ushort *b0 [[buffer(2)]],
+                         device const uint *w1 [[buffer(3)]], device const ushort *s1 [[buffer(4)]], device const ushort *b1 [[buffer(5)]],
+                         device const uint *w2 [[buffer(6)]], device const ushort *s2 [[buffer(7)]], device const ushort *b2 [[buffer(8)]],
+                         device const uint *w3 [[buffer(9)]], device const ushort *s3 [[buffer(10)]], device const ushort *b3 [[buffer(11)]],
+                         device const float *X [[buffer(12)]], device float *o0 [[buffer(13)]], device float *o1 [[buffer(14)]],
+                         device float *o2 [[buffer(15)]], device float *o3 [[buffer(16)]], constant uint *p [[buffer(30)]],
+                         uint2 gt [[thread_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  uint K = p[0], r0 = p[1], r1 = p[2], r2 = p[3], tot = p[4], n = p[5];
+  uint gid = gt.y * 4u + sg;
+  if (gid >= tot) return;
+  uint words = K >> 2, grp = K >> 6;
+  const device uint *w; const device ushort *s; const device ushort *b;
+  device float *out; uint row; uint stride;
+  if (gid < r0) {
+    w = w0; s = s0; b = b0; out = o0; row = gid; stride = r0;
+  } else if (gid < r0 + r1) {
+    w = w1; s = s1; b = b1; out = o1; row = gid - r0; stride = r1;
+  } else if (gid < r0 + r1 + r2) {
+    w = w2; s = s2; b = b2; out = o2; row = gid - r0 - r1; stride = r2;
+  } else {
+    w = w3; s = s3; b = b3; out = o3; row = gid - r0 - r1 - r2; stride = tot - r0 - r1 - r2;
+  }
+  float acc[8];
+  q4_dot8_mv(w + ulong(row) * words, s + ulong(row) * grp, b + ulong(row) * grp, X, K, n, lane, acc);
+  if (lane == 0u) {
+    for (uint bi = 0u; bi < n; bi++) out[ulong(bi) * stride + row] = acc[bi];
+  }
+}
+
+// Multi-vector fused Attention 3-way projection (q, k, v) in 1 dispatch!
+// Grid: gx = 128, gy = (tot + 3) / 4, gw = 128. p = [K, r0, r1, tot, n]
+kernel void q4_lin8_3_mv(device const uint *w0 [[buffer(0)]], device const ushort *s0 [[buffer(1)]], device const ushort *b0 [[buffer(2)]],
+                         device const uint *w1 [[buffer(3)]], device const ushort *s1 [[buffer(4)]], device const ushort *b1 [[buffer(5)]],
+                         device const uint *w2 [[buffer(6)]], device const ushort *s2 [[buffer(7)]], device const ushort *b2 [[buffer(8)]],
+                         device const float *X [[buffer(9)]], device float *o0 [[buffer(10)]], device float *o1 [[buffer(11)]],
+                         device float *o2 [[buffer(12)]], constant uint *p [[buffer(30)]],
+                         uint2 gt [[thread_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  uint K = p[0], r0 = p[1], r1 = p[2], tot = p[3], n = p[4];
+  uint gid = gt.y * 4u + sg;
+  if (gid >= tot) return;
+  uint words = K >> 2, grp = K >> 6;
+  const device uint *w; const device ushort *s; const device ushort *b;
+  device float *out; uint row; uint stride;
+  if (gid < r0) {
+    w = w0; s = s0; b = b0; out = o0; row = gid; stride = r0;
+  } else if (gid < r0 + r1) {
+    w = w1; s = s1; b = b1; out = o1; row = gid - r0; stride = r1;
+  } else {
+    w = w2; s = s2; b = b2; out = o2; row = gid - r0 - r1; stride = tot - r0 - r1;
+  }
+  float acc[8];
+  q4_dot8_mv(w + ulong(row) * words, s + ulong(row) * grp, b + ulong(row) * grp, X, K, n, lane, acc);
+  if (lane == 0u) {
+    for (uint bi = 0u; bi < n; bi++) out[ulong(bi) * stride + row] = acc[bi];
+  }
+}
+
+// Multi-vector fused hc_down + silu/2*sigmoid.
+// Grid: gx = 128, gy = (rows + 3) / 4, gw = 128. p = [K(=hc*D), lowrank, rows, hc, n]
+kernel void q4_hc_down_mv(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                          device const ushort *b [[buffer(2)]], device const float *normed [[buffer(3)]],
+                          device float *low [[buffer(4)]], device float *inj [[buffer(5)]],
+                          constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  uint K = p[0], lowrank = p[1], rows = p[2], hc = p[3], n = p[4];
+  uint row = gt.y * 4u + sg;
+  if (row >= rows) return;
+  uint words = K >> 2, grp = K >> 6;
+  float acc[8];
+  q4_dot8_mv(w + ulong(row) * words, s + ulong(row) * grp, b + ulong(row) * grp, normed, K, n, lane, acc);
+  if (lane == 0u) {
+    for (uint bi = 0u; bi < n; bi++) {
+      float sc = acc[bi] / float(hc);
+      if (row < lowrank) {
+        low[ulong(bi) * lowrank + row] = sc / (1.0f + exp(-sc));
+      } else {
+        inj[ulong(bi) * hc + (row - lowrank)] = 2.0f / (1.0f + exp(-sc));
+      }
+    }
+  }
+}
+
+// Multi-vector fused hc_up + sigmoid + stream mix.
+// Grid: gx = 128, gy = (D + 3) / 4, gw = 128. p = [D, lowrank, hc, n]
+kernel void q4_hc_up_mix_mv(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                            device const ushort *b [[buffer(2)]], device const float *low [[buffer(3)]],
+                            device const float *normed [[buffer(4)]], device float *mixed [[buffer(5)]],
+                            constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  uint D = p[0], lowrank = p[1], hc = p[2], n = p[3];
+  uint d = gt.y * 4u + sg;
+  if (d >= D) return;
+  uint words = lowrank >> 2, grp = lowrank >> 6;
+  float sum[8];
+  for (uint bi = 0u; bi < n; bi++) sum[bi] = 0.0f;
+  for (uint c = 0u; c < hc; c++) {
+    uint row = c * D + d;
+    float u[8];
+    q4_dot8_mv(w + ulong(row) * words, s + ulong(row) * grp, b + ulong(row) * grp, low, lowrank, n, lane, u);
+    if (lane == 0u) {
+      for (uint bi = 0u; bi < n; bi++) {
+        sum[bi] += (1.0f / (1.0f + exp(-u[bi]))) * normed[(ulong(bi) * hc + c) * D + d];
+      }
+    }
+  }
+  if (lane == 0u) {
+    float inv_hc = 1.0f / float(hc);
+    for (uint bi = 0u; bi < n; bi++) mixed[ulong(bi) * D + d] = sum[bi] * inv_hc;
+  }
+}
+
+// Multi-vector fused 8-bit shared_expert gate + up + SiLU + sg1 (reads weights ONCE for all n!).
+// Grid: gx = 128, gy = (SI + 1 + 3) / 4, gw = 128. p = [H, SI, n]
+kernel void q4_shmlp8_mv(device const uint *wg [[buffer(0)]], device const ushort *sg [[buffer(1)]], device const ushort *bg [[buffer(2)]],
+                         device const uint *wu [[buffer(3)]], device const ushort *su [[buffer(4)]], device const ushort *bu [[buffer(5)]],
+                         device const uint *wsg [[buffer(6)]], device const ushort *ssg [[buffer(7)]], device const ushort *bsg [[buffer(8)]],
+                         device const float *X [[buffer(9)]], device float *sff [[buffer(10)]],
+                         device float *sg1 [[buffer(11)]], constant uint *p [[buffer(30)]],
+                         uint2 gt [[thread_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+  uint H = p[0], SI = p[1], n = p[2];
+  uint r = gt.y * 4u + sgid;
+  if (r >= SI + 1u) return;
+  uint words = H >> 2, grp = H >> 6;
+  if (r < SI) {
+    float g[8], u[8];
+    q4_dot8_mv(wg + ulong(r) * words, sg + ulong(r) * grp, bg + ulong(r) * grp, X, H, n, lane, g);
+    q4_dot8_mv(wu + ulong(r) * words, su + ulong(r) * grp, bu + ulong(r) * grp, X, H, n, lane, u);
+    if (lane == 0u) {
+      for (uint bi = 0u; bi < n; bi++) sff[ulong(bi) * SI + r] = (g[bi] / (1.0f + exp(-g[bi]))) * u[bi];
+    }
+  } else {
+    float v[8];
+    q4_dot8_mv(wsg, ssg, bsg, X, H, n, lane, v);
+    if (lane == 0u) {
+      for (uint bi = 0u; bi < n; bi++) sg1[bi] = 1.0f / (1.0f + exp(-v[bi]));
+    }
+  }
+}
+
+// Multi-vector fused 5-bit MoE down + 8-bit shared_expert down (read ONCE for all n!) + _inject into H!
+// Grid: gx = 128, gy = (H + 3) / 4, gw = 128. p = [H, I, SI, top_k, hc, n]
+kernel void q4_moe_down5_sh_mv(device const uchar *wd [[buffer(0)]], device const ushort *sd [[buffer(1)]], device const ushort *bd [[buffer(2)]],
+                               device const uint *wsd [[buffer(3)]], device const ushort *ssd [[buffer(4)]], device const ushort *bsd [[buffer(5)]],
+                               device const uint *sel_i [[buffer(6)]], device const float *sel_w [[buffer(7)]],
+                               device const float *ff [[buffer(8)]], device const float *sff [[buffer(9)]],
+                               device const float *sg1 [[buffer(10)]], device const float *inj [[buffer(11)]],
+                               device float *Hbuf [[buffer(12)]], constant uint *p [[buffer(30)]],
+                               uint2 gt [[thread_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+  uint H = p[0], I = p[1], SI = p[2], K = p[3], hc = p[4], n = p[5];
+  uint r = gt.y * 4u + sgid;
+  if (r >= H) return;
+  uint swords = SI >> 2, sgrp = SI >> 6;
+  float sh[8];
+  q4_dot8_mv(wsd + ulong(r) * swords, ssd + ulong(r) * sgrp, bsd + ulong(r) * sgrp, sff, SI, n, lane, sh);
+
+  uint chunks = I >> 3;
+  uint row_bytes = chunks * 5u;
+  uint grp_d = I >> 6;
+  for (uint bi = 0u; bi < n; bi++) {
+    float acc = 0.0f;
+    for (uint k = 0u; k < K; k++) {
+      uint slot = bi * K + k;
+      uint e = sel_i[slot];
+      ulong row_idx = ulong(e) * H + r;
+      float d = q4_dot5(wd + row_idx * row_bytes, sd + row_idx * grp_d, bd + row_idx * grp_d,
+                        ff + ulong(slot) * I, chunks, lane);
+      if (lane == 0u) acc += sel_w[slot] * d;
+    }
+    if (lane == 0u) {
+      float tot = acc + sg1[bi] * sh[bi];
+      for (uint c = 0u; c < hc; c++) {
+        Hbuf[(ulong(bi) * hc + c) * H + r] += tot * inj[bi * hc + c];
+      }
+    }
+  }
+}
