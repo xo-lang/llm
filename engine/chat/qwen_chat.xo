@@ -417,6 +417,116 @@ pub fn qwen4_prompt(all: List[json.Value], tools: List[json.Value], effort: Str)
   sb.freeze()
 }
 
+/// Build structured `(chunk_text, supervised)` training spans directly from chat messages,
+/// matching `qwen4_prompt` byte-for-byte (minus the trailing generation prompt) while staying
+/// 100% immune to literal `<|im_start|>assistant\n` or `<|im_end|>` substrings inside code or tool text.
+pub fn qwen4_train_spans(
+  all: List[json.Value],
+  tools: List[json.Value],
+  effort: Str,
+  last_turn_only: Bool,
+) -> List[(Str, Bool)] {
+  let eff = if effort is "off" | "none" {
+    "off"
+  } else if effort is "low" | "high" | "xhigh" {
+    effort
+  } else {
+    "high"
+  }
+
+  var last_asst = -1
+  for (idx, m) in all.indexed() {
+    if str_field(m, "role") == "assistant" {
+      last_asst = idx
+    }
+  }
+
+  var spans: List[(Str, Bool)] = []
+  var unsup = StrBuilder.new()
+
+  unsup.write("<|im_start|>system\nReasoning effort is set to ${eff}.")
+  if tools.len() > 0 {
+    unsup.write("\n\n" + QW_TOOLS_HEAD)
+    for t in tools {
+      match t.get("function") {
+        Some(f) => unsup.write("\n{\"type\": \"function\", \"function\": ${f.encode()}}")
+        None => unsup.write("\n" + t.encode())
+      }
+    }
+    unsup.write("\n" + Q4_TOOLS_TAIL)
+  }
+  unsup.write("<|im_end|>\n")
+
+  for (idx, m) in all.indexed() {
+    let role0 = str_field(m, "role")
+    let role = if role0 == "developer" { "system" } else { role0 }
+    let text = text_blocks(m.get("content"), "\n")
+    if role == "system" || role == "user" {
+      unsup.write("<|im_start|>${role}\n${text}<|im_end|>\n")
+    } else if role == "tool" {
+      unsup.write("<|im_start|>tool\n${text}\n<|im_end|>\n")
+    } else if role == "assistant" {
+      let rc = str_field(m, "reasoning_content").trim()
+      let reasoning = if rc != "" { rc } else { str_field(m, "reasoning").trim() }
+      let sup_this = !last_turn_only || idx == last_asst
+
+      var body = StrBuilder.new()
+      if eff == "off" && reasoning == "" {
+        unsup.write("<|im_start|>assistant\n<think></think>")
+        body.write(text.trim())
+      } else {
+        unsup.write("<|im_start|>assistant\n<think>")
+        body.write("${reasoning}</think>${text.trim()}")
+      }
+      match m.get("tool_calls") {
+        Some(json.Value.List(calls)) => {
+          for c in calls {
+            let f = c.get("function") ?? c
+            body.write("<tool_call>\n<function=${str_field(f, "name")}>\n")
+            let args_v = match f.get("arguments") {
+              Some(json.Value.Str(s)) => json.parse_value(s) ?? _ => json.Value.Null
+              Some(v) => v
+              None => json.Value.Null
+            }
+            match args_v {
+              json.Value.Object(args) => {
+                for (k, x) in args {
+                  body.write("<parameter=${k}>\n${qc_plain(x)}\n</parameter>\n")
+                }
+              }
+              _ => {}
+            }
+            body.write("</function>\n</tool_call>")
+          }
+        }
+        _ => {}
+      }
+      body.write("<|im_end|>")
+      let body_str = body.freeze()
+
+      if sup_this {
+        let u_str = unsup.freeze()
+        if u_str.len() > 0 {
+          spans.push((u_str, false))
+        }
+        unsup = StrBuilder.new()
+        if body_str.len() > 0 {
+          spans.push((body_str, true))
+        }
+        unsup.write("\n")
+      } else {
+        unsup.write(body_str)
+        unsup.write("\n")
+      }
+    }
+  }
+  let tail = unsup.freeze()
+  if tail.len() > 0 {
+    spans.push((tail, false))
+  }
+  spans
+}
+
 fn qwen4_view(raw: Str) -> InkReply {
   var thinking = ""
   var rest = raw

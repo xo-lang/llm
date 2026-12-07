@@ -341,13 +341,6 @@ pub fn split_q4_train_spans(rendered: Str, effort: Str, last_turn_only: Bool) ->
   out
 }
 
-fn render_q4_chat_text(msgs: List[json.Value], tools: List[json.Value], effort: Str) -> Str {
-  let eff = if effort == "off" || effort == "none" { "off" } else { effort }
-  let full = chat.qwen4_prompt(msgs, tools, eff)
-  let tail = if eff == "off" { "<|im_start|>assistant\n<think></think>" } else { "<|im_start|>assistant\n<think>" }
-  if full.ends_with(tail) { full[0..(full.len() - tail.len())] } else { full }
-}
-
 fn shuffle_token_samples(samples: List[TokenSample], seed: Int) -> List[TokenSample] {
   var out = samples.clone()
   if out.len() <= 1 { return out }
@@ -435,8 +428,7 @@ fn load_training_jsonl(fs: Fs, model_dir: Str, path: Str, max_len: Int, last_tur
               _ => []
             }
             let effort = j_str(obj, "effort", "high")
-            let rendered = render_q4_chat_text(msgs, tools, effort)
-            let spans = split_q4_train_spans(rendered, effort, last_turn_only)
+            let spans = chat.qwen4_train_spans(msgs, tools, effort, last_turn_only)
             for sp in spans {
               let piece_ids = tok.encode(sp.0)
               let mval = if sp.1 { 1.0 } else { 0.0 }
@@ -480,6 +472,13 @@ fn load_training_jsonl(fs: Fs, model_dir: Str, path: Str, max_len: Int, last_tur
     }
 
     if toks.len() < 2 { continue }
+    // Handle pre-shifted masks (len == toks.len() - 1) by prepending 0.0 for token 0
+    // so downstream shift `mask[i] = win_mask[i + 1]` aligns 1-to-1 without double-shifting.
+    if raw_mask.len() == toks.len() - 1 {
+      var aligned: List[Float] = [0.0]
+      for mv in raw_mask { aligned.push(mv) }
+      raw_mask = aligned
+    }
     let need = max_len + 1
     var win_toks: List[Int] = []
     var win_mask: List[Float] = []
@@ -496,7 +495,9 @@ fn load_training_jsonl(fs: Fs, model_dir: Str, path: Str, max_len: Int, last_tur
       }
       for i in tail_start..toks.len() {
         win_toks.push(toks[i])
-        win_mask.push(if i < raw_mask.len() { raw_mask[i] } else { 0.0 })
+        // Never supervise the discontinuous splice boundary `toks[head_len - 1] -> toks[tail_start]`.
+        let mv = if i == tail_start { 0.0 } else if i < raw_mask.len() { raw_mask[i] } else { 0.0 }
+        win_mask.push(mv)
       }
     } else {
       let lim = if toks.len() > need { need } else { toks.len() }
@@ -635,6 +636,8 @@ pub fn cmd_train_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> ()
   if init_ad == ref_ad {
     old_lps = ref_lps
   } else {
+    // Clear ref_ad weights so unloaded adapters never leak into init policy
+    for lp in m.all_loras() { mg.xg_zero(lp.b) }
     if init_ad.len() > 0 {
       let _ = load_lora_safetensors(fs, init_ad, m.all_loras())?
     }

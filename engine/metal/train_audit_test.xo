@@ -1,0 +1,582 @@
+// Adversarial training stack audit tests:
+// 1. M5 NAX matmul2d non-multiple-of-32/64 T & K edge cases (Q8, Q5, Q4, BF16, F32, LoRA)
+// 2. DeltaNet T=260 > 256 multi-chunk FD gradient parity
+// 3. --lm-chunk chunked vs unchunked + grad_accum > 1 exact gradient parity
+// 4. Q45 MoE + 3D MoE-Sieve LoRA end-to-end FD gradient parity (T=17, duplicate hot experts)
+// 5. GRPO/SAPO clamp derivative, fractional mask metrics, and --len-norm const
+// 6. Data/mask head+tail splice boundary, pre-shifted mask, 3D lora_experts mismatch guards
+use c "xometal.h" link "libxometal.dylib" as mg
+
+fn audit_cpu_linear_fwd(x: List[Float], w: List[Float], m: Int, n: Int, k: Int) -> List[Float] {
+  var out: List[Float] = []
+  for r in 0..m {
+    for c in 0..n {
+      var acc = 0.0
+      for j in 0..k {
+        acc += x[r * k + j] * w[c * k + j]
+      }
+      out.push(acc)
+    }
+  }
+  out
+}
+
+fn audit_cpu_linear_bwd_dx(dy: List[Float], w: List[Float], m: Int, d_out: Int, d_in: Int) -> List[Float] {
+  var out: List[Float] = []
+  for r in 0..m {
+    for c in 0..d_in {
+      var acc = 0.0
+      for o in 0..d_out {
+        acc += dy[r * d_out + o] * w[o * d_in + c]
+      }
+      out.push(acc)
+    }
+  }
+  out
+}
+
+test "AUDIT GPU M5 NAX matmul2d edge cases: non-multiple-of-32/64 T and K across Q8, Q5, Q4, BF16, F32, LoRA" {
+  let fks = load_train_fwd_kernels()?
+  let bks = load_train_bwd_kernels()?
+  let qks = load_train_q4_kernels()?
+
+  // Test adversarial shapes including:
+  //   - T=17, D_out=1 (shared scalar gate sg!), D_in=64
+  //   - T=63, D_out=32 (DeltaNet a/b!), D_in=128
+  //   - T=129, D_out=67 (non-multiple-of-64!), D_in=64
+  let shapes = [(17, 1, 64), (63, 32, 128), (129, 67, 64)]
+  for (t_len, d_out, d_in) in shapes {
+    let x = det_floats(t_len * d_in, 1001 + t_len, 0.5)
+    let dy = det_floats(t_len * d_out, 1002 + d_out, 0.5)
+    let wf = det_floats(d_out * d_in, 1003 + d_in, 0.6)
+
+    // Quantize wf to Q8, Q5, Q4 and get exact dequantized reference matrices
+    let (w8_b, s8_b, b8_b) = fl_test_quantize_affine(wf, d_out, d_in, 8, 64)
+    let (w5_b, s5_b, b5_b) = fl_test_quantize_affine(wf, d_out, d_in, 5, 64)
+    let (w4_b, s4_b, b4_b) = fl_test_quantize_affine(wf, d_out, d_in, 4, 64)
+    let ref_w8 = fl_test_dequant(w8_b, s8_b, b8_b, d_out, d_in, 8, 64)
+    let ref_w5 = fl_test_dequant(w5_b, s5_b, b5_b, d_out, d_in, 5, 64)
+    let ref_w4 = fl_test_dequant(w4_b, s4_b, b4_b, d_out, d_in, 4, 64)
+
+    let bx = gpu_alloc_f32(x)?
+    let bdy = gpu_alloc_f32(dy)?
+    let by = gpu_alloc_zero_f32(t_len * d_out)?
+    let bdx = gpu_alloc_zero_f32(t_len * d_in)?
+    let dx_init = det_floats(t_len * d_in, 1009 + t_len, 0.3)
+
+    // Q8 fwd + bwd (accum=false and accum=true)
+    let bw8 = mg.xg_buffer(w8_b)
+    let bs8 = mg.xg_buffer(s8_b)
+    let bb8 = mg.xg_buffer(b8_b)
+    mg.xg_begin()
+    dispatch_fwd_q8(qks, bx, bw8, bs8, bb8, by, t_len, d_out, d_in, false)
+    dispatch_bwd_q8_dx(qks, bdy, bw8, bs8, bb8, bdx, t_len, d_out, d_in, false)
+    expect(mg.xg_commit() >= 0) == true
+    let y8 = gpu_read_f32(by, t_len * d_out)
+    let dx8 = gpu_read_f32(bdx, t_len * d_in)
+    let want_y8 = audit_cpu_linear_fwd(x, ref_w8, t_len, d_out, d_in)
+    let want_dx8 = audit_cpu_linear_bwd_dx(dy, ref_w8, t_len, d_out, d_in)
+    expect(max_abs_diff(y8, want_y8) < 0.005) == true
+    expect(max_abs_diff(dx8, want_dx8) < 0.005) == true
+
+    // Q8 bwd with accum=true
+    mg.xg_write_at(bdx, 0, f32_to_bytes(dx_init))
+    mg.xg_begin()
+    dispatch_bwd_q8_dx(qks, bdy, bw8, bs8, bb8, bdx, t_len, d_out, d_in, true)
+    expect(mg.xg_commit() >= 0) == true
+    let dx8_acc = gpu_read_f32(bdx, t_len * d_in)
+    var want_dx8_acc: List[Float] = []
+    for i in 0..dx_init.len() { want_dx8_acc.push(dx_init[i] + want_dx8[i]) }
+    expect(max_abs_diff(dx8_acc, want_dx8_acc) < 0.005) == true
+
+    // Q5 fwd + bwd (BF16 staged -> tolerance 0.05)
+    let bw5 = mg.xg_buffer(w5_b)
+    let bs5 = mg.xg_buffer(s5_b)
+    let bb5 = mg.xg_buffer(b5_b)
+    mg.xg_begin()
+    dispatch_fwd_q5(qks, bx, bw5, bs5, bb5, by, t_len, d_out, d_in, false)
+    dispatch_bwd_q5_dx(qks, bdy, bw5, bs5, bb5, bdx, t_len, d_out, d_in, false)
+    expect(mg.xg_commit() >= 0) == true
+    let y5 = gpu_read_f32(by, t_len * d_out)
+    let dx5 = gpu_read_f32(bdx, t_len * d_in)
+    let want_y5 = audit_cpu_linear_fwd(x, ref_w5, t_len, d_out, d_in)
+    let want_dx5 = audit_cpu_linear_bwd_dx(dy, ref_w5, t_len, d_out, d_in)
+    expect(max_abs_diff(y5, want_y5) < 0.05) == true
+    expect(max_abs_diff(dx5, want_dx5) < 0.05) == true
+
+    // Q4 fwd + bwd (BF16 staged -> tolerance 0.05)
+    let bw4 = mg.xg_buffer(w4_b)
+    let bs4 = mg.xg_buffer(s4_b)
+    let bb4 = mg.xg_buffer(b4_b)
+    mg.xg_begin()
+    run_tile64(fks.linear_q4, [bx, bw4, bs4, bb4, by], t_len, d_out, [u(t_len), u(d_out), u(d_in), u(0)])
+    dispatch_bwd_q4_dx(bks, bdy, bw4, bs4, bb4, bdx, t_len, d_out, d_in, false)
+    expect(mg.xg_commit() >= 0) == true
+    let y4 = gpu_read_f32(by, t_len * d_out)
+    let dx4 = gpu_read_f32(bdx, t_len * d_in)
+    let want_y4 = audit_cpu_linear_fwd(x, ref_w4, t_len, d_out, d_in)
+    let want_dx4 = audit_cpu_linear_bwd_dx(dy, ref_w4, t_len, d_out, d_in)
+    expect(max_abs_diff(y4, want_y4) < 0.05) == true
+    expect(max_abs_diff(dx4, want_dx4) < 0.05) == true
+
+    // F32 & BF16 linear fwd + bwd
+    let bwf = gpu_alloc_f32(wf)?
+    mg.xg_begin()
+    run_tile64(fks.linear_f32, [bx, bwf, by], t_len, d_out, [u(t_len), u(d_out), u(d_in), u(0)])
+    run_tile64(fks.bwd_lin_f32, [bdy, bwf, bdx], t_len, d_in, [u(t_len), u(d_out), u(d_in), u(0)])
+    expect(mg.xg_commit() >= 0) == true
+    expect(max_abs_diff(gpu_read_f32(by, t_len * d_out), audit_cpu_linear_fwd(x, wf, t_len, d_out, d_in)) < 0.005) == true
+    expect(max_abs_diff(gpu_read_f32(bdx, t_len * d_in), audit_cpu_linear_bwd_dx(dy, wf, t_len, d_out, d_in)) < 0.005) == true
+
+    // LoRA forward + backward on non-multiple-of-32/64 T & R (R=7 and R=35!)
+    for rank in [7, 35] {
+      let scale = 1.75
+      let la = det_floats(rank * d_in, 1020 + rank, 0.3)
+      let lb = det_floats(d_out * rank, 1021 + rank, 0.3)
+      let y0 = det_floats(t_len * d_out, 1022 + rank, 0.2)
+      let bla = gpu_alloc_f32(la)?
+      let blb = gpu_alloc_f32(lb)?
+      let bly = gpu_alloc_f32(y0)?
+      let blh = gpu_alloc_zero_f32(t_len * rank)?
+      let bldh = gpu_alloc_zero_f32(t_len * rank)?
+      let blda = gpu_alloc_zero_f32(rank * d_in)?
+      let bldb = gpu_alloc_zero_f32(d_out * rank)?
+      let bldx = gpu_alloc_zero_f32(t_len * d_in)?
+
+      let lp = LoraParam{
+        name: "test", d_in: d_in, d_out: d_out, rank: rank, scale: scale,
+        a: bla, b: blb, da: blda, db: bldb, ma: 0, va: 0, mb: 0, vb: 0,
+      }
+      mg.xg_begin()
+      dispatch_fwd_lora_add(fks, bks, bx, lp, blh, bly, t_len)
+      dispatch_bwd_lora(bks, bx, bdy, bla, blb, blh, bldh, blda, bldb, bldx, t_len, d_in, d_out, rank, scale)
+      expect(mg.xg_commit() >= 0) == true
+
+      let got_y = gpu_read_f32(bly, t_len * d_out)
+      let got_da = gpu_read_f32(blda, rank * d_in)
+      let got_db = gpu_read_f32(bldb, d_out * rank)
+      let got_dx = gpu_read_f32(bldx, t_len * d_in)
+
+      // Exact CPU reference: h = x @ A^T, y = y0 + scale * (h @ B^T)
+      let ref_h = audit_cpu_linear_fwd(x, la, t_len, rank, d_in)
+      let ref_hb = audit_cpu_linear_fwd(ref_h, lb, t_len, d_out, rank)
+      var want_ly: List[Float] = []
+      for i in 0..y0.len() { want_ly.push(y0[i] + scale * ref_hb[i]) }
+      expect(max_abs_diff(got_y, want_ly) < 0.01) == true
+
+      // dh = scale * (dy @ B), dB = scale * (dy^T @ h), dA = dh^T @ x, dx = dh @ A
+      let ref_dh_raw = audit_cpu_linear_bwd_dx(dy, lb, t_len, d_out, rank)
+      var ref_dh: List[Float] = []
+      for v in ref_dh_raw { ref_dh.push(v * scale) }
+      let want_ldx = audit_cpu_linear_bwd_dx(ref_dh, la, t_len, rank, d_in)
+      expect(max_abs_diff(got_dx, want_ldx) < 0.01) == true
+
+      // Check sample entries of dB and dA
+      for o in [0, d_out - 1] {
+        for r in [0, rank - 1] {
+          var acc = 0.0
+          for t in 0..t_len { acc += dy[t * d_out + o] * ref_h[t * rank + r] }
+          expect(abs_f(got_db[o * rank + r] - scale * acc) < 0.02) == true
+        }
+      }
+      for r in [0, rank - 1] {
+        for k in [0, d_in - 1] {
+          var acc = 0.0
+          for t in 0..t_len { acc += ref_dh[t * rank + r] * x[t * d_in + k] }
+          expect(abs_f(got_da[r * d_in + k] - acc) < 0.02) == true
+        }
+      }
+    }
+  }
+}
+
+test "AUDIT GPU Gated DeltaNet T=260 > 256 multi-chunk exact FD gradient parity" {
+  let ks = load_train_q4_kernels()?
+  let t_len = 260
+  let hk = 2
+  let hv = 4
+  let dk = 16
+  let dv = 4
+  let csz = 16 // 17 chunks: 16 full + 4 tail!
+  let num_chunks = (t_len + csz - 1) / csz
+
+  let qn = det_floats(t_len * hk * dk, 2101, 0.25)
+  let kn = det_floats(t_len * hk * dk, 2102, 0.25)
+  let v  = det_floats(t_len * hv * dv, 2103, 0.3)
+  let a  = det_floats(t_len * hv, 2104, 0.4)
+  let b  = det_floats(t_len * hv, 2105, 0.5)
+  let alog = [-0.6, -0.3, -0.1, -0.9]
+  let dtb  = [0.1, -0.2, 0.3, 0.0]
+  let dy   = det_floats(t_len * hv * dv, 2106, 0.3)
+
+  let b_qn   = gpu_alloc_f32(qn)?
+  let b_kn   = gpu_alloc_f32(kn)?
+  let b_v    = gpu_alloc_f32(v)?
+  let b_a    = gpu_alloc_f32(a)?
+  let b_b    = gpu_alloc_f32(b)?
+  let b_alog = gpu_alloc_f32(alog)?
+  let b_dtb  = gpu_alloc_f32(dtb)?
+  let b_sck  = gpu_alloc_zero_f32(num_chunks * hv * dv * dk)?
+  let b_y    = gpu_alloc_zero_f32(t_len * hv * dv)?
+  let b_dy   = gpu_alloc_f32(dy)?
+  let b_sch  = gpu_alloc_zero_f32(hv * dv * csz * dk)?
+  let b_dq   = gpu_alloc_zero_f32(qn.len())?
+  let b_dk   = gpu_alloc_zero_f32(kn.len())?
+  let b_dv   = gpu_alloc_zero_f32(v.len())?
+  let b_da   = gpu_alloc_zero_f32(a.len())?
+  let b_db   = gpu_alloc_zero_f32(b.len())?
+
+  mg.xg_begin()
+  dispatch_fwd_deltanet(ks, b_qn, b_kn, b_v, b_a, b_b, b_alog, b_dtb, b_sck, b_y, t_len, hk, hv, dk, dv, csz)
+  dispatch_bwd_deltanet(ks, b_qn, b_kn, b_v, b_a, b_b, b_alog, b_dtb, b_sck, b_dy, b_sch, b_dq, b_dk, b_dv, b_da, b_db, t_len, hk, hv, dk, dv, csz)
+  expect(mg.xg_commit() >= 0) == true
+
+  let got_dq = gpu_read_f32(b_dq, qn.len())
+  let got_dk = gpu_read_f32(b_dk, kn.len())
+  let got_dv = gpu_read_f32(b_dv, v.len())
+  let got_da = gpu_read_f32(b_da, a.len())
+  let got_db = gpu_read_f32(b_db, b.len())
+
+  let eval_obj = fn() -> Float uses ffi {
+    mg.xg_begin()
+    dispatch_fwd_deltanet(ks, b_qn, b_kn, b_v, b_a, b_b, b_alog, b_dtb, b_sck, b_y, t_len, hk, hv, dk, dv, csz)
+    let _ = mg.xg_commit()
+    dot_list(gpu_read_f32(b_y, t_len * hv * dv), dy)
+  }
+
+  let eps = 0.001
+  // Probe across chunk boundaries: t=0, t=15, t=16, t=127, t=128, t=255, t=259!
+  for t in [0, 15, 16, 127, 128, 255, 259] {
+    let qk_i = t * hk * dk + 3
+    var qp = qn.clone(); qp[qk_i] = qp[qk_i] + eps
+    mg.xg_write_at(b_qn, 0, f32_to_bytes(qp)); let op = eval_obj()
+    var qm = qn.clone(); qm[qk_i] = qm[qk_i] - eps
+    mg.xg_write_at(b_qn, 0, f32_to_bytes(qm)); let om = eval_obj()
+    mg.xg_write_at(b_qn, 0, f32_to_bytes(qn))
+    expect(abs_f(got_dq[qk_i] - (op - om) / (2.0 * eps)) < 0.002) == true
+
+    var kp = kn.clone(); kp[qk_i] = kp[qk_i] + eps
+    mg.xg_write_at(b_kn, 0, f32_to_bytes(kp)); let kop = eval_obj()
+    var km = kn.clone(); km[qk_i] = km[qk_i] - eps
+    mg.xg_write_at(b_kn, 0, f32_to_bytes(km)); let kom = eval_obj()
+    mg.xg_write_at(b_kn, 0, f32_to_bytes(kn))
+    expect(abs_f(got_dk[qk_i] - (kop - kom) / (2.0 * eps)) < 0.002) == true
+
+    let v_i = t * hv * dv + 5
+    var vp = v.clone(); vp[v_i] = vp[v_i] + eps
+    mg.xg_write_at(b_v, 0, f32_to_bytes(vp)); let vop = eval_obj()
+    var vm = v.clone(); vm[v_i] = vm[v_i] - eps
+    mg.xg_write_at(b_v, 0, f32_to_bytes(vm)); let vom = eval_obj()
+    mg.xg_write_at(b_v, 0, f32_to_bytes(v))
+    expect(abs_f(got_dv[v_i] - (vop - vom) / (2.0 * eps)) < 0.002) == true
+
+    let ab_i = t * hv + 1
+    var ap = a.clone(); ap[ab_i] = ap[ab_i] + eps
+    mg.xg_write_at(b_a, 0, f32_to_bytes(ap)); let aop = eval_obj()
+    var am = a.clone(); am[ab_i] = am[ab_i] - eps
+    mg.xg_write_at(b_a, 0, f32_to_bytes(am)); let aom = eval_obj()
+    mg.xg_write_at(b_a, 0, f32_to_bytes(a))
+    expect(abs_f(got_da[ab_i] - (aop - aom) / (2.0 * eps)) < 0.002) == true
+
+    var bp = b.clone(); bp[ab_i] = bp[ab_i] + eps
+    mg.xg_write_at(b_b, 0, f32_to_bytes(bp)); let bop = eval_obj()
+    var bm = b.clone(); bm[ab_i] = bm[ab_i] - eps
+    mg.xg_write_at(b_b, 0, f32_to_bytes(bm)); let bom = eval_obj()
+    mg.xg_write_at(b_b, 0, f32_to_bytes(b))
+    expect(abs_f(got_db[ab_i] - (bop - bom) / (2.0 * eps)) < 0.002) == true
+  }
+}
+
+test "AUDIT GPU --lm-chunk chunked vs unchunked and grad_accum > 1 exact gradient parity" {
+  // Build two identical models with max_t=20: one with lm_chunk=4, one with lm_chunk=64!
+  let make_m = fn(lm_chunk: Int) -> Q4TrainModel ! Str uses ffi {
+    let base = make_tiny_q4_hybrid_model(true, false)?
+    let m = build_q4_train_model_ext(base.cfg, 20, base.max_rank, base.emb, base.fhc, base.head, base.layers, None, lm_chunk, 0, false)?
+    mg.xg_write_at(m.s_ple_emb, 0, f32_to_bytes(det_floats(20 * base.cfg.hidden, 999, 0.4)))
+    Ok(m)
+  }
+  let m_chunk = make_m(4)?
+  let m_full  = make_m(64)?
+
+  let ids     = [1, 3, 5, 2, 7, 4, 8, 0, 6, 9, 2, 5, 1, 4, 7, 3, 8] // T = 17!
+  let targets = [3, 5, 2, 7, 4, 8, 0, 6, 9, 2, 5, 1, 4, 7, 3, 8, 1]
+  let mask    = [0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0] // 14 supervised -> 4 chunks of (4,4,4,2)!
+
+  // 1. SFT chunked vs unchunked exact parity
+  m_chunk.zero_grads()
+  m_full.zero_grads()
+  let l_c = m_chunk.backward_sft(ids, targets, mask, 1.0)?
+  let l_f = m_full.backward_sft(ids, targets, mask, 1.0)?
+  expect(abs_f(l_c - l_f) < 0.0001) == true
+  let lc_list = m_chunk.all_loras()
+  let lf_list = m_full.all_loras()
+  for i in 0..lc_list.len() {
+    let ga_c = gpu_read_f32(lc_list[i].da, lc_list[i].rank * lc_list[i].d_in)
+    let ga_f = gpu_read_f32(lf_list[i].da, lf_list[i].rank * lf_list[i].d_in)
+    let gb_c = gpu_read_f32(lc_list[i].db, lc_list[i].d_out * lc_list[i].rank)
+    let gb_f = gpu_read_f32(lf_list[i].db, lf_list[i].d_out * lf_list[i].rank)
+    expect(max_abs_diff(ga_c, ga_f) < 0.0001) == true
+    expect(max_abs_diff(gb_c, gb_f) < 0.0001) == true
+  }
+
+  // 2. SAPO chunked vs unchunked + --len-norm const parity
+  let old_lp = m_full.compute_token_logps_masked(ids, targets, mask)?
+  let ref_lp = m_chunk.compute_token_logps_masked(ids, targets, mask)?
+  expect(max_abs_diff(old_lp, ref_lp) < 0.0001) == true
+  m_chunk.zero_grads()
+  m_full.zero_grads()
+  let mc = m_chunk.backward_grpo_ext(ids, targets, mask, old_lp, ref_lp, 1.25, 1.0, 0.05, 0.5, 1, 1.05, 64.0)?
+  let mf = m_full.backward_grpo_ext(ids, targets, mask, old_lp, ref_lp, 1.25, 1.0, 0.05, 0.5, 1, 1.05, 64.0)?
+  expect(abs_f(mc.total_loss - mf.total_loss) < 0.0001) == true
+  for i in 0..lc_list.len() {
+    let ga_c = gpu_read_f32(lc_list[i].da, lc_list[i].rank * lc_list[i].d_in)
+    let ga_f = gpu_read_f32(lf_list[i].da, lf_list[i].rank * lf_list[i].d_in)
+    expect(max_abs_diff(ga_c, ga_f) < 0.0001) == true
+  }
+
+  // 3. grad_accum = 2 matches average of individual gradients
+  let ids2 = [2, 6, 1, 8, 4, 9, 3, 5, 7, 0]
+  let tgt2 = [6, 1, 8, 4, 9, 3, 5, 7, 0, 2]
+  let msk2 = [0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  m_full.zero_grads()
+  let _ = m_full.backward_sft(ids, targets, mask, 1.0)?
+  let ga1 = gpu_read_f32(lf_list[0].da, lf_list[0].rank * lf_list[0].d_in)
+  m_full.zero_grads()
+  let _ = m_full.backward_sft(ids2, tgt2, msk2, 1.0)?
+  let ga2 = gpu_read_f32(lf_list[0].da, lf_list[0].rank * lf_list[0].d_in)
+  m_full.zero_grads()
+  let _ = m_full.backward_sft(ids, targets, mask, 0.5)?
+  let _ = m_full.backward_sft(ids2, tgt2, msk2, 0.5)?
+  let ga_acc = gpu_read_f32(lf_list[0].da, lf_list[0].rank * lf_list[0].d_in)
+  var want_avg: List[Float] = []
+  for i in 0..ga1.len() { want_avg.push(0.5 * ga1[i] + 0.5 * ga2[i]) }
+  expect(max_abs_diff(ga_acc, want_avg) < 0.0001) == true
+}
+
+test "AUDIT GPU Q45 MoE + 3D MoE-Sieve LoRA end-to-end FD parity at T=17 (duplicate hot experts)" {
+  let cfg = Q4TrainConfig{
+    hidden: 64, hc: 4, lowrank: 64, layers: 1,
+    heads: 2, kvh: 1, hd: 32, rot: 16,
+    hk: 2, hv: 4, dk: 16, dv: 16,
+    inter: 64, sinter: 64, experts: 4, top_k: 2, vocab: 16,
+    eps: 0.000001, theta: 10000.0, delta_chunk: 8,
+  }
+  let h = cfg.hidden
+  let hc = cfg.hc
+  let rank = 4
+  let moe_rank = 4
+  let alpha = 8.0
+
+  // Build Q45 MoE weights: eg/eu Q4 [E=4, I=64, H=64], ed Q5 [E=4, H=64, I=64]
+  var eg_w = BytesBuilder.new(); var eg_s = BytesBuilder.new(); var eg_b = BytesBuilder.new()
+  var eu_w = BytesBuilder.new(); var eu_s = BytesBuilder.new(); var eu_b = BytesBuilder.new()
+  var ed_w = BytesBuilder.new(); var ed_s = BytesBuilder.new(); var ed_b = BytesBuilder.new()
+  for e in 0..cfg.experts {
+    let (gw, gs, gb) = fl_test_quantize_affine(det_floats(cfg.inter * h, 3100 + e * 3, 0.15), cfg.inter, h, 4, 64)
+    let (uw, us, ub) = fl_test_quantize_affine(det_floats(cfg.inter * h, 3101 + e * 3, 0.15), cfg.inter, h, 4, 64)
+    let (dw, ds, db) = fl_test_quantize_affine(det_floats(h * cfg.inter, 3102 + e * 3, 0.15), h, cfg.inter, 5, 64)
+    eg_w.write(gw); eg_s.write(gs); eg_b.write(gb)
+    eu_w.write(uw); eu_s.write(us); eu_b.write(ub)
+    ed_w.write(dw); ed_s.write(ds); ed_b.write(db)
+  }
+  let eg_wb = eg_w.freeze(); let eg_sb = eg_s.freeze(); let eg_bb = eg_b.freeze()
+  let eu_wb = eu_w.freeze(); let eu_sb = eu_s.freeze(); let eu_bb = eu_b.freeze()
+  let ed_wb = ed_w.freeze(); let ed_sb = ed_s.freeze(); let ed_bb = ed_b.freeze()
+  let eg_qp = QP{w: mg.xg_buffer(eg_wb), s: mg.xg_buffer(eg_sb), b: mg.xg_buffer(eg_bb)}
+  let eu_qp = QP{w: mg.xg_buffer(eu_wb), s: mg.xg_buffer(eu_sb), b: mg.xg_buffer(eu_bb)}
+  let ed_qp = QP{w: mg.xg_buffer(ed_wb), s: mg.xg_buffer(ed_sb), b: mg.xg_buffer(ed_bb)}
+
+  let ml = new_moe_lora_param("model.layers.0.mlp.switch_mlp.down_proj", cfg.experts, [0, 2], cfg.inter, h, moe_rank, alpha / Float(rank), 3200, true)?
+  let q_dim = cfg.heads * cfg.hd
+  let kv_dim = cfg.kvh * cfg.hd
+  let ly0 = Q4TrainLayer{
+    linear: false, has_ple: false,
+    ahc: make_tiny_q4_hc(h, hc, cfg.lowrank, true, 3300)?,
+    mhc: make_tiny_q4_hc(h, hc, cfg.lowrank, true, 3310)?,
+    ple_k: Q4Weight.Empty, ple_v: Q4Weight.Empty, ple_nk: 0, ple_nq: 0, ple_nc: 0, ple_conv: 0, l_pk: None, l_pv: None,
+    qkv: Q4Weight.Empty, z: Q4Weight.Empty, a: Q4Weight.Empty, b: Q4Weight.Empty, outp: Q4Weight.Empty,
+    conv: 0, alog: 0, dtb: 0, gn: 0, l_qkv: None, l_z: None, l_outp: None,
+    q: Q4Weight.F32(gpu_alloc_f32(det_floats(2 * q_dim * h, 3320, 0.12))?),
+    k: Q4Weight.F32(gpu_alloc_f32(det_floats(kv_dim * h, 3321, 0.12))?),
+    v: Q4Weight.F32(gpu_alloc_f32(det_floats(kv_dim * h, 3322, 0.12))?),
+    o: Q4Weight.F32(gpu_alloc_f32(det_floats(h * q_dim, 3323, 0.12))?),
+    qn: gpu_alloc_f32(det_norm_floats(cfg.hd, 3324))?,
+    kn: gpu_alloc_f32(det_norm_floats(cfg.hd, 3325))?,
+    l_q: Some(new_lora_param("model.layers.0.self_attn.q_proj", h, 2 * q_dim, rank, alpha, 3326, true)?),
+    l_k: Some(new_lora_param("model.layers.0.self_attn.k_proj", h, kv_dim, rank, alpha, 3327, true)?),
+    l_v: Some(new_lora_param("model.layers.0.self_attn.v_proj", h, kv_dim, rank, alpha, 3328, true)?),
+    l_o: Some(new_lora_param("model.layers.0.self_attn.o_proj", q_dim, h, rank, alpha, 3329, true)?),
+    gate: Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.experts * h, 3340, 0.2))?),
+    moe: Q4TrainMoE.Q45(eg: eg_qp, eu: eu_qp, ed: ed_qp),
+    sgp: Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.sinter * h, 3344, 0.12))?),
+    sup: Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.sinter * h, 3345, 0.12))?),
+    sdp: Q4Weight.F32(gpu_alloc_f32(det_floats(h * cfg.sinter, 3346, 0.12))?),
+    sg: Q4Weight.F32(gpu_alloc_f32(det_floats(h, 3347, 0.12))?),
+    l_sgp: new_lora_param("model.layers.0.mlp.shared_expert.gate_proj", h, cfg.sinter, rank, alpha, 3348, true)?,
+    l_sup: new_lora_param("model.layers.0.mlp.shared_expert.up_proj", h, cfg.sinter, rank, alpha, 3349, true)?,
+    l_sdp: new_lora_param("model.layers.0.mlp.shared_expert.down_proj", cfg.sinter, h, rank, alpha, 3350, true)?,
+    l_moe_dn: Some(ml),
+  }
+  let emb = Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.vocab * h, 3401, 0.25))?)
+  let fhc = make_tiny_q4_hc(h, hc, cfg.lowrank, false, 3410)?
+  let head = Q4Weight.F32(gpu_alloc_f32(det_floats(cfg.vocab * h, 3420, 0.3))?)
+  let m = build_q4_train_model_ext(cfg, 20, rank, emb, fhc, head, [ly0], None, 64, moe_rank, false)?
+
+  let ids     = [1, 3, 5, 2, 7, 4, 8, 0, 6, 9, 2, 5, 1, 4, 7, 3, 8]
+  let targets = [3, 5, 2, 7, 4, 8, 0, 6, 9, 2, 5, 1, 4, 7, 3, 8, 1]
+  let mask    = [0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  m.zero_grads()
+  let _ = m.backward_sft(ids, targets, mask, 1.0)?
+
+  // Check FD gradients on BOTH 3D MoE-Sieve LoRA A & B (slots 0 & 1) AND dense LoRA (through Q45 MoE backward!)
+  let eps = 0.001
+  let a_vals = gpu_read_f32(ml.a, ml.m_hot * ml.rank * ml.d_in)
+  let da_vals = gpu_read_f32(ml.da, ml.m_hot * ml.rank * ml.d_in)
+  for idx in [0, 17, ml.rank * ml.d_in + 5] {
+    var ap = a_vals.clone(); ap[idx] = ap[idx] + eps
+    mg.xg_write_at(ml.a, 0, f32_to_bytes(ap))
+    let lp = m.eval_sft_loss(ids, targets, mask)?
+    var am = a_vals.clone(); am[idx] = am[idx] - eps
+    mg.xg_write_at(ml.a, 0, f32_to_bytes(am))
+    let lm = m.eval_sft_loss(ids, targets, mask)?
+    mg.xg_write_at(ml.a, 0, f32_to_bytes(a_vals))
+    expect(abs_f(da_vals[idx] - (lp - lm) / (2.0 * eps)) < 0.002) == true
+  }
+  let b_vals = gpu_read_f32(ml.b, ml.m_hot * ml.d_out * ml.rank)
+  let db_vals = gpu_read_f32(ml.db, ml.m_hot * ml.d_out * ml.rank)
+  for idx in [0, 13, ml.d_out * ml.rank + 7] {
+    var bp = b_vals.clone(); bp[idx] = bp[idx] + eps
+    mg.xg_write_at(ml.b, 0, f32_to_bytes(bp))
+    let lp = m.eval_sft_loss(ids, targets, mask)?
+    var bm = b_vals.clone(); bm[idx] = bm[idx] - eps
+    mg.xg_write_at(ml.b, 0, f32_to_bytes(bm))
+    let lm = m.eval_sft_loss(ids, targets, mask)?
+    mg.xg_write_at(ml.b, 0, f32_to_bytes(b_vals))
+    expect(abs_f(db_vals[idx] - (lp - lm) / (2.0 * eps)) < 0.002) == true
+  }
+  // Compare Q45 MoE exact forward+backward against F32 dequantized MoE reference!
+  let eg_f = fl_test_dequant(eg_wb, eg_sb, eg_bb, cfg.experts * cfg.inter, h, 4, 64)
+  let eu_f = fl_test_dequant(eu_wb, eu_sb, eu_bb, cfg.experts * cfg.inter, h, 4, 64)
+  let ed_f = fl_test_dequant(ed_wb, ed_sb, ed_bb, cfg.experts * h, cfg.inter, 5, 64)
+  let lo = m.all_loras()[3]
+  let da_q45 = gpu_read_f32(lo.da, lo.rank * lo.d_in)
+  let db_q45 = gpu_read_f32(lo.db, lo.d_out * lo.rank)
+  let mla_q45 = gpu_read_f32(ml.da, ml.m_hot * ml.rank * ml.d_in)
+  let mlb_q45 = gpu_read_f32(ml.db, ml.m_hot * ml.d_out * ml.rank)
+
+  let ly0_f32 = Q4TrainLayer{
+    linear: ly0.linear, has_ple: ly0.has_ple, ahc: ly0.ahc, mhc: ly0.mhc,
+    ple_k: ly0.ple_k, ple_v: ly0.ple_v, ple_nk: ly0.ple_nk, ple_nq: ly0.ple_nq, ple_nc: ly0.ple_nc, ple_conv: ly0.ple_conv, l_pk: ly0.l_pk, l_pv: ly0.l_pv,
+    qkv: ly0.qkv, z: ly0.z, a: ly0.a, b: ly0.b, outp: ly0.outp,
+    conv: ly0.conv, alog: ly0.alog, dtb: ly0.dtb, gn: ly0.gn, l_qkv: ly0.l_qkv, l_z: ly0.l_z, l_outp: ly0.l_outp,
+    q: ly0.q, k: ly0.k, v: ly0.v, o: ly0.o, qn: ly0.qn, kn: ly0.kn,
+    l_q: ly0.l_q, l_k: ly0.l_k, l_v: ly0.l_v, l_o: ly0.l_o,
+    gate: ly0.gate,
+    moe: Q4TrainMoE.F32(eg: gpu_alloc_f32(eg_f)?, eu: gpu_alloc_f32(eu_f)?, ed: gpu_alloc_f32(ed_f)?),
+    sgp: ly0.sgp, sup: ly0.sup, sdp: ly0.sdp, sg: ly0.sg,
+    l_sgp: ly0.l_sgp, l_sup: ly0.l_sup, l_sdp: ly0.l_sdp, l_moe_dn: ly0.l_moe_dn,
+  }
+  let m_ref = build_q4_train_model_ext(cfg, 20, rank, emb, fhc, head, [ly0_f32], None, 64, moe_rank, false)?
+  m_ref.zero_grads()
+  let _ = m_ref.backward_sft(ids, targets, mask, 1.0)?
+  let da_ref = gpu_read_f32(lo.da, lo.rank * lo.d_in)
+  let db_ref = gpu_read_f32(lo.db, lo.d_out * lo.rank)
+  let mla_ref = gpu_read_f32(ml.da, ml.m_hot * ml.rank * ml.d_in)
+  let mlb_ref = gpu_read_f32(ml.db, ml.m_hot * ml.d_out * ml.rank)
+  expect(max_abs_diff(mla_q45, mla_ref) < 0.005) == true
+  expect(max_abs_diff(mlb_q45, mlb_ref) < 0.005) == true
+  expect(max_abs_diff(da_q45, da_ref) < 0.005) == true
+  expect(max_abs_diff(db_q45, db_ref) < 0.005) == true
+}
+
+test "AUDIT GPU bwd_grpo_loss zeroes PG gradient when diff_old is clamped at +-10" {
+  let ks = load_train_bwd_kernels()?
+  // lp = log_softmax([0, 0, 0, 0])[0] = -ln(4) ~= -1.3863
+  // old_logp = -20.0 -> lp - old_logp = +18.6137 -> CLAMPED to +10.0!
+  // With adv = -1.0, kl_beta = 0.0: pg_loss is constant wrt lp (clamped!), so dlogits MUST be 0.0!
+  let logits = [0.0, 0.0, 0.0, 0.0]
+  let targets = [0]
+  let mask = [1.0]
+  let old_lp = [-20.0]
+  let ref_lp = [-1.38629436]
+  let b_l = gpu_alloc_f32(logits)?
+  let b_t = gpu_alloc_u32(targets)?
+  let b_m = gpu_alloc_f32(mask)?
+  let b_old = gpu_alloc_f32(old_lp)?
+  let b_ref = gpu_alloc_f32(ref_lp)?
+  let b_dl = gpu_alloc_zero_f32(4)?
+  let b_met = gpu_alloc_zero_f32(4)?
+  mg.xg_begin()
+  dispatch_bwd_grpo_ext(ks, b_l, b_t, b_m, b_old, b_ref, b_dl, b_met, 1, 4, 1.0, -1.0, 0.2, 0.0, 0, 0.2)
+  expect(mg.xg_commit() >= 0) == true
+  let got_dl = gpu_read_f32(b_dl, 4)
+  for v in got_dl {
+    expect(abs_f(v) < 0.0001) == true
+  }
+
+  // Also verify Q4TrainModel GRPO metrics do NOT double-multiply fractional mask weights (m * m)
+  let m = make_tiny_q4_hybrid_model(true, false)?
+  let ids_m = [1, 3, 5, 2]
+  let tgt_m = [3, 5, 2, 7]
+  let msk_1 = [0.0, 1.0, 1.0, 1.0]
+  let msk_h = [0.0, 0.5, 0.5, 0.5]
+  let lps = m.compute_token_logps_masked(ids_m, tgt_m, msk_1)?
+  let met1 = m.eval_grpo_loss(ids_m, tgt_m, msk_1, lps, lps, 1.0, 0.2, 0.05)?
+  let meth = m.eval_grpo_loss(ids_m, tgt_m, msk_h, lps, lps, 1.0, 0.2, 0.05)?
+  // Uniformly scaling mask by 0.5 MUST leave normalized mean pg_loss and ratio identical!
+  expect(abs_f(met1.pg_loss - meth.pg_loss) < 0.0001) == true
+  expect(abs_f(met1.ratio - meth.ratio) < 0.0001) == true
+}
+
+test "AUDIT regression: head+tail splice boundary, pre-shifted mask, 3D lora_experts mismatch guards" {
+  // 1. Head+tail windowing MUST zero mask at splice boundary!
+  let tmp_jsonl = "/tmp/xo_audit_splice.jsonl"
+  // 10 tokens: [1,2,3,4,5,6,7,8,9,10], mask: [0,0,0,1,1,1,1,1,1,1]
+  // With max_len=6 (win=7) and last_turn_only=true:
+  //   head_len = 2 -> toks[0..2] = [1, 2], win_mask[0..2] = [0, 0]
+  //   tail_len = 5 -> tail_start = 5 -> toks[5..10] = [6,7,8,9,10]
+  //   At splice boundary i = head_len - 1 = 1: ids[1]=2 predicts targets[1]=6!
+  //   That jump (2 -> 6) MUST have mask[1] == 0.0!
+  let row1 = "{\"input_ids\":[1,2,3,4,5,6,7,8,9,10],\"loss_mask\":[0,0,0,1,1,1,1,1,1,1],\"advantage\":1.0}\n"
+  os.fs.write(tmp_jsonl, row1.bytes())?
+  let s1 = load_training_jsonl(os.fs, "", tmp_jsonl, 6, true)?
+  expect(s1.len()) == 1
+  expect(s1[0].ids) == [1, 2, 6, 7, 8, 9]
+  expect(s1[0].targets) == [2, 6, 7, 8, 9, 10]
+  // Splice jump ids[1]=2 -> targets[1]=6 MUST be masked out!
+  expect(s1[0].mask[1]) == 0.0
+  // Subsequent contiguous assistant tokens MUST still be supervised!
+  expect(s1[0].mask[2]) == 1.0
+  expect(s1[0].mask[5]) == 1.0
+
+  // 2. Pre-shifted mask (len == tokens.len() - 1) MUST align without double-shifting!
+  let row2 = "{\"input_ids\":[10,20,30,40,50],\"mask\":[0,0,1,1]}\n"
+  os.fs.write(tmp_jsonl, row2.bytes())?
+  let s2 = load_training_jsonl(os.fs, "", tmp_jsonl, 10, false)?
+  expect(s2.len()) == 1
+  expect(s2[0].ids) == [10, 20, 30, 40]
+  expect(s2[0].targets) == [20, 30, 40, 50]
+  expect(s2[0].mask) == [0.0, 0.0, 1.0, 1.0]
+  let _ = os.fs.remove(tmp_jsonl).ignore_err("clean")
+
+  // 3. load_q4_lora_safetensors MUST reject mismatched 3D lora_experts!
+  let d_ad = "/tmp/xo_audit_moe_mismatch"
+  let _ = os.fs.remove_all(d_ad).ignore_err("clean")
+  let ml_save = new_moe_lora_param("model.layers.0.mlp.switch_mlp.down_proj", 4, [0, 2], 4, 4, 2, 1.0, 101, true)?
+  let _ = save_q4_lora_safetensors(os.fs, d_ad, [], [ml_save], 2, 2.0)?
+  let ml_wrong = new_moe_lora_param("model.layers.0.mlp.switch_mlp.down_proj", 4, [1, 3], 4, 4, 2, 1.0, 102, true)?
+  let load_res = load_q4_lora_safetensors(os.fs, "${d_ad}/adapters.safetensors", [], [ml_wrong])
+  expect(load_res.is_err()) == true
+
+  // 4. soup_lora_dirs MUST reject mismatched 3D lora_experts!
+  let d_ad2 = "/tmp/xo_audit_moe_mismatch2"
+  let d_soup = "/tmp/xo_audit_moe_soup_err"
+  let _ = os.fs.remove_all(d_ad2).ignore_err("clean")
+  let _ = os.fs.remove_all(d_soup).ignore_err("clean")
+  let _ = save_q4_lora_safetensors(os.fs, d_ad2, [], [ml_wrong], 2, 2.0)?
+  let soup_res = soup_lora_dirs(os.fs, d_ad, d_ad2, 0.5, "exact", d_soup)
+  expect(soup_res.is_err()) == true
+  let _ = os.fs.remove_all(d_ad).ignore_err("clean")
+  let _ = os.fs.remove_all(d_ad2).ignore_err("clean")
+  let _ = os.fs.remove_all(d_soup).ignore_err("clean")
+}

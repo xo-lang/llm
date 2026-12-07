@@ -147,7 +147,9 @@ kernel void bwd_grpo_loss(
 
   uint tgt = targets[gid];
   float lp = ((tgt < V) ? logits[row_off + tgt] : 0.0f) - lse;
-  float diff_old = clamp(lp - old_logp[gid], -10.0f, 10.0f);
+  float raw_diff = lp - old_logp[gid];
+  bool diff_clamped = (raw_diff <= -10.0f || raw_diff >= 10.0f);
+  float diff_old = clamp(raw_diff, -10.0f, 10.0f);
   float ratio = exp(diff_old);
   bool unclipped = true;
   float pg_loss = 0.0f;
@@ -155,20 +157,22 @@ kernel void bwd_grpo_loss(
   if (rl_mode == 1u) {
     // SAPO (Qwen Team, Nov 2025, arXiv:2511.20347): smooth asymmetric sigmoid gate for MoE stability.
     // f(r) = (4 / tau) * sigmoid(tau * (r - 1)), df/d(log pi) = 4 * sig * (1 - sig) * r
-    float tau = (adv >= 0.0f) ? p4 : p7;
-    float z = clamp(tau * (ratio - 1.0f), -20.0f, 20.0f);
+    float tau = max((adv >= 0.0f) ? p4 : p7, 1e-6f);
+    float raw_z = tau * (ratio - 1.0f);
+    float z = clamp(raw_z, -20.0f, 20.0f);
     float sig = 1.0f / (1.0f + exp(-z));
     float gate_grad = 4.0f * sig * (1.0f - sig);
     pg_loss = -(4.0f / tau) * sig * adv;
-    dpg_dlp = -gate_grad * ratio * adv;
-    unclipped = (gate_grad >= 0.5f);
+    bool z_clamped = (raw_z <= -20.0f || raw_z >= 20.0f);
+    dpg_dlp = (diff_clamped || z_clamped) ? 0.0f : (-gate_grad * ratio * adv);
+    unclipped = (!diff_clamped && !z_clamped && gate_grad >= 0.5f);
   } else {
     float lo = 1.0f - p4;
     float hi = 1.0f + p7;
     float ratio_c = clamp(ratio, lo, hi);
     float surr1 = ratio * adv;
     float surr2 = ratio_c * adv;
-    unclipped = (surr1 <= surr2);
+    unclipped = (surr1 <= surr2) && !diff_clamped;
     pg_loss = -min(surr1, surr2);
     dpg_dlp = unclipped ? (-ratio * adv) : 0.0f;
   }
