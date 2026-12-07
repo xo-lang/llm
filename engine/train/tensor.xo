@@ -1,10 +1,133 @@
 // Pure-Xo dense matrix operations, deterministic init, and cross-entropy loss
 // for zero-Python LoRA and transformer training.
 
+use std/ndarray
+use std/simd
+
 pub struct Mat {
   pub rows: Int
   pub cols: Int
   pub data: List[Float]
+}
+
+/// Converts a row-major `Mat` into a contiguous `Float32` `NdArray[Float32]` view.
+/// @shape return: [_, _]
+pub fn (m: Mat) to_ndarray() -> ndarray.NdArray[Float32] {
+  let n = m.rows * m.cols
+  var nb: NumBuf[Float32] = NumBuf.zeroed(n)
+  for i in 0..n {
+    nb.set(i, Float32(m.data[i]))
+  }
+  ndarray.from_view(nb.freeze(), [m.rows, m.cols]) ?? e => fault(e)
+}
+
+/// Converts a 2D `NdArray[Float32]` (possibly non-contiguous/transposed) into `Mat`.
+/// @shape a: [rows, cols]
+pub fn mat_from_ndarray(a: ndarray.NdArray[Float32]) -> Mat ! Str {
+  if a.ndim() != 2 {
+    return Err("mat_from_ndarray: expected 2D tensor, got shape ${a.shape()}")
+  }
+  let v = a.as_view()
+  var data: List[Float] = List.with_capacity(v.len())
+  for i in 0..v.len() {
+    data.push(Float(v[i]))
+  }
+  Ok(Mat{rows: a.dim(0), cols: a.dim(1), data: data})
+}
+
+/// Zero-copy 2D transpose `[R, C]` -> `[C, R]` with contiguous export if needed.
+/// @shape a: [R, C]
+/// @shape return: [C, R]
+pub fn nd_transpose_2d(a: ndarray.NdArray[Float32]) -> ndarray.NdArray[Float32] {
+  a.transpose()
+}
+
+/// Zero-copy 3D permutation `[M, R, I]` -> `[M, I, R]` for MoE LoRA weights.
+/// @shape a: [M, R, I]
+/// @shape return: [M, I, R]
+pub fn nd_permute_3d_021(a: ndarray.NdArray[Float32]) -> ndarray.NdArray[Float32] {
+  a.permute([0, 2, 1])
+}
+
+/// SIMD-accelerated Frobenius norm over any contiguous or strided `NdArray[Float32]`.
+pub fn nd_frob_norm(a: ndarray.NdArray[Float32]) -> Float {
+  let v = a.as_view()
+  simd.dot_f32(v, v).sqrt()
+}
+
+/// SIMD-accelerated affine combination `alpha * x + beta * y` with static shape check.
+/// @shape x: [M, N]
+/// @shape y: [M, N]
+/// @shape return: [M, N]
+pub fn nd_axpy(
+  alpha: Float32,
+  x: ndarray.NdArray[Float32],
+  beta: Float32,
+  y: ndarray.NdArray[Float32],
+) -> ndarray.NdArray[Float32] ! Str {
+  if x.shape() != y.shape() {
+    return Err("nd_axpy: shape mismatch ${x.shape()} vs ${y.shape()}")
+  }
+  let out = simd.blend_f32(alpha, x.as_view(), beta, y.as_view())
+  ndarray.from_view(out, x.shape())
+}
+
+/// SIMD-accelerated matrix multiply with B transposed: `[M, K] @ [N, K]^T -> [M, N]`.
+/// @shape a: [M, K]
+/// @shape b: [N, K]
+/// @shape return: [M, N]
+pub fn nd_matmul_nt(
+  a: ndarray.NdArray[Float32],
+  b: ndarray.NdArray[Float32],
+) -> ndarray.NdArray[Float32] ! Str {
+  if a.ndim() != 2 || b.ndim() != 2 || a.dim(1) != b.dim(1) {
+    return Err("nd_matmul_nt: incompatible shapes ${a.shape()} and ${b.shape()}")
+  }
+  let m = a.dim(0)
+  let n = b.dim(0)
+  let k = a.dim(1)
+  let av = a.as_view()
+  let bv = b.as_view()
+  var out: NumBuf[Float32] = NumBuf.zeroed(m * n)
+  for i in 0..m {
+    let row_a = av.slice(i * k, (i + 1) * k)
+    for j in 0..n {
+      let row_b = bv.slice(j * k, (j + 1) * k)
+      out.set(i * n + j, Float32(simd.dot_f32(row_a, row_b)))
+    }
+  }
+  ndarray.from_view(out.freeze(), [m, n])
+}
+
+/// Pure-Xo shape-checked RMSNorm forward over `[T, D]` activations and `[D]` weights.
+/// @shape x: [T, D]
+/// @shape w: [D]
+/// @shape return: [T, D]
+pub fn nd_rmsnorm(
+  x: ndarray.NdArray[Float32],
+  w: ndarray.NdArray[Float32],
+  eps: Float32,
+  plus_one: Bool,
+) -> ndarray.NdArray[Float32] ! Str {
+  if x.ndim() != 2 || w.ndim() != 1 || x.dim(1) != w.dim(0) {
+    return Err("nd_rmsnorm: incompatible shapes x=${x.shape()}, w=${w.shape()}")
+  }
+  let t_len = x.dim(0)
+  let d_dim = x.dim(1)
+  let xv = x.as_view()
+  let wv = w.as_view()
+  var out: NumBuf[Float32] = NumBuf.zeroed(t_len * d_dim)
+  for t in 0..t_len {
+    let base = t * d_dim
+    let row = xv.slice(base, base + d_dim)
+    let mean_sq = simd.dot_f32(row, row) / Float(d_dim)
+    let inv = Float32(1.0 / (mean_sq + Float(eps)).sqrt())
+    for d in 0..d_dim {
+      let we = if plus_one { wv[d] + Float32(1.0) } else { wv[d] }
+      out.set(base + d, row[d] * inv * we)
+    }
+  }
+  ndarray.from_view(out.freeze(), [t_len, d_dim])
 }
 
 pub fn mat_zeros(rows: Int, cols: Int) -> Mat {

@@ -4,6 +4,7 @@
 // clipped-ratio + Schulman-K3 KL GRPO, global grad-norm clipping, cosine LR,
 // GPU AdamW, and MLX/PEFT-compatible `adapters.safetensors` export/import.
 use c "xometal.h" link "libxometal.dylib" as mg
+use std/ndarray
 use std/safetensors
 
 const K_TRAIN_FWD: Str = embed("kernels/train_fwd.metal")
@@ -814,6 +815,42 @@ pub fn cosine_lr(step: Int, total_steps: Int, warmup_steps: Int, lr_max: Float, 
   lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (pi * p).cos())
 }
 
+/// Reads a GPU Float32 `[d0, d1]` buffer and exports transposed `[d1, d0]` packed bytes via `std/ndarray`.
+fn gpu_read_transposed_2d(buf: Int, d0: Int, d1: Int) -> Bytes uses ffi {
+  let n = d0 * d1
+  if n == 0 {
+    return b""
+  }
+  let raw = mg.xg_read_at(buf, 0, n * 4)
+  let nd = ndarray.from_bytes[Float32](raw, [d0, d1]) ?? e => fault(e)
+  nd.transpose().as_bytes()
+}
+
+/// Zero-copy 2D transpose `[d0, d1]` -> `[d1, d0]` with compile-time shape check.
+/// @shape a: [d0, d1]
+/// @shape return: [d1, d0]
+fn nd_transpose_2d_f32(a: ndarray.NdArray[Float32]) -> ndarray.NdArray[Float32] {
+  a.transpose()
+}
+
+/// Reads a GPU Float32 `[d0, d1, d2]` buffer and exports `[d0, d2, d1]` packed bytes via `std/ndarray`.
+fn gpu_read_permuted_3d_021(buf: Int, d0: Int, d1: Int, d2: Int) -> Bytes uses ffi {
+  let n = d0 * d1 * d2
+  if n == 0 {
+    return b""
+  }
+  let raw = mg.xg_read_at(buf, 0, n * 4)
+  let nd = ndarray.from_bytes[Float32](raw, [d0, d1, d2]) ?? e => fault(e)
+  nd.permute([0, 2, 1]).as_bytes()
+}
+
+/// Zero-copy 3D permutation `[M, D1, D2]` -> `[M, D2, D1]` with compile-time shape check.
+/// @shape a: [M, D1, D2]
+/// @shape return: [M, D2, D1]
+fn nd_permute_3d_021_f32(a: ndarray.NdArray[Float32]) -> ndarray.NdArray[Float32] {
+  a.permute([0, 2, 1])
+}
+
 /// Save all LoRA adapters to MLX/PEFT-compatible `adapters.safetensors` + `adapter_config.json`.
 /// Transposes internal `A [R, D_in]` -> `[D_in, R]` and `B [D_out, R]` -> `[R, D_out]`
 /// so the output loads directly into `bin/metal serve --lora` and `mlx_lm.fuse`.
@@ -831,28 +868,14 @@ pub fn save_lora_safetensors(
 
   for lp in loras {
     // 1. lora_a: transpose [R, D_in] -> [D_in, R]
-    let a_vals = gpu_read_f32(lp.a, lp.rank * lp.d_in)
-    var a_t: List[Float] = []
-    for k in 0..lp.d_in {
-      for r in 0..lp.rank {
-        a_t.push(a_vals[r * lp.d_in + k])
-      }
-    }
-    let a_bytes = f32_to_bytes(a_t)
+    let a_bytes = gpu_read_transposed_2d(lp.a, lp.rank, lp.d_in)
     let a_end = offset + a_bytes.len()
     header_entries.push("\"${lp.name}.lora_a\":{\"dtype\":\"F32\",\"shape\":[${lp.d_in},${lp.rank}],\"data_offsets\":[${offset},${a_end}]}")
     payload.write(a_bytes)
     offset = a_end
 
     // 2. lora_b: transpose [D_out, R] -> [R, D_out]
-    let b_vals = gpu_read_f32(lp.b, lp.d_out * lp.rank)
-    var b_t: List[Float] = []
-    for r in 0..lp.rank {
-      for o in 0..lp.d_out {
-        b_t.push(b_vals[o * lp.rank + r])
-      }
-    }
-    let b_bytes = f32_to_bytes(b_t)
+    let b_bytes = gpu_read_transposed_2d(lp.b, lp.d_out, lp.rank)
     let b_end = offset + b_bytes.len()
     header_entries.push("\"${lp.name}.lora_b\":{\"dtype\":\"F32\",\"shape\":[${lp.rank},${lp.d_out}],\"data_offsets\":[${offset},${b_end}]}")
     payload.write(b_bytes)
@@ -894,13 +917,8 @@ pub fn load_lora_safetensors(fs: Fs, adapter_path: Str, loras: List[LoraParam]) 
           Err(e) => return Err("read ${lp.name}.lora_a: ${e.display()}")
         }
         // Transpose [D_in, R] -> internal [R, D_in]
-        var a_int: List[Float] = []
-        for r in 0..lp.rank {
-          for k in 0..lp.d_in {
-            a_int.push(Float(vals[k * lp.rank + r]))
-          }
-        }
-        mg.xg_write_at(lp.a, 0, f32_to_bytes(a_int))
+        let nd = ndarray.from_view(view_of(vals), [lp.d_in, lp.rank]) ?? e => return Err("lora_a shape: ${e}")
+        mg.xg_write_at(lp.a, 0, nd_transpose_2d_f32(nd).as_bytes())
         loaded += 1
       }
       None => {}
@@ -912,13 +930,8 @@ pub fn load_lora_safetensors(fs: Fs, adapter_path: Str, loras: List[LoraParam]) 
           Err(e) => return Err("read ${lp.name}.lora_b: ${e.display()}")
         }
         // Transpose [R, D_out] -> internal [D_out, R]
-        var b_int: List[Float] = []
-        for o in 0..lp.d_out {
-          for r in 0..lp.rank {
-            b_int.push(Float(vals[r * lp.d_out + o]))
-          }
-        }
-        mg.xg_write_at(lp.b, 0, f32_to_bytes(b_int))
+        let nd = ndarray.from_view(view_of(vals), [lp.rank, lp.d_out]) ?? e => return Err("lora_b shape: ${e}")
+        mg.xg_write_at(lp.b, 0, nd_transpose_2d_f32(nd).as_bytes())
         loaded += 1
       }
       None => {}

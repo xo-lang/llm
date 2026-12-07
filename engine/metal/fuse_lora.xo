@@ -5,7 +5,9 @@
 
 use c "xometal.h" link "libxometal.dylib" as mg
 use std/json
+use std/ndarray
 use std/safetensors
+use std/simd
 
 const K_FUSE_LORA: Str = embed("kernels/fuse_lora.metal")
 
@@ -535,6 +537,84 @@ fn fl_resolve_adapter(path: Str) -> (Str, Str) {
   }
 }
 
+/// Concatenates two 3D rank-last matrices `[M, D_in, R1]` and `[M, D_in, R2]` into
+/// `[M, D_in, R1 + R2]` with compile-time shape verification.
+/// @shape a1: [M, D_in, R1]
+/// @shape a2: [M, D_in, R2]
+/// @shape return: [M, D_in, _]
+fn soup_concat_rank_last(
+  a1: ndarray.NdArray[Float32],
+  a2: ndarray.NdArray[Float32],
+) -> ndarray.NdArray[Float32] {
+  let m = a1.dim(0)
+  let d_in = a1.dim(1)
+  let r1 = a1.dim(2)
+  let r2 = a2.dim(2)
+  let rows = m * d_in
+  let r_eff = r1 + r2
+  let v1 = a1.as_view()
+  let v2 = a2.as_view()
+  var out: NumBuf[Float32] = NumBuf.zeroed(rows * r_eff)
+  for k in 0..rows {
+    let o1 = k * r1
+    let o2 = k * r2
+    let od = k * r_eff
+    for j in 0..r1 { out.set(od + j, v1[o1 + j]) }
+    for j in 0..r2 { out.set(od + r1 + j, v2[o2 + j]) }
+  }
+  ndarray.from_view(out.freeze(), [m, d_in, r_eff]) ?? e => fault(e)
+}
+
+/// Mixes one pair of 2D (`m_hot = 1`) or 3D (`m_hot >= 1`) LoRA weights using SIMD.
+fn soup_mix_pair(
+  a1: List[Float32],
+  b1: List[Float32],
+  a2: List[Float32],
+  b2: List[Float32],
+  m_hot: Int,
+  d_in: Int,
+  r1: Int,
+  r2: Int,
+  d_out: Int,
+  alpha_mix: Float,
+  scale_a: Float,
+  scale_b: Float,
+  mode: Str,
+) -> (Bytes, Bytes, Int) {
+  let va1 = view_of(a1)
+  let vb1 = view_of(b1)
+  let va2 = view_of(a2)
+  let vb2 = view_of(b2)
+  if mode == "param" {
+    let a_w = Float32(alpha_mix)
+    let b_w = Float32(1.0 - alpha_mix)
+    let a_bytes = simd.blend_f32(a_w, va1, b_w, va2).as_bytes()
+    let b_bytes = simd.blend_f32(a_w, vb1, b_w, vb2).as_bytes()
+    return (a_bytes, b_bytes, r1)
+  }
+  let r_eff = r1 + r2
+  let nd1 = ndarray.from_view(va1, [m_hot, d_in, r1]) ?? e => fault(e)
+  let nd2 = ndarray.from_view(va2, [m_hot, d_in, r2]) ?? e => fault(e)
+  let a_bytes = soup_concat_rank_last(nd1, nd2).as_bytes()
+
+  let wa = Float32(alpha_mix * scale_a)
+  let wb = Float32((1.0 - alpha_mix) * scale_b)
+  if m_hot == 1 {
+    var bb = BytesBuilder.with_capacity(r_eff * d_out * 4)
+    bb.write(simd.scale_f32(wa, vb1).as_bytes())
+    bb.write(simd.scale_f32(wb, vb2).as_bytes())
+    return (a_bytes, bb.freeze(), r_eff)
+  }
+  let n_b1 = r1 * d_out
+  let n_b2 = r2 * d_out
+  var bb = BytesBuilder.with_capacity(m_hot * r_eff * d_out * 4)
+  for s in 0..m_hot {
+    bb.write(simd.scale_f32(wa, vb1.slice(s * n_b1, (s + 1) * n_b1)).as_bytes())
+    bb.write(simd.scale_f32(wb, vb2.slice(s * n_b2, (s + 1) * n_b2)).as_bytes())
+  }
+  (a_bytes, bb.freeze(), r_eff)
+}
+
 /// Linearly interpolate two FP32 LoRA adapters in `param` space (same rank `r`,
 /// `alpha * A1 + (1-alpha) * A2` and `alpha * B1 + (1-alpha) * B2`) or `exact`
 /// full-delta-W space (`[A1, A2]` of shape `[d_in, r1+r2]` and `[w1*B1; w2*B2]`
@@ -573,7 +653,6 @@ pub fn soup_lora_dirs(
   var offset = 0
   var pairs = 0
   var out_rank = 0
-  let beta_mix = 1.0 - alpha_mix
 
   for ta in sfa.tensors {
     if !ta.name.ends_with(".lora_a") { continue }
@@ -615,39 +694,15 @@ pub fn soup_lora_dirs(
         Ok(v) => v
         Err(e) => return Err("soup-lora: read ${tb2.name}: ${e.display()}")
       }
-      var a_out: List[Float] = []
-      var b_out: List[Float] = []
-      var r_eff = r1
-      if mode == "param" {
-        if r1 != r2 {
-          return Err("soup-lora: --mode param requires equal 3D ranks for ${pref}")
-        }
-        for idx in 0..a1.len() { a_out.push(alpha_mix * Float(a1[idx]) + beta_mix * Float(a2[idx])) }
-        for idx in 0..b1.len() { b_out.push(alpha_mix * Float(b1[idx]) + beta_mix * Float(b2[idx])) }
-      } else {
-        r_eff = r1 + r2
-        let wa = alpha_mix * scale_a
-        let wb = beta_mix * scale_b
-        for s in 0..m_hot {
-          let sa1 = s * d_in * r1
-          let sa2 = s * d_in * r2
-          for k in 0..d_in {
-            for j in 0..r1 { a_out.push(Float(a1[sa1 + k * r1 + j])) }
-            for j in 0..r2 { a_out.push(Float(a2[sa2 + k * r2 + j])) }
-          }
-          let sb1 = s * r1 * d_out
-          let sb2 = s * r2 * d_out
-          for idx in 0..(r1 * d_out) { b_out.push(wa * Float(b1[sb1 + idx])) }
-          for idx in 0..(r2 * d_out) { b_out.push(wb * Float(b2[sb2 + idx])) }
-        }
+      if mode == "param" && r1 != r2 {
+        return Err("soup-lora: --mode param requires equal 3D ranks for ${pref}")
       }
-      let a_bytes = f32_to_bytes(a_out)
+      let (a_bytes, b_bytes, r_eff) = soup_mix_pair(a1, b1, a2, b2, m_hot, d_in, r1, r2, d_out, alpha_mix, scale_a, scale_b, mode)
       let a_end = offset + a_bytes.len()
       header_entries.push("${fl_json_quoted("${pref}.lora_a")}:{\"dtype\":\"F32\",\"shape\":[${m_hot},${d_in},${r_eff}],\"data_offsets\":[${offset},${a_end}]}")
       payload.write(a_bytes)
       offset = a_end
 
-      let b_bytes = f32_to_bytes(b_out)
       let b_end = offset + b_bytes.len()
       header_entries.push("${fl_json_quoted("${pref}.lora_b")}:{\"dtype\":\"F32\",\"shape\":[${m_hot},${r_eff},${d_out}],\"data_offsets\":[${offset},${b_end}]}")
       payload.write(b_bytes)
@@ -699,44 +754,17 @@ pub fn soup_lora_dirs(
       Err(e) => return Err("soup-lora: read ${tb2.name}: ${e.display()}")
     }
 
-    var a_out: List[Float] = []
-    var b_out: List[Float] = []
-    var r_eff = r1
-    if mode == "param" {
-      if r1 != r2 {
-        return Err("soup-lora: --mode param requires equal ranks for ${pref} (r1=${r1}, r2=${r2}); use --mode exact")
-      }
-      for idx in 0..a1.len() {
-        a_out.push(alpha_mix * Float(a1[idx]) + beta_mix * Float(a2[idx]))
-      }
-      for idx in 0..b1.len() {
-        b_out.push(alpha_mix * Float(b1[idx]) + beta_mix * Float(b2[idx]))
-      }
-      r_eff = r1
-    } else {
-      // Exact convex combination in ΔW space: out_scale = 1.0
-      // A = [A1, A2] ([d_in, r1+r2]), B = [alpha*scale_a*B1; (1-alpha)*scale_b*B2] ([r1+r2, d_out])
-      r_eff = r1 + r2
-      let wa = alpha_mix * scale_a
-      let wb = beta_mix * scale_b
-      for k in 0..d_in {
-        let base1 = k * r1
-        for j in 0..r1 { a_out.push(Float(a1[base1 + j])) }
-        let base2 = k * r2
-        for j in 0..r2 { a_out.push(Float(a2[base2 + j])) }
-      }
-      for idx in 0..b1.len() { b_out.push(wa * Float(b1[idx])) }
-      for idx in 0..b2.len() { b_out.push(wb * Float(b2[idx])) }
+    if mode == "param" && r1 != r2 {
+      return Err("soup-lora: --mode param requires equal ranks for ${pref} (r1=${r1}, r2=${r2}); use --mode exact")
     }
+    let (a_bytes, b_bytes, r_eff) = soup_mix_pair(a1, b1, a2, b2, 1, d_in, r1, r2, d_out, alpha_mix, scale_a, scale_b, mode)
     out_rank = r_eff
 
-    let a_bytes = f32_to_bytes(a_out)
     let a_end = offset + a_bytes.len()
     header_entries.push("${fl_json_quoted("${pref}.lora_a")}:{\"dtype\":\"F32\",\"shape\":[${d_in},${r_eff}],\"data_offsets\":[${offset},${a_end}]}")
     payload.write(a_bytes)
     offset = a_end
 
-    let b_bytes = f32_to_bytes(b_out)
     let b_end = offset + b_bytes.len()
     header_entries.push("${fl_json_quoted("${pref}.lora_b")}:{\"dtype\":\"F32\",\"shape\":[${r_eff},${d_out}],\"data_offsets\":[${offset},${b_end}]}")
     payload.write(b_bytes)
@@ -756,7 +784,7 @@ pub fn soup_lora_dirs(
   out.write(payload.freeze())
 
   fs.write("${out_dir}/adapters.safetensors", out.freeze()) ?? e => return Err("soup-lora: write adapters.safetensors: ${e}")
-  let out_scale = if mode == "exact" { 1.0 } else { alpha_mix * scale_a + beta_mix * scale_b }
+  let out_scale = if mode == "exact" { 1.0 } else { alpha_mix * scale_a + (1.0 - alpha_mix) * scale_b }
   let out_alpha = out_scale * Float(out_rank)
   let cfg_json = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":${out_rank},\"alpha\":${out_alpha},\"scale\":${out_scale},\"dropout\":0.0}}\n"
   fs.write("${out_dir}/adapter_config.json", cfg_json.bytes()) ?? e => return Err("soup-lora: write adapter_config.json: ${e}")

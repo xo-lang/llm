@@ -4,6 +4,7 @@
 // Reuses `load_q4`'s in-memory 20 GB quantized weights with zero duplicate weight copies!
 use c "xometal.h" link "libxometal.dylib" as mg
 use std/json
+use std/ndarray
 use std/safetensors
 
 pub enum Q4Weight {
@@ -1666,23 +1667,13 @@ pub fn save_q4_lora_safetensors(
   var n_tensors = 0
 
   for lp in loras {
-    let a_vals = gpu_read_f32(lp.a, lp.rank * lp.d_in)
-    var a_t: List[Float] = []
-    for k in 0..lp.d_in {
-      for r in 0..lp.rank { a_t.push(a_vals[r * lp.d_in + k]) }
-    }
-    let a_bytes = f32_to_bytes(a_t)
+    let a_bytes = gpu_read_transposed_2d(lp.a, lp.rank, lp.d_in)
     let a_end = offset + a_bytes.len()
     header_entries.push("\"${lp.name}.lora_a\":{\"dtype\":\"F32\",\"shape\":[${lp.d_in},${lp.rank}],\"data_offsets\":[${offset},${a_end}]}")
     payload.write(a_bytes)
     offset = a_end
 
-    let b_vals = gpu_read_f32(lp.b, lp.d_out * lp.rank)
-    var b_t: List[Float] = []
-    for r in 0..lp.rank {
-      for o in 0..lp.d_out { b_t.push(b_vals[o * lp.rank + r]) }
-    }
-    let b_bytes = f32_to_bytes(b_t)
+    let b_bytes = gpu_read_transposed_2d(lp.b, lp.d_out, lp.rank)
     let b_end = offset + b_bytes.len()
     header_entries.push("\"${lp.name}.lora_b\":{\"dtype\":\"F32\",\"shape\":[${lp.rank},${lp.d_out}],\"data_offsets\":[${offset},${b_end}]}")
     payload.write(b_bytes)
@@ -1692,30 +1683,14 @@ pub fn save_q4_lora_safetensors(
 
   for ml in moes {
     // 3D lora_a: internal [M, R, I] -> file [M, I, R]
-    let a_vals = gpu_read_f32(ml.a, ml.m_hot * ml.rank * ml.d_in)
-    var a_t: List[Float] = []
-    for s in 0..ml.m_hot {
-      let s_base = s * ml.rank * ml.d_in
-      for k in 0..ml.d_in {
-        for r in 0..ml.rank { a_t.push(a_vals[s_base + r * ml.d_in + k]) }
-      }
-    }
-    let a_bytes = f32_to_bytes(a_t)
+    let a_bytes = gpu_read_permuted_3d_021(ml.a, ml.m_hot, ml.rank, ml.d_in)
     let a_end = offset + a_bytes.len()
     header_entries.push("\"${ml.name}.lora_a\":{\"dtype\":\"F32\",\"shape\":[${ml.m_hot},${ml.d_in},${ml.rank}],\"data_offsets\":[${offset},${a_end}]}")
     payload.write(a_bytes)
     offset = a_end
 
     // 3D lora_b: internal [M, H, R] -> file [M, R, H]
-    let b_vals = gpu_read_f32(ml.b, ml.m_hot * ml.d_out * ml.rank)
-    var b_t: List[Float] = []
-    for s in 0..ml.m_hot {
-      let s_base = s * ml.d_out * ml.rank
-      for r in 0..ml.rank {
-        for o in 0..ml.d_out { b_t.push(b_vals[s_base + o * ml.rank + r]) }
-      }
-    }
-    let b_bytes = f32_to_bytes(b_t)
+    let b_bytes = gpu_read_permuted_3d_021(ml.b, ml.m_hot, ml.d_out, ml.rank)
     let b_end = offset + b_bytes.len()
     header_entries.push("\"${ml.name}.lora_b\":{\"dtype\":\"F32\",\"shape\":[${ml.m_hot},${ml.rank},${ml.d_out}],\"data_offsets\":[${offset},${b_end}]}")
     payload.write(b_bytes)
@@ -1765,14 +1740,8 @@ pub fn load_q4_lora_safetensors(
           Err(e) => return Err("read ${ta.name}: ${e.display()}")
         }
         // File [M, I, R] -> internal [M, R, I]
-        var a_int: List[Float] = []
-        for s in 0..ml.m_hot {
-          let s_base = s * ml.d_in * ml.rank
-          for r in 0..ml.rank {
-            for k in 0..ml.d_in { a_int.push(Float(vals[s_base + k * ml.rank + r])) }
-          }
-        }
-        mg.xg_write_at(ml.a, 0, f32_to_bytes(a_int))
+        let nd_a = ndarray.from_view(view_of(vals), [ml.m_hot, ml.d_in, ml.rank]) ?? e => return Err("moe lora_a shape: ${e}")
+        mg.xg_write_at(ml.a, 0, nd_permute_3d_021_f32(nd_a).as_bytes())
         loaded += 1
       }
       None => {}
@@ -1784,14 +1753,8 @@ pub fn load_q4_lora_safetensors(
           Err(e) => return Err("read ${tb.name}: ${e.display()}")
         }
         // File [M, R, H] -> internal [M, H, R]
-        var b_int: List[Float] = []
-        for s in 0..ml.m_hot {
-          let s_base = s * ml.rank * ml.d_out
-          for o in 0..ml.d_out {
-            for r in 0..ml.rank { b_int.push(Float(vals[s_base + r * ml.d_out + o])) }
-          }
-        }
-        mg.xg_write_at(ml.b, 0, f32_to_bytes(b_int))
+        let nd_b = ndarray.from_view(view_of(vals), [ml.m_hot, ml.rank, ml.d_out]) ?? e => return Err("moe lora_b shape: ${e}")
+        mg.xg_write_at(ml.b, 0, nd_permute_3d_021_f32(nd_b).as_bytes())
         loaded += 1
       }
       None => {}

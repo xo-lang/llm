@@ -2,6 +2,7 @@
 // QSA Gated Attention + Top-K Sparse MoE + Gated Shared Expert) end-to-end GPU
 // finite-difference gradient parity (<1e-3) and SFT/GRPO convergence tests.
 use c "xometal.h" link "libxometal.dylib" as mg
+use std/safetensors
 
 fn det_norm_floats(n: Int, seed: Int) -> List[Float] {
   let raw = det_floats(n, seed, 0.2)
@@ -247,4 +248,38 @@ test "GPU trainer NaN gradient guard preserves weights and split_q4_train_spans 
   expect(sft_sup) == 2
   expect(grpo_sup) == 1
   expect(last_txt) == "t2</think>a2<|im_end|>"
+}
+
+test "GPU Q4 3D MoE-Sieve save_q4_lora_safetensors and load_q4_lora_safetensors round-trip via std/ndarray" {
+  let m_hot = 2
+  let d_in = 6
+  let d_out = 5
+  let rank = 3
+  let alpha = 6.0
+  let ml = new_moe_lora_param("model.layers.0.mlp.switch_mlp.down_proj", 4, [1, 3], d_in, d_out, rank, alpha / Float(rank), 401, true)?
+  let moe_list = [ml]
+  let a_before = gpu_read_f32(ml.a, m_hot * rank * d_in)
+  let b_before = gpu_read_f32(ml.b, m_hot * d_out * rank)
+
+  let tmp_dir = "/tmp/xo_metal_q4_3d_rt_test"
+  let _ = os.fs.remove_all(tmp_dir).ignore_err("clean")
+  let n_saved = save_q4_lora_safetensors(os.fs, tmp_dir, [], moe_list, rank, alpha)?
+  expect(n_saved) == 3
+
+  let sf = safetensors.load(os.fs, "${tmp_dir}/adapters.safetensors") ?? e => fault("load: ${e.display()}")
+  let ta = sf.get("model.layers.0.mlp.switch_mlp.down_proj.lora_a") ?? fault("missing 3D lora_a")
+  let tb = sf.get("model.layers.0.mlp.switch_mlp.down_proj.lora_b") ?? fault("missing 3D lora_b")
+  expect(ta.shape) == [m_hot, d_in, rank]
+  expect(tb.shape) == [m_hot, rank, d_out]
+
+  // Overwrite GPU buffers with zeros, reload via nd_permute_3d_021_f32, and verify bit-exact restoration.
+  mg.xg_zero(ml.a)
+  mg.xg_zero(ml.b)
+  let n_loaded = load_q4_lora_safetensors(os.fs, "${tmp_dir}/adapters.safetensors", [], moe_list)?
+  expect(n_loaded) == 2
+  let a_after = gpu_read_f32(ml.a, m_hot * rank * d_in)
+  let b_after = gpu_read_f32(ml.b, m_hot * d_out * rank)
+  expect(max_abs_diff(a_before, a_after) == 0.0) == true
+  expect(max_abs_diff(b_before, b_after) == 0.0) == true
+  let _ = os.fs.remove_all(tmp_dir).ignore_err("clean")
 }

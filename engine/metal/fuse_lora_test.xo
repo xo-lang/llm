@@ -1,5 +1,6 @@
 // Real-GPU tests for pure-Xo `bin/metal fuse-lora` (Q8, Q5, Q4 affine + BF16 dense + 64-byte align).
 
+use std/ndarray
 use std/safetensors
 
 fn fl_test_bf16_bits(v: Float) -> Int {
@@ -510,4 +511,145 @@ test "fuse-lora 3D Q5 MoE-Sieve fuses hot experts accurately and leaves cold exp
   for d in [base_dir, ad_dir, ad2_dir, soup_dir, out_dir] {
     let _ = os.fs.remove_all(d).ignore_err("clean")
   }
+}
+
+test "CPU parity & micro-benchmark: SIMD q4_dequant_groups (PLE), BF16x8 widen, soup_mix_pair blend, and NdArray 3D permute" {
+  // 1. BF16x8 widening parity against BFloat16 scalar widening
+  let bf_n = 1024
+  var bf_bb = BytesBuilder.with_capacity(bf_n * 2)
+  for i in 0..bf_n {
+    let bf = BFloat16(Float(i - 512) * 0.03125)
+    bf_bb.write_le(Int(Float32(bf).to_bits() >> UInt32(16)), 2)
+  }
+  let bf_raw = bf_bb.freeze()
+  let widened = bf16_bytes_to_f32_bytes(bf_raw).view[Float32]()
+  let bfv_in = bf_raw.view[BFloat16]()
+  for i in 0..bf_n {
+    expect(widened[i]) == Float32(bfv_in[i])
+  }
+
+  // 2. Q4 PLE row dequantization parity (simd.q4_dequant_groups vs scalar nibble unpack) + micro-benchmark
+  let hd = 256
+  let n_rows = 4
+  let words_per_row = hd / 8
+  let grps_per_row = hd / 64
+  var ple_w = BytesBuilder.with_capacity(n_rows * words_per_row * 4)
+  var ple_s = BytesBuilder.with_capacity(n_rows * grps_per_row * 2)
+  var ple_b = BytesBuilder.with_capacity(n_rows * grps_per_row * 2)
+  for r in 0..n_rows {
+    for wi in 0..words_per_row {
+      let pat = UInt32(((r * 131 + wi * 17) & 0xFF) * 0x01010101)
+      ple_w.write_le(Int(pat), 4)
+    }
+    for g in 0..grps_per_row {
+      let sc = BFloat16(0.125 + Float(r * grps_per_row + g) * 0.015625)
+      let bi = BFloat16(-0.5 + Float(g) * 0.125)
+      ple_s.write_le(Int(Float32(sc).to_bits() >> UInt32(16)), 2)
+      ple_b.write_le(Int(Float32(bi).to_bits() >> UInt32(16)), 2)
+    }
+  }
+  let pt = Q4PleTables{
+    w: [ple_w.freeze()],
+    s: [ple_s.freeze()],
+    b: [ple_b.freeze()],
+    sizes: [n_rows],
+    mults: [1, 1, 1],
+    ngram_size: 1,
+    heads_per_ngram: 1,
+    head_dim: hd,
+    eos: 0,
+    prev0: 0,
+    prev1: 0,
+    sprev0: 0,
+    sprev1: 0,
+  }
+  var bb_simd = BytesBuilder.with_capacity(hd * 4)
+  ple_append_row(pt, 0, 2, words_per_row, grps_per_row, bb_simd)
+  let simd_f = bb_simd.freeze().view[Float32]()
+  let wv = pt.w[0].view[UInt32]()
+  let sv = pt.s[0].view[BFloat16]()
+  let bv = pt.b[0].view[BFloat16]()
+  for g in 0..grps_per_row {
+    let sc = Float(Float32(sv[2 * grps_per_row + g]))
+    let bi = Float(Float32(bv[2 * grps_per_row + g]))
+    for wi in 0..8 {
+      let word = wv[2 * words_per_row + g * 8 + wi]
+      for nib in 0..8 {
+        let q = Int((word >> UInt32(nib * 4)) & UInt32(15))
+        let want = Float32(Float(q) * sc + bi)
+        let got = simd_f[g * 64 + wi * 8 + nib]
+        expect((Float(got) - Float(want)).abs() < 1e-6) == true
+      }
+    }
+  }
+
+  // Benchmark PLE dequant: scalar vs SIMD over 1000 row appends
+  let t_sc0 = os.clock.now()
+  var sink_sc = Float32(0.0)
+  for it in 0..500 {
+    let row = it % n_rows
+    var b_tmp = BytesBuilder.with_capacity(hd * 4)
+    let wbase = row * words_per_row
+    let sbase = row * grps_per_row
+    for g in 0..grps_per_row {
+      let sc = Float(Float32(sv[sbase + g]))
+      let bi = Float(Float32(bv[sbase + g]))
+      for wi in 0..8 {
+        let word = wv[wbase + g * 8 + wi]
+        for nib in 0..8 {
+          let q = Int((word >> UInt32(nib * 4)) & UInt32(15))
+          let fv = Float32(Float(q) * sc + bi)
+          b_tmp.write_le(Int(fv.to_bits()), 4)
+        }
+      }
+    }
+    let out_b = b_tmp.freeze()
+    sink_sc = sink_sc + out_b.view[Float32]()[0]
+  }
+  let us_sc = os.clock.since(t_sc0).micros()
+
+  let t_si0 = os.clock.now()
+  var sink_si = Float32(0.0)
+  for it in 0..500 {
+    let row = it % n_rows
+    var b_tmp = BytesBuilder.with_capacity(hd * 4)
+    ple_append_row(pt, 0, row, words_per_row, grps_per_row, b_tmp)
+    let out_b = b_tmp.freeze()
+    sink_si = sink_si + out_b.view[Float32]()[0]
+  }
+  let us_si = os.clock.since(t_si0).micros()
+  expect((Float(sink_sc) - Float(sink_si)).abs() < 1e-4) == true
+
+  // 3. soup_mix_pair param SIMD blend parity + benchmark + 3D NdArray permute round-trip
+  let n_mix = 65536
+  var v1: List[Float32] = List.with_capacity(n_mix)
+  var v2: List[Float32] = List.with_capacity(n_mix)
+  for i in 0..n_mix {
+    v1.push(Float32((i % 97) - 48) * Float32(0.05))
+    v2.push(Float32((i % 89) - 44) * Float32(0.03))
+  }
+  let t_sm_sc0 = os.clock.now()
+  var scalar_out: List[Float] = []
+  for i in 0..n_mix {
+    scalar_out.push(0.75 * Float(v1[i]) + 0.25 * Float(v2[i]))
+  }
+  let scalar_bytes = f32_to_bytes(scalar_out)
+  let us_mix_sc = os.clock.since(t_sm_sc0).micros()
+
+  let t_sm_si0 = os.clock.now()
+  let (simd_a_bytes, _, _) = soup_mix_pair(v1, v1, v2, v2, 1, 256, 256, 256, 256, 0.75, 1.0, 1.0, "param")
+  let us_mix_si = os.clock.since(t_sm_si0).micros()
+  expect(simd_a_bytes.len()) == scalar_bytes.len()
+  let sv1 = scalar_bytes.view[Float32]()
+  let sv2 = simd_a_bytes.view[Float32]()
+  for i in 0..128 {
+    expect((Float(sv1[i]) - Float(sv2[i])).abs() < 1e-6) == true
+  }
+
+  let nd3 = ndarray.randn_f32([3, 4, 8], 0.5, 55)
+  let perm = nd_permute_3d_021_f32(nd3)
+  expect(perm.shape()) == [3, 8, 4]
+  let back = nd_permute_3d_021_f32(perm)
+  expect(back.as_bytes() == nd3.as_bytes()) == true
+  os.stdio.println("bench(q4_ple_500rows): scalar=${us_sc}us simd=${us_si}us | bench(soup_mix_64k): scalar=${us_mix_sc}us simd=${us_mix_si}us")
 }

@@ -7,6 +7,7 @@
 use c "xometal.h" link "libxometal.dylib" as mg
 use std/json
 use std/safetensors
+use std/simd
 
 const K_Q4: Str = embed("kernels/qwen4.metal")
 
@@ -453,8 +454,45 @@ fn q4_ngram_mults(vocab_size: Int, ngram_size: Int, seed: Int) -> List[Int] {
   out
 }
 
-fn q4_bf16_to_f32(u: UInt16) -> Float32 {
-  Float32.from_bits(UInt32(u) << UInt32(16))
+/// SIMD-widens packed BFloat16 bytes into contiguous Float32 bytes for GPU upload.
+fn bf16_bytes_to_f32_bytes(raw: Bytes) -> Bytes {
+  let n = raw.len() / 2
+  let bfv = raw.view[BFloat16]()
+  var out: NumBuf[Float32] = NumBuf.zeroed(n)
+  var i = 0
+  while i + 8 <= n {
+    let v = simd.BF16x8.load(bfv, i)
+    v.lo_f32().store(out, i)
+    v.hi_f32().store(out, i + 4)
+    i += 8
+  }
+  while i < n {
+    out.set(i, Float32(bfv[i]))
+    i += 1
+  }
+  out.freeze().as_bytes()
+}
+
+/// Appends one Q4-quantized PLE embedding row (BF16 scales/biases) to `bb` via SIMD.
+fn ple_append_row(
+  pt: Q4PleTables,
+  h: Int,
+  row: Int,
+  words_per_row: Int,
+  grps_per_row: Int,
+  var bb: BytesBuilder,
+) {
+  let wbase = row * words_per_row
+  let sbase = row * grps_per_row
+  let wv = pt.w[h].view[UInt32]().slice(wbase, wbase + words_per_row)
+  let sv = pt.s[h].view[BFloat16]().slice(sbase, sbase + grps_per_row)
+  let bv = pt.b[h].view[BFloat16]().slice(sbase, sbase + grps_per_row)
+  let gs = if grps_per_row > 0 && words_per_row % grps_per_row == 0 {
+    (words_per_row / grps_per_row) * 8
+  } else {
+    64
+  }
+  bb.write(simd.q4_dequant_groups(wv, sv, bv, gs).as_bytes())
 }
 
 fn q4_none() -> QP { QP{w: 0, s: 0, b: 0} }
@@ -470,13 +508,7 @@ fn q4_f32_buf(l: XLoader, name: Str) -> Int ! Str {
           return Ok(h)
         }
         if t.dtype == "BF16" {
-          let n = raw.len() / 2
-          let u16v = raw.view[UInt16]()
-          var bb = BytesBuilder.with_capacity(n * 4)
-          for i in 0..n {
-            bb.write_le(Int(u16v[i]) << 16, 4)
-          }
-          let h = mg.xg_buffer(bb.freeze())
+          let h = mg.xg_buffer(bf16_bytes_to_f32_bytes(raw))
           if h == 0 { return Err("${name}: ${mg.xg_last_error()}") }
           return Ok(h)
         }
@@ -1194,24 +1226,7 @@ fn (var m: Q4) ple_fill(ids: List[Int], dst_buf: Int) {
     for h in 0..pt.w.len() {
       let mix = if h < hpn { mix1 } else { mix2 }
       let row = Int(mix % UInt64(pt.sizes[h]))
-      let wv = pt.w[h].view[UInt32]()
-      let sv = pt.s[h].view[UInt16]()
-      let bv = pt.b[h].view[UInt16]()
-      let wbase = row * words_per_row
-      let sbase = row * grps_per_row
-      for g in 0..grps_per_row {
-        let sc = Float(q4_bf16_to_f32(sv[sbase + g]))
-        let bi = Float(q4_bf16_to_f32(bv[sbase + g]))
-        let wg = wbase + g * 8
-        for wi in 0..8 {
-          let word = wv[wg + wi]
-          for nib in 0..8 {
-            let q = Int((word >> UInt32(nib * 4)) & UInt32(15))
-            let fv = Float32(Float(q) * sc + bi)
-            bb.write_le(Int(fv.to_bits()), 4)
-          }
-        }
-      }
+      ple_append_row(pt, h, row, words_per_row, grps_per_row, bb)
     }
   }
   m.ple_tabs.prev0 = p0
@@ -1264,24 +1279,7 @@ fn (var m: Q4) ple_fill_many(ids: List[Int], slots: List[Int], dst_buf: Int) {
     for h in 0..pt.w.len() {
       let mix = if h < hpn { mix1 } else { mix2 }
       let row = Int(mix % UInt64(pt.sizes[h]))
-      let wv = pt.w[h].view[UInt32]()
-      let sv = pt.s[h].view[UInt16]()
-      let bv = pt.b[h].view[UInt16]()
-      let wbase = row * words_per_row
-      let sbase = row * grps_per_row
-      for g in 0..grps_per_row {
-        let sc = Float(q4_bf16_to_f32(sv[sbase + g]))
-        let bi_v = Float(q4_bf16_to_f32(bv[sbase + g]))
-        let wg = wbase + g * 8
-        for wi in 0..8 {
-          let word = wv[wg + wi]
-          for nib in 0..8 {
-            let q = Int((word >> UInt32(nib * 4)) & UInt32(15))
-            let fv = Float32(Float(q) * sc + bi_v)
-            bb.write_le(Int(fv.to_bits()), 4)
-          }
-        }
-      }
+      ple_append_row(pt, h, row, words_per_row, grps_per_row, bb)
     }
   }
   if m.active_slot >= 0 && m.active_slot < m.slots.len() {

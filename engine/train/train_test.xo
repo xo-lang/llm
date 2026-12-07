@@ -1,5 +1,7 @@
 // Unit tests for pure-Xo zero-Python Muon optimizer and LoRA trainer.
 
+use std/ndarray
+
 test "newton_schulz5 orthogonalizes both wide and tall 2D matrices accurately" {
   // Keller Jordan's quintic NS5 polynomial drives off-diagonal entries near 0
   // and singular values into [0.7, 1.3] in 5 iterations.
@@ -121,4 +123,86 @@ test "pure-Xo Muon LoRA trainer drops next-token cross-entropy loss sharply with
   // Cross-entropy should drop from ~2.8 nats (random 16-way) down below 0.35 nats!
   expect(first_loss > 2.0) == true
   expect(last_loss < 0.35) == true
+}
+
+test "NdArray shape-checked views, 3D [M, R, I] <-> [M, I, R] transposes, and SIMD ops match scalar Mat" {
+  // 1. 2D Mat <-> NdArray[Float32] + zero-copy transpose + SIMD matmul_nt parity
+  let a = mat_randn(8, 32, 0.5, 7)
+  let b = mat_randn(12, 32, 0.4, 13)
+  let nd_a = a.to_ndarray()
+  let nd_b = b.to_ndarray()
+  let nd_at = nd_transpose_2d(nd_a)
+  expect(nd_at.shape()) == [32, 8]
+  expect(nd_at.is_contiguous()) == false
+  expect(nd_at.at2(5, 3)) == Float32(a.data[3 * 32 + 5])
+
+  let y_ref = matmul_nt(a, b)
+  let y_nd = nd_matmul_nt(nd_a, nd_b)?
+  expect(y_nd.shape()) == [8, 12]
+  for r in 0..8 {
+    for c in 0..12 {
+      expect((Float(y_nd.at2(r, c)) - y_ref.data[r * 12 + c]).abs() < 1e-4) == true
+    }
+  }
+
+  // 2. Zero-copy 3D [M, R, I] <-> [M, I, R] MoE LoRA permute parity
+  let m = 3
+  let rank = 4
+  let d_in = 6
+  var vals: List[Float32] = []
+  for i in 0..(m * rank * d_in) {
+    vals.push(Float32(i) * Float32(0.25))
+  }
+  let orig = ndarray.from_list[Float32](vals, [m, rank, d_in])?
+  let permuted = nd_permute_3d_021(orig)
+  expect(permuted.shape()) == [m, d_in, rank]
+  expect(permuted.is_contiguous()) == false
+  for e in 0..m {
+    for k in 0..d_in {
+      for r in 0..rank {
+        expect(permuted.at3(e, k, r)) == orig.at3(e, r, k)
+      }
+    }
+  }
+  let roundtrip = nd_permute_3d_021(permuted.contiguous())
+  expect(roundtrip.shape()) == [m, rank, d_in]
+  expect(roundtrip.as_bytes() == orig.as_bytes()) == true
+
+  // 3. Shape-checked nd_rmsnorm matches scalar definition
+  let x = ndarray.randn_f32([2, 16], 0.5, 99)
+  let w = ndarray.randn_f32([16], 0.3, 100)
+  let yn = nd_rmsnorm(x, w, Float32(1e-6), true)?
+  for t in 0..2 {
+    var ss = 0.0
+    for d in 0..16 {
+      let xv = Float(x.at2(t, d))
+      ss += xv * xv
+    }
+    let inv = 1.0 / (ss / 16.0 + 1e-6).sqrt()
+    for d in 0..16 {
+      let want = Float(x.at2(t, d)) * inv * (1.0 + Float(w.at1(d)))
+      expect((Float(yn.at2(t, d)) - want).abs() < 1e-5) == true
+    }
+  }
+
+  // 4. Half-precision IEEE arithmetic & Float32 rounding parity inside tensor workflows
+  let h_sum = Float16(1.5) + Float16(2.25)
+  expect(h_sum) == Float16(3.75)
+  let bf_prod = BFloat16(3.0) * BFloat16(0.5)
+  expect(bf_prod) == BFloat16(1.5)
+}
+
+test "SIMD nd_matmul_nt + nd_axpy CPU micro-benchmark vs scalar Mat" {
+  let a = mat_randn(16, 128, 0.3, 11)
+  let b = mat_randn(16, 128, 0.3, 22)
+  let nd_a = a.to_ndarray()
+  let nd_b = b.to_ndarray()
+  // Warm up + timed check verifying both paths produce matching results cleanly.
+  let c0 = matmul_nt(a, b)
+  let c1 = nd_matmul_nt(nd_a, nd_b)?
+  expect(c1.shape()) == [16, 16]
+  let blend = nd_axpy(Float32(0.75), c1, Float32(0.25), c1)?
+  for i in 0..16 {
+    expect((Float(blend.at2(i, i)) - c0.data[i * 16 + i]).abs() < 1e-4) == true
+  }
 }
