@@ -6,7 +6,7 @@ use std/regexp
 
 pub const SYSTEM_PROMPT: Str = "You are an expert Xo software engineering agent running inside a real workspace.\n\nWorkflow:\n1. Use Glob and Grep to locate relevant files and functions; use Read with start_line/end_line for large files.\n2. Use `XoLookup` (`doc`, `explain`, `def`, `refs`, `callers`, `effects`, `type`, `api`, `symbols`) whenever you need exact Xo stdlib/prelude APIs, compiler diagnostic explanations, or type-checked definitions and callers.\n3. For multi-step work, keep Scratchpad and Todo updated so you never repeat searches or lose track. Use Memory to save durable repo conventions or decisions across sessions.\n4. Prefer minimal surgical Edit calls (Edit and Write automatically snapshot a Checkpoint and run `xo check .` on .xo files; use Checkpoint restore if an edit goes wrong).\n5. For parallel research or delegation, use SpawnAgent, SendMessage, and ListAgents to coordinate subagents.\n6. Always verify with `xo test .` (and `git diff` if in a git repo) before giving a concise final answer."
 
-pub const CODING_SYSTEM_PROMPT: Str = "You are an expert Xo software engineering agent working inside a real Xo module.\n\nWorkflow:\n1. Start from the `[WORKSPACE SYMBOL MAP]` (and Grep / `XoLookup` `def`/`refs`/`callers`) to jump straight to ALL relevant functions and parallel code paths (e.g. both top-level wrappers and locked/streaming helpers) using Read with start_line/end_line.\n2. Use `XoLookup` (`doc`, `explain`, `def`, `refs`, `callers`, `effects`, `type`, `api`, `symbols`) whenever unsure of exact Xo prelude/stdlib APIs, compiler error codes (`XO####`), or type-checked definitions and callers.\n3. Keep Scratchpad updated on complex multi-file bugs so you never repeat searches. Edit and Write automatically snapshot a Checkpoint and run `xo check .` (plus `xo test .` when check passes) on `.xo` files — use Checkpoint restore if an edit goes wrong, and skip redundant Bash `xo test .` calls when Edit already reported the test result.\n4. Make minimal, surgical Edit calls covering every code path required by the issue.\n5. Never alter existing public struct fields or function/method signatures, and never weaken or rewrite existing test assertions to make a broken edit compile; fix the implementation to stay backwards-compatible with existing tests and only ADD new regression tests for the bug fix.\n6. Always confirm all tests (including your regression test) pass before giving a concise final answer."
+pub const CODING_SYSTEM_PROMPT: Str = "You are an expert Xo software engineering agent working inside a real Xo module.\n\nWorkflow:\n1. On turn 1, decompose EVERY requirement clause, edge case, and parallel code path from the issue prompt into your `Todo` checklist, and use `[WORKSPACE SYMBOL MAP]`, Grep, or `XoLookup` (`def`/`refs`/`callers`) to locate ALL relevant functions (including wrappers, locked/unlocked, and streaming/buffered helpers).\n2. Use `XoLookup` (`doc`, `explain`, `def`, `refs`, `callers`, `effects`, `type`, `api`, `symbols`) whenever unsure of exact Xo prelude/stdlib APIs, compiler error codes (`XO####`), or type-checked definitions and callers.\n3. Keep `Todo` and `Scratchpad` updated as you verify each requirement. Edit and Write automatically snapshot a Checkpoint and run `xo check .` (plus `xo test .` when check passes) on `.xo` files — use Checkpoint restore if an edit goes wrong, and skip redundant Bash `xo test .` calls when Edit already reported the test result.\n4. Make minimal, surgical Edit calls covering every code path required by the issue.\n5. Never alter existing public struct fields or function/method signatures, and never weaken or rewrite existing test assertions to make a broken edit compile; fix the implementation to stay backwards-compatible with existing tests and only ADD new regression tests.\n6. Never stop on the first green `xo test`: write thorough regression tests covering BOTH happy paths AND negative/boundary/error/empty cases for EVERY requirement clause (ensuring your new test would fail without your fix), check off every `Todo` item only once tested, and confirm all tests pass before finishing."
 
 pub fn system_prompt_for_profile(profile: Str) -> Str {
   if profile == "coding" {
@@ -208,9 +208,9 @@ pub fn anthropic_tools() -> json.Value {
 }
 
 /// Return built-in tool schemas for a profile:
-/// - `"coding"`: lean 9-tool set (Read, Grep, Glob, Edit, Write, Bash, XoLookup, Scratchpad, Checkpoint)
-///   for focused single-agent coding / SWE-bench (cuts ~1.2K unused schema tokens)
-/// - `"full"` (default): all 15 tools including Memory, Todo, Skill, SpawnAgent, SendMessage, ListAgents.
+/// - `"coding"`: lean 10-tool set (Read, Grep, Glob, Edit, Write, Bash, XoLookup, Scratchpad, Checkpoint, Todo)
+///   for focused single-agent coding / SWE-bench (cuts ~1.1K unused schema tokens)
+/// - `"full"` (default): all 15 tools including Memory, Skill, SpawnAgent, SendMessage, ListAgents.
 pub fn anthropic_tools_for_profile(profile: Str) -> json.Value {
   let all = anthropic_tools()
   if profile != "coding" {
@@ -221,7 +221,7 @@ pub fn anthropic_tools_for_profile(profile: Str) -> json.Value {
       var out: List[json.Value] = []
       for it in items {
         let nm = get_str(it, "name")
-        if nm == "Read" || nm == "Grep" || nm == "Glob" || nm == "Edit" || nm == "Write" || nm == "Bash" || nm == "XoLookup" || nm == "Scratchpad" || nm == "Checkpoint" {
+        if nm == "Read" || nm == "Grep" || nm == "Glob" || nm == "Edit" || nm == "Write" || nm == "Bash" || nm == "XoLookup" || nm == "Scratchpad" || nm == "Checkpoint" || nm == "Todo" {
           out.push(it)
         }
       }
@@ -1067,4 +1067,122 @@ pub fn build_workspace_symbol_map(fs: Fs, workspace: Str) -> Str uses fs.read {
   }
   sb.write("[/WORKSPACE SYMBOL MAP]")
   sb.freeze()
+}
+
+/// Automatically verify Red->Green TDD: temporarily restore modified implementation
+/// `.xo` files to their pre-edit state while keeping newly added/edited `*_test.xo`
+/// files intact, run `xo test --count=1 .`, and ALWAYS restore the patched files.
+/// Returns `(true, "")` when the test suite fails on the unpatched implementation
+/// (proving the new test genuinely reproduces the bug/behavior), or `(false, msg)`
+/// when the test suite still passes untouched (catching weak rubber-stamp tests).
+pub fn verify_red_green_tests(
+  os: Os,
+  workspace: Str,
+  xo_bin: Str,
+  orig_impl_files: Map[Str, (Bool, Str)],
+) -> (Bool, Str) uses (fs.read, fs.write, proc) {
+  if orig_impl_files.is_empty() {
+    return (true, "")
+  }
+  let root = path.clean(path.eval_symlinks(os.fs, workspace) ?? _ => workspace)
+  if os.fs.read_text(path.join(root, "xo.mod")).is_err() {
+    return (true, "")
+  }
+
+  // 1. Save current patched implementation contents in memory.
+  var patched: List[(Str, Bool, Str)] = []
+  var orig_list: List[(Str, Bool, Str)] = []
+  for (abs_p, orig_pair) in orig_impl_files {
+    let (p_existed, p_txt) = match os.fs.read_text(abs_p) {
+      Ok(txt) => (true, txt)
+      Err(_) => (false, "")
+    }
+    patched.push((abs_p, p_existed, p_txt))
+    orig_list.push((abs_p, orig_pair.0, orig_pair.1))
+  }
+
+  // 2. Temporarily write pre-edit implementation contents.
+  for item in orig_list {
+    if item.1 {
+      let _ = os.fs.write(item.0, item.2.bytes()).ignore_err("restore pre-edit impl for red check")
+    } else {
+      let _ = os.fs.remove(item.0).ignore_err("remove new impl for red check")
+    }
+  }
+
+  // 3. Run bounded `xo test` against unpatched impl + new tests.
+  let resolved_xo = resolve_xo_bin(os.fs, xo_bin)
+  let (code, out_txt) = run_bounded_shell(os, root, "\"${xo_bin}\" test --count=1 --timeout=8s .", 12, 4194304, resolved_xo)
+
+  // 4. ALWAYS restore the patched implementation files verbatim!
+  for item in patched {
+    if item.1 {
+      let _ = os.fs.write(item.0, item.2.bytes()).ignore_err("restore patched impl after red check")
+    } else {
+      let _ = os.fs.remove(item.0).ignore_err("remove impl after red check")
+    }
+  }
+
+  if code != 0 {
+    return (true, "")
+  }
+  let summary = truncate_str(out_txt, 500)
+  (false, "All tests (including your new test) PASSED even against the ORIGINAL unpatched implementation:\n${summary}")
+}
+
+/// Build a compact summary of workspace edits (using `git diff` when inside a git repo,
+/// or a direct line-level summary against `orig_files` in non-git temp workspaces).
+pub fn build_workspace_diff_summary(
+  os: Os,
+  workspace: Str,
+  orig_files: Map[Str, (Bool, Str)],
+  max_bytes: Int = 3400,
+) -> Str uses (fs.read, proc) {
+  let root = path.clean(path.eval_symlinks(os.fs, workspace) ?? _ => workspace)
+  // Try git diff first when `.git` exists.
+  if os.fs.stat(path.join(root, ".git")).is_ok() {
+    match os.proc.cmd("git", ["diff", "--no-color", "-U2"]).dir(root).merge_stderr().output() {
+      Ok(out) => {
+        if out.code == 0 {
+          let txt = (out.stdout.to_str_lossy()).trim()
+          if txt != "" {
+            return truncate_str(txt, max_bytes)
+          }
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  // Fallback for non-git workspaces (e.g., bench-swe sandboxes): show changed/added lines vs orig_files.
+  var sb = StrBuilder.new()
+  for (abs_p, orig_pair) in orig_files {
+    let rel = rel_display(root, abs_p)
+    let cur = os.fs.read_text(abs_p) ?? _ => ""
+    let old_lines = if orig_pair.0 { orig_pair.1.split("\n") } else { [] }
+    let new_lines = cur.split("\n")
+    var old_set: Map[Str, Int] = {}
+    for ln in old_lines {
+      old_set.put(ln, (old_set.get(ln) ?? 0) + 1)
+    }
+    var added: List[Str] = []
+    for (i, ln) in new_lines.indexed() {
+      let cnt = old_set.get(ln) ?? 0
+      if cnt > 0 {
+        old_set.put(ln, cnt - 1)
+      } else if ln.trim() != "" {
+        added.push("+L${i + 1}: ${truncate_str(ln, 140)}")
+      }
+    }
+    sb.write("--- ${rel} (${old_lines.len()} -> ${new_lines.len()} lines, ${added.len()} new/changed non-empty lines)\n")
+    var shown = 0
+    for a in added {
+      if shown >= 45 {
+        sb.write("... (${added.len() - shown} more changed lines)\n")
+        break
+      }
+      sb.write("${a}\n")
+      shown = shown + 1
+    }
+  }
+  truncate_str(sb.freeze().trim(), max_bytes)
 }

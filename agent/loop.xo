@@ -58,6 +58,16 @@ pub fn format_turn_meter(turn_i: Int, max_turns: Int, msg_chars: Int, edits_made
   }
 }
 
+pub fn has_incomplete_todos(todos: List[TodoItem]) -> List[Str] {
+  var pending: List[Str] = []
+  for it in todos {
+    if it.status == "pending" || it.status == "in_progress" {
+      pending.push("[${it.status}] ${it.title}")
+    }
+  }
+  pending
+}
+
 fn build_turn_reminder(
   recalled_mems: Str,
   sp: Scratchpad,
@@ -199,6 +209,9 @@ pub fn run_session_turn(
   var test_edits_made = 0
   var verify_bounces = 0
   var tdd_bounces = 0
+  var red_green_bounces = 0
+  var todo_bounces = 0
+  var audit_bounces = 0
   var max_tok_bounces = 0
   var last_verify_ok = false
   var impl_broke_tests = false
@@ -206,6 +219,8 @@ pub fn run_session_turn(
   var force_fast_next = false
   var tracked_files: Map[Str, Str] = {}
   var tracked_order: List[Str] = []
+  var orig_files: Map[Str, (Bool, Str)] = {}
+  var orig_impl_files: Map[Str, (Bool, Str)] = {}
 
   while turn_i < cfg.max_turns {
     if s.cancel_flag.get() {
@@ -373,6 +388,47 @@ pub fn run_session_turn(
             })
             continue
           }
+          // Stage 3 Red->Green Test Verification: prove the added regression test actually
+          // FAILS against the original pre-edit implementation before passing with the fix!
+          if cfg.require_test_edit && impl_edits_made > 0 && test_edits_made > 0 && !orig_impl_files.is_empty() && red_green_bounces < 1 && (cfg.max_turns - turn_i) >= 2 {
+            let (rg_ok, rg_msg) = verify_red_green_tests(os, s.workspace, xo_bin, orig_impl_files)
+            if !rg_ok {
+              red_green_bounces = red_green_bounces + 1
+              escalated_next = true
+              st.push_event(os.clock, sid, "verify_red_green_failed", s.turns, "Regression test passed even on unpatched impl")
+              s.messages.push(ChatMsg{
+                role: "user",
+                content: jstr("[HARNESS RED-TEST CHECK FAILED]\n${rg_msg}\n\nThat means your new test does NOT reproduce the bug or verify the new behavior! Re-read the issue carefully, add a test in `*_test.xo` that genuinely FAILS on the unpatched code (covering the exact bug, negative/error cases, and boundary conditions) and passes with your fix."),
+              })
+              continue
+            }
+          }
+          // Stage 4 Incomplete Todo Checklist Gate: nudge once if the agent left pending items.
+          let incomplete_todos = has_incomplete_todos(s.todos)
+          if cfg.require_test_edit && !incomplete_todos.is_empty() && todo_bounces < 1 && (cfg.max_turns - turn_i) >= 2 {
+            todo_bounces = todo_bounces + 1
+            escalated_next = true
+            st.push_event(os.clock, sid, "verify_todo_incomplete", s.turns, "Pending checklist items: ${incomplete_todos.len()}")
+            s.messages.push(ChatMsg{
+              role: "user",
+              content: jstr("[HARNESS CHECKLIST GATE: You still have unfinished Todo items before finishing:]\n${incomplete_todos.join("\n")}\n\nVerify and complete each remaining item (or update `Todo` once tested) before finishing."),
+            })
+            continue
+          }
+          // Stage 5 One-Shot Pre-Finish Adversarial Diff Audit: catch premature stopping on
+          // edge cases or missed parallel code paths while turns remain.
+          let turns_left = cfg.max_turns - turn_i
+          if cfg.require_test_edit && impl_edits_made > 0 && test_edits_made > 0 && audit_bounces == 0 && turns_left >= 4 {
+            audit_bounces = 1
+            escalated_next = true
+            let diff_txt = build_workspace_diff_summary(os, s.workspace, orig_files, 3400)
+            st.push_event(os.clock, sid, "verify_adversarial_audit", s.turns, "Triggered 1-shot pre-finish adversarial diff audit (${turns_left} turns left)")
+            s.messages.push(ChatMsg{
+              role: "user",
+              content: jstr("[HARNESS PRE-FINISH ADVERSARIAL AUDIT (1-shot review — ${turns_left} turns remaining):]\nBefore finishing, critically audit your diff below against EVERY sentence and clause in the issue prompt:\n1. Parallel paths: did you check ALL callers/helpers/wrappers (`XoLookup` `refs`/`callers`) that share this logic?\n2. Edge & negative cases: for EVERY requirement, do you have BOTH happy-path AND boundary/negative/empty/error-message/error-position assertions in `*_test.xo`?\n3. Logic traps: check for off-by-one errors, inverted return values, ordering, or skipped edge cases a hidden grading suite would test.\nIf you find ANY gap or untested edge case, fix and test it now; if every single requirement is genuinely verified, reply concisely to finish.\n\n```diff\n${diff_txt}\n```"),
+            })
+            continue
+          }
         }
       }
       st.push_event(os.clock, sid, "turn_done", s.turns, "Finished with text response")
@@ -410,7 +466,23 @@ pub fn run_session_turn(
       if permitted {
         // Auto-snapshot file checkpoint before any Edit or Write!
         if c.name == "Edit" || c.name == "Write" {
-          snapshot_file_before_edit(os.clock, os.fs, st, sid, s.workspace, get_str(c.input, "file_path"), "pre-${c.name}:t${s.turns}")
+          let raw_fp = get_str(c.input, "file_path")
+          snapshot_file_before_edit(os.clock, os.fs, st, sid, s.workspace, raw_fp, "pre-${c.name}:t${s.turns}")
+          match resolve_workspace_path(os.fs, s.workspace, raw_fp) {
+            Ok(abs_fp) => {
+              if orig_files.get(abs_fp).is_none() {
+                let snap_pair = match os.fs.read_text(abs_fp) {
+                  Ok(txt) => (true, txt)
+                  Err(_) => (false, "")
+                }
+                orig_files.put(abs_fp, snap_pair)
+                if abs_fp.ends_with(".xo") && !abs_fp.ends_with("_test.xo") {
+                  orig_impl_files.put(abs_fp, snap_pair)
+                }
+              }
+            }
+            Err(_) => {}
+          }
         }
 
         if c.name == "Memory" {

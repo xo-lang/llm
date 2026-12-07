@@ -168,10 +168,10 @@ test "tool_schemas and openai_tools expose all 15 built-in harness tools" {
   }
   match anthropic_tools_for_profile("coding") {
     json.Value.List(items) => {
-      expect(items.len()) == 9
+      expect(items.len()) == 10
       var cnames: List[Str] = []
       for it in items { cnames.push(get_str(it, "name")) }
-      expect(cnames) == ["Read", "Grep", "Glob", "Edit", "Write", "Bash", "XoLookup", "Scratchpad", "Checkpoint"]
+      expect(cnames) == ["Read", "Grep", "Glob", "Edit", "Write", "Bash", "XoLookup", "Scratchpad", "Checkpoint", "Todo"]
     }
     _ => expect(false) == true
   }
@@ -415,7 +415,8 @@ test "system_prompt_for_profile removes phantom tools from coding profile" {
   let cp = system_prompt_for_profile("coding")
   expect(cp.contains("WORKSPACE SYMBOL MAP")) == true
   expect(cp.contains("SpawnAgent")) == false
-  expect(cp.contains("Todo")) == false
+  expect(cp.contains("WebSearch")) == false
+  expect(cp.contains("Todo")) == true
   let fp = system_prompt_for_profile("full")
   expect(fp.contains("SpawnAgent")) == true
 }
@@ -794,5 +795,75 @@ test "exec_bash OS-level deny_net blocks curl via sandbox-exec while allowing lo
     expect(ok_out.contains("sandbox_shell_ok")) == true
     let blocked = exec_bash(o, tmp, "", jobj([("command", jstr("curl -sS -m 2 http://${addr}"))]), 12000, true)
     expect(blocked.starts_with("exit ")) == true
+  }, os)
+}
+
+test "coding tool profile exposes Todo checklist and has_incomplete_todos flags pending items" {
+  let tools = anthropic_tools_for_profile("coding")
+  var saw_todo = false
+  match tools {
+    json.Value.List(items) => {
+      for it in items {
+        if get_str(it, "name") == "Todo" {
+          saw_todo = true
+        }
+      }
+    }
+    _ => {}
+  }
+  expect(saw_todo) == true
+  let inc = has_incomplete_todos([
+    TodoItem{title: "fix happy path", status: "done"},
+    TodoItem{title: "test empty input", status: "pending"},
+  ])
+  expect(inc.len()) == 1
+  expect(inc[0].contains("test empty input")) == true
+  expect(has_incomplete_todos([TodoItem{title: "all set", status: "done"}]).is_empty()) == true
+}
+
+test "verify_red_green_tests catches rubber-stamp tests, passes real F2P tests, and always restores patched impl" uses fs, env, proc, clock {
+  if target.os == Windows {
+    return
+  }
+  let tmp = path.join(host_temp_dir(os.env), "xo_red_green_test_${os.clock.now().unix_millis()}")
+  let ws = path.join(tmp, "ws")
+  let bin_dir = path.join(tmp, "bin")
+  let _ = os.fs.create_dir_all(ws)?
+  let _ = os.fs.create_dir_all(bin_dir)?
+  defer {
+    let _ = os.fs.remove_all(tmp).ignore_err("cleanup red-green test")
+  }
+  os.fs.write(path.join(ws, "xo.mod"), "module rgdemo\nxo 0.58\n".bytes())?
+  let impl_p = path.join(ws, "lib.xo")
+  let orig_code = "pub fn val() -> Int { 1 }\n"
+  let fixed_code = "pub fn val() -> Int { 2 }\n"
+  os.fs.write(impl_p, fixed_code.bytes())?
+
+  // Stub xo that fails whenever lib.xo contains `{ 1 }` (simulating a real F2P test!).
+  let stub_xo_real = path.join(bin_dir, "xo_real")
+  os.fs.write(stub_xo_real, "#!/bin/sh\nif grep -q '{ 1 }' lib.xo; then echo 'FAIL: expected 2 got 1'; exit 1; fi\necho 'ok: 2 passed'\nexit 0\n".bytes())?
+  let _ = os.proc.cmd("chmod", ["+x", stub_xo_real]).output()?
+
+  // Stub xo that ALWAYS passes (simulating a rubber-stamp test!).
+  let stub_xo_weak = path.join(bin_dir, "xo_weak")
+  os.fs.write(stub_xo_weak, "#!/bin/sh\necho 'ok: 2 passed'\nexit 0\n".bytes())?
+  let _ = os.proc.cmd("chmod", ["+x", stub_xo_weak]).output()?
+
+  let resolved_impl = path.clean(path.eval_symlinks(os.fs, impl_p) ?? _ => impl_p)
+  let orig_map: Map[Str, (Bool, Str)] = {resolved_impl: (true, orig_code)}
+
+  testing.run_main(fn(o: Os) -> () ! Error {
+    let (ok_real, _) = verify_red_green_tests(o, ws, stub_xo_real, orig_map)
+    expect(ok_real) == true
+    expect(o.fs.read_text(resolved_impl)?) == fixed_code
+
+    let (ok_weak, msg_weak) = verify_red_green_tests(o, ws, stub_xo_weak, orig_map)
+    expect(ok_weak) == false
+    expect(msg_weak.contains("ORIGINAL unpatched implementation")) == true
+    expect(o.fs.read_text(resolved_impl)?) == fixed_code
+
+    let diff_s = build_workspace_diff_summary(o, ws, orig_map, 2000)
+    expect(diff_s.contains("lib.xo")) == true
+    expect(diff_s.contains("pub fn val() -> Int { 2 }")) == true
   }, os)
 }
