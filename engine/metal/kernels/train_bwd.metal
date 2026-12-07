@@ -617,45 +617,147 @@ kernel void bwd_attn_dq(
   uint hkv = hq / (Hq / Hkv);
   ulong q_off = (ulong(t) * ulong(Hq) + ulong(hq)) * ulong(D);
 
-  // Compute D_i = dot(dO[t, hq], O[t, hq])
-  float di = 0.0f;
-  for (uint d = lane; d < D; d += 32u) {
-    di += dO[q_off + d] * O[q_off + d];
+  // Fast register-cached vectorized path for D == 256 (exact Qwen4 head_dim)
+  if (D == 256u) {
+    uint off = lane * 8u;
+    const device float *qp  = Q  + q_off + off;
+    const device float *op  = O  + q_off + off;
+    const device float *dop = dO + q_off + off;
+    float4 q0  = float4(qp[0],  qp[1],  qp[2],  qp[3]);
+    float4 q1  = float4(qp[4],  qp[5],  qp[6],  qp[7]);
+    float4 do0 = float4(dop[0], dop[1], dop[2], dop[3]);
+    float4 do1 = float4(dop[4], dop[5], dop[6], dop[7]);
+    float4 o0  = float4(op[0],  op[1],  op[2],  op[3]);
+    float4 o1  = float4(op[4],  op[5],  op[6],  op[7]);
+    float di = simd_sum(dot(do0, o0) + dot(do1, o1));
+    if (lane == 0u) D_vec[gid] = di;
+
+    // Pass 1: 1-pass online LSE over K (no Q DRAM reads, no -INFINITY fast-math hazards!)
+    float mx = 0.0f, sum_e = 0.0f;
+    for (uint s = 0u; s <= t; s++) {
+      ulong k_off = (ulong(s) * ulong(Hkv) + ulong(hkv)) * 256ul + off;
+      const device float *kp = K + k_off;
+      float4 k0 = float4(kp[0], kp[1], kp[2], kp[3]);
+      float4 k1 = float4(kp[4], kp[5], kp[6], kp[7]);
+      float sc = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+      if (s == 0u) {
+        mx = sc;
+        sum_e = 1.0f;
+      } else {
+        float m_new = max(mx, sc);
+        sum_e = sum_e * exp(mx - m_new) + exp(sc - m_new);
+        mx = m_new;
+      }
+    }
+    float lse = mx + log(sum_e);
+    if (lane == 0u) lse_v[gid] = lse;
+
+    // Pass 2: accumulate dQ purely in registers (ZERO dQ DRAM read-modify-writes!)
+    float4 dq0 = float4(0.0f), dq1 = float4(0.0f);
+    for (uint s = 0u; s <= t; s++) {
+      ulong k_off = (ulong(s) * ulong(Hkv) + ulong(hkv)) * 256ul + off;
+      const device float *kp = K + k_off;
+      const device float *vp = V + k_off;
+      float4 k0 = float4(kp[0], kp[1], kp[2], kp[3]);
+      float4 k1 = float4(kp[4], kp[5], kp[6], kp[7]);
+      float4 v0 = float4(vp[0], vp[1], vp[2], vp[3]);
+      float4 v1 = float4(vp[4], vp[5], vp[6], vp[7]);
+      float prob = exp(simd_sum(dot(q0, k0) + dot(q1, k1)) * scale - lse);
+      float dp = simd_sum(dot(do0, v0) + dot(do1, v1));
+      float ds = prob * (dp - di) * scale;
+      dq0 += ds * k0;
+      dq1 += ds * k1;
+    }
+    *(device packed_float4 *)(dQ + q_off + off)      = packed_float4(dq0);
+    *(device packed_float4 *)(dQ + q_off + off + 4u) = packed_float4(dq1);
+    return;
   }
+
+  // General register-cached path for any D <= 256
+  if (D <= 256u) {
+    float qr[8], dor[8], dqr[8];
+    float di = 0.0f;
+    for (uint j = 0u; j < 8u; j++) {
+      uint d = lane + j * 32u;
+      if (d < D) {
+        qr[j] = Q[q_off + d];
+        dor[j] = dO[q_off + d];
+        di += dor[j] * O[q_off + d];
+      } else {
+        qr[j] = 0.0f; dor[j] = 0.0f;
+      }
+      dqr[j] = 0.0f;
+    }
+    di = simd_sum(di);
+    if (lane == 0u) D_vec[gid] = di;
+
+    float mx = 0.0f, sum_e = 0.0f;
+    for (uint s = 0u; s <= t; s++) {
+      ulong k_off = (ulong(s) * ulong(Hkv) + ulong(hkv)) * ulong(D);
+      float dot_qk = 0.0f;
+      for (uint j = 0u; j < 8u; j++) {
+        uint d = lane + j * 32u;
+        if (d < D) dot_qk += qr[j] * K[k_off + d];
+      }
+      float sc = simd_sum(dot_qk) * scale;
+      if (s == 0u) {
+        mx = sc;
+        sum_e = 1.0f;
+      } else {
+        float m_new = max(mx, sc);
+        sum_e = sum_e * exp(mx - m_new) + exp(sc - m_new);
+        mx = m_new;
+      }
+    }
+    float lse = mx + log(sum_e);
+    if (lane == 0u) lse_v[gid] = lse;
+
+    for (uint s = 0u; s <= t; s++) {
+      ulong k_off = (ulong(s) * ulong(Hkv) + ulong(hkv)) * ulong(D);
+      float dot_qk = 0.0f, dot_dov = 0.0f;
+      for (uint j = 0u; j < 8u; j++) {
+        uint d = lane + j * 32u;
+        if (d < D) {
+          dot_qk += qr[j] * K[k_off + d];
+          dot_dov += dor[j] * V[k_off + d];
+        }
+      }
+      float prob = exp(simd_sum(dot_qk) * scale - lse);
+      float dp = simd_sum(dot_dov);
+      float ds = prob * (dp - di) * scale;
+      for (uint j = 0u; j < 8u; j++) {
+        uint d = lane + j * 32u;
+        if (d < D) dqr[j] += ds * K[k_off + d];
+      }
+    }
+    for (uint j = 0u; j < 8u; j++) {
+      uint d = lane + j * 32u;
+      if (d < D) dQ[q_off + d] = dqr[j];
+    }
+    return;
+  }
+
+  // Fallback for D > 256
+  float di = 0.0f;
+  for (uint d = lane; d < D; d += 32u) di += dO[q_off + d] * O[q_off + d];
   di = simd_sum(di);
   if (lane == 0u) D_vec[gid] = di;
-
-  // Pass 1: causal log-sum-exp for (t, hq)
-  float mx = -INFINITY;
+  float mx = -INFINITY, sum_e = 0.0f;
   for (uint s = 0u; s <= t; s++) {
     ulong k_off = (ulong(s) * ulong(Hkv) + ulong(hkv)) * ulong(D);
     float dot_qk = 0.0f;
-    for (uint d = lane; d < D; d += 32u) {
-      dot_qk += Q[q_off + d] * K[k_off + d];
-    }
+    for (uint d = lane; d < D; d += 32u) dot_qk += Q[q_off + d] * K[k_off + d];
     float sc = simd_sum(dot_qk) * scale;
-    mx = max(mx, sc);
-  }
-  float sum_e = 0.0f;
-  for (uint s = 0u; s <= t; s++) {
-    ulong k_off = (ulong(s) * ulong(Hkv) + ulong(hkv)) * ulong(D);
-    float dot_qk = 0.0f;
-    for (uint d = lane; d < D; d += 32u) {
-      dot_qk += Q[q_off + d] * K[k_off + d];
-    }
-    sum_e += exp(simd_sum(dot_qk) * scale - mx);
+    float m_new = max(mx, sc);
+    sum_e = sum_e * exp(mx - m_new) + exp(sc - m_new);
+    mx = m_new;
   }
   float lse = mx + log(sum_e);
   if (lane == 0u) lse_v[gid] = lse;
-
-  // Pass 2: accumulate dQ[t, hq, d] = sum_{s <= t} dS_{t,s} * scale * K[s, hkv, d]
-  for (uint d = lane; d < D; d += 32u) {
-    dQ[q_off + d] = 0.0f;
-  }
+  for (uint d = lane; d < D; d += 32u) dQ[q_off + d] = 0.0f;
   for (uint s = 0u; s <= t; s++) {
     ulong k_off = (ulong(s) * ulong(Hkv) + ulong(hkv)) * ulong(D);
-    float dot_qk = 0.0f;
-    float dot_dov = 0.0f;
+    float dot_qk = 0.0f, dot_dov = 0.0f;
     for (uint d = lane; d < D; d += 32u) {
       dot_qk  += Q[q_off + d] * K[k_off + d];
       dot_dov += dO[q_off + d] * V[k_off + d];
@@ -663,9 +765,7 @@ kernel void bwd_attn_dq(
     float prob = exp(simd_sum(dot_qk) * scale - lse);
     float dp = simd_sum(dot_dov);
     float ds = prob * (dp - di) * scale;
-    for (uint d = lane; d < D; d += 32u) {
-      dQ[q_off + d] += ds * K[k_off + d];
-    }
+    for (uint d = lane; d < D; d += 32u) dQ[q_off + d] += ds * K[k_off + d];
   }
 }
 
@@ -690,11 +790,96 @@ kernel void bwd_attn_dkv(
   uint g_ratio = Hq / Hkv;
   ulong kv_off = (ulong(s) * ulong(Hkv) + ulong(hkv)) * ulong(D);
 
-  for (uint d = lane; d < D; d += 32u) {
-    dK[kv_off + d] = 0.0f;
-    dV[kv_off + d] = 0.0f;
+  // Fast register-cached vectorized path for D == 256 (ZERO dK/dV DRAM RMWs, ZERO K/V re-reads!)
+  if (D == 256u) {
+    uint off = lane * 8u;
+    const device float *kp = K + kv_off + off;
+    const device float *vp = V + kv_off + off;
+    float4 k0 = float4(kp[0], kp[1], kp[2], kp[3]);
+    float4 k1 = float4(kp[4], kp[5], kp[6], kp[7]);
+    float4 v0 = float4(vp[0], vp[1], vp[2], vp[3]);
+    float4 v1 = float4(vp[4], vp[5], vp[6], vp[7]);
+    float4 dk0 = float4(0.0f), dk1 = float4(0.0f);
+    float4 dv0 = float4(0.0f), dv1 = float4(0.0f);
+
+    for (uint g = 0u; g < g_ratio; g++) {
+      uint hq = hkv * g_ratio + g;
+      for (uint t = s; t < T; t++) {
+        ulong q_off = (ulong(t) * ulong(Hq) + ulong(hq)) * 256ul + off;
+        uint q_id = t * Hq + hq;
+        float lse = lse_v[q_id];
+        float di = D_vec[q_id];
+        const device float *qp  = Q  + q_off;
+        const device float *dop = dO + q_off;
+        float4 q0  = float4(qp[0],  qp[1],  qp[2],  qp[3]);
+        float4 q1  = float4(qp[4],  qp[5],  qp[6],  qp[7]);
+        float4 do0 = float4(dop[0], dop[1], dop[2], dop[3]);
+        float4 do1 = float4(dop[4], dop[5], dop[6], dop[7]);
+        float prob = exp(simd_sum(dot(q0, k0) + dot(q1, k1)) * scale - lse);
+        float dp = simd_sum(dot(do0, v0) + dot(do1, v1));
+        float ds = prob * (dp - di) * scale;
+        dv0 += prob * do0;
+        dv1 += prob * do1;
+        dk0 += ds * q0;
+        dk1 += ds * q1;
+      }
+    }
+    *(device packed_float4 *)(dK + kv_off + off)      = packed_float4(dk0);
+    *(device packed_float4 *)(dK + kv_off + off + 4u) = packed_float4(dk1);
+    *(device packed_float4 *)(dV + kv_off + off)      = packed_float4(dv0);
+    *(device packed_float4 *)(dV + kv_off + off + 4u) = packed_float4(dv1);
+    return;
   }
 
+  // General register-cached path for any D <= 256
+  if (D <= 256u) {
+    float kr[8], vr[8], dkr[8], dvr[8];
+    for (uint j = 0u; j < 8u; j++) {
+      uint d = lane + j * 32u;
+      kr[j] = (d < D) ? K[kv_off + d] : 0.0f;
+      vr[j] = (d < D) ? V[kv_off + d] : 0.0f;
+      dkr[j] = 0.0f;
+      dvr[j] = 0.0f;
+    }
+    for (uint g = 0u; g < g_ratio; g++) {
+      uint hq = hkv * g_ratio + g;
+      for (uint t = s; t < T; t++) {
+        ulong q_off = (ulong(t) * ulong(Hq) + ulong(hq)) * ulong(D);
+        uint q_id = t * Hq + hq;
+        float lse = lse_v[q_id];
+        float di = D_vec[q_id];
+        float dot_qk = 0.0f, dot_dov = 0.0f;
+        for (uint j = 0u; j < 8u; j++) {
+          uint d = lane + j * 32u;
+          if (d < D) {
+            dot_qk += Q[q_off + d] * kr[j];
+            dot_dov += dO[q_off + d] * vr[j];
+          }
+        }
+        float prob = exp(simd_sum(dot_qk) * scale - lse);
+        float dp = simd_sum(dot_dov);
+        float ds = prob * (dp - di) * scale;
+        for (uint j = 0u; j < 8u; j++) {
+          uint d = lane + j * 32u;
+          if (d < D) {
+            dvr[j] += prob * dO[q_off + d];
+            dkr[j] += ds * Q[q_off + d];
+          }
+        }
+      }
+    }
+    for (uint j = 0u; j < 8u; j++) {
+      uint d = lane + j * 32u;
+      if (d < D) {
+        dK[kv_off + d] = dkr[j];
+        dV[kv_off + d] = dvr[j];
+      }
+    }
+    return;
+  }
+
+  // Fallback for D > 256
+  for (uint d = lane; d < D; d += 32u) { dK[kv_off + d] = 0.0f; dV[kv_off + d] = 0.0f; }
   for (uint g = 0u; g < g_ratio; g++) {
     uint hq = hkv * g_ratio + g;
     for (uint t = s; t < T; t++) {
@@ -702,9 +887,7 @@ kernel void bwd_attn_dkv(
       uint q_id = t * Hq + hq;
       float lse = lse_v[q_id];
       float di = D_vec[q_id];
-
-      float dot_qk = 0.0f;
-      float dot_dov = 0.0f;
+      float dot_qk = 0.0f, dot_dov = 0.0f;
       for (uint d = lane; d < D; d += 32u) {
         dot_qk  += Q[q_off + d] * K[kv_off + d];
         dot_dov += dO[q_off + d] * V[kv_off + d];
@@ -721,7 +904,7 @@ kernel void bwd_attn_dkv(
 }
 
 // ============================================================================
-// 9. Fused GPU AdamW Optimizer Step (in-place on f32 master weights + moments)
+// 9. Fused GPU AdamW Optimizer Step + GPU Grad-Norm Squared-Sum Accumulator
 //    p = [N, as_type<uint>(lr), as_type<uint>(beta1), as_type<uint>(beta2),
 //         as_type<uint>(eps), as_type<uint>(wd), as_type<uint>(bc1_inv),
 //         as_type<uint>(bc2_inv), as_type<uint>(grad_scale)]
@@ -753,4 +936,72 @@ kernel void adamw_step(
   float v_hat = vv * bc2_inv;
   float wv = w[idx];
   w[idx] = wv * (1.0f - lr * wd) - lr * (m_hat / (sqrt(v_hat) + eps));
+}
+
+// Fused AdamW + grad zeroing (eliminates separate zero_grads() pass over all LoRA tensors!).
+kernel void adamw_step_zero(
+    device float  *w    [[buffer(0)]],
+    device float  *grad [[buffer(1)]],
+    device float  *m    [[buffer(2)]],
+    device float  *v    [[buffer(3)]],
+    constant uint *p    [[buffer(30)]],
+    uint idx            [[thread_position_in_grid]]) {
+  if (idx >= p[0]) return;
+  float lr         = as_type<float>(p[1]);
+  float beta1      = as_type<float>(p[2]);
+  float beta2      = as_type<float>(p[3]);
+  float eps        = as_type<float>(p[4]);
+  float wd         = as_type<float>(p[5]);
+  float bc1_inv    = as_type<float>(p[6]);
+  float bc2_inv    = as_type<float>(p[7]);
+  float grad_scale = as_type<float>(p[8]);
+
+  float g = grad[idx] * grad_scale;
+  grad[idx] = 0.0f;
+  float mv = beta1 * m[idx] + (1.0f - beta1) * g;
+  float vv = beta2 * v[idx] + (1.0f - beta2) * g * g;
+  m[idx] = mv;
+  v[idx] = vv;
+
+  float m_hat = mv * bc1_inv;
+  float v_hat = vv * bc2_inv;
+  float wv = w[idx];
+  w[idx] = wv * (1.0f - lr * wd) - lr * (m_hat / (sqrt(v_hat) + eps));
+}
+
+// GPU L2 squared-norm accumulator: adds sum_{i=0..N-1} x[i]^2 into atomic<float> out[0].
+// Eliminates copying 155-200 MB of gradients to CPU in optimizer_step_ext!
+// Dispatch: grid = (min(256, (N + 1023) / 1024) * 256, 1, 1), tg = (256, 1, 1). p = [N]
+kernel void vec_sq_sum_accum(
+    device const float   *x   [[buffer(0)]],
+    device atomic<float> *out [[buffer(1)]],
+    constant uint        *p   [[buffer(30)]],
+    uint gid                  [[thread_position_in_grid]],
+    uint gsz                  [[threads_per_grid]],
+    uint sg                   [[simdgroup_index_in_threadgroup]],
+    uint lane                 [[thread_index_in_simdgroup]]) {
+  uint N = p[0];
+  uint N4 = N >> 2;
+  float acc = 0.0f;
+  for (uint i = gid; i < N4; i += gsz) {
+    const device float *xp = x + ulong(i) * 4ul;
+    float4 v = float4(xp[0], xp[1], xp[2], xp[3]);
+    acc += dot(v, v);
+  }
+  uint tail = N4 << 2;
+  if (tail + gid < N) {
+    float v = x[tail + gid];
+    acc += v * v;
+  }
+  float s = simd_sum(acc);
+  threadgroup float s_red[8];
+  if (lane == 0u) s_red[sg] = s;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    float v = (lane < 8u) ? s_red[lane] : 0.0f;
+    float tot = simd_sum(v);
+    if (lane == 0u && tot != 0.0f) {
+      atomic_fetch_add_explicit(&out[0], tot, memory_order_relaxed);
+    }
+  }
 }

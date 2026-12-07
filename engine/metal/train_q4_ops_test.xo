@@ -576,3 +576,97 @@ test "GPU MoE-Sieve routed down_proj LoRA forward & backward match exact FD grad
     expect(abs_f(got_dmu[i] - fdu) < 0.001) == true
   }
 }
+
+test "GPU Dk=128 Dv=4 C=16 Gated DeltaNet fwd/bwd fast path matches exact finite-difference gradients" {
+  let ks = load_train_q4_kernels()?
+  let t_len = 20
+  let hk = 1
+  let hv = 2
+  let dk = 128
+  let dv = 4
+  let csz = 16
+  let num_chunks = (t_len + csz - 1) / csz
+
+  let qn = det_floats(t_len * hk * dk, 901, 0.12)
+  let kn = det_floats(t_len * hk * dk, 902, 0.12)
+  let v  = det_floats(t_len * hv * dv, 903, 0.35)
+  let a  = det_floats(t_len * hv, 904, 0.4)
+  let b  = det_floats(t_len * hv, 905, 0.5)
+  let alog = [-0.4, -0.25]
+  let dtb  = [0.15, -0.2]
+  let dy   = det_floats(t_len * hv * dv, 906, 0.4)
+
+  let b_qn   = gpu_alloc_f32(qn)?
+  let b_kn   = gpu_alloc_f32(kn)?
+  let b_v    = gpu_alloc_f32(v)?
+  let b_a    = gpu_alloc_f32(a)?
+  let b_b    = gpu_alloc_f32(b)?
+  let b_alog = gpu_alloc_f32(alog)?
+  let b_dtb  = gpu_alloc_f32(dtb)?
+  let b_sck  = gpu_alloc_zero_f32(num_chunks * hv * dv * dk)?
+  let b_y    = gpu_alloc_zero_f32(t_len * hv * dv)?
+  let b_dy   = gpu_alloc_f32(dy)?
+  let b_sch  = gpu_alloc_zero_f32(hv * dv * csz * dk)?
+  let b_dq   = gpu_alloc_zero_f32(qn.len())?
+  let b_dk   = gpu_alloc_zero_f32(kn.len())?
+  let b_dv   = gpu_alloc_zero_f32(v.len())?
+  let b_da   = gpu_alloc_zero_f32(a.len())?
+  let b_db   = gpu_alloc_zero_f32(b.len())?
+
+  mg.xg_begin()
+  dispatch_fwd_deltanet(ks, b_qn, b_kn, b_v, b_a, b_b, b_alog, b_dtb, b_sck, b_y, t_len, hk, hv, dk, dv, csz)
+  dispatch_bwd_deltanet(ks, b_qn, b_kn, b_v, b_a, b_b, b_alog, b_dtb, b_sck, b_dy, b_sch, b_dq, b_dk, b_dv, b_da, b_db, t_len, hk, hv, dk, dv, csz)
+  expect(mg.xg_commit() >= 0) == true
+
+  let got_dq = gpu_read_f32(b_dq, qn.len())
+  let got_dk = gpu_read_f32(b_dk, kn.len())
+  let got_dv = gpu_read_f32(b_dv, v.len())
+  let got_da = gpu_read_f32(b_da, a.len())
+  let got_db = gpu_read_f32(b_db, b.len())
+
+  let eval_obj = fn() -> Float uses ffi {
+    mg.xg_begin()
+    dispatch_fwd_deltanet(ks, b_qn, b_kn, b_v, b_a, b_b, b_alog, b_dtb, b_sck, b_y, t_len, hk, hv, dk, dv, csz)
+    let _ = mg.xg_commit()
+    dot_list(gpu_read_f32(b_y, t_len * hv * dv), dy)
+  }
+  let eps = 0.002
+  for idx in [0, 127, 1024, 2100] {
+    var qp = qn.clone(); qp[idx] = qp[idx] + eps
+    mg.xg_write_at(b_qn, 0, f32_to_bytes(qp)); let op = eval_obj()
+    var qm = qn.clone(); qm[idx] = qm[idx] - eps
+    mg.xg_write_at(b_qn, 0, f32_to_bytes(qm)); let om = eval_obj()
+    mg.xg_write_at(b_qn, 0, f32_to_bytes(qn))
+    expect(abs_f(got_dq[idx] - (op - om) / (2.0 * eps)) < 0.001) == true
+
+    var kp = kn.clone(); kp[idx] = kp[idx] + eps
+    mg.xg_write_at(b_kn, 0, f32_to_bytes(kp)); let kop = eval_obj()
+    var km = kn.clone(); km[idx] = km[idx] - eps
+    mg.xg_write_at(b_kn, 0, f32_to_bytes(km)); let kom = eval_obj()
+    mg.xg_write_at(b_kn, 0, f32_to_bytes(kn))
+    expect(abs_f(got_dk[idx] - (kop - kom) / (2.0 * eps)) < 0.001) == true
+  }
+  for idx in [0, 7, 19, 35] {
+    var ap = a.clone(); ap[idx] = ap[idx] + eps
+    mg.xg_write_at(b_a, 0, f32_to_bytes(ap)); let op = eval_obj()
+    var am = a.clone(); am[idx] = am[idx] - eps
+    mg.xg_write_at(b_a, 0, f32_to_bytes(am)); let om = eval_obj()
+    mg.xg_write_at(b_a, 0, f32_to_bytes(a))
+    expect(abs_f(got_da[idx] - (op - om) / (2.0 * eps)) < 0.001) == true
+
+    var bp = b.clone(); bp[idx] = bp[idx] + eps
+    mg.xg_write_at(b_b, 0, f32_to_bytes(bp)); let bop = eval_obj()
+    var bm = b.clone(); bm[idx] = bm[idx] - eps
+    mg.xg_write_at(b_b, 0, f32_to_bytes(bm)); let bom = eval_obj()
+    mg.xg_write_at(b_b, 0, f32_to_bytes(b))
+    expect(abs_f(got_db[idx] - (bop - bom) / (2.0 * eps)) < 0.001) == true
+  }
+  for idx in [0, 3, 64, 159] {
+    var vp = v.clone(); vp[idx] = vp[idx] + eps
+    mg.xg_write_at(b_v, 0, f32_to_bytes(vp)); let op = eval_obj()
+    var vm = v.clone(); vm[idx] = vm[idx] - eps
+    mg.xg_write_at(b_v, 0, f32_to_bytes(vm)); let om = eval_obj()
+    mg.xg_write_at(b_v, 0, f32_to_bytes(v))
+    expect(abs_f(got_dv[idx] - (op - om) / (2.0 * eps)) < 0.001) == true
+  }
+}

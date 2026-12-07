@@ -446,15 +446,48 @@ kernel void fwd_gated_deltanet(
   if (gid >= Hv * Dv) return;
 
   uint hv = gid / Dv;
-  uint dv = gid % Dv;
   uint hk = hv / (Hv / Hk);
   float exp_alog = exp(alog[hv]);
   float dtb_h = dtb[hv];
 
-  float s_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   ulong row_stride = ulong(Hv) * ulong(Dv) * ulong(Dk);
   ulong my_row = ulong(gid) * ulong(Dk);
 
+  // Fast vectorized float4 path for Dk == 128 (exact Qwen4 DeltaNet key dim; caches kn in register!)
+  if (Dk == 128u) {
+    float4 s_vec = float4(0.0f);
+    uint k4 = lane * 4u;
+    for (uint t = 0u; t < T; t++) {
+      if ((t % C) == 0u) {
+        ulong ck = ulong(t / C) * row_stride + my_row + k4;
+        *(device packed_float4 *)(S_ckpt + ck) = packed_float4(s_vec);
+      }
+      float sp_in = a[ulong(t) * ulong(Hv) + hv] + dtb_h;
+      float sp = (sp_in > 20.0f) ? sp_in : log(1.0f + exp(sp_in));
+      float g = exp(-exp_alog * sp);
+      float beta = tq_sig(b[ulong(t) * ulong(Hv) + hv]);
+
+      ulong qk_off = (ulong(t) * ulong(Hk) + ulong(hk)) * 128ul + k4;
+      const device float *kp = kn + qk_off;
+      const device float *qp = qn + qk_off;
+      float4 kv = float4(kp[0], kp[1], kp[2], kp[3]);
+      float4 qv = float4(qp[0], qp[1], qp[2], qp[3]);
+
+      float4 sg_vec = s_vec * g;
+      float mem = simd_sum(dot(sg_vec, kv));
+      float vt = v[ulong(t) * ulong(Hv * Dv) + gid];
+      float delta = (vt - mem) * beta;
+
+      s_vec = sg_vec + kv * delta;
+      float o = simd_sum(dot(s_vec, qv));
+      if (lane == 0u) {
+        y[ulong(t) * ulong(Hv * Dv) + gid] = o;
+      }
+    }
+    return;
+  }
+
+  float s_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (uint t = 0u; t < T; t++) {
     if ((t % C) == 0u) {
       ulong ck = ulong(t / C) * row_stride + my_row;
@@ -469,10 +502,15 @@ kernel void fwd_gated_deltanet(
     float beta = tq_sig(b[ulong(t) * ulong(Hv) + hv]);
 
     ulong qk_off = (ulong(t) * ulong(Hk) + ulong(hk)) * ulong(Dk);
+    float k_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float mem = 0.0f;
     for (uint j = 0u; j < 4u; j++) {
       uint k = lane + j * 32u;
-      if (k < Dk) mem += (s_reg[j] * g) * kn[qk_off + k];
+      if (k < Dk) {
+        float kv = kn[qk_off + k];
+        k_reg[j] = kv;
+        mem += (s_reg[j] * g) * kv;
+      }
     }
     mem = simd_sum(mem);
 
@@ -483,7 +521,7 @@ kernel void fwd_gated_deltanet(
     for (uint j = 0u; j < 4u; j++) {
       uint k = lane + j * 32u;
       if (k < Dk) {
-        s_reg[j] = s_reg[j] * g + kn[qk_off + k] * delta;
+        s_reg[j] = s_reg[j] * g + k_reg[j] * delta;
         o += s_reg[j] * qn[qk_off + k];
       }
     }
@@ -494,10 +532,10 @@ kernel void fwd_gated_deltanet(
   }
 }
 
-// Exact reverse-mode Gated DeltaNet backward via chunk replay (C <= 32, Dk <= 128).
+// Exact reverse-mode Gated DeltaNet backward via chunk replay (0 bytes TG mem = max occupancy!).
+// Uses SLC-resident S_chunk with register-cached kn/qn and coalesced k = lane + j * 32u atomics.
 // Outputs dq, dk, da, db MUST be zeroed before dispatch!
-// S_chunk scratch: [Hv * Dv, C, Dk] float
-// p = [T, Hk, Hv, Dk, Dv, chunk_size]
+// Grid: gx = Hv * Dv * 32, tg = (32, 1, 1). p = [T, Hk, Hv, Dk, Dv, chunk_size]
 kernel void bwd_gated_deltanet(
     device const float   *qn      [[buffer(0)]],
     device const float   *kn      [[buffer(1)]],
@@ -521,7 +559,6 @@ kernel void bwd_gated_deltanet(
   if (gid >= Hv * Dv) return;
 
   uint hv = gid / Dv;
-  uint dv = gid % Dv;
   uint hk = hv / (Hv / Hk);
   float exp_alog = exp(alog[hv]);
   float dtb_h = dtb[hv];
@@ -561,10 +598,15 @@ kernel void bwd_gated_deltanet(
       float beta = tq_sig(b[ulong(t) * ulong(Hv) + hv]);
       ulong qk_off = (ulong(t) * ulong(Hk) + ulong(hk)) * ulong(Dk);
 
+      float k_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       float mem = 0.0f;
       for (uint j = 0u; j < 4u; j++) {
         uint k = lane + j * 32u;
-        if (k < Dk) mem += (s_reg[j] * g) * kn[qk_off + k];
+        if (k < Dk) {
+          float kv = kn[qk_off + k];
+          k_reg[j] = kv;
+          mem += (s_reg[j] * g) * kv;
+        }
       }
       mem = simd_sum(mem);
       float vt = v[ulong(t) * ulong(Hv * Dv) + gid];
@@ -574,11 +616,11 @@ kernel void bwd_gated_deltanet(
 
       for (uint j = 0u; j < 4u; j++) {
         uint k = lane + j * 32u;
-        if (k < Dk) s_reg[j] = s_reg[j] * g + kn[qk_off + k] * delta;
+        if (k < Dk) s_reg[j] = s_reg[j] * g + k_reg[j] * delta;
       }
     }
 
-    // 2. Exact reverse-mode sweep over chunk [t1-1 .. t0]
+    // 2. Exact reverse-mode sweep over chunk [t1-1 .. t0] (register-cached kn, coalesced atomics)
     for (int ui = int(clen) - 1; ui >= 0; ui--) {
       uint u = uint(ui);
       uint t = t0 + u;
@@ -598,6 +640,7 @@ kernel void bwd_gated_deltanet(
       float delta = delta_arr[u];
 
       float s_prev[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float k_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       float ddelta = 0.0f;
       for (uint j = 0u; j < 4u; j++) {
         uint k = lane + j * 32u;
@@ -605,6 +648,7 @@ kernel void bwd_gated_deltanet(
           float spv = S_chunk[sc_off + k];
           s_prev[j] = spv;
           float kv = kn[qk_off + k];
+          k_reg[j] = kv;
           float qv = qn[qk_off + k];
           float s_cur = spv * g + kv * delta;
           atomic_fetch_add_explicit(&dq[qk_off + k], dy_t * s_cur, memory_order_relaxed);
@@ -625,7 +669,7 @@ kernel void bwd_gated_deltanet(
       for (uint j = 0u; j < 4u; j++) {
         uint k = lane + j * 32u;
         if (k < Dk) {
-          float kv = kn[qk_off + k];
+          float kv = k_reg[j];
           float spv = s_prev[j];
           float ds_dec = ds_reg[j] - b_dd * kv;
           float dk_val = delta * ds_reg[j] - b_dd * (g * spv);

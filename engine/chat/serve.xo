@@ -277,6 +277,9 @@ struct Queue {
   // the driver has a batch and wants (or has) the model's turn: a
   // prompt being read in parts lets it go first between parts
   waiting: Int
+  // chunked prefill chunks run and decode-interleave yields (for /stats)
+  prefill_chunks: Int = 0
+  prefill_yields: Int = 0
 }
 
 // What the requests share: the kept conversations, the step queue, a
@@ -287,8 +290,10 @@ struct Shared {
   guess: Bool
   // XO_CHAT_TIMES is set: a request's log line says where its time went
   times: Bool
-  // positions of a prompt read in one turn of the model
+  // positions of a prompt read in one turn of the model when no decode is active
   piece: Int
+  // max prefill chunk size while concurrent decode slots are active (XO_CHAT_PREFILL_CHUNK, default 512)
+  interleave_chunk: Int = 512
   // where long new prompts' keys and values are saved ("" nowhere)
   fs: Fs
   kvdir: Str
@@ -351,6 +356,13 @@ fn drive(m: Engine, sh: Shared, clock: Clock) uses (ffi, clock) {
       Some(_) => {}
       None => return
     }
+    // Signal waiting immediately so any concurrent chunked prefill yields
+    // before the coalescing window closes instead of stealing sh.gpu.
+    sh.q.with(fn(var s) {
+      if !s.pending.is_empty() {
+        s.waiting = 1
+      }
+    })
     let t0 = clock.now()
     while clock.since(t0).micros() < 1500 {
       let all = sh.q.with(fn(var s) {
@@ -359,6 +371,7 @@ fn drive(m: Engine, sh: Shared, clock: Clock) uses (ffi, clock) {
       if all {
         break
       }
+      clock.sleep(Duration.from_nanos(50000))
     }
     let batch = sh.q.with(fn(var s) {
       let b = s.pending
@@ -366,6 +379,9 @@ fn drive(m: Engine, sh: Shared, clock: Clock) uses (ffi, clock) {
       if !b.is_empty() {
         s.batches = s.batches + 1
         s.steps = s.steps + b.len()
+        s.waiting = 1
+      } else {
+        s.waiting = 0
       }
       b
     })
@@ -379,9 +395,6 @@ fn drive(m: Engine, sh: Shared, clock: Clock) uses (ffi, clock) {
         break
       }
     }
-    sh.q.with(fn(var s) {
-      s.waiting = 1
-    })
     if any_opts {
       var firsts: List[Int] = []
       var caches: List[Cache] = []
@@ -1100,9 +1113,19 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     at = 0
     fed_ok = true
     while fed_ok {
+      // Chunked interleaved prefill: when other slots are actively decoding,
+      // cap each prefill turn to `sh.interleave_chunk` (default 512) so tool-result
+      // prefills never head-of-line block active decode batches.
+      let eff_piece = sh.q.with(fn(var s) {
+        if s.active > 0 && sh.interleave_chunk > 0 && sh.interleave_chunk < sh.piece {
+          sh.interleave_chunk
+        } else {
+          sh.piece
+        }
+      })
       // (a part ends a piece on, or at the next mark when that is nearer:
       // the model is told of the mark with exactly its positions held)
-      let (end, at_mark) = next_part(at, sh.piece, ids.len() - fresh.len(), stops)
+      let (end, at_mark) = next_part(at, eff_piece, ids.len() - fresh.len(), stops)
       if end >= fresh.len() {
         break
       }
@@ -1115,15 +1138,24 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
         }
         (ok1, c1)
       })
+      sh.q.with(fn(var s) { s.prefill_chunks = s.prefill_chunks + 1 })
       cache = c2
       fed_ok = ok
       at = end
       if ok && at_mark {
         kept_to = ids.len() - fresh.len() + end
       }
-      while sh.q.with(fn(var s) {
-        s.waiting > 0
-      }) {
+      if sh.driver_active {
+        var yielded = false
+        var spin = 0
+        while spin < 2000 && sh.q.with(fn(var s) { s.waiting > 0 || !s.pending.is_empty() }) {
+          yielded = true
+          spin += 1
+          clock.sleep(Duration.from_nanos(100000))
+        }
+        if yielded {
+          sh.q.with(fn(var s) { s.prefill_yields = s.prefill_yields + 1 })
+        }
       }
     }
     if fed_ok {
@@ -1975,7 +2007,9 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
   let rb_env = (os.env.get("XO_REPEAT_BREAKER") ?? "") == "1"
   let sg_env = (os.env.get("XO_SYNTAX_GUARD") ?? "") == "1"
   let st_env = (os.env.get("XO_LLG_TOOLS") ?? "1") != "0"
-  let sh = Shared{guess: os.env.get("XO_CHAT_NO_GUESS").is_none(), times: os.env.get("XO_CHAT_TIMES").is_some(), piece: if piece > 0 { piece } else { 256 }, fs: os.fs, kvdir: kvdir, gate: gate, q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}), work: Chan.new(4096), gpu: Mutex.new(0), default_thinking_budget: if tb_env > 0 { tb_env } else { 0 }, default_repeat_breaker: rb_env, default_xo_syntax_guard: sg_env, default_strict_tools: st_env, driver_active: true}
+  let ic_env = Int.parse(os.env.get("XO_CHAT_PREFILL_CHUNK") ?? "0") ?? 0
+  let ic = if ic_env > 0 { ic_env } else { 512 }
+  let sh = Shared{guess: os.env.get("XO_CHAT_NO_GUESS").is_none(), times: os.env.get("XO_CHAT_TIMES").is_some(), piece: if piece > 0 { piece } else { 256 }, interleave_chunk: ic, fs: os.fs, kvdir: kvdir, gate: gate, q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}), work: Chan.new(4096), gpu: Mutex.new(0), default_thinking_budget: if tb_env > 0 { tb_env } else { 0 }, default_repeat_breaker: rb_env, default_xo_syntax_guard: sg_env, default_strict_tools: st_env, driver_active: true}
   let cap0 = Int.parse(os.env.get("XO_CHAT_MAX_REPLY") ?? "") ?? MAX_REPLY
   let reply_cap = if cap0 < 1 { MAX_REPLY } else { cap0 }
   let be = EngineBackend{m: m, tk: tk, sh: sh, clock: os.clock}
@@ -2047,7 +2081,7 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
   r.handle("GET /stats", fn(_req) {
     let bq = sh.q.with(fn(var s) {
       s.steps = s.steps + 0
-      "\"batches\":${s.batches},\"batched_steps\":${s.steps}"
+      "\"batches\":${s.batches},\"batched_steps\":${s.steps},\"prefill_chunks\":${s.prefill_chunks},\"prefill_yields\":${s.prefill_yields}"
     })
     let line = gate.with_read(fn(st) {
       "{\"policy_sessions\":${st.max},\"sessions\":${st.sessions.len()},\"requests\":${st.requests},\"prompt_tokens\":${st.prompt_tokens},\"cached_tokens\":${st.cached_tokens},\"run_tokens\":${st.prompt_tokens - st.cached_tokens},\"prefill_us\":${st.prefill_us},\"output_tokens\":${st.output_tokens},${bq},${m.stats()}}"

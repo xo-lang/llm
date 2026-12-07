@@ -70,8 +70,16 @@ fn (e: BatchMockEngine) step(ids: List[Int], cache: Cache) -> (Int, Cache) {
 }
 
 fn (e: BatchMockEngine) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) {
-  let (t, c) = e.read(ids, cache)
-  (t >= 0, c)
+  let slot = if cache.keys.is_empty() {
+    e.cell.with(fn(var st) {
+      let s = st.next_slot
+      st.next_slot = st.next_slot + 1
+      s
+    })
+  } else {
+    cache.keys[0]
+  }
+  (true, Cache{keys: [slot], values: [], len: cache.len + ids.len()})
 }
 
 fn (e: BatchMockEngine) snapshot(_ids: List[Int], _cache: Cache, _part: Int) -> Bytes { Bytes.zeroed(0) }
@@ -204,4 +212,94 @@ test "drive batches mixed greedy and sampled concurrent requests via multi_sampl
   expect(max_b >= 2) == true
   expect(sampled > 0) == true
   expect(calls > 0) == true
+}
+
+test "chunked interleaved prefill chunks long prompts during concurrent 8-client decode with exact parity" {
+  let tk = test_tokenizer()
+  var replies: List[List[Int]] = []
+  var wants: List[Str] = []
+  var pos_init: List[Int] = []
+  for i in 0..8 {
+    let w = "slot${i}-alpha-beta-gamma-delta-epsilon-zeta-eta-theta"
+    wants.push(w)
+    var r = tk.encode(w)
+    r.push(E_STOP)
+    replies.push(r)
+    pos_init.push(0)
+  }
+  let m = BatchMockEngine{
+    cell: Mutex.new(BatchMockState{next_slot: 0, pos: pos_init, replies: replies, max_batch: 0, multi_sample_calls: 0, sampled_slots: 0}),
+  }
+  // piece = 8192 (Qwen4 default), interleave_chunk = 512
+  let sh = Shared{
+    guess: false,
+    times: false,
+    piece: 8192,
+    interleave_chunk: 512,
+    fs: os.fs,
+    kvdir: "",
+    gate: Mutex.new(Store{sessions: [], max: 8, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0}),
+    q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}),
+    work: Chan.new(128),
+    gpu: Mutex.new(0),
+    default_strict_tools: false,
+    driver_active: true,
+  }
+  let long_prompt = "a b c d e f g h ".repeat(140) // ~2240 tokens (< room 4096, >= 4 chunks of 512)
+  expect(tk.encode(long_prompt).len() > 1536) == true
+  let res_ch: Chan[(Int, Str)] = Chan.new(8)
+  let started_ch: Chan[Int] = Chan.new(8)
+  let prefill_done = Mutex.new(0)
+  scope s {
+    s.spawn_background(fn() { drive(m, sh, os.clock) })
+    // Start 6 decode clients; once they are actively decoding, launch 2 long-prompt prefills
+    for wi in 0..8 {
+      let idx = wi
+      let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 200 + idx, no_plugins: true}
+      let prompt = if idx >= 6 { "p${idx} ${long_prompt}-${idx}" } else { "short-${idx}" }
+      s.spawn(fn() {
+        if idx >= 6 {
+          // Wait until decode slots are active (q.active > 0)
+          let _ = started_ch.recv()
+        }
+        let signaled = Mutex.new(false)
+        let g = generate(m, tk, sh, os.clock, prompt, [], 128, pick, fn(_p, _f) {
+          let first = signaled.with(fn(var fl) {
+            if fl { false } else { fl = true; true }
+          })
+          if first {
+            if idx < 6 {
+              started_ch.send(1)
+              if idx == 0 {
+                // Keep slot 0 active while long prefills run, sleeping so FakeClock advances drive()'s 1.5ms window
+                while prefill_done.with(fn(var n) { n < 2 }) {
+                  os.clock.sleep(Duration.from_millis(2))
+                }
+              }
+            } else {
+              prefill_done.with(fn(var n) { n = n + 1 })
+            }
+          }
+          true
+        })
+        res_ch.send((idx, g.text))
+      })
+    }
+    var got: List[Str] = []
+    for _ in 0..8 {
+      match res_ch.recv() {
+        Some((_i, txt)) => got.push(txt)
+        None => {}
+      }
+    }
+    sh.work.close()
+    expect(got.len()) == 8
+    for w in wants {
+      expect(got.contains(w)) == true
+    }
+  }
+  let (chunks, batches, steps) = sh.q.with(fn(var q) { (q.prefill_chunks, q.batches, q.steps) })
+  expect(chunks >= 3) == true
+  expect(batches >= 1) == true
+  expect(steps >= 8) == true
 }

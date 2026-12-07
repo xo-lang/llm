@@ -656,3 +656,104 @@ test "train_derived.metal: GPU finite-diff parity for compiler-derived softmax a
   }
   expect(max_abs_diff(got_da, ref_da) < 0.001) == true
 }
+
+test "GPU vec_sq_sum_accum, adamw_step_zero, and Hd=256 FlashAttention fwd/bwd match exact references" {
+  let fks = load_train_fwd_kernels()?
+  let bks = load_train_bwd_kernels()?
+  // 1. vec_sq_sum_accum + adamw_step_zero exact parity & zeroing
+  var xs: List[Float] = []
+  var ref_sq = 0.0
+  for i in 0..257 {
+    let v = Float((i * 17) % 19 - 9) * 0.125
+    xs.push(v)
+    ref_sq += v * v
+  }
+  let bx = gpu_alloc_f32(xs)?
+  let bsq = gpu_alloc_zero_f32(1)?
+  mg.xg_begin()
+  dispatch_vec_sq_sum_accum(bks, bx, bsq, xs.len())
+  expect(mg.xg_commit() >= 0) == true
+  let got_sq = gpu_read_f32(bsq, 1)[0]
+  expect(abs_f(got_sq - ref_sq) < 0.001) == true
+
+  let w0 = [1.0, -0.5, 0.25, 2.0]
+  let g0 = [0.2, -0.4, 0.1, -0.3]
+  let bw1 = gpu_alloc_f32(w0)?; let bg1 = gpu_alloc_f32(g0)?; let bm1 = gpu_alloc_zero_f32(4)?; let bv1 = gpu_alloc_zero_f32(4)?
+  let bw2 = gpu_alloc_f32(w0)?; let bg2 = gpu_alloc_f32(g0)?; let bm2 = gpu_alloc_zero_f32(4)?; let bv2 = gpu_alloc_zero_f32(4)?
+  mg.xg_begin()
+  dispatch_adamw(bks, bw1, bg1, bm1, bv1, 4, 0.01, 0.9, 0.999, 0.00000001, 0.01, 1, 0.5)
+  dispatch_adamw_zero(bks, bw2, bg2, bm2, bv2, 4, 0.01, 0.9, 0.999, 0.00000001, 0.01, 1, 0.5)
+  expect(mg.xg_commit() >= 0) == true
+  expect(max_abs_diff(gpu_read_f32(bw1, 4), gpu_read_f32(bw2, 4)) < 0.000001) == true
+  expect(max_abs_diff(gpu_read_f32(bg2, 4), [0.0, 0.0, 0.0, 0.0]) < 0.000001) == true
+
+  // 2. Hd == 256 fast path in fwd_attn + bwd_attn_dq + bwd_attn_dkv vs finite differences
+  let t_len = 4
+  let hq = 2
+  let hkv = 1
+  let hd = 256
+  let scale = 1.0 / Float(hd).sqrt()
+  var qv: List[Float] = []
+  var kv: List[Float] = []
+  var vv: List[Float] = []
+  var dov: List[Float] = []
+  for i in 0..(t_len * hq * hd) {
+    qv.push(Float(((i * 31 + 7) % 23) - 11) * 0.04)
+    dov.push(Float(((i * 19 + 5) % 21) - 10) * 0.05)
+  }
+  for i in 0..(t_len * hkv * hd) {
+    kv.push(Float(((i * 29 + 3) % 19) - 9) * 0.04)
+    vv.push(Float(((i * 13 + 11) % 17) - 8) * 0.05)
+  }
+  let bq = gpu_alloc_f32(qv)?
+  let bk = gpu_alloc_f32(kv)?
+  let bv = gpu_alloc_f32(vv)?
+  let bdo = gpu_alloc_f32(dov)?
+  let bo = gpu_alloc_zero_f32(qv.len())?
+  let bdq = gpu_alloc_zero_f32(qv.len())?
+  let bdk = gpu_alloc_zero_f32(kv.len())?
+  let bdv = gpu_alloc_zero_f32(vv.len())?
+  let bdvec = gpu_alloc_zero_f32(t_len * hq)?
+  let blse = gpu_alloc_zero_f32(t_len * hq)?
+  mg.xg_begin()
+  dispatch_fwd_attn(fks, bq, bk, bv, bo, t_len, hq, hkv, hd, scale)
+  dispatch_bwd_attn(bks, bq, bk, bv, bo, bdo, bdq, bdk, bdv, bdvec, blse, t_len, hq, hkv, hd, scale)
+  expect(mg.xg_commit() >= 0) == true
+  let got_dq = gpu_read_f32(bdq, qv.len())
+  let got_dk = gpu_read_f32(bdk, kv.len())
+  let got_dv = gpu_read_f32(bdv, vv.len())
+
+  let eval_obj = fn() -> Float uses ffi {
+    mg.xg_begin()
+    dispatch_fwd_attn(fks, bq, bk, bv, bo, t_len, hq, hkv, hd, scale)
+    let _ = mg.xg_commit()
+    let o = gpu_read_f32(bo, qv.len())
+    var s = 0.0
+    for i in 0..o.len() { s += o[i] * dov[i] }
+    s
+  }
+  let eps = 0.002
+  for idx in [0, 127, 513, 1500] {
+    var qp = qv.clone(); qp[idx] = qp[idx] + eps
+    mg.xg_write_at(bq, 0, f32_to_bytes(qp)); let op = eval_obj()
+    var qm = qv.clone(); qm[idx] = qm[idx] - eps
+    mg.xg_write_at(bq, 0, f32_to_bytes(qm)); let om = eval_obj()
+    mg.xg_write_at(bq, 0, f32_to_bytes(qv))
+    expect(abs_f(got_dq[idx] - (op - om) / (2.0 * eps)) < 0.001) == true
+  }
+  for idx in [0, 255, 512, 900] {
+    var kp = kv.clone(); kp[idx] = kp[idx] + eps
+    mg.xg_write_at(bk, 0, f32_to_bytes(kp)); let op = eval_obj()
+    var km = kv.clone(); km[idx] = km[idx] - eps
+    mg.xg_write_at(bk, 0, f32_to_bytes(km)); let om = eval_obj()
+    mg.xg_write_at(bk, 0, f32_to_bytes(kv))
+    expect(abs_f(got_dk[idx] - (op - om) / (2.0 * eps)) < 0.001) == true
+
+    var vp = vv.clone(); vp[idx] = vp[idx] + eps
+    mg.xg_write_at(bv, 0, f32_to_bytes(vp)); let vop = eval_obj()
+    var vm = vv.clone(); vm[idx] = vm[idx] - eps
+    mg.xg_write_at(bv, 0, f32_to_bytes(vm)); let vom = eval_obj()
+    mg.xg_write_at(bv, 0, f32_to_bytes(vv))
+    expect(abs_f(got_dv[idx] - (vop - vom) / (2.0 * eps)) < 0.001) == true
+  }
+}

@@ -362,6 +362,7 @@ pub struct Q4TrainModel {
   pub s_lora_dh: Int
   pub s_moe_lh: Int
   pub s_moe_dlh: Int
+  pub s_gnorm_sq: Int
 }
 
 fn q4_lin_fwd(fks: TrainFwdKernels, qks: TrainQ4Kernels, x: Int, w: Q4Weight, y: Int, t_len: Int, d_out: Int, d_in: Int, accum: Bool) uses ffi {
@@ -622,6 +623,7 @@ pub fn build_q4_train_model_ext(
     s_lora_dh: gpu_alloc_zero_f32(max_t * max_rank)?,
     s_moe_lh: gpu_alloc_zero_f32(max_t * cfg.top_k * eff_moe_r)?,
     s_moe_dlh: gpu_alloc_zero_f32(max_t * cfg.top_k * eff_moe_r)?,
+    s_gnorm_sq: gpu_alloc_zero_f32(1)?,
   })
 }
 
@@ -1444,19 +1446,19 @@ pub fn (m: Q4TrainModel) backward_grpo(
 pub fn (m: Q4TrainModel) optimizer_step_ext(lr: Float, wd: Float, max_grad_norm: Float, step: Int, lora_plus: Float) -> Float ! Str uses ffi {
   let loras = m.all_loras()
   let moes = m.all_moe_loras()
-  var sq_sum = 0.0
+  // Pure-GPU L2 grad-norm reduction (reads 4 bytes instead of copying 155-200 MB of grads to CPU!)
+  mg.xg_begin()
+  dispatch_vec_zero(m.qks, m.s_gnorm_sq, 1)
   for lp in loras {
-    let ga = gpu_read_f32(lp.da, lp.rank * lp.d_in)
-    for v in ga { sq_sum += v * v }
-    let gb = gpu_read_f32(lp.db, lp.d_out * lp.rank)
-    for v in gb { sq_sum += v * v }
+    dispatch_vec_sq_sum_accum(m.bks, lp.da, m.s_gnorm_sq, lp.rank * lp.d_in)
+    dispatch_vec_sq_sum_accum(m.bks, lp.db, m.s_gnorm_sq, lp.d_out * lp.rank)
   }
   for ml in moes {
-    let ga = gpu_read_f32(ml.da, ml.m_hot * ml.rank * ml.d_in)
-    for v in ga { sq_sum += v * v }
-    let gb = gpu_read_f32(ml.db, ml.m_hot * ml.d_out * ml.rank)
-    for v in gb { sq_sum += v * v }
+    dispatch_vec_sq_sum_accum(m.bks, ml.da, m.s_gnorm_sq, ml.m_hot * ml.rank * ml.d_in)
+    dispatch_vec_sq_sum_accum(m.bks, ml.db, m.s_gnorm_sq, ml.m_hot * ml.d_out * ml.rank)
   }
+  if mg.xg_commit() < 0 { return Err("q4 optimizer_step gnorm: ${mg.xg_last_error()}") }
+  let sq_sum = gpu_read_f32(m.s_gnorm_sq, 1)[0]
   let gnorm = sq_sum.sqrt()
   if gnorm.is_nan() || gnorm.is_inf() {
     m.zero_grads()
@@ -1464,17 +1466,17 @@ pub fn (m: Q4TrainModel) optimizer_step_ext(lr: Float, wd: Float, max_grad_norm:
   }
   let grad_scale = if max_grad_norm > 0.0 && gnorm > max_grad_norm { max_grad_norm / (gnorm + 0.000001) } else { 1.0 }
   let lr_b = if lora_plus > 0.0 { lr * lora_plus } else { lr }
+  // Fused AdamW + in-place grad zeroing (eliminates separate zero_grads() pass!)
   mg.xg_begin()
   for lp in loras {
-    dispatch_adamw(m.bks, lp.a, lp.da, lp.ma, lp.va, lp.rank * lp.d_in, lr, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
-    dispatch_adamw(m.bks, lp.b, lp.db, lp.mb, lp.vb, lp.d_out * lp.rank, lr_b, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
+    dispatch_adamw_zero(m.bks, lp.a, lp.da, lp.ma, lp.va, lp.rank * lp.d_in, lr, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
+    dispatch_adamw_zero(m.bks, lp.b, lp.db, lp.mb, lp.vb, lp.d_out * lp.rank, lr_b, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
   }
   for ml in moes {
-    dispatch_adamw(m.bks, ml.a, ml.da, ml.ma, ml.va, ml.m_hot * ml.rank * ml.d_in, lr, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
-    dispatch_adamw(m.bks, ml.b, ml.db, ml.mb, ml.vb, ml.m_hot * ml.d_out * ml.rank, lr_b, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
+    dispatch_adamw_zero(m.bks, ml.a, ml.da, ml.ma, ml.va, ml.m_hot * ml.rank * ml.d_in, lr, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
+    dispatch_adamw_zero(m.bks, ml.b, ml.db, ml.mb, ml.vb, ml.m_hot * ml.d_out * ml.rank, lr_b, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
   }
   if mg.xg_commit() < 0 { return Err("q4 optimizer_step: ${mg.xg_last_error()}") }
-  m.zero_grads()
   Ok(gnorm)
 }
 
@@ -2070,10 +2072,10 @@ pub fn cmd_train_q4_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   var skipped = 0
   var best_val = 999999.0
   let t0 = clock.now()
+  m.zero_grads()
   for step in 1..(steps + 1) {
     let st0 = clock.now()
     if do_prof && step == steps { let _ = mg.xg_prof(1) }
-    m.zero_grads()
     var loss_sum = 0.0
     var valid_micro = 0
     for _ in 0..accum {

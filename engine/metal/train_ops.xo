@@ -23,6 +23,8 @@ pub struct TrainBwdKernels {
   pub attn_dq: Int
   pub attn_dkv: Int
   pub adamw: Int
+  pub adamw_zero: Int
+  pub sq_sum_accum: Int
 }
 
 /// Compiler-derived Metal 4 kernels from pure-Xo `@kernel_fn` (`compiler/autodiff`).
@@ -66,9 +68,11 @@ pub fn load_train_bwd_kernels() -> TrainBwdKernels ! Str uses ffi {
     lora_da:   mk_kernel(src, "bwd_lora_da")?,
     lora_dx:   mk_kernel(src, "bwd_lora_dx")?,
     q4_dx:     mk_kernel(src, "bwd_q4_dx")?,
-    attn_dq:   mk_kernel(src, "bwd_attn_dq")?,
-    attn_dkv:  mk_kernel(src, "bwd_attn_dkv")?,
-    adamw:     mk_kernel(src, "adamw_step")?,
+    attn_dq:      mk_kernel(src, "bwd_attn_dq")?,
+    attn_dkv:     mk_kernel(src, "bwd_attn_dkv")?,
+    adamw:        mk_kernel(src, "adamw_step")?,
+    adamw_zero:   mk_kernel(src, "adamw_step_zero")?,
+    sq_sum_accum: mk_kernel(src, "vec_sq_sum_accum")?,
   })
 }
 
@@ -396,4 +400,44 @@ pub fn dispatch_adamw(
     n,
     [u(n), fbits(lr), fbits(beta1), fbits(beta2), fbits(eps), fbits(wd), fbits(bc1_inv), fbits(bc2_inv), fbits(grad_scale)],
   )
+}
+
+/// Dispatch fused GPU AdamW optimizer step + in-place gradient zeroing.
+pub fn dispatch_adamw_zero(
+  ks: TrainBwdKernels,
+  w: Int,
+  grad: Int,
+  m: Int,
+  v: Int,
+  n: Int,
+  lr: Float,
+  beta1: Float,
+  beta2: Float,
+  eps: Float,
+  wd: Float,
+  step: Int,
+  grad_scale: Float,
+) uses ffi {
+  var b1p = 1.0
+  var b2p = 1.0
+  for _ in 0..step {
+    b1p = b1p * beta1
+    b2p = b2p * beta2
+  }
+  let bc1_inv = 1.0 / (1.0 - b1p)
+  let bc2_inv = 1.0 / (1.0 - b2p)
+  run_plain(
+    ks.adamw_zero,
+    [w, grad, m, v],
+    n,
+    [u(n), fbits(lr), fbits(beta1), fbits(beta2), fbits(eps), fbits(wd), fbits(bc1_inv), fbits(bc2_inv), fbits(grad_scale)],
+  )
+}
+
+/// Accumulate sum_{i=0..n-1} x[i]^2 into GPU scalar buffer `out` (`atomic<float>`).
+pub fn dispatch_vec_sq_sum_accum(ks: TrainBwdKernels, x: Int, out: Int, n: Int) uses ffi {
+  var n_tgs = (n + 1023) / 1024
+  if n_tgs < 1 { n_tgs = 1 }
+  if n_tgs > 256 { n_tgs = 256 }
+  let _r = mg.xg_add(ks.sq_sum_accum, view_of([x, out]), n_tgs * 256, 1, 256, view_of([u(n)]))
 }

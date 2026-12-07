@@ -408,39 +408,109 @@ kernel void fwd_attn(
   uint kh = h / (Hq / Hkv);
   ulong qbase = (ulong(t) * ulong(Hq) + ulong(h)) * ulong(Hd);
 
-  // Pass 1: find max score over causal positions s = 0..t
+  // Fast 1-pass online FlashAttention in registers for Hd == 256 (exact Qwen4 head_dim)
+  if (Hd == 256u) {
+    uint off = lane * 8u;
+    const device float *qp = Q + qbase + off;
+    float4 q0 = float4(qp[0], qp[1], qp[2], qp[3]);
+    float4 q1 = float4(qp[4], qp[5], qp[6], qp[7]);
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    float mx = 0.0f, sum_e = 0.0f;
+    for (uint s = 0u; s <= t; s++) {
+      ulong kbase = (ulong(s) * ulong(Hkv) + ulong(kh)) * 256ul + off;
+      const device float *kp = K + kbase;
+      float4 k0 = float4(kp[0], kp[1], kp[2], kp[3]);
+      float4 k1 = float4(kp[4], kp[5], kp[6], kp[7]);
+      float sc = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+      const device float *vp = V + kbase;
+      float4 v0 = float4(vp[0], vp[1], vp[2], vp[3]);
+      float4 v1 = float4(vp[4], vp[5], vp[6], vp[7]);
+      if (s == 0u) {
+        mx = sc;
+        sum_e = 1.0f;
+        o0 = v0;
+        o1 = v1;
+      } else {
+        float m_new = max(mx, sc);
+        float alpha = exp(mx - m_new);
+        float w = exp(sc - m_new);
+        sum_e = sum_e * alpha + w;
+        mx = m_new;
+        o0 = o0 * alpha + w * v0;
+        o1 = o1 * alpha + w * v1;
+      }
+    }
+    float inv_sum = 1.0f / sum_e;
+    *(device packed_float4 *)(O + qbase + off)      = packed_float4(o0 * inv_sum);
+    *(device packed_float4 *)(O + qbase + off + 4u) = packed_float4(o1 * inv_sum);
+    return;
+  }
+
+  // General 1-pass online FlashAttention in registers for any Hd <= 256
+  if (Hd <= 256u) {
+    float qr[8];
+    float orv[8];
+    for (uint j = 0u; j < 8u; j++) {
+      uint d = lane + j * 32u;
+      qr[j] = (d < Hd) ? Q[qbase + d] : 0.0f;
+      orv[j] = 0.0f;
+    }
+    float mx = 0.0f, sum_e = 0.0f;
+    for (uint s = 0u; s <= t; s++) {
+      ulong kbase = (ulong(s) * ulong(Hkv) + ulong(kh)) * ulong(Hd);
+      float dot_qk = 0.0f;
+      for (uint j = 0u; j < 8u; j++) {
+        uint d = lane + j * 32u;
+        if (d < Hd) dot_qk += qr[j] * K[kbase + d];
+      }
+      float sc = simd_sum(dot_qk) * scale;
+      if (s == 0u) {
+        mx = sc;
+        sum_e = 1.0f;
+        for (uint j = 0u; j < 8u; j++) {
+          uint d = lane + j * 32u;
+          if (d < Hd) orv[j] = V[kbase + d];
+        }
+      } else {
+        float m_new = max(mx, sc);
+        float alpha = exp(mx - m_new);
+        float w = exp(sc - m_new);
+        sum_e = sum_e * alpha + w;
+        mx = m_new;
+        for (uint j = 0u; j < 8u; j++) {
+          uint d = lane + j * 32u;
+          if (d < Hd) orv[j] = orv[j] * alpha + w * V[kbase + d];
+        }
+      }
+    }
+    float inv_sum = 1.0f / sum_e;
+    for (uint j = 0u; j < 8u; j++) {
+      uint d = lane + j * 32u;
+      if (d < Hd) O[qbase + d] = orv[j] * inv_sum;
+    }
+    return;
+  }
+
+  // Fallback for Hd > 256
   float mx = -INFINITY;
   for (uint s = 0u; s <= t; s++) {
     ulong kbase = (ulong(s) * ulong(Hkv) + ulong(kh)) * ulong(Hd);
     float dot = 0.0f;
-    for (uint d = lane; d < Hd; d += 32u) {
-      dot += Q[qbase + d] * K[kbase + d];
-    }
-    float sc = simd_sum(dot) * scale;
-    mx = max(mx, sc);
+    for (uint d = lane; d < Hd; d += 32u) dot += Q[qbase + d] * K[kbase + d];
+    mx = max(mx, simd_sum(dot) * scale);
   }
-
-  // Pass 2: sum exp(sc - mx) and accumulate weighted V
   float sum_e = 0.0f;
-  for (uint d = lane; d < Hd; d += 32u) {
-    O[qbase + d] = 0.0f;
-  }
+  for (uint d = lane; d < Hd; d += 32u) O[qbase + d] = 0.0f;
   for (uint s = 0u; s <= t; s++) {
     ulong kbase = (ulong(s) * ulong(Hkv) + ulong(kh)) * ulong(Hd);
     float dot = 0.0f;
-    for (uint d = lane; d < Hd; d += 32u) {
-      dot += Q[qbase + d] * K[kbase + d];
-    }
+    for (uint d = lane; d < Hd; d += 32u) dot += Q[qbase + d] * K[kbase + d];
     float w = exp(simd_sum(dot) * scale - mx);
     sum_e += w;
-    for (uint d = lane; d < Hd; d += 32u) {
-      O[qbase + d] += w * V[kbase + d];
-    }
+    for (uint d = lane; d < Hd; d += 32u) O[qbase + d] += w * V[kbase + d];
   }
   float inv_sum = 1.0f / sum_e;
-  for (uint d = lane; d < Hd; d += 32u) {
-    O[qbase + d] *= inv_sum;
-  }
+  for (uint d = lane; d < Hd; d += 32u) O[qbase + d] *= inv_sum;
 }
 
 // ============================================================================

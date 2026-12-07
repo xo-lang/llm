@@ -199,6 +199,7 @@ struct Q4 {
   k_xgroup: Int
   k_xgatherh: Int
   k_xmm4: Int
+  k_xmm4_gu: Int
   k_xmm5: Int
   k_xmm8: Int
   k_xact_h: Int
@@ -253,6 +254,12 @@ struct Q4 {
   k_hc_up_mix_mv: Int
   k_shmlp8_mv: Int
   k_moe_down5_sh_mv: Int
+  k_top8_dedup: Int
+  k_moe_gu4_dedup: Int
+  k_moe_down5_dedup_part: Int
+  k_moe_red_mv: Int
+  k_moe_down5_add_inject: Int
+  use_moe_dedup: Bool
   k_bflin_mv: Int
   k_ple_conv_batch: Int
   k_conv_batch: Int
@@ -826,6 +833,7 @@ fn load_q4(fs: Fs, dir: Str, max_pos: Int) -> Q4 ! Str {
     k_xgroup: mk_kernel(src, "q4_xgroup")?,
     k_xgatherh: mk_kernel(src, "q4_xgatherh")?,
     k_xmm4: mk_kernel(src, "q4_xmm4_fused")?,
+    k_xmm4_gu: mk_kernel(src, "q4_xmm4_gu_fused")?,
     k_xmm5: mk_kernel(src, "q4_xmm5_fused")?,
     k_xmm8: mk_kernel(src, "q4_xmm8_fused")?,
     k_xact_h: mk_kernel(src, "q4_xact_h")?,
@@ -880,6 +888,12 @@ fn load_q4(fs: Fs, dir: Str, max_pos: Int) -> Q4 ! Str {
     k_hc_up_mix_mv: mk_kernel(src, "q4_hc_up_mix_mv")?,
     k_shmlp8_mv: mk_kernel(src, "q4_shmlp8_mv")?,
     k_moe_down5_sh_mv: mk_kernel(src, "q4_moe_down5_sh_mv")?,
+    k_top8_dedup: mk_kernel(src, "q4_top8_dedup")?,
+    k_moe_gu4_dedup: mk_kernel(src, "q4_moe_gu4_dedup")?,
+    k_moe_down5_dedup_part: mk_kernel(src, "q4_moe_down5_dedup_part")?,
+    k_moe_red_mv: mk_kernel(src, "q4_moe_red_mv")?,
+    k_moe_down5_add_inject: mk_kernel(src, "q4_moe_down5_add_inject")?,
+    use_moe_dedup: false,
     k_bflin_mv: mk_kernel(src, "q4_bflin_mv")?,
     k_ple_conv_batch: mk_kernel(src, "q4_ple_conv_batch")?,
     k_conv_batch: mk_kernel(src, "q4_conv_batch")?,
@@ -1413,11 +1427,11 @@ fn (m: Q4) lin8_1(qp: QP, x: Int, out: Int, rows: Int, k: Int) {
 }
 
 fn (m: Q4) lin8_mm(qp: QP, xh: Int, out: Int, n: Int, rows: Int, k: Int) {
-  if n <= 192 {
-    // Memory-bound regime: fused 8-bit in-threadgroup dequant + simdgroup_half8x8 (zero FP16 weight writes)
-    let _mm = kadd(m.k_xmm8, [xh, qp.w, qp.s, qp.b, out], 128 * ((rows + 31) / 32), (n + 15) / 16, 128, [u(n), u(rows), u(k)])
+  if n <= 128 {
+    // Memory-bound regime: fused 8-bit in-threadgroup dequant + Apple M5 NAX 32x64x64 matmul2d
+    let _mm = kadd(m.k_xmm8, [xh, qp.w, qp.s, qp.b, out], 128 * ((rows + 63) / 64), (n + 31) / 32, 128, [u(n), u(rows), u(k)])
   } else {
-    // Compute-bound regime: Metal 4 32x64 matmul2d TensorOps
+    // Compute-bound regime: single FP16 dequant + Metal 4 32x64 matmul2d TensorOps
     run_plain(m.k_deq8h, [qp.w, qp.s, qp.b, m.b_wh], (rows * k) / 4, [u(k)])
     let _mm = kadd(m.k_mmhh, [xh, m.b_wh, out], 128 * ((rows + 63) / 64), (n + 31) / 32, 128, [u(n), u(rows), u(k), u(0), u(0), u(0)])
   }
@@ -1630,8 +1644,8 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
       m.lora(n, m.b_x, h, ly.la_qkv, ly.lb_qkv, m.b_qkv, cdim)
       m.lin8_mm(ly.z, m.b_xh, m.b_z, n, m.hv * m.dv, h)
       m.lora(n, m.b_x, h, ly.la_z, ly.lb_z, m.b_z, m.hv * m.dv)
-      let _ab = kadd(m.k_lin8b, [ly.a.w, ly.a.s, ly.a.b, m.b_x, m.b_a], 32, n * m.hv, 32, [u(h), u(m.hv)])
-      let _bb = kadd(m.k_lin8b, [ly.b.w, ly.b.s, ly.b.b, m.b_x, m.b_b], 32, n * m.hv, 32, [u(h), u(m.hv)])
+      m.lin8_mm(ly.a, m.b_xh, m.b_a, n, m.hv, h)
+      m.lin8_mm(ly.b, m.b_xh, m.b_b, n, m.hv, h)
       run_plain(m.k_convb, [m.b_qkv, ly.cst, ly.conv, m.b_c], n * cdim, [u(cdim)])
       run_plain(m.k_convst, [m.b_qkv, ly.cst, m.b_ctmp], 3 * cdim, [u(cdim), u(n)])
       // Copy b_ctmp -> ly.cst via simple convst or xg_copy? Wait: cannot call xg_copy inside xg_begin!
@@ -1667,11 +1681,12 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
         let _fl = kadd(m.k_flash, [m.b_qph, ly.k16, ly.v16, m.b_qb], 128, m.kvh * ta, 128, [u(blk), u(hd), u(hpg), u(p0), u(ta), u(m.max_pos * hd), u(0)])
         run_plain(m.k_qperm, [m.b_qb, m.b_att], n * qw, [u(n), u(m.heads), u(m.kvh), u(hd), u(1)])
       } else {
-        // Batched QSA sparse attention prefill past idx_budget (keeps all 40 layers' GEMMs/MoE batched!)
+        // Batched QSA sparse attention prefill past idx_budget (GQA-grouped 8 simdgroups sharing KV loads!)
         let nb_max = (p0 + n) / m.idx_cr
+        let hpg = m.heads / m.kvh
         let _sc = kadd(m.k_qsa_score_b, [m.b_qidx, ly.idx_bk, m.b_bscores], 32 * nb_max, n, 32, [u(m.idx_hd), u(m.idx_nq), u(m.idx_cr), u(p0), u(nb_max)])
         run_plain(m.k_qsa_top_b, [m.b_bscores, m.b_sel_blk], n, [u(p0), u(nb_max), u(m.idx_topk), u(m.idx_cr), u(m.idx_budget), u(n)])
-        let _sa = kadd(m.k_qsa_attend_b, [m.b_qb, ly.k16, ly.v16, m.b_sel_blk, m.b_att], 32, n * m.heads, 32, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(p0), u(m.idx_budget)])
+        let _sa = kadd(m.k_qsa_attend_b, [m.b_qb, ly.k16, ly.v16, m.b_sel_blk, m.b_att], 32 * hpg, n * m.kvh, 32 * hpg, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(p0), u(m.idx_budget)])
       }
       run_plain(m.k_agate, [m.b_att, m.b_gate], n * qw, none)
       run_plain(m.k_f2h4, [m.b_att, m.b_xh], (n * qw) / 4, none)
@@ -1698,11 +1713,9 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
       let _rk = kadd(m.k_top8, [m.b_rsc, m.b_seli, m.b_selw], 32, n, 32, [u(m.experts), u(m.top_k)])
       let _xg = kadd(m.k_xgroup, [m.b_seli, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv], 256, 1, 256, [u(m.experts), u(n * m.top_k)])
       run_plain(m.k_xgatherh, [m.b_x, m.b_xslot, m.b_xgh], (n * m.top_k * h) / 4, [u(h), u(m.top_k)])
-      // ALL 256 experts in 3 fused in-threadgroup simdgroup_half8x8 dispatches (ZERO FP16 DRAM writes!)
-      let _mg = kadd(m.k_xmm4, [m.b_xgh, ly.eg.w, ly.eg.s, ly.eg.b, m.b_xoff, m.b_xcnt, m.b_ff], 128 * (m.inter / 32), m.experts, 128, [u(m.inter), u(h)])
-      let _mu2 = kadd(m.k_xmm4, [m.b_xgh, ly.eu.w, ly.eu.s, ly.eu.b, m.b_xoff, m.b_xcnt, m.b_ffu], 128 * (m.inter / 32), m.experts, 128, [u(m.inter), u(h)])
-      run_plain(m.k_xact_h, [m.b_ff, m.b_ffu, m.b_ffh], n * m.top_k * m.inter, none)
-      let _md2 = kadd(m.k_xmm5, [m.b_ffh, ly.ed.w, ly.ed.s, ly.ed.b, m.b_xoff, m.b_xcnt, m.b_mpart], 128 * (h / 32), m.experts, 128, [u(h), u(m.inter)])
+      // Fused 4-bit Gate+Up+SiLU->FP16 in ONE M5 NAX (32x32x64) dispatch + 5-bit Down (32x64x64) dispatch!
+      let _mgu = kadd(m.k_xmm4_gu, [m.b_xgh, ly.eg.w, ly.eg.s, ly.eg.b, ly.eu.w, ly.eu.s, ly.eu.b, m.b_xoff, m.b_xcnt, m.b_ffh], 128 * (m.inter / 32), m.experts, 128, [u(m.inter), u(h)])
+      let _md2 = kadd(m.k_xmm5, [m.b_ffh, ly.ed.w, ly.ed.s, ly.ed.b, m.b_xoff, m.b_xcnt, m.b_mpart], 128 * (h / 64), m.experts, 128, [u(h), u(m.inter)])
       // Shared expert via Metal 4 TensorOps FP16 GEMM (lin8_mm)
       m.lin8_mm(ly.sgp, m.b_xh, m.b_sgg, n, m.sinter, h)
       m.lora(n, m.b_x, h, ly.la_sgp, ly.lb_sgp, m.b_sgg, m.sinter)
@@ -1931,10 +1944,8 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
     let _md = kadd(m.k_hc_down_mv, [ly.mhc.down.w, ly.mhc.down.s, ly.mhc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(n)])
     let _mu = kadd(m.k_hc_up_mix_mv, [ly.mhc.up.w, ly.mhc.up.s, ly.mhc.up.b, m.b_hc_low, m.b_norm, m.b_x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc), u(n)])
 
-    // 4. Sparse MoE (multi-vector BF16 router + direct parallel 4-bit gu / 5-bit down + multi-vector shared expert!)
+    // 4. Sparse MoE + overlapped shared expert (reads shared_expert gate/up/down ONCE for all n tokens!)
     let _rt = kadd(m.k_bflin_mv, [ly.gate, m.b_x, m.b_rsc], 128, m.experts, 128, [u(h), u(m.experts), u(n)])
-    let _rk = kadd(m.k_top8, [m.b_rsc, m.b_seli, m.b_selw], 32, n, 32, [u(m.experts), u(m.top_k)])
-    let _gu = kadd(m.k_moe_gu4, [ly.eg.w, ly.eg.s, ly.eg.b, ly.eu.w, ly.eu.s, ly.eu.b, m.b_seli, m.b_x, m.b_ff], 128, (n * m.top_k * m.inter + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(n)])
     if has_lora && (ly.la_sgp != 0 || ly.la_sup != 0) {
       let _sg = kadd(m.k_lin8_mv, [ly.sgp.w, ly.sgp.s, ly.sgp.b, m.b_x, m.b_sgg], 128, (m.sinter + 3) / 4, 128, [u(h), u(m.sinter), u(n)])
       m.lora(n, m.b_x, h, ly.la_sgp, ly.lb_sgp, m.b_sgg, m.sinter)
@@ -1945,7 +1956,17 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
     } else {
       let _sh = kadd(m.k_shmlp8_mv, [ly.sgp.w, ly.sgp.s, ly.sgp.b, ly.sup.w, ly.sup.s, ly.sup.b, ly.sg.w, ly.sg.s, ly.sg.b, m.b_x, m.b_sff, m.b_sg1], 128, (m.sinter + 1 + 3) / 4, 128, [u(h), u(m.sinter), u(n)])
     }
-    let _dn = kadd(m.k_moe_down5, [ly.ed.w, ly.ed.s, ly.ed.b, ly.sdp.w, ly.sdp.s, ly.sdp.b, m.b_seli, m.b_selw, m.b_ff, m.b_sff, m.b_sg1, m.b_inj, m.b_h], 128, (n * h + 3) / 4, 128, [u(h), u(m.inter), u(m.sinter), u(m.top_k), u(hc), u(n)])
+    let _shd = kadd(m.k_lin8_mv, [ly.sdp.w, ly.sdp.s, ly.sdp.b, m.b_sff, m.b_o], 128, (h + 3) / 4, 128, [u(m.sinter), u(h), u(n)])
+    if m.use_moe_dedup {
+      let _rk = kadd(m.k_top8_dedup, [m.b_rsc, m.b_seli, m.b_selw, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv], 256, 1, 256, [u(m.experts), u(m.top_k), u(n)])
+      let _gu = kadd(m.k_moe_gu4_dedup, [ly.eg.w, ly.eg.s, ly.eg.b, ly.eu.w, ly.eu.s, ly.eu.b, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv, m.b_x, m.b_ff], 128, (n * m.top_k * m.inter + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(n)])
+      let _dn1 = kadd(m.k_moe_down5_dedup_part, [ly.ed.w, ly.ed.s, ly.ed.b, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv, m.b_selw, m.b_ff, m.b_mpart], 128, (n * m.top_k * (h / 4) + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(n)])
+      run_plain(m.k_moe_red_mv, [m.b_mpart, m.b_o, m.b_sg1, m.b_inj, m.b_h], n * h, [u(h), u(m.top_k), u(hc)])
+    } else {
+      let _rk = kadd(m.k_top8, [m.b_rsc, m.b_seli, m.b_selw], 32, n, 32, [u(m.experts), u(m.top_k)])
+      let _gu = kadd(m.k_moe_gu4, [ly.eg.w, ly.eg.s, ly.eg.b, ly.eu.w, ly.eu.s, ly.eu.b, m.b_seli, m.b_x, m.b_ff], 128, (n * m.top_k * m.inter + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(n)])
+      let _dn = kadd(m.k_moe_down5_add_inject, [ly.ed.w, ly.ed.s, ly.ed.b, m.b_seli, m.b_selw, m.b_ff, m.b_o, m.b_sg1, m.b_inj, m.b_h], 128, (n * h + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(hc), u(n)])
+    }
     if has_lora && ly.la_sdp != 0 {
       m.lora(n, m.b_sff, m.sinter, ly.la_sdp, ly.lb_sdp, m.b_sdd, h)
       run_plain(m.k_sh_lora_inj_b, [m.b_sdd, m.b_sg1, m.b_inj, m.b_h], n * h, [u(h), u(hc)])
@@ -2093,6 +2114,7 @@ fn q4_ids(os: Os, dir: Str, list: Str, max_tokens: Int) -> () ! Str {
   if ids.is_empty() { ids.push(1) }
   let mp = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 8192
   var m = load_q4(os.fs, dir, mp)?
+  m.use_moe_dedup = os.env.get("XO_Q4_DEDUP").is_some()
   let lora_dir = os.env.get("XO_Q4_LORA") ?? ""
   if !lora_dir.is_empty() {
     let np = m.load_lora(os.fs, lora_dir)?
@@ -2128,6 +2150,7 @@ fn q4_ids(os: Os, dir: Str, list: Str, max_tokens: Int) -> () ! Str {
 fn q4_bench(os: Os, dir: Str) -> () ! Str {
   let mp = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 8192
   var m = load_q4(os.fs, dir, mp)?
+  m.use_moe_dedup = os.env.get("XO_Q4_DEDUP").is_some()
   os.stdio.println("q4bench: loaded ${m.bytes / 1048576} MB in-place (PLE tables mmap CPU-only)")
   // Warmup decode + prefill (pages in mmap'd weights just like llama-bench's warmup)
   let _w = m.step(0, 0)
@@ -2142,16 +2165,40 @@ fn q4_bench(os: Os, dir: Str) -> () ! Str {
     var ids: List[Int] = []
     for i in 0..np { ids.push(100 + (i % 1000)) }
     var best_us = 1000000000
-    for _r in 0..3 {
+    for r in 0..3 {
       m.reset()
+      let prof = os.env.get("XO_Q4_PROF").is_some() && np == 512 && r == 2
+      if prof { let _ = mg.xg_prof(1) }
       let t0 = os.clock.now()
       let tok = m.run_many(ids, 0, 512)
       let dt = os.clock.since(t0).micros()
+      if prof {
+        os.stdio.println("--- xg_prof pp512 ---")
+        os.stdio.println(mg.xg_prof_report())
+        let _ = mg.xg_prof(0)
+      }
       if tok < 0 { return Err("pp${np}: ${mg.xg_last_error()}") }
       if dt < best_us { best_us = dt }
     }
     let tps = Float(np) * 1000000.0 / Float(best_us)
     os.stdio.println("  pp${np}: ${tps} tok/s (${best_us / 1000} ms)")
+  }
+
+  // Optional long-context uncached prefill benchmark (XO_Q4_LONG=1, e.g. XO_QWEN_POS=12288):
+  // fills 8192 context tokens then times 512 uncached tokens past idx_budget (QSA sparse attention).
+  if os.env.get("XO_Q4_LONG").is_some() && m.max_pos >= 8704 {
+    m.reset()
+    var ctx_ids: List[Int] = []
+    for i in 0..8192 { ctx_ids.push(100 + (i % 1000)) }
+    let _c = m.run_many(ctx_ids, 0, 512)
+    var tail_ids: List[Int] = []
+    for i in 0..512 { tail_ids.push(200 + (i % 1000)) }
+    let t0 = os.clock.now()
+    let tok = m.run_many(tail_ids, 8192, 512)
+    let dt = os.clock.since(t0).micros()
+    if tok < 0 { return Err("pp512@8K: ${mg.xg_last_error()}") }
+    let tps = 512.0 * 1000000.0 / Float(dt)
+    os.stdio.println("  pp512@8K: ${tps} tok/s (${dt / 1000} ms, tok=${tok})")
   }
 
   // tg32 & tg128
@@ -2184,6 +2231,7 @@ fn q4_batch_bench(os: Os, dir: Str) -> () ! Str {
   let max_b = Int.parse(os.env.get("XO_Q4_MAXB") ?? "") ?? 8
   let n_slots = if max_b < 4 { 4 } else if max_b > 8 { 8 } else { max_b }
   var m = load_q4(os.fs, dir, mp)?
+  m.use_moe_dedup = os.env.get("XO_Q4_DEDUP").is_some()
   let lora_dir = os.env.get("XO_Q4_LORA") ?? ""
   if !lora_dir.is_empty() {
     let np = m.load_lora(os.fs, lora_dir)?
