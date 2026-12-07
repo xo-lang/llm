@@ -292,6 +292,186 @@ pub fn parse_xo_test_counts(out: Str) -> (Int, Int) {
   (passed, total)
 }
 
+pub struct SweCandidate {
+  pub idx: Int = 0
+  pub local_ok: Bool = false
+  pub edited: Bool = false
+  pub rg_ok: Bool = false
+  pub cross_score: Int = 0
+  pub cluster_size: Int = 1
+  pub own_passed: Int = 0
+  pub clean_exit: Bool = false
+}
+
+pub fn swe_candidate_better(a: SweCandidate, b: SweCandidate) -> Bool {
+  let av = a.local_ok && a.edited
+  let bv = b.local_ok && b.edited
+  if av != bv { return av }
+  if a.cross_score != b.cross_score { return a.cross_score > b.cross_score }
+  if a.rg_ok != b.rg_ok { return a.rg_ok }
+  if a.cluster_size != b.cluster_size { return a.cluster_size > b.cluster_size }
+  if a.own_passed != b.own_passed { return a.own_passed > b.own_passed }
+  if a.clean_exit != b.clean_exit { return a.clean_exit }
+  a.idx < b.idx
+}
+
+pub fn select_best_swe_candidate(cands: List[SweCandidate]) -> Int {
+  if cands.is_empty() {
+    return 0
+  }
+  var best = cands[0]
+  for i in 1..cands.len() {
+    if swe_candidate_better(cands[i], best) {
+      best = cands[i]
+    }
+  }
+  best.idx
+}
+
+pub fn normalized_xo_source(src: Str) -> Str {
+  var lines: List[Str] = []
+  for raw in src.split("\n") {
+    let t = raw.trim()
+    if t != "" && !t.starts_with("//") {
+      lines.push(t)
+    }
+  }
+  lines.join("\n")
+}
+
+pub fn snapshot_swe_xo_files(fs: Fs, root: Str) -> (Map[Str, Str], Map[Str, Str]) uses fs.read {
+  let clean_root = path.clean(path.eval_symlinks(fs, root) ?? _ => root)
+  var all: List[Str] = []
+  walk_files(fs, clean_root, clean_root, 160, all)
+  var impl_m: Map[Str, Str] = {}
+  var test_m: Map[Str, Str] = {}
+  for full in all {
+    if !full.ends_with(".xo") { continue }
+    let rel = rel_display(clean_root, full)
+    let txt = fs.read_text(full) ?? _ => continue
+    if rel.ends_with("_test.xo") {
+      test_m.put(rel, txt)
+    } else {
+      impl_m.put(rel, txt)
+    }
+  }
+  (impl_m, test_m)
+}
+
+pub fn extract_pre_files_map(tk: json.Value) -> Map[Str, Str] {
+  var out: Map[Str, Str] = {}
+  match tk.get("pre_files") {
+    Some(json.Value.Object(fs)) => {
+      for (rel, fv) in fs {
+        match fv {
+          json.Value.Str(content) => out.put(rel, content)
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+pub fn impl_diff_signature(impl_map: Map[Str, Str], pre_files: Map[Str, Str]) -> Str {
+  var keys: List[Str] = []
+  for (rel, _) in impl_map {
+    keys.push(rel)
+  }
+  let skeys = keys.sort()
+  var parts: List[Str] = []
+  for rel in skeys {
+    let cur = impl_map.get(rel) ?? ""
+    let orig = pre_files.get(rel) ?? ""
+    if cur != orig {
+      parts.push("=== ${rel} ===\n${normalized_xo_source(cur)}")
+    }
+  }
+  parts.join("\n")
+}
+
+fn write_overlay_workspace(
+  os: Os,
+  td: Str,
+  tk: json.Value,
+  impl_overlay: Map[Str, Str],
+  test_overlay: Map[Str, Str],
+) uses fs {
+  reset_swe_workspace(os, td, tk)
+  for (rel, txt) in impl_overlay {
+    let fp = path.join(td, rel)
+    let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("overlay impl parent")
+    let _ = os.fs.write(fp, txt.bytes()).ignore_err("overlay impl write")
+  }
+  for (rel, txt) in test_overlay {
+    let fp = path.join(td, rel)
+    let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("overlay test parent")
+    let _ = os.fs.write(fp, txt.bytes()).ignore_err("overlay test write")
+  }
+}
+
+fn check_swe_dir_local(os: Os, td: Str, xo_bin: Str) -> (Bool, Int) uses (fs.read, proc) {
+  let chk = os.proc.cmd(xo_bin, ["check", "."]).dir(td).merge_stderr().output()
+  let comp_ok = match chk {
+    Ok(o) => o.code == 0
+    Err(_) => false
+  }
+  if !comp_ok {
+    return (false, 0)
+  }
+  let resolved_xo = resolve_xo_bin(os.fs, xo_bin)
+  let (tcode, tbody) = run_bounded_shell(os, td, "\"${xo_bin}\" test --count=1 --timeout=12s .", 20, 4194304, resolved_xo)
+  let (tp, _) = parse_xo_test_counts(tbody)
+  (tcode == 0, tp)
+}
+
+fn grade_swe_dir_hidden(os: Os, td: Str, tk: json.Value, xo_bin: Str) -> (Bool, Bool, Int, Int) uses (fs, proc) {
+  match tk.get("hidden_tests") {
+    Some(json.Value.Object(hts)) => {
+      for (rel, fv) in hts {
+        match fv {
+          json.Value.Str(content) => {
+            let fp = path.join(td, rel)
+            let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("create test parent dir")
+            let _ = os.fs.write(fp, content.bytes()).ignore_err("restore hidden test")
+          }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  let chk = os.proc.cmd(xo_bin, ["check", "."]).dir(td).merge_stderr().output()
+  let comp_ok = match chk {
+    Ok(o) => o.code == 0
+    Err(_) => false
+  }
+  var test_ok = false
+  var tests_passed = 0
+  var tests_total = 0
+  if comp_ok {
+    let resolved_xo = resolve_xo_bin(os.fs, xo_bin)
+    let (tcode, tbody) = run_bounded_shell(os, td, "\"${xo_bin}\" test --count=1 --timeout=12s .", 20, 4194304, resolved_xo)
+    test_ok = tcode == 0
+    let (tp, tt) = parse_xo_test_counts(tbody)
+    tests_passed = tp
+    tests_total = tt
+  }
+  (comp_ok, test_ok, tests_passed, tests_total)
+}
+
+struct CandRunData {
+  sid: Str
+  td: Str
+  outcome: RunOutcome
+  local_ok: Bool
+  own_passed: Int
+  impl_map: Map[Str, Str]
+  test_map: Map[Str, Str]
+  diff_sig: Str
+}
+
 fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio) {
   var cfg = AgentConfig{effort: "high", max_turns: 64, max_tokens: 8192, tool_profile: "coding", verify_xo: true, require_edit: true, require_test_edit: false, inject_symbol_map: true, escalate_thinking: true, compact_budget_chars: 176000, roll_max_msgs: 140, read_max_lines: 800, read_max_bytes: 46080, grep_max_bytes: 46080, bash_max_bytes: 46080}
   var data_path = ""
@@ -302,6 +482,8 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
   var limit = 0
   var retries = 0
   var workers = 1
+  var candidates = 1
+  var cand_temp = 0.45
   var i = 0
   while i < args.len() {
     let a = args[i]
@@ -411,6 +593,12 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
     } else if a == "--workers" {
       workers = Int.parse(flag_val(args, i)) ?? 1
       i = i + 2
+    } else if a == "--candidates" {
+      candidates = Int.parse(flag_val(args, i)) ?? 1
+      i = i + 2
+    } else if a == "--cand-temp" {
+      cand_temp = Float.parse(flag_val(args, i)) ?? 0.45
+      i = i + 2
     } else {
       i = i + 1
     }
@@ -436,9 +624,11 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
     tasks = tasks[0..limit]
   }
   if workers < 1 { workers = 1 }
-  os.stdio.println("[xo-agent bench-swe] ${tasks.len()} tasks | workers=${workers} model=${cfg.model} effort=${cfg.effort} max_turns=${cfg.max_turns} verify=${cfg.verify_xo} escalate=${cfg.escalate_thinking} retries=${retries}")
+  if candidates < 1 { candidates = 1 }
+  os.stdio.println("[xo-agent bench-swe] ${tasks.len()} tasks | workers=${workers} candidates=${candidates} cand_temp=${cand_temp} model=${cfg.model} effort=${cfg.effort} max_turns=${cfg.max_turns} verify=${cfg.verify_xo} escalate=${cfg.escalate_thinking} retries=${retries}")
   var comp_n = 0
   var pass_n = 0
+  var oracle_n = 0
   var total_tools = 0
   var res_vals: List[json.Value] = []
   var all_trajs = StrBuilder.new()
@@ -446,47 +636,159 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
   let run_id = os.clock.now().unix_millis()
 
   let n_tasks = tasks.len()
-  let n_workers = if workers > n_tasks { n_tasks } else { workers }
-  let jobs = Chan[Int].new(n_tasks)
-  for idx in 0..n_tasks {
-    jobs.send(idx)
-  }
-  jobs.close()
-
-  let init_res: Map[Int, (Bool, Bool, Int, Str, json.Value)] = {}
+  let init_res: Map[Int, (Bool, Bool, Bool, Int, Str, json.Value)] = {}
   let res_mu = Mutex.new(init_res)
 
-  scope sw {
-    for _w in 0..n_workers {
-      let _ = sw.spawn(fn() {
-        while true {
-          let idx = match jobs.recv() {
-            Some(j) => j
-            None => break
-          }
-          let tk = tasks[idx]
-          let tid = get_str(tk, "id")
-          let mod = get_str(tk, "module")
-          let td = path.join(host_temp_dir(os.env), "xo_agent_swe_${run_id}_${idx}")
-          let t0 = os.clock.now().unix_millis()
+  if candidates <= 1 {
+    let n_workers = if workers > n_tasks { n_tasks } else { workers }
+    let jobs = Chan[Int].new(n_tasks)
+    for idx in 0..n_tasks {
+      jobs.send(idx)
+    }
+    jobs.close()
 
-          var best_sid = ""
-          var outcome = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, canceled: false, error: ""}
-          var attempt = 0
-          while attempt <= retries {
-            reset_swe_workspace(os, td, tk)
-            let att_effort = if attempt == 0 { cfg.effort } else if cfg.effort == "" { "high" } else { cfg.effort }
-            let att_temp = if attempt == 0 { cfg.temp } else if cfg.temp > 0.0 { cfg.temp } else { 0.35 }
+    scope sw {
+      for _w in 0..n_workers {
+        let _ = sw.spawn(fn() {
+          while true {
+            let idx = match jobs.recv() {
+              Some(j) => j
+              None => break
+            }
+            let tk = tasks[idx]
+            let tid = get_str(tk, "id")
+            let mod = get_str(tk, "module")
+            let td = path.join(host_temp_dir(os.env), "xo_agent_swe_${run_id}_${idx}")
+            let t0 = os.clock.now().unix_millis()
+
+            var best_sid = ""
+            var outcome = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, canceled: false, error: ""}
+            var attempt = 0
+            while attempt <= retries {
+              reset_swe_workspace(os, td, tk)
+              let att_effort = if attempt == 0 { cfg.effort } else if cfg.effort == "" { "high" } else { cfg.effort }
+              let att_temp = if attempt == 0 { cfg.temp } else if cfg.temp > 0.0 { cfg.temp } else { 0.35 }
+              let scfg = AgentConfig{
+                llm_url: cfg.llm_url,
+                api_format: cfg.api_format,
+                model: cfg.model,
+                effort: att_effort,
+                xo_bin: cfg.xo_bin,
+                max_turns: cfg.max_turns,
+                max_tokens: cfg.max_tokens,
+                temp: att_temp,
+                seed: base_seed + idx + attempt * 1000,
+                state_dir: "",
+                tool_profile: cfg.tool_profile,
+                verify_xo: cfg.verify_xo,
+                require_edit: cfg.require_edit,
+                require_test_edit: cfg.require_test_edit,
+                inject_symbol_map: cfg.inject_symbol_map,
+                escalate_thinking: cfg.escalate_thinking,
+                compact_budget_chars: cfg.compact_budget_chars,
+                roll_max_msgs: cfg.roll_max_msgs,
+                read_max_lines: cfg.read_max_lines,
+                read_max_bytes: cfg.read_max_bytes,
+                grep_max_bytes: cfg.grep_max_bytes,
+                bash_max_bytes: cfg.bash_max_bytes,
+                thinking_budget: cfg.thinking_budget,
+                repeat_breaker: cfg.repeat_breaker,
+                xo_syntax_guard: cfg.xo_syntax_guard,
+                verbatim_edit: cfg.verbatim_edit,
+                strict_tools: cfg.strict_tools,
+              }
+              let sum = st.create_session(os.clock, td, scfg, "")
+              best_sid = sum.id
+              outcome = run_session_turn(os, st, sum.id, build_swe_prompt(tk), cfg.xo_bin, scfg)
+              let (local_ok, _) = verify_xo_workspace(os, td, cfg.xo_bin)
+              if local_ok && outcome.edits_made > 0 {
+                break
+              }
+              attempt = attempt + 1
+            }
+
+            let (comp_ok, test_ok, tests_passed, tests_total) = grade_swe_dir_hidden(os, td, tk, cfg.xo_bin)
+            var traj_str = ""
+            if traj_path != "" && (test_ok || traj_all) {
+              match st.sessions.with(fn(m) { m.get(best_sid) }) {
+                Some(sess) => { traj_str = export_trajectory_jsonl_for_profile(sess, "xo_agent_swe:${tid}", cfg.tool_profile) }
+                None => {}
+              }
+            }
+            let dt_s = Float(os.clock.now().unix_millis() - t0) / 1000.0
+            let st_label = if test_ok { "PASS" } else if comp_ok { "TEST_FAIL" } else { "FAIL" }
+            os.stdio.println("[${idx + 1}/${n_tasks}] ${tid} (${mod}) ${st_label} turns=${outcome.turns} tools=${outcome.tool_calls} (${dt_s}s)")
+            let row = jobj([
+              ("id", jstr(tid)),
+              ("module", jstr(mod)),
+              ("compile_pass", jbool(comp_ok)),
+              ("test_pass", jbool(test_ok)),
+              ("tests_passed", jint(tests_passed)),
+              ("tests_total", jint(tests_total)),
+              ("turns", jint(outcome.turns)),
+              ("tool_calls", jint(outcome.tool_calls)),
+              ("elapsed_s", json.Value.Num(dt_s)),
+              ("error", jstr(outcome.error)),
+            ])
+            let _ = os.fs.remove_all(td).ignore_err("cleanup temp workspace")
+            res_mu.with(fn(var m: Map[Int, (Bool, Bool, Bool, Int, Str, json.Value)]) {
+              m.put(idx, (comp_ok, test_ok, test_ok, outcome.tool_calls, traj_str, row))
+            })
+          }
+        })
+      }
+    }
+  } else {
+    // Flat worker pool over all (task_idx, cand_idx) pairs (grouped by task for Turn-0
+    // prefix sharing) so fast candidates never sit idle waiting on a per-task straggler!
+    let total_jobs = n_tasks * candidates
+    let flat_workers = if workers * candidates > total_jobs { total_jobs } else { workers * candidates }
+    let flat_jobs = Chan[(Int, Int)].new(total_jobs)
+    for idx in 0..n_tasks {
+      for c_idx in 0..candidates {
+        flat_jobs.send((idx, c_idx))
+      }
+    }
+    flat_jobs.close()
+
+    let init_tacc: Map[Int, (Int, Map[Int, CandRunData])] = {}
+    let tacc_mu = Mutex.new(init_tacc)
+
+    scope sw {
+      for _w in 0..flat_workers {
+        let _ = sw.spawn(fn() {
+          while true {
+            let (idx, c_idx) = match flat_jobs.recv() {
+              Some(p) => p
+              None => break
+            }
+            let tk = tasks[idx]
+            let tid = get_str(tk, "id")
+            let mod = get_str(tk, "module")
+            let td = path.join(host_temp_dir(os.env), "xo_agent_swe_${run_id}_${idx}")
+            let td_c = "${td}_c${c_idx}"
+            let pre_map = extract_pre_files_map(tk)
+            let prompt_txt = build_swe_prompt(tk)
+            let now_start = os.clock.now().unix_millis()
+            tacc_mu.with(fn(var tm: Map[Int, (Int, Map[Int, CandRunData])]) {
+              if tm.get(idx).is_none() {
+                let empty_cm: Map[Int, CandRunData] = {}
+                tm.put(idx, (now_start, empty_cm))
+              }
+            })
+
+            reset_swe_workspace(os, td_c, tk)
+            let c_temp = if c_idx == 0 { cfg.temp } else if cand_temp > 0.0 { cand_temp } else { 0.45 }
             let scfg = AgentConfig{
               llm_url: cfg.llm_url,
               api_format: cfg.api_format,
               model: cfg.model,
-              effort: att_effort,
+              effort: cfg.effort,
               xo_bin: cfg.xo_bin,
               max_turns: cfg.max_turns,
               max_tokens: cfg.max_tokens,
-              temp: att_temp,
-              seed: base_seed + idx + attempt * 1000,
+              temp: c_temp,
+              seed: base_seed + idx + c_idx * 1000,
               state_dir: "",
               tool_profile: cfg.tool_profile,
               verify_xo: cfg.verify_xo,
@@ -506,97 +808,214 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
               verbatim_edit: cfg.verbatim_edit,
               strict_tools: cfg.strict_tools,
             }
-            let sum = st.create_session(os.clock, td, scfg, "")
-            best_sid = sum.id
-            outcome = run_session_turn(os, st, sum.id, build_swe_prompt(tk), cfg.xo_bin, scfg)
-            let (local_ok, _) = verify_xo_workspace(os, td, cfg.xo_bin)
-            if local_ok && outcome.edits_made > 0 {
-              break
+            let sum = st.create_session(os.clock, td_c, scfg, "")
+            let out_c = run_session_turn(os, st, sum.id, prompt_txt, cfg.xo_bin, scfg)
+            let (lok, own_p) = check_swe_dir_local(os, td_c, cfg.xo_bin)
+            let (im, tm_snap) = snapshot_swe_xo_files(os.fs, td_c)
+            let dsig = impl_diff_signature(im, pre_map)
+            let cd_one = CandRunData{
+              sid: sum.id,
+              td: td_c,
+              outcome: out_c,
+              local_ok: lok,
+              own_passed: own_p,
+              impl_map: im,
+              test_map: tm_snap,
+              diff_sig: dsig,
             }
-            attempt = attempt + 1
-          }
 
-          match tk.get("hidden_tests") {
-            Some(json.Value.Object(hts)) => {
-              for (rel, fv) in hts {
-                match fv {
-                  json.Value.Str(content) => {
-                    let fp = path.join(td, rel)
-                    let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("create test parent dir")
-                    let _ = os.fs.write(fp, content.bytes()).ignore_err("restore hidden test")
+            let maybe_done = tacc_mu.with(fn(var tm: Map[Int, (Int, Map[Int, CandRunData])]) -> (Int, Map[Int, CandRunData])? {
+              let entry = match tm.get(idx) {
+                Some(e) => e
+                None => {
+                  let empty_cm: Map[Int, CandRunData] = {}
+                  (now_start, empty_cm)
+                }
+              }
+              var cm = entry.1
+              cm.put(c_idx, cd_one)
+              if cm.len() >= candidates {
+                let _ = tm.remove(idx)
+                return Some((entry.0, cm))
+              }
+              tm.put(idx, (entry.0, cm))
+              None
+            })
+
+            let (t0, cm_all) = match maybe_done {
+              Some(done_pair) => done_pair
+              None => continue
+            }
+
+            var cdata: List[CandRunData] = []
+            var task_tools = 0
+            for ci in 0..candidates {
+              match cm_all.get(ci) {
+                Some(cd) => {
+                  task_tools = task_tools + cd.outcome.tool_calls
+                  cdata.push(cd)
+                }
+                None => {}
+              }
+            }
+
+            // 1. Majority-vote cluster sizes among valid (compiling + edited) candidates.
+            var sig_counts: Map[Str, Int] = {}
+            for cd in cdata {
+              if cd.local_ok && cd.diff_sig != "" {
+                sig_counts.put(cd.diff_sig, (sig_counts.get(cd.diff_sig) ?? 0) + 1)
+              }
+            }
+
+            // 2. Red->Green check on each candidate's test suite against unpatched pre_files.
+            let resolved_xo = resolve_xo_bin(os.fs, cfg.xo_bin)
+            let empty_impl: Map[Str, Str] = {}
+            var rg_flags: List[Bool] = []
+            let td_rg = "${td}_rg"
+            for cd in cdata {
+              var is_rg = false
+              if cd.local_ok && cd.diff_sig != "" && !cd.test_map.is_empty() {
+                write_overlay_workspace(os, td_rg, tk, empty_impl, cd.test_map)
+                let (rg_code, _) = run_bounded_shell(os, td_rg, "\"${cfg.xo_bin}\" test --count=1 --timeout=10s .", 16, 4194304, resolved_xo)
+                is_rg = rg_code != 0
+              }
+              rg_flags.push(is_rg)
+            }
+            let _ = os.fs.remove_all(td_rg).ignore_err("cleanup rg scratch")
+
+            // 3. Cross-Test Validation Matrix: run each compiling candidate patch_i against
+            //    every Red->Green-verified candidate test suite tests_j.
+            let td_x = "${td}_x"
+            var cand_scores: List[SweCandidate] = []
+            for ci in 0..cdata.len() {
+              let cdi = cdata[ci]
+              let edited_i = cdi.diff_sig != ""
+              var xscore = 0
+              if cdi.local_ok && edited_i {
+                for cj in 0..cdata.len() {
+                  if !rg_flags[cj] { continue }
+                  if ci == cj || cdi.diff_sig == cdata[cj].diff_sig {
+                    xscore = xscore + 1
+                  } else {
+                    write_overlay_workspace(os, td_x, tk, cdi.impl_map, cdata[cj].test_map)
+                    let (xcode, _) = run_bounded_shell(os, td_x, "\"${cfg.xo_bin}\" test --count=1 --timeout=10s .", 16, 4194304, resolved_xo)
+                    if xcode == 0 {
+                      xscore = xscore + 1
+                    }
                   }
-                  _ => {}
+                }
+              }
+              let csize = if cdi.local_ok && edited_i { sig_counts.get(cdi.diff_sig) ?? 1 } else { 1 }
+              cand_scores.push(SweCandidate{
+                idx: ci,
+                local_ok: cdi.local_ok,
+                edited: edited_i,
+                rg_ok: rg_flags[ci],
+                cross_score: xscore,
+                cluster_size: csize,
+                own_passed: cdi.own_passed,
+                clean_exit: cdi.outcome.turns < cfg.max_turns,
+              })
+            }
+            let _ = os.fs.remove_all(td_x).ignore_err("cleanup cross-test scratch")
+
+            let best_c = select_best_swe_candidate(cand_scores)
+            let win = cdata[best_c]
+            let win_sc = cand_scores[best_c]
+
+            // 4. Honest grading: evaluate selected winner on hidden tests (zero leakage),
+            //    and also record Oracle Pass@K diagnostics across all K candidates.
+            let (comp_ok, test_ok, tests_passed, tests_total) = grade_swe_dir_hidden(os, win.td, tk, cfg.xo_bin)
+            var cands_passed = if test_ok { 1 } else { 0 }
+            var oracle_sid = if test_ok { win.sid } else { "" }
+            for ci in 0..cdata.len() {
+              if ci == best_c { continue }
+              let (_, ok_i, _, _) = grade_swe_dir_hidden(os, cdata[ci].td, tk, cfg.xo_bin)
+              if ok_i {
+                cands_passed = cands_passed + 1
+                if oracle_sid == "" {
+                  oracle_sid = cdata[ci].sid
                 }
               }
             }
-            _ => {}
-          }
-          let chk = os.proc.cmd(cfg.xo_bin, ["check", "."]).dir(td).merge_stderr().output()
-          let comp_ok = match chk {
-            Ok(o) => o.code == 0
-            Err(_) => false
-          }
-          var test_ok = false
-          var tests_passed = 0
-          var tests_total = 0
-          if comp_ok {
-            let resolved_xo = resolve_xo_bin(os.fs, cfg.xo_bin)
-            let (tcode, tbody) = run_bounded_shell(os, td, "\"${cfg.xo_bin}\" test --count=1 --timeout=12s .", 20, 4194304, resolved_xo)
-            test_ok = tcode == 0
-            let (tp, tt) = parse_xo_test_counts(tbody)
-            tests_passed = tp
-            tests_total = tt
-          }
-          var traj_str = ""
-          if traj_path != "" && (test_ok || traj_all) {
-            match st.sessions.with(fn(m) { m.get(best_sid) }) {
-              Some(sess) => { traj_str = export_trajectory_jsonl_for_profile(sess, "xo_agent_swe:${tid}", cfg.tool_profile) }
-              None => {}
+            let oracle_ok = cands_passed > 0
+
+            var traj_str = ""
+            if traj_path != "" {
+              if test_ok || traj_all {
+                match st.sessions.with(fn(m) { m.get(win.sid) }) {
+                  Some(sess) => { traj_str = export_trajectory_jsonl_for_profile(sess, "xo_agent_swe:${tid}", cfg.tool_profile) }
+                  None => {}
+                }
+              }
+              if !test_ok && oracle_sid != "" {
+                match st.sessions.with(fn(m) { m.get(oracle_sid) }) {
+                  Some(sess) => { traj_str = traj_str + export_trajectory_jsonl_for_profile(sess, "xo_agent_swe_oracle:${tid}", cfg.tool_profile) }
+                  None => {}
+                }
+              }
             }
+
+            let dt_s = Float(os.clock.now().unix_millis() - t0) / 1000.0
+            let st_label = if test_ok { "PASS" } else if comp_ok { "TEST_FAIL" } else { "FAIL" }
+            os.stdio.println("[${idx + 1}/${n_tasks}] ${tid} (${mod}) ${st_label} sel=c${best_c}(x=${win_sc.cross_score},rg=${win_sc.rg_ok},cl=${win_sc.cluster_size}) oracle=${cands_passed}/${cdata.len()} turns=${win.outcome.turns} tools=${task_tools} (${dt_s}s)")
+            let row = jobj([
+              ("id", jstr(tid)),
+              ("module", jstr(mod)),
+              ("compile_pass", jbool(comp_ok)),
+              ("test_pass", jbool(test_ok)),
+              ("oracle_pass", jbool(oracle_ok)),
+              ("cands_passed", jint(cands_passed)),
+              ("candidates", jint(cdata.len())),
+              ("selected_cand", jint(best_c)),
+              ("selected_cross_score", jint(win_sc.cross_score)),
+              ("selected_rg_ok", jbool(win_sc.rg_ok)),
+              ("selected_cluster", jint(win_sc.cluster_size)),
+              ("tests_passed", jint(tests_passed)),
+              ("tests_total", jint(tests_total)),
+              ("turns", jint(win.outcome.turns)),
+              ("tool_calls", jint(task_tools)),
+              ("elapsed_s", json.Value.Num(dt_s)),
+              ("error", jstr(win.outcome.error)),
+            ])
+            for cd in cdata {
+              let _ = os.fs.remove_all(cd.td).ignore_err("cleanup cand workspace")
+            }
+            res_mu.with(fn(var m: Map[Int, (Bool, Bool, Bool, Int, Str, json.Value)]) {
+              m.put(idx, (comp_ok, test_ok, oracle_ok, task_tools, traj_str, row))
+            })
           }
-          let dt_s = Float(os.clock.now().unix_millis() - t0) / 1000.0
-          let st_label = if test_ok { "PASS" } else if comp_ok { "TEST_FAIL" } else { "FAIL" }
-          os.stdio.println("[${idx + 1}/${n_tasks}] ${tid} (${mod}) ${st_label} turns=${outcome.turns} tools=${outcome.tool_calls} (${dt_s}s)")
-          let row = jobj([
-            ("id", jstr(tid)),
-            ("module", jstr(mod)),
-            ("compile_pass", jbool(comp_ok)),
-            ("test_pass", jbool(test_ok)),
-            ("tests_passed", jint(tests_passed)),
-            ("tests_total", jint(tests_total)),
-            ("turns", jint(outcome.turns)),
-            ("tool_calls", jint(outcome.tool_calls)),
-            ("elapsed_s", json.Value.Num(dt_s)),
-            ("error", jstr(outcome.error)),
-          ])
-          let _ = os.fs.remove_all(td).ignore_err("cleanup temp workspace")
-          res_mu.with(fn(var m: Map[Int, (Bool, Bool, Int, Str, json.Value)]) {
-            m.put(idx, (comp_ok, test_ok, outcome.tool_calls, traj_str, row))
-          })
-        }
-      })
+        })
+      }
     }
   }
 
   for idx in 0..n_tasks {
-    let maybe_r = res_mu.with(fn(m: Map[Int, (Bool, Bool, Int, Str, json.Value)]) -> (Bool, Bool, Int, Str, json.Value)? { m.get(idx) })
+    let maybe_r = res_mu.with(fn(m: Map[Int, (Bool, Bool, Bool, Int, Str, json.Value)]) -> (Bool, Bool, Bool, Int, Str, json.Value)? { m.get(idx) })
     match maybe_r {
       Some(r) => {
         if r.0 { comp_n = comp_n + 1 }
         if r.1 { pass_n = pass_n + 1 }
-        total_tools = total_tools + r.2
-        if r.3 != "" { all_trajs.write(r.3) }
-        res_vals.push(r.4)
+        if r.2 { oracle_n = oracle_n + 1 }
+        total_tools = total_tools + r.3
+        if r.4 != "" { all_trajs.write(r.4) }
+        res_vals.push(r.5)
       }
       None => {}
     }
   }
   os.stdio.println("\n=== Native Xo Agent Harness SWE-bench (${tasks.len()} commits) ===")
-  os.stdio.println("Compile: ${comp_n}/${tasks.len()} | Pass: ${pass_n}/${tasks.len()} | Tool calls: ${total_tools}")
+  if candidates > 1 {
+    os.stdio.println("Compile: ${comp_n}/${tasks.len()} | Pass: ${pass_n}/${tasks.len()} | Oracle Pass@${candidates}: ${oracle_n}/${tasks.len()} | Tool calls: ${total_tools}")
+  } else {
+    os.stdio.println("Compile: ${comp_n}/${tasks.len()} | Pass: ${pass_n}/${tasks.len()} | Tool calls: ${total_tools}")
+  }
   if out_path != "" {
     let report = jobj([
       ("compile", jint(comp_n)),
       ("pass", jint(pass_n)),
+      ("oracle_pass", jint(oracle_n)),
+      ("candidates", jint(candidates)),
       ("total", jint(tasks.len())),
       ("results", jlist(res_vals)),
     ]).encode() + "\n"
