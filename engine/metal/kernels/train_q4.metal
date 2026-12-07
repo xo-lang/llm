@@ -659,7 +659,9 @@ static inline float wg_sum_q4_ad(float v, threadgroup float *s_red, uint lid, ui
     if (lane == 0u) s_red[0] = t;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  return s_red[0];
+  float res = s_red[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return res;
 }
 
 kernel void fwd_gnorm_gated(

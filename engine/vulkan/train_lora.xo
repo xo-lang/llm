@@ -1,0 +1,369 @@
+// Vulkan LoRA training kernels, ADR 0770 checked dispatchers, and GPU AdamW optimizer.
+// Shares MLX LoRA layout with inference (`A[D_in, R]`, `B[R, D_out]`) so trained adapters
+// run directly on Vulkan inference without transposition.
+use c "xovulkan.h" link "libxovulkan.a" as vk
+
+const SPV_BWD_SWIGLU: Bytes = embed("shaders/bwd_swiglu.spv")
+const SPV_BWD_Q4_SIG_MUL: Bytes = embed("shaders/bwd_q4_sig_mul.spv")
+const SPV_BWD_Q4_GRMS: Bytes = embed("shaders/bwd_q4_grms.spv")
+const SPV_BWD_GNORM_GATED: Bytes = embed("shaders/bwd_gnorm_gated.spv")
+const SPV_BWD_LORA_DH: Bytes = embed("shaders/bwd_lora_dh.spv")
+const SPV_BWD_LORA_DB: Bytes = embed("shaders/bwd_lora_db.spv")
+const SPV_BWD_LORA_DA: Bytes = embed("shaders/bwd_lora_da.spv")
+const SPV_BWD_LORA_DX: Bytes = embed("shaders/bwd_lora_dx.spv")
+const SPV_BWD_CE_LOSS: Bytes = embed("shaders/bwd_ce_loss.spv")
+const SPV_ADAMW_STEP: Bytes = embed("shaders/adamw_step.spv")
+
+struct VkTrainKernels {
+  lora_a: Int
+  lora_b: Int
+  silu_mul: Int
+  bwd_rmsnorm: Int
+  bwd_swiglu: Int
+  bwd_q4_sig_mul: Int
+  bwd_q4_grms: Int
+  bwd_gnorm_gated: Int
+  bwd_lora_dh: Int
+  bwd_lora_db: Int
+  bwd_lora_da: Int
+  bwd_lora_dx: Int
+  bwd_ce_loss: Int
+  adamw_step: Int
+}
+
+fn load_vk_train_kernels() -> VkTrainKernels ! Str uses ffi {
+  Ok(VkTrainKernels{
+    lora_a: load_pipe("lora_a", SPV_LORA_A, 3, 3)?,
+    lora_b: load_pipe("lora_b", SPV_LORA_B, 3, 5)?,
+    silu_mul: load_pipe("silu_mul", SPV_SILU_MUL, 3, 1)?,
+    bwd_rmsnorm: load_pipe("bwd_rmsnorm", SPV_BWD_RMSNORM, 4, 4)?,
+    bwd_swiglu: load_pipe("bwd_swiglu", SPV_BWD_SWIGLU, 5, 1)?,
+    bwd_q4_sig_mul: load_pipe("bwd_q4_sig_mul", SPV_BWD_Q4_SIG_MUL, 5, 1)?,
+    bwd_q4_grms: load_pipe("bwd_q4_grms", SPV_BWD_Q4_GRMS, 4, 4)?,
+    bwd_gnorm_gated: load_pipe("bwd_gnorm_gated", SPV_BWD_GNORM_GATED, 6, 4)?,
+    bwd_lora_dh: load_pipe("bwd_lora_dh", SPV_BWD_LORA_DH, 3, 3)?,
+    bwd_lora_db: load_pipe("bwd_lora_db", SPV_BWD_LORA_DB, 3, 4)?,
+    bwd_lora_da: load_pipe("bwd_lora_da", SPV_BWD_LORA_DA, 3, 3)?,
+    bwd_lora_dx: load_pipe("bwd_lora_dx", SPV_BWD_LORA_DX, 3, 3)?,
+    bwd_ce_loss: load_pipe("bwd_ce_loss", SPV_BWD_CE_LOSS, 5, 3)?,
+    adamw_step: load_pipe("adamw_step", SPV_ADAMW_STEP, 4, 9)?,
+  })
+}
+
+fn free_vk_train_kernels(tk: VkTrainKernels) uses ffi {
+  vk.xv_free(tk.lora_a)
+  vk.xv_free(tk.lora_b)
+  vk.xv_free(tk.silu_mul)
+  vk.xv_free(tk.bwd_rmsnorm)
+  vk.xv_free(tk.bwd_swiglu)
+  vk.xv_free(tk.bwd_q4_sig_mul)
+  vk.xv_free(tk.bwd_q4_grms)
+  vk.xv_free(tk.bwd_gnorm_gated)
+  vk.xv_free(tk.bwd_lora_dh)
+  vk.xv_free(tk.bwd_lora_db)
+  vk.xv_free(tk.bwd_lora_da)
+  vk.xv_free(tk.bwd_lora_dx)
+  vk.xv_free(tk.bwd_ce_loss)
+  vk.xv_free(tk.adamw_step)
+}
+
+fn dispatch_vk_bwd_rmsnorm(
+  tk: VkTrainKernels,
+  x: Int,
+  w: Int,
+  dy: Int,
+  dx: Int,
+  t_len: Int,
+  dim: Int,
+  eps: Float,
+  plus_one: Bool,
+) -> Int uses ffi {
+  dispatch(tk.bwd_rmsnorm, [x, w, dy, dx], t_len, 1, 1, [u32(t_len), u32(dim), f32_bits(eps), u32(if plus_one { 1 } else { 0 })])
+}
+
+fn dispatch_vk_bwd_swiglu(
+  tk: VkTrainKernels,
+  g: Int,
+  u: Int,
+  dy: Int,
+  dg: Int,
+  du: Int,
+  n: Int,
+) -> Int uses ffi {
+  dispatch(tk.bwd_swiglu, [g, u, dy, dg, du], div_ceil(n, 256), 1, 1, [u32(n)])
+}
+
+fn dispatch_vk_bwd_q4_sig_mul(
+  tk: VkTrainKernels,
+  a: Int,
+  b: Int,
+  dy: Int,
+  da: Int,
+  db: Int,
+  n: Int,
+) -> Int uses ffi {
+  dispatch(tk.bwd_q4_sig_mul, [a, b, dy, da, db], div_ceil(n, 256), 1, 1, [u32(n)])
+}
+
+fn dispatch_vk_bwd_q4_grms(
+  tk: VkTrainKernels,
+  x: Int,
+  w: Int,
+  dy: Int,
+  dx: Int,
+  t_len: Int,
+  dim: Int,
+  hc: Int,
+  eps: Float,
+) -> Int uses ffi {
+  dispatch(tk.bwd_q4_grms, [x, w, dy, dx], t_len * hc, 1, 1, [u32(t_len), u32(dim), u32(hc), f32_bits(eps)])
+}
+
+fn dispatch_vk_bwd_gnorm_gated(
+  tk: VkTrainKernels,
+  y: Int,
+  z: Int,
+  w: Int,
+  dout: Int,
+  dy: Int,
+  dz: Int,
+  n_rows: Int,
+  dv: Int,
+  eps: Float,
+  use_sigmoid: Bool,
+) -> Int uses ffi {
+  dispatch(
+    tk.bwd_gnorm_gated,
+    [y, z, w, dout, dy, dz],
+    n_rows,
+    1,
+    1,
+    [u32(n_rows), u32(dv), f32_bits(eps), u32(if use_sigmoid { 1 } else { 0 })],
+  )
+}
+
+/// Forward LoRA addition (MLX layout `A[d_in, rank]`, `B[rank, d_out]`):
+///   `h[T, R] = x[T, d_in] @ A[d_in, R]`
+///   `y[T, d_out] += scale * h[T, R] @ B[R, d_out]`
+fn dispatch_vk_lora_fwd(
+  tk: VkTrainKernels,
+  x: Int,
+  a: Int,
+  b: Int,
+  h: Int,
+  y: Int,
+  t_len: Int,
+  d_in: Int,
+  d_out: Int,
+  rank: Int,
+  scale: Float,
+) -> Int uses ffi {
+  let r1 = dispatch(tk.lora_a, [x, a, h], rank, t_len, 1, [u32(d_in), u32(rank), u32(0)])
+  if r1 < 0 {
+    return r1
+  }
+  let tot = t_len * d_out
+  dispatch(tk.lora_b, [h, b, y], div_ceil(tot, 64), 1, 1, [u32(d_out), u32(rank), f32_bits(scale), u32(0), u32(tot)])
+}
+
+/// Backward LoRA pass (MLX layout `A[d_in, rank]`, `B[rank, d_out]`):
+///   Optionally recomputes `h = x @ A` (if `recompute_h`), then computes:
+///   `dh = scale * dy @ B^T`, `dB += scale * h^T @ dy`, `dA += x^T @ dh`,
+///   and (if `accum_dx`) `dx += dh @ A^T`.
+fn dispatch_vk_lora_bwd(
+  tk: VkTrainKernels,
+  x: Int,
+  a: Int,
+  b: Int,
+  h: Int,
+  dy: Int,
+  dh: Int,
+  da: Int,
+  db: Int,
+  dx: Int,
+  t_len: Int,
+  d_in: Int,
+  d_out: Int,
+  rank: Int,
+  scale: Float,
+  recompute_h: Bool,
+  accum_dx: Bool,
+) -> Int uses ffi {
+  if recompute_h {
+    let r0 = dispatch(tk.lora_a, [x, a, h], rank, t_len, 1, [u32(d_in), u32(rank), u32(0)])
+    if r0 < 0 {
+      return r0
+    }
+  }
+  let r1 = dispatch(tk.bwd_lora_dh, [dy, b, dh], rank, t_len, 1, [u32(d_out), u32(rank), f32_bits(scale)])
+  if r1 < 0 {
+    return r1
+  }
+  let r2 = dispatch(tk.bwd_lora_db, [h, dy, db], div_ceil(rank * d_out, 64), 1, 1, [u32(t_len), u32(rank), u32(d_out), f32_bits(scale)])
+  if r2 < 0 {
+    return r2
+  }
+  let r3 = dispatch(tk.bwd_lora_da, [x, dh, da], div_ceil(d_in * rank, 64), 1, 1, [u32(t_len), u32(d_in), u32(rank)])
+  if r3 < 0 {
+    return r3
+  }
+  if accum_dx {
+    return dispatch(tk.bwd_lora_dx, [dh, a, dx], div_ceil(t_len * d_in, 64), 1, 1, [u32(t_len), u32(d_in), u32(rank)])
+  }
+  0
+}
+
+fn dispatch_vk_bwd_ce_loss(
+  tk: VkTrainKernels,
+  logits: Int,
+  targets: Int,
+  mask: Int,
+  dlogits: Int,
+  losses: Int,
+  t_len: Int,
+  vocab: Int,
+  inv_sup: Float,
+) -> Int uses ffi {
+  dispatch(tk.bwd_ce_loss, [logits, targets, mask, dlogits, losses], t_len, 1, 1, [u32(t_len), u32(vocab), f32_bits(inv_sup)])
+}
+
+fn dispatch_vk_adamw(
+  tk: VkTrainKernels,
+  w: Int,
+  grad: Int,
+  m: Int,
+  v: Int,
+  n: Int,
+  lr: Float,
+  beta1: Float,
+  beta2: Float,
+  eps: Float,
+  wd: Float,
+  step: Int,
+  grad_scale: Float,
+) -> Int uses ffi {
+  let bc1_inv = 1.0 / (1.0 - beta1.pow(Float(step)))
+  let bc2_inv = 1.0 / (1.0 - beta2.pow(Float(step)))
+  dispatch(
+    tk.adamw_step,
+    [w, grad, m, v],
+    div_ceil(n, 256),
+    1,
+    1,
+    [
+      u32(n),
+      f32_bits(lr),
+      f32_bits(beta1),
+      f32_bits(beta2),
+      f32_bits(eps),
+      f32_bits(wd),
+      f32_bits(bc1_inv),
+      f32_bits(bc2_inv),
+      f32_bits(grad_scale),
+    ],
+  )
+}
+
+/// GPU-resident trainable LoRA adapter pair (`A[d_in, rank]`, `B[rank, d_out]`)
+/// with persistent gradient buffers, AdamW moments, and activation scratch.
+struct VkLoraParam {
+  d_in: Int
+  d_out: Int
+  rank: Int
+  scale: Float
+  a: Int
+  b: Int
+  da: Int
+  db: Int
+  ma: Int
+  va: Int
+  mb: Int
+  vb: Int
+  h: Int
+  dh: Int
+}
+
+struct VkAdamWConfig {
+  lr: Float
+  beta1: Float
+  beta2: Float
+  eps: Float
+  wd: Float
+}
+
+fn vk_lora_param_new(
+  d_in: Int,
+  d_out: Int,
+  rank: Int,
+  scale: Float,
+  max_t: Int,
+  init_a: List[Float32],
+  init_b: List[Float32],
+) -> VkLoraParam ! Str uses ffi {
+  let na = d_in * rank
+  let nb = rank * d_out
+  if init_a.len() != na {
+    return Err("vk_lora_param_new: init_a len ${init_a.len()} != ${na}")
+  }
+  if init_b.len() != nb {
+    return Err("vk_lora_param_new: init_b len ${init_b.len()} != ${nb}")
+  }
+  let a = upload_f32(init_a)?
+  let b = upload_f32(init_b)?
+  let da = alloc_f32(na)?
+  let db = alloc_f32(nb)?
+  let ma = alloc_f32(na)?
+  let va = alloc_f32(na)?
+  let mb = alloc_f32(nb)?
+  let vb = alloc_f32(nb)?
+  let h = alloc_f32(max_t * rank)?
+  let dh = alloc_f32(max_t * rank)?
+  vk.xv_zero(da)
+  vk.xv_zero(db)
+  vk.xv_zero(ma)
+  vk.xv_zero(va)
+  vk.xv_zero(mb)
+  vk.xv_zero(vb)
+  Ok(VkLoraParam{
+    d_in: d_in,
+    d_out: d_out,
+    rank: rank,
+    scale: scale,
+    a: a,
+    b: b,
+    da: da,
+    db: db,
+    ma: ma,
+    va: va,
+    mb: mb,
+    vb: vb,
+    h: h,
+    dh: dh,
+  })
+}
+
+fn vk_lora_param_zero_grad(p: VkLoraParam) uses ffi {
+  vk.xv_zero(p.da)
+  vk.xv_zero(p.db)
+}
+
+fn vk_lora_param_step(tk: VkTrainKernels, p: VkLoraParam, cfg: VkAdamWConfig, step: Int, grad_scale: Float) -> Int uses ffi {
+  let r1 = dispatch_vk_adamw(tk, p.a, p.da, p.ma, p.va, p.d_in * p.rank, cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, cfg.wd, step, grad_scale)
+  if r1 < 0 {
+    return r1
+  }
+  dispatch_vk_adamw(tk, p.b, p.db, p.mb, p.vb, p.rank * p.d_out, cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, cfg.wd, step, grad_scale)
+}
+
+fn vk_lora_param_free(p: VkLoraParam) uses ffi {
+  vk.xv_free(p.a)
+  vk.xv_free(p.b)
+  vk.xv_free(p.da)
+  vk.xv_free(p.db)
+  vk.xv_free(p.ma)
+  vk.xv_free(p.va)
+  vk.xv_free(p.mb)
+  vk.xv_free(p.vb)
+  vk.xv_free(p.h)
+  vk.xv_free(p.dh)
+}

@@ -1,0 +1,52 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// xo:kernel bwd_lora_dh
+
+// LoRA backward step 1 (MLX layout B[R, N]):
+//   dh[t * R + r] = scale * sum_{n=0..N-1} dy[t * N + n] * B[r * N + n]
+// Dispatch: gx = R, gy = T, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufDY { float dy[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float b[]; };
+layout(set = 0, binding = 2) writeonly buffer BufDH { float dh[]; };
+
+layout(push_constant) uniform Params {
+  uint N;
+  uint R;
+  uint scale_bits;
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  return s_red[0];
+}
+
+void main() {
+  uint r = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (r >= p.R) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint dyb = t * p.N;
+  uint bb = r * p.N;
+  float acc = 0.0;
+  for (uint n = tid; n < p.N; n += 64u) {
+    acc = fma(dy[dyb + n], b[bb + n], acc);
+  }
+  float sum = wg_sum(acc);
+  if (tid == 0u) {
+    dh[t * p.R + r] = uintBitsToFloat(p.scale_bits) * sum;
+  }
+}

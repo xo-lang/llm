@@ -1,0 +1,492 @@
+// Vulkan LoRA training kernel parity, ADR 0770 GLSL checking, and end-to-end GPU SFT convergence tests.
+use c "xovulkan.h" link "libxovulkan.a" as vk
+
+const COMP_BWD_SWIGLU: Str = embed("shaders/bwd_swiglu.comp")
+const COMP_BWD_Q4_SIG_MUL: Str = embed("shaders/bwd_q4_sig_mul.comp")
+const COMP_BWD_Q4_GRMS: Str = embed("shaders/bwd_q4_grms.comp")
+const COMP_BWD_GNORM_GATED: Str = embed("shaders/bwd_gnorm_gated.comp")
+const COMP_BWD_LORA_DH: Str = embed("shaders/bwd_lora_dh.comp")
+const COMP_BWD_LORA_DB: Str = embed("shaders/bwd_lora_db.comp")
+const COMP_BWD_LORA_DA: Str = embed("shaders/bwd_lora_da.comp")
+const COMP_BWD_LORA_DX: Str = embed("shaders/bwd_lora_dx.comp")
+const COMP_BWD_CE_LOSS: Str = embed("shaders/bwd_ce_loss.comp")
+const COMP_ADAMW_STEP: Str = embed("shaders/adamw_step.comp")
+
+struct VkTrainCompPipes {
+  p_bwd_swiglu: Int
+  p_bwd_q4_sig_mul: Int
+  p_bwd_q4_grms: Int
+  p_bwd_gnorm_gated: Int
+  p_bwd_lora_dh: Int
+  p_bwd_lora_db: Int
+  p_bwd_lora_da: Int
+  p_bwd_lora_dx: Int
+  p_bwd_ce_loss: Int
+  p_adamw_step: Int
+}
+
+fn verify_vk_train_glsl_sigs_compile_time(x: Int) -> Int {
+  let pipes = VkTrainCompPipes{
+    p_bwd_swiglu: vk_comp_sig_handle(COMP_BWD_SWIGLU),
+    p_bwd_q4_sig_mul: vk_comp_sig_handle(COMP_BWD_Q4_SIG_MUL),
+    p_bwd_q4_grms: vk_comp_sig_handle(COMP_BWD_Q4_GRMS),
+    p_bwd_gnorm_gated: vk_comp_sig_handle(COMP_BWD_GNORM_GATED),
+    p_bwd_lora_dh: vk_comp_sig_handle(COMP_BWD_LORA_DH),
+    p_bwd_lora_db: vk_comp_sig_handle(COMP_BWD_LORA_DB),
+    p_bwd_lora_da: vk_comp_sig_handle(COMP_BWD_LORA_DA),
+    p_bwd_lora_dx: vk_comp_sig_handle(COMP_BWD_LORA_DX),
+    p_bwd_ce_loss: vk_comp_sig_handle(COMP_BWD_CE_LOSS),
+    p_adamw_step: vk_comp_sig_handle(COMP_ADAMW_STEP),
+  }
+  var acc = 0
+  acc += vk_comp_sig_call(pipes.p_bwd_swiglu, [x, x, x, x, x], [u32(16)])
+  acc += vk_comp_sig_call(pipes.p_bwd_q4_sig_mul, [x, x, x, x, x], [u32(16)])
+  acc += vk_comp_sig_call(pipes.p_bwd_q4_grms, [x, x, x, x], [u32(2), u32(8), u32(3), f32_bits(1e-6)])
+  acc += vk_comp_sig_call(pipes.p_bwd_gnorm_gated, [x, x, x, x, x, x], [u32(2), u32(8), f32_bits(1e-6), u32(0)])
+  acc += vk_comp_sig_call(pipes.p_bwd_lora_dh, [x, x, x], [u32(32), u32(4), f32_bits(2.0)])
+  acc += vk_comp_sig_call(pipes.p_bwd_lora_db, [x, x, x], [u32(4), u32(4), u32(32), f32_bits(2.0)])
+  acc += vk_comp_sig_call(pipes.p_bwd_lora_da, [x, x, x], [u32(4), u32(16), u32(4)])
+  acc += vk_comp_sig_call(pipes.p_bwd_lora_dx, [x, x, x], [u32(4), u32(16), u32(4)])
+  acc += vk_comp_sig_call(pipes.p_bwd_ce_loss, [x, x, x, x, x], [u32(4), u32(32), f32_bits(0.5)])
+  acc += vk_comp_sig_call(
+    pipes.p_adamw_step,
+    [x, x, x, x],
+    [
+      u32(64),
+      f32_bits(1e-3),
+      f32_bits(0.9),
+      f32_bits(0.999),
+      f32_bits(1e-8),
+      f32_bits(0.01),
+      f32_bits(10.0),
+      f32_bits(1000.0),
+      f32_bits(1.0),
+    ],
+  )
+  acc
+}
+
+fn vk_test_sigmoid(x: Float) -> Float {
+  1.0 / (1.0 + (-x).exp())
+}
+
+test "ADR 0770 Vulkan training GLSL .comp and SPIR-V .spv signature verification" {
+  expect(COMP_BWD_SWIGLU.contains("// xo:kernel bwd_swiglu")) == true
+  expect(COMP_BWD_Q4_SIG_MUL.contains("// xo:kernel bwd_q4_sig_mul")) == true
+  expect(COMP_BWD_Q4_GRMS.contains("// xo:kernel bwd_q4_grms")) == true
+  expect(COMP_BWD_GNORM_GATED.contains("// xo:kernel bwd_gnorm_gated")) == true
+  expect(COMP_BWD_LORA_DH.contains("// xo:kernel bwd_lora_dh")) == true
+  expect(COMP_BWD_LORA_DB.contains("// xo:kernel bwd_lora_db")) == true
+  expect(COMP_BWD_LORA_DA.contains("// xo:kernel bwd_lora_da")) == true
+  expect(COMP_BWD_LORA_DX.contains("// xo:kernel bwd_lora_dx")) == true
+  expect(COMP_BWD_CE_LOSS.contains("// xo:kernel bwd_ce_loss")) == true
+  expect(COMP_ADAMW_STEP.contains("// xo:kernel adamw_step")) == true
+  expect(verify_vk_train_glsl_sigs_compile_time(1) > 0) == true
+}
+
+test "Vulkan compiler-derived bwd_swiglu and bwd_q4_sig_mul parity" {
+  let tk = match load_vk_train_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  let n = 37
+  let gv = test_gen(n, 701)
+  let uv = test_gen(n, 702)
+  let dyv = test_gen(n, 703)
+  let bg = vk.xv_buffer(view_of(gv).as_bytes())
+  let bu = vk.xv_buffer(view_of(uv).as_bytes())
+  let bdy = vk.xv_buffer(view_of(dyv).as_bytes())
+  let bdg = vk.xv_alloc(n * 4)
+  let bdu = vk.xv_alloc(n * 4)
+  let bda = vk.xv_alloc(n * 4)
+  let bdb = vk.xv_alloc(n * 4)
+
+  expect(vk.xv_begin() >= 0) == true
+  expect(dispatch_vk_bwd_swiglu(tk, bg, bu, bdy, bdg, bdu, n) >= 0) == true
+  expect(dispatch_vk_bwd_q4_sig_mul(tk, bg, bu, bdy, bda, bdb, n) >= 0) == true
+  expect(vk.xv_commit() >= 0) == true
+
+  let got_dg = vk.xv_read(bdg).view[Float32]()
+  let got_du = vk.xv_read(bdu).view[Float32]()
+  let got_da = vk.xv_read(bda).view[Float32]()
+  let got_db = vk.xv_read(bdb).view[Float32]()
+
+  var max_err = 0.0
+  for i in 0..n {
+    let g = Float(gv[i])
+    let u = Float(uv[i])
+    let dy = Float(dyv[i])
+    let sg = vk_test_sigmoid(g)
+    let want_dg = dy * u * (sg + g * sg * (1.0 - sg))
+    let want_du = dy * g * sg
+    let su = vk_test_sigmoid(u)
+    let want_da = dy * su
+    let want_db = dy * g * su * (1.0 - su)
+    let e1 = (want_dg - Float(got_dg[i])).abs()
+    let e2 = (want_du - Float(got_du[i])).abs()
+    let e3 = (want_da - Float(got_da[i])).abs()
+    let e4 = (want_db - Float(got_db[i])).abs()
+    if e1 > max_err { max_err = e1 }
+    if e2 > max_err { max_err = e2 }
+    if e3 > max_err { max_err = e3 }
+    if e4 > max_err { max_err = e4 }
+  }
+  expect(max_err < 1e-4) == true
+
+  vk.xv_free(bg)
+  vk.xv_free(bu)
+  vk.xv_free(bdy)
+  vk.xv_free(bdg)
+  vk.xv_free(bdu)
+  vk.xv_free(bda)
+  vk.xv_free(bdb)
+  free_vk_train_kernels(tk)
+}
+
+test "Vulkan compiler-derived bwd_q4_grms and bwd_gnorm_gated parity" {
+  let tk = match load_vk_train_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  // 1) bwd_q4_grms: [T=2, HC=3, D=8]
+  let t_len = 2
+  let hc = 3
+  let dim = 8
+  let eps = 1e-6
+  let xv = test_gen(t_len * hc * dim, 711)
+  let wv = test_gen(hc * dim, 712)
+  let dyv = test_gen(t_len * hc * dim, 713)
+  let bx = vk.xv_buffer(view_of(xv).as_bytes())
+  let bw = vk.xv_buffer(view_of(wv).as_bytes())
+  let bdy = vk.xv_buffer(view_of(dyv).as_bytes())
+  let bdx = vk.xv_alloc(t_len * hc * dim * 4)
+
+  expect(vk.xv_begin() >= 0) == true
+  expect(dispatch_vk_bwd_q4_grms(tk, bx, bw, bdy, bdx, t_len, dim, hc, eps) >= 0) == true
+  expect(vk.xv_commit() >= 0) == true
+
+  let got_dx = vk.xv_read(bdx).view[Float32]()
+  var max_grms_err = 0.0
+  for row in 0..t_len * hc {
+    let h = row % hc
+    var ss = 0.0
+    var dot = 0.0
+    for d in 0..dim {
+      let xval = Float(xv[row * dim + d])
+      let wval = Float(wv[h * dim + d])
+      ss += xval * xval
+      dot += Float(dyv[row * dim + d]) * wval * xval
+    }
+    let inv = 1.0 / (ss / Float(dim) + eps).sqrt()
+    let coeff = (dot / Float(dim)) * inv * inv
+    for d in 0..dim {
+      let want = inv * (Float(dyv[row * dim + d]) * Float(wv[h * dim + d]) - Float(xv[row * dim + d]) * coeff)
+      let e = (want - Float(got_dx[row * dim + d])).abs()
+      if e > max_grms_err { max_grms_err = e }
+    }
+  }
+  expect(max_grms_err < 1e-4) == true
+
+  vk.xv_free(bx)
+  vk.xv_free(bw)
+  vk.xv_free(bdy)
+  vk.xv_free(bdx)
+
+  // 2) bwd_gnorm_gated: [N=3, Dv=8] for both SiLU (use_sigmoid=false) and Sigmoid (use_sigmoid=true)
+  let n_rows = 3
+  let dv = 8
+  let yv = test_gen(n_rows * dv, 721)
+  let zv = test_gen(n_rows * dv, 722)
+  let gw = test_gen(dv, 723)
+  let doutv = test_gen(n_rows * dv, 724)
+  let by = vk.xv_buffer(view_of(yv).as_bytes())
+  let bz = vk.xv_buffer(view_of(zv).as_bytes())
+  let bgw = vk.xv_buffer(view_of(gw).as_bytes())
+  let bdout = vk.xv_buffer(view_of(doutv).as_bytes())
+  let bdy_g = vk.xv_alloc(n_rows * dv * 4)
+  let bdz_g = vk.xv_alloc(n_rows * dv * 4)
+
+  for mode in 0..2 {
+    let use_sig = mode == 1
+    expect(vk.xv_begin() >= 0) == true
+    expect(dispatch_vk_bwd_gnorm_gated(tk, by, bz, bgw, bdout, bdy_g, bdz_g, n_rows, dv, eps, use_sig) >= 0) == true
+    expect(vk.xv_commit() >= 0) == true
+
+    let got_dy = vk.xv_read(bdy_g).view[Float32]()
+    let got_dz = vk.xv_read(bdz_g).view[Float32]()
+    var max_gn_err = 0.0
+    for r in 0..n_rows {
+      var ss = 0.0
+      var dot = 0.0
+      for d in 0..dv {
+        let yval = Float(yv[r * dv + d])
+        let zval = Float(zv[r * dv + d])
+        let sz = vk_test_sigmoid(zval)
+        let gate = if use_sig { sz } else { zval * sz }
+        ss += yval * yval
+        dot += Float(doutv[r * dv + d]) * gate * Float(gw[d]) * yval
+      }
+      let inv = 1.0 / (ss / Float(dv) + eps).sqrt()
+      let coeff = (dot / Float(dv)) * inv * inv
+      for d in 0..dv {
+        let yval = Float(yv[r * dv + d])
+        let zval = Float(zv[r * dv + d])
+        let wval = Float(gw[d])
+        let dout = Float(doutv[r * dv + d])
+        let sz = vk_test_sigmoid(zval)
+        let gate = if use_sig { sz } else { zval * sz }
+        let dgate = if use_sig { sz * (1.0 - sz) } else { sz + zval * sz * (1.0 - sz) }
+        let want_dy = inv * (dout * gate * wval - yval * coeff)
+        let want_dz = dout * (yval * inv * wval) * dgate
+        let e1 = (want_dy - Float(got_dy[r * dv + d])).abs()
+        let e2 = (want_dz - Float(got_dz[r * dv + d])).abs()
+        if e1 > max_gn_err { max_gn_err = e1 }
+        if e2 > max_gn_err { max_gn_err = e2 }
+      }
+    }
+    expect(max_gn_err < 1e-4) == true
+  }
+
+  vk.xv_free(by)
+  vk.xv_free(bz)
+  vk.xv_free(bgw)
+  vk.xv_free(bdout)
+  vk.xv_free(bdy_g)
+  vk.xv_free(bdz_g)
+  free_vk_train_kernels(tk)
+}
+
+test "Vulkan LoRA backward and bwd_ce_loss finite-difference parity" {
+  let tk = match load_vk_train_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  let t_len = 4
+  let d_in = 12
+  let rank = 4
+  let d_out = 10
+  let scale = 1.5
+
+  let xv = test_gen(t_len * d_in, 801)
+  let av = test_gen(d_in * rank, 802)
+  let bv = test_gen(rank * d_out, 803)
+  let base_yv = test_gen(t_len * d_out, 804)
+  let targets = [UInt32(2), UInt32(5), UInt32(0), UInt32(7)]
+  let maskv = [Float32(1.0), Float32(1.0), Float32(0.0), Float32(1.0)]
+  let inv_sup = 1.0 / 3.0
+
+  let bx = vk.xv_buffer(view_of(xv).as_bytes())
+  let ba = vk.xv_buffer(view_of(av).as_bytes())
+  let bb = vk.xv_buffer(view_of(bv).as_bytes())
+  let by = vk.xv_buffer(view_of(base_yv).as_bytes())
+  let btgt = vk.xv_buffer(view_of(targets).as_bytes())
+  let bmask = vk.xv_buffer(view_of(maskv).as_bytes())
+  let bh = vk.xv_alloc(t_len * rank * 4)
+  let bdh = vk.xv_alloc(t_len * rank * 4)
+  let bdy = vk.xv_alloc(t_len * d_out * 4)
+  let bloss = vk.xv_alloc(t_len * 4)
+  let bda = vk.xv_alloc(d_in * rank * 4)
+  let bdb = vk.xv_alloc(rank * d_out * 4)
+  let bdx = vk.xv_alloc(t_len * d_in * 4)
+  vk.xv_zero(bda)
+  vk.xv_zero(bdb)
+  vk.xv_zero(bdx)
+
+  expect(vk.xv_begin() >= 0) == true
+  expect(dispatch_vk_lora_fwd(tk, bx, ba, bb, bh, by, t_len, d_in, d_out, rank, scale) >= 0) == true
+  expect(dispatch_vk_bwd_ce_loss(tk, by, btgt, bmask, bdy, bloss, t_len, d_out, inv_sup) >= 0) == true
+  expect(dispatch_vk_lora_bwd(tk, bx, ba, bb, bh, bdy, bdh, bda, bdb, bdx, t_len, d_in, d_out, rank, scale, false, true) >= 0) == true
+  expect(vk.xv_commit() >= 0) == true
+
+  let got_da = vk.xv_read(bda).view[Float32]()
+  let got_db = vk.xv_read(bdb).view[Float32]()
+  let got_dx = vk.xv_read(bdx).view[Float32]()
+  let got_losses = vk.xv_read(bloss).view[Float32]()
+
+  // Pure-CPU exact forward loss helper for finite differences.
+  let eval_loss = fn(x_arr: List[Float32], a_arr: List[Float32], b_arr: List[Float32]) -> Float {
+    var total_loss = 0.0
+    for t in 0..t_len {
+      if Float(maskv[t]) == 0.0 {
+        continue
+      }
+      var h_row: List[Float] = []
+      for r in 0..rank {
+        var s = 0.0
+        for k in 0..d_in {
+          s += Float(x_arr[t * d_in + k]) * Float(a_arr[k * rank + r])
+        }
+        h_row.push(s)
+      }
+      var logits: List[Float] = []
+      var mx = -1e30
+      for o in 0..d_out {
+        var acc = 0.0
+        for r in 0..rank {
+          acc += h_row[r] * Float(b_arr[r * d_out + o])
+        }
+        let z = Float(base_yv[t * d_out + o]) + scale * acc
+        if z > mx { mx = z }
+        logits.push(z)
+      }
+      var sum_e = 0.0
+      for o in 0..d_out {
+        sum_e += (logits[o] - mx).exp()
+      }
+      let lse = mx + sum_e.log()
+      total_loss += (lse - logits[Int(targets[t])]) * inv_sup
+    }
+    total_loss
+  }
+
+  let ref_loss = eval_loss(xv, av, bv)
+  let gpu_loss = (Float(got_losses[0]) + Float(got_losses[1]) + Float(got_losses[2]) + Float(got_losses[3])) * inv_sup
+  expect((ref_loss - gpu_loss).abs() < 1e-4) == true
+  expect(Float(got_losses[2]).abs() < 1e-6) == true
+
+  let eps = 1e-3
+  var max_fd_err = 0.0
+  // Check dA via central finite differences
+  for idx in 0..d_in * rank {
+    var ap = av.clone()
+    var am = av.clone()
+    ap[idx] = Float32(Float(ap[idx]) + eps)
+    am[idx] = Float32(Float(am[idx]) - eps)
+    let fd = (eval_loss(xv, ap, bv) - eval_loss(xv, am, bv)) / (2.0 * eps)
+    let e = (fd - Float(got_da[idx])).abs()
+    if e > max_fd_err { max_fd_err = e }
+  }
+  // Check dB via central finite differences
+  for idx in 0..rank * d_out {
+    var bp = bv.clone()
+    var bm = bv.clone()
+    bp[idx] = Float32(Float(bp[idx]) + eps)
+    bm[idx] = Float32(Float(bm[idx]) - eps)
+    let fd = (eval_loss(xv, av, bp) - eval_loss(xv, av, bm)) / (2.0 * eps)
+    let e = (fd - Float(got_db[idx])).abs()
+    if e > max_fd_err { max_fd_err = e }
+  }
+  // Check dx via central finite differences (sample across tokens)
+  for idx in 0..t_len * d_in {
+    var xp = xv.clone()
+    var xm = xv.clone()
+    xp[idx] = Float32(Float(xp[idx]) + eps)
+    xm[idx] = Float32(Float(xm[idx]) - eps)
+    let fd = (eval_loss(xp, av, bv) - eval_loss(xm, av, bv)) / (2.0 * eps)
+    let e = (fd - Float(got_dx[idx])).abs()
+    if e > max_fd_err { max_fd_err = e }
+  }
+  expect(max_fd_err < 1e-3) == true
+
+  vk.xv_free(bx)
+  vk.xv_free(ba)
+  vk.xv_free(bb)
+  vk.xv_free(by)
+  vk.xv_free(btgt)
+  vk.xv_free(bmask)
+  vk.xv_free(bh)
+  vk.xv_free(bdh)
+  vk.xv_free(bdy)
+  vk.xv_free(bloss)
+  vk.xv_free(bda)
+  vk.xv_free(bdb)
+  vk.xv_free(bdx)
+  free_vk_train_kernels(tk)
+}
+
+test "Vulkan end-to-end LoRA + AdamW SFT loss convergence on GPU" {
+  let tk = match load_vk_train_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  let t_len = 4
+  let d_in = 16
+  let rank = 4
+  let d_out = 8
+  let scale = 2.0
+
+  let xv = test_gen(t_len * d_in, 901)
+  let init_a = test_gen(d_in * rank, 902)
+  var init_b: List[Float32] = []
+  for _ in 0..rank * d_out {
+    init_b.push(Float32(0.0))
+  }
+  let base_yv = test_gen(t_len * d_out, 903)
+  let targets = [UInt32(1), UInt32(3), UInt32(6), UInt32(2)]
+  let maskv = [Float32(1.0), Float32(1.0), Float32(1.0), Float32(1.0)]
+  let inv_sup = 0.25
+
+  let param = match vk_lora_param_new(d_in, d_out, rank, scale, t_len, init_a, init_b) {
+    Ok(p) => p
+    Err(e) => {
+      expect(e) == ""
+      free_vk_train_kernels(tk)
+      return
+    }
+  }
+  let cfg = VkAdamWConfig{
+    lr: 0.05,
+    beta1: 0.9,
+    beta2: 0.999,
+    eps: 1e-8,
+    wd: 0.01,
+  }
+
+  let bx = vk.xv_buffer(view_of(xv).as_bytes())
+  let bbase = vk.xv_buffer(view_of(base_yv).as_bytes())
+  let by = vk.xv_alloc(t_len * d_out * 4)
+  let btgt = vk.xv_buffer(view_of(targets).as_bytes())
+  let bmask = vk.xv_buffer(view_of(maskv).as_bytes())
+  let bdy = vk.xv_alloc(t_len * d_out * 4)
+  let bloss = vk.xv_alloc(t_len * 4)
+  let bdx = vk.xv_alloc(t_len * d_in * 4)
+
+  var first_loss = 0.0
+  var last_loss = 0.0
+  for step in 1..21 {
+    vk.xv_copy(by, bbase, t_len * d_out * 4)
+    vk_lora_param_zero_grad(param)
+    expect(vk.xv_begin() >= 0) == true
+    expect(dispatch_vk_lora_fwd(tk, bx, param.a, param.b, param.h, by, t_len, d_in, d_out, rank, scale) >= 0) == true
+    expect(dispatch_vk_bwd_ce_loss(tk, by, btgt, bmask, bdy, bloss, t_len, d_out, inv_sup) >= 0) == true
+    expect(dispatch_vk_lora_bwd(tk, bx, param.a, param.b, param.h, bdy, param.dh, param.da, param.db, bdx, t_len, d_in, d_out, rank, scale, false, false) >= 0) == true
+    expect(vk_lora_param_step(tk, param, cfg, step, 1.0) >= 0) == true
+    expect(vk.xv_commit() >= 0) == true
+
+    let lv = vk.xv_read(bloss).view[Float32]()
+    var avg = 0.0
+    for t in 0..t_len {
+      avg += Float(lv[t]) * inv_sup
+    }
+    if step == 1 {
+      first_loss = avg
+    }
+    last_loss = avg
+  }
+
+  expect(first_loss > 1.0) == true
+  expect(last_loss < first_loss * 0.25) == true
+
+  vk.xv_free(bx)
+  vk.xv_free(bbase)
+  vk.xv_free(by)
+  vk.xv_free(btgt)
+  vk.xv_free(bmask)
+  vk.xv_free(bdy)
+  vk.xv_free(bloss)
+  vk.xv_free(bdx)
+  vk_lora_param_free(param)
+  free_vk_train_kernels(tk)
+}

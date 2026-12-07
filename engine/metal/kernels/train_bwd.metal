@@ -208,7 +208,9 @@ static inline float wg_sum_bwd_rmsnorm(float v, threadgroup float *s_red, uint l
     if (lane == 0u) s_red[0] = t;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  return s_red[0];
+  float res = s_red[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return res;
 }
 
 kernel void bwd_rmsnorm(

@@ -1,0 +1,99 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// xo:kernel bwd_ce_loss
+
+// Fused Masked Cross-Entropy Forward + Backward (SFT):
+//   logits:  [T, V] float
+//   targets: [T]    uint
+//   mask:    [T]    float (1.0 supervised, 0.0 masked)
+//   dlogits: [T, V] float = (softmax - onehot) * mask[t] * inv_sup
+//   losses:  [T]    float = -log(softmax[target]) * mask[t]
+// Dispatch: gx = T, gy = 1, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufLogits { float logits[]; };
+layout(set = 0, binding = 1) readonly buffer BufTargets { uint targets[]; };
+layout(set = 0, binding = 2) readonly buffer BufMask { float mask[]; };
+layout(set = 0, binding = 3) writeonly buffer BufDLogits { float dlogits[]; };
+layout(set = 0, binding = 4) writeonly buffer BufLosses { float losses[]; };
+
+layout(push_constant) uniform Params {
+  uint T;
+  uint V;
+  uint inv_sup_bits;
+} p;
+
+shared float s_red[8];
+
+float wg_max(float v) {
+  float m = subgroupMax(v);
+  if (gl_NumSubgroups == 1u) return m;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = m;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : -3.402823466e+38;
+    t = subgroupMax(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  float res = s_red[0];
+  barrier();
+  return res;
+}
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  float res = s_red[0];
+  barrier();
+  return res;
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint lid = gl_LocalInvocationID.x;
+  if (row >= p.T || p.V == 0u) return;
+
+  uint row_off = row * p.V;
+  float m = mask[row];
+  if (m == 0.0) {
+    for (uint v = lid; v < p.V; v += 64u) {
+      dlogits[row_off + v] = 0.0;
+    }
+    if (lid == 0u) losses[row] = 0.0;
+    return;
+  }
+
+  float mx = -3.402823466e+38;
+  for (uint v = lid; v < p.V; v += 64u) {
+    mx = max(mx, logits[row_off + v]);
+  }
+  mx = wg_max(mx);
+
+  float sum_e = 0.0;
+  for (uint v = lid; v < p.V; v += 64u) {
+    sum_e += exp(logits[row_off + v] - mx);
+  }
+  sum_e = wg_sum(sum_e);
+  float lse = mx + log(sum_e);
+  uint tgt = targets[row];
+  float scale = m * uintBitsToFloat(p.inv_sup_bits);
+
+  for (uint v = lid; v < p.V; v += 64u) {
+    float prob = exp(logits[row_off + v] - lse);
+    float g = (v == tgt) ? (prob - 1.0) : prob;
+    dlogits[row_off + v] = g * scale;
+  }
+  if (lid == 0u) {
+    float tgt_logit = (tgt < p.V) ? logits[row_off + tgt] : 0.0;
+    losses[row] = (lse - tgt_logit) * m;
+  }
+}
