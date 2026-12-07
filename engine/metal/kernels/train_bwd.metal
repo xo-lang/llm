@@ -29,6 +29,11 @@ static inline float tb_silu(float x) {
 //    p = [T, V, as_type<uint>(inv_sup)]
 //    Dispatch: grid = (T * 32, 1, 1), tg = (32, 1, 1) — 1 SIMD group per token.
 // ============================================================================
+// xo:shape logits: [T, V]
+// xo:shape targets: [T]
+// xo:shape mask: [T]
+// xo:shape dlogits: [T, V]
+// xo:shape losses: [T]
 kernel void bwd_ce_loss(
     device const float *logits   [[buffer(0)]],
     device const uint  *targets  [[buffer(1)]],
@@ -217,6 +222,10 @@ static inline float wg_sum_bwd_rmsnorm(float v, threadgroup float *s_red, uint l
   return res;
 }
 
+// xo:shape x: [T, D]
+// xo:shape w: [D]
+// xo:shape dy: [T, D]
+// xo:shape dx: [T, D]
 kernel void bwd_rmsnorm(
     device const float *x [[buffer(0)]],
     device const float *w [[buffer(1)]],
@@ -281,6 +290,11 @@ kernel void bwd_rmsnorm(
 //    Fused multi-output VJP computing both `dg` and `du` in one pass.
 //    p = [N]
 // ============================================================================
+// xo:shape g: [N]
+// xo:shape u: [N]
+// xo:shape dy: [N]
+// xo:shape dg: [N]
+// xo:shape du: [N]
 kernel void bwd_swiglu(
     device const float *g [[buffer(0)]],
     device const float *u [[buffer(1)]],
@@ -361,6 +375,9 @@ kernel void bwd_rope(
 
 // Apple M5 NAX `matmul2d` h[T, R] = x[T, D_in] @ A[R, D_in]^T.
 // Dispatch: run_tile(64, 32) -> M = T, N = R. p = [T, D_in, R]
+// xo:shape x: [T, D_in]
+// xo:shape A: [R, D_in]
+// xo:shape h: [T, R]
 kernel void bwd_lora_h(
     device const float *x [[buffer(0)]],
     device const float *A [[buffer(1)]],
@@ -383,6 +400,9 @@ kernel void bwd_lora_h(
 
 // Apple M5 NAX `matmul2d` dh[T, R] = scale * (dy[T, D_out] @ B[D_out, R]).
 // Dispatch: run_tile(64, 32) -> M = T, N = R. p = [T, D_out, R, as_type<uint>(scale)]
+// xo:shape dy: [T, D_out]
+// xo:shape B: [D_out, R]
+// xo:shape dh: [T, R]
 kernel void bwd_lora_dh(
     device const float *dy [[buffer(0)]],
     device const float *B  [[buffer(1)]],
@@ -412,6 +432,9 @@ kernel void bwd_lora_dh(
 
 // dB[D_out, R] += scale * (dy[T, D_out]^T @ h[T, R]). p = [T, D_out, R, as_type<uint>(scale)]
 // Dispatch: run_tile(32, 32) -> M = D_out, N = R
+// xo:shape dy: [T, D_out]
+// xo:shape h: [T, R]
+// xo:shape dB: [D_out, R]
 kernel void bwd_lora_db(
     device const float *dy [[buffer(0)]],
     device const float *h  [[buffer(1)]],
@@ -445,6 +468,9 @@ kernel void bwd_lora_db(
 
 // dA[R, D_in] += dh[T, R]^T @ x[T, D_in]. p = [T, D_in, R]
 // Dispatch: run_tile(32, 32) -> M = R, N = D_in
+// xo:shape dh: [T, R]
+// xo:shape x: [T, D_in]
+// xo:shape dA: [R, D_in]
 kernel void bwd_lora_da(
     device const float *dh [[buffer(0)]],
     device const float *x  [[buffer(1)]],
@@ -470,6 +496,9 @@ kernel void bwd_lora_da(
 
 // dx[T, D_in] += dh[T, R] @ A[R, D_in]. p = [T, D_in, R]
 // Dispatch: run_tile64 -> M = T, N = D_in
+// xo:shape dh: [T, R]
+// xo:shape A: [R, D_in]
+// xo:shape dx: [T, D_in]
 kernel void bwd_lora_dx(
     device const float *dh [[buffer(0)]],
     device const float *A  [[buffer(1)]],

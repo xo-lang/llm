@@ -120,10 +120,13 @@ fn cpu_sapo_loss(
 }
 
 test "train_bwd.metal declares exact kernels train_ops.xo loads and all compile on Metal" {
-  expect(kernel_names(K_TRAIN_BWD).sort()) == asked_names(TRAIN_OPS_XO).sort()
+  expect((kernel_names(K_TRAIN_BWD) + kernel_names(K_TRAIN_DERIVED)).sort()) == asked_names(TRAIN_OPS_XO).sort()
   let ks = load_train_bwd_kernels()?
   expect(ks.ce_loss > 0) == true
   expect(ks.adamw > 0) == true
+  let dks = load_train_derived_kernels()?
+  expect(dks.fwd_softmax > 0) == true
+  expect(dks.fwd_matmul > 0) == true
 }
 
 test "GPU bwd_ce_loss and bwd_grpo_loss match finite-difference gradients" {
@@ -549,4 +552,107 @@ test "GPU compiler-derived fwd_rmsnorm + bwd_rmsnorm match CPU reference and FD 
     }
     expect(max_abs_diff(got_dx, fd_dx) < 0.001) == true
   }
+}
+
+test "train_derived.metal: GPU finite-diff parity for compiler-derived softmax and Metal 4 NAX matmul" {
+  let dks = load_train_derived_kernels()?
+
+  // 1. Subgroup-max/sum fwd_softmax & bwd_softmax finite-difference parity on real GPU
+  let t_len = 3
+  let v_dim = 19
+  var x: List[Float] = []
+  var dy: List[Float] = []
+  for i in 0..(t_len * v_dim) {
+    x.push(Float((i * 17) % 41 - 20) * 0.11)
+    dy.push(Float((i * 29) % 31 - 15) * 0.07)
+  }
+  let bx = gpu_alloc_f32(x)?
+  let bdy = gpu_alloc_f32(dy)?
+  let bp = gpu_alloc_zero_f32(t_len * v_dim)?
+  let bdx = gpu_alloc_zero_f32(t_len * v_dim)?
+
+  mg.xg_begin()
+  dispatch_fwd_softmax(dks, bx, bp, t_len, v_dim)
+  dispatch_bwd_softmax(dks, bx, bdy, bdx, t_len, v_dim)
+  expect(mg.xg_commit() >= 0) == true
+
+  let got_p = gpu_read_f32(bp, t_len * v_dim)
+  let got_dx = gpu_read_f32(bdx, t_len * v_dim)
+
+  let cpu_sm = fn(xv: List[Float]) -> (List[Float], Float) {
+    var out: List[Float] = []
+    var obj = 0.0
+    for r in 0..t_len {
+      var mx = -1000000.0
+      for c in 0..v_dim {
+        let v = xv[r * v_dim + c]
+        if v > mx { mx = v }
+      }
+      var s = 0.0
+      for c in 0..v_dim { s += (xv[r * v_dim + c] - mx).exp() }
+      for c in 0..v_dim {
+        let pv = (xv[r * v_dim + c] - mx).exp() / s
+        out.push(pv)
+        obj += pv * dy[r * v_dim + c]
+      }
+    }
+    (out, obj)
+  }
+  let (ref_p, _) = cpu_sm(x)
+  expect(max_abs_diff(got_p, ref_p) < 0.0001) == true
+
+  var fd_dx: List[Float] = []
+  for i in 0..(t_len * v_dim) {
+    var xp = x.clone(); xp[i] = xp[i] + 0.0005
+    var xm = x.clone(); xm[i] = xm[i] - 0.0005
+    let (_, op) = cpu_sm(xp)
+    let (_, om) = cpu_sm(xm)
+    fd_dx.push((op - om) / 0.001)
+  }
+  expect(max_abs_diff(got_dx, fd_dx) < 0.001) == true
+
+  // 2. Metal 4 NAX `matmul2d` compiler-derived fwd_matmul & bwd_matmul_a exact parity
+  let m = 32
+  let k = 64
+  let n = 64
+  var a_vals: List[Float] = []
+  var b_vals: List[Float] = []
+  var dc_vals: List[Float] = []
+  for i in 0..(m * k) { a_vals.push(Float((i * 13) % 29 - 14) * 0.05) }
+  for i in 0..(k * n) { b_vals.push(Float((i * 17) % 23 - 11) * 0.04) }
+  for i in 0..(m * n) { dc_vals.push(Float((i * 19) % 31 - 15) * 0.03) }
+
+  let ba = gpu_alloc_f32(a_vals)?
+  let bb = gpu_alloc_f32(b_vals)?
+  let bdc = gpu_alloc_f32(dc_vals)?
+  let bc = gpu_alloc_zero_f32(m * n)?
+  let bda = gpu_alloc_zero_f32(m * k)?
+
+  mg.xg_begin()
+  dispatch_fwd_matmul(dks, ba, bb, bc, m, n, k)
+  dispatch_bwd_matmul_a(dks, bdc, bb, bda, m, k, n)
+  expect(mg.xg_commit() >= 0) == true
+
+  let got_c = gpu_read_f32(bc, m * n)
+  let got_da = gpu_read_f32(bda, m * k)
+
+  var ref_c: List[Float] = []
+  for r in 0..m {
+    for c in 0..n {
+      var acc = 0.0
+      for kk in 0..k { acc += a_vals[r * k + kk] * b_vals[kk * n + c] }
+      ref_c.push(acc)
+    }
+  }
+  expect(max_abs_diff(got_c, ref_c) < 0.001) == true
+
+  var ref_da: List[Float] = []
+  for r in 0..m {
+    for kk in 0..k {
+      var acc = 0.0
+      for c in 0..n { acc += dc_vals[r * n + c] * b_vals[kk * n + c] }
+      ref_da.push(acc)
+    }
+  }
+  expect(max_abs_diff(got_da, ref_da) < 0.001) == true
 }

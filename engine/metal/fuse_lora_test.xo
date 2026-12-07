@@ -1,6 +1,8 @@
 // Real-GPU tests for pure-Xo `bin/metal fuse-lora` (Q8, Q5, Q4 affine + BF16 dense + 64-byte align).
 
+use std/mmap
 use std/ndarray
+use std/quant
 use std/safetensors
 
 fn fl_test_bf16_bits(v: Float) -> Int {
@@ -34,92 +36,12 @@ fn fl_test_write_sf(fs: Fs, path: Str, entries: List[(Str, Str, List[Int], Bytes
 }
 
 fn fl_test_quantize_affine(w: List[Float], d_out: Int, d_in: Int, bits: Int, gs: Int) -> (Bytes, Bytes, Bytes) {
-  let n_groups = d_in / gs
-  let qmax = Float((1 << bits) - 1)
-  var wb = BytesBuilder.new()
-  var sb = BytesBuilder.new()
-  var bb = BytesBuilder.new()
-
-  for o in 0..d_out {
-    for g in 0..n_groups {
-      var mn = 1000000.0
-      var mx = -1000000.0
-      for j in 0..gs {
-        let v = w[o * d_in + g * gs + j]
-        if v < mn { mn = v }
-        if v > mx { mx = v }
-      }
-      let s_bits = fl_test_bf16_bits((mx - mn) / qmax)
-      let b_bits = fl_test_bf16_bits(mn)
-      let s = fl_test_bf16_to_f(s_bits)
-      let b = fl_test_bf16_to_f(b_bits)
-      sb.write_le(s_bits, 2)
-      bb.write_le(b_bits, 2)
-
-      var qs: List[Int] = []
-      for j in 0..gs {
-        let v = w[o * d_in + g * gs + j]
-        let qf = if s > 0.0 { ((v - b) / s + 0.5).floor() } else { 0.0 }
-        var qi = Int(qf)
-        if qi < 0 { qi = 0 }
-        let qi_max = (1 << bits) - 1
-        if qi > qi_max { qi = qi_max }
-        qs.push(qi)
-      }
-      if bits == 8 {
-        for q in qs { wb.write_byte(UInt8(q)) }
-      } else if bits == 4 {
-        var j = 0
-        while j < gs {
-          wb.write_byte(UInt8(qs[j] | (qs[j + 1] << 4)))
-          j += 2
-        }
-      } else {
-        // 5-bit: 8 values -> 5 bytes
-        var j = 0
-        while j < gs {
-          let lo = qs[j] | (qs[j + 1] << 5) | (qs[j + 2] << 10) | (qs[j + 3] << 15) | (qs[j + 4] << 20) | (qs[j + 5] << 25) | ((qs[j + 6] & 3) << 30)
-          let hi = (qs[j + 6] >> 2) | (qs[j + 7] << 3)
-          wb.write_le(lo, 4)
-          wb.write_byte(UInt8(hi & 255))
-          j += 8
-        }
-      }
-    }
-  }
-  (wb.freeze(), sb.freeze(), bb.freeze())
+  let q = quant.quantize_affine_f64(w, d_out, d_in, bits, gs) ?? e => fault("quantize_affine_f64: ${e}")
+  (q.weight, q.scales, q.biases)
 }
 
 fn fl_test_dequant(w_raw: Bytes, s_raw: Bytes, b_raw: Bytes, d_out: Int, d_in: Int, bits: Int, gs: Int) -> List[Float] {
-  let n_groups = d_in / gs
-  let row_bytes = if bits == 8 { d_in } else if bits == 4 { d_in / 2 } else { (d_in / 8) * 5 }
-  var out: List[Float] = []
-  for o in 0..d_out {
-    let rbase = o * row_bytes
-    for g in 0..n_groups {
-      let goff = (o * n_groups + g) * 2
-      let s = fl_test_bf16_to_f(Int(s_raw[goff]) | (Int(s_raw[goff + 1]) << 8))
-      let b = fl_test_bf16_to_f(Int(b_raw[goff]) | (Int(b_raw[goff + 1]) << 8))
-      for j in 0..gs {
-        let k = g * gs + j
-        let q = if bits == 8 {
-          Int(w_raw[rbase + k])
-        } else if bits == 4 {
-          let byte = Int(w_raw[rbase + (k / 2)])
-          if k % 2 == 0 { byte & 15 } else { (byte >> 4) & 15 }
-        } else {
-          let ch = k / 8
-          let rem = k % 8
-          let p = rbase + ch * 5
-          let lo = Int(w_raw[p]) | (Int(w_raw[p + 1]) << 8) | (Int(w_raw[p + 2]) << 16) | (Int(w_raw[p + 3]) << 24)
-          let hi = Int(w_raw[p + 4])
-          if rem < 6 { (lo >> (rem * 5)) & 31 } else if rem == 6 { ((lo >> 30) | (hi << 2)) & 31 } else { (hi >> 3) & 31 }
-        }
-        out.push(Float(q) * s + b)
-      }
-    }
-  }
-  out
+  quant.dequantize_affine_f64(w_raw, s_raw, b_raw, d_out, d_in, bits, gs) ?? e => fault("dequantize_affine_f64: ${e}")
 }
 
 test "fuse-lora GPU parity across Q8, Q5, Q4 affine and BF16 dense with 64-byte alignment" {
@@ -649,4 +571,44 @@ test "CPU parity & micro-benchmark: SIMD q4_dequant_groups (PLE), BF16x8 widen, 
   let back = nd_permute_3d_021_f32(perm)
   expect(back.as_bytes() == nd3.as_bytes()) == true
   os.stdio.println("bench(q4_ple_500rows): scalar=${us_sc}us simd=${us_si}us | bench(soup_mix_64k): scalar=${us_mix_sc}us simd=${us_mix_si}us")
+}
+
+test "wave3 primitives: std/mmap + NdArray.from_mmap GPU upload and FP8 safetensors decode" {
+  let fs = os.fs
+  let tmp_bin = "/tmp/xo_llm_w3_mmap.bin"
+  let tmp_sf = "/tmp/xo_llm_w3_fp8.safetensors"
+  defer { fs.remove(tmp_bin).ignore_err("cleanup test bin") }
+  defer { fs.remove(tmp_sf).ignore_err("cleanup test sf") }
+
+  // 1. Zero-copy std/mmap + NdArray.from_mmap -> Metal GPU buffer upload round-trip
+  let vals = [1.25, -2.5, 3.75, -0.5, 4.0, 0.25, -1.0, 2.0]
+  fs.write(tmp_bin, f32_to_bytes(vals))?
+  var mm = mmap.open(fs, tmp_bin)?
+  let nd = ndarray.NdArray[Float32].from_mmap(mm, 0, [2, 4])?
+  expect(nd.shape()) == [2, 4]
+  expect(Float(nd.at2(1, 3))) == 2.0
+  mm.close()
+  expect(mm.is_closed()) == true
+
+  let gbuf = gpu_upload_f32_mmap(fs, tmp_bin, 0, [2, 4])?
+  let gpu_back = gpu_read_f32(gbuf, 8)
+  for i in 0..8 {
+    expect((gpu_back[i] - vals[i]).abs() < 1e-6) == true
+  }
+
+  // 2. First-class Float8E4M3 & Float8E5M2 + std/safetensors FP8 decode
+  let src_f32: List[Float32] = [Float32(0.0), Float32(1.5), Float32(-2.0), Float32(448.0)]
+  let raw_e4 = quant.f32_to_e4m3(src_f32)
+  let raw_e5 = quant.f32_to_e5m2([Float32(0.5), Float32(-4.0), Float32(1024.0), Float32(57344.0)])
+  fl_test_write_sf(fs, tmp_sf, [
+    ("w_e4m3", "F8_E4M3", [4], raw_e4),
+    ("w_e5m2", "F8_E5M2", [4], raw_e5),
+  ])?
+  let sf = safetensors.load(fs, tmp_sf) ?? e => fault("load fp8 sf: ${e.display()}")
+  let dec_e4 = sf.floats(sf.get("w_e4m3") ?? fault("missing w_e4m3")) ?? e => fault("decode e4m3: ${e.display()}")
+  let dec_e5 = sf.floats(sf.get("w_e5m2") ?? fault("missing w_e5m2")) ?? e => fault("decode e5m2: ${e.display()}")
+  expect(Float(dec_e4[1])) == 1.5
+  expect(Float(dec_e4[3])) == 448.0
+  expect(Float(dec_e5[2])) == 1024.0
+  expect(Float(dec_e5[3])) == 57344.0
 }
