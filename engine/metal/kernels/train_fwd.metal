@@ -66,34 +66,62 @@ kernel void fwd_embed_q4(
 }
 
 // ============================================================================
-// 2. RMSNorm Forward (standard `w` and Gemma/Qwen `(1 + w)` modes)
-//    x: [T, D], w: [D], y: [T, D]
+// 2. RMSNorm Forward (compiler-derived from pure Xo via `compiler/autodiff`)
+//    Supports standard `w` and Gemma/Qwen `(1 + w)` modes.
+//    x: [T, D], w: [D], out: [T, D]
 //    p = [T, D, as_type<uint>(eps), plus_one]
-//    Dispatch: grid = (T * 32, 1, 1), tg = (32, 1, 1)
 // ============================================================================
+static inline float wg_sum_fwd_rmsnorm(float v, threadgroup float *s_red, uint lid, uint lane, uint sidx, uint n_sg) {
+  float s = simd_sum(v);
+  if (n_sg == 1u) return s;
+  if (lane == 0u) s_red[sidx] = s;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sidx == 0u) {
+    float t = (lane < n_sg) ? s_red[lane] : 0.0f;
+    t = simd_sum(t);
+    if (lane == 0u) s_red[0] = t;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return s_red[0];
+}
+
 kernel void fwd_rmsnorm(
     device const float *x [[buffer(0)]],
     device const float *w [[buffer(1)]],
-    device float       *y [[buffer(2)]],
-    constant uint      *p [[buffer(30)]],
-    uint gid              [[threadgroup_position_in_grid]],
-    uint lane             [[thread_index_in_simdgroup]]) {
-  uint T = p[0], D = p[1];
-  float eps = as_type<float>(p[2]);
-  uint plus_one = p[3];
-  if (gid >= T) return;
-
-  ulong row = ulong(gid) * ulong(D);
-  float ss = 0.0f;
-  for (uint d = lane; d < D; d += 32u) {
-    float xv = x[row + d];
-    ss += xv * xv;
+    device float *out [[buffer(2)]],
+    constant uint *p [[buffer(30)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint2 ntg [[threadgroups_per_grid]],
+    uint2 tg_sz [[threads_per_threadgroup]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sidx [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]]) {
+  threadgroup float s_red[8];
+  uint row = tgp.y * ntg.x + tgp.x;
+  uint tg_w = tg_sz.x;
+  uint T_cnt = p[0];
+  uint D = p[1];
+  if (row >= T_cnt || D == 0u) return;
+  uint base = row * D;
+  float acc_5 = 0.0f;
+  for (uint d = lid; d < D; d += tg_w) {
+    float v_0 = x[base + d];
+    float v_4 = (v_0 * v_0);
+    acc_5 += v_4;
   }
-  ss = simd_sum(ss);
-  float inv_rms = rsqrt(ss / float(D) + eps);
-  for (uint d = lane; d < D; d += 32u) {
-    float g = plus_one ? (1.0f + w[d]) : w[d];
-    y[row + d] = x[row + d] * inv_rms * g;
+  float s_5 = wg_sum_fwd_rmsnorm(acc_5, s_red, lid, lane, sidx, n_sg);
+  float s_7 = (s_5 / float(D));
+  float s_8 = (s_7 + as_type<float>(p[2]));
+  float s_9 = rsqrt(s_8);
+  for (uint d = lid; d < D; d += tg_w) {
+    float v_0 = x[base + d];
+    float v_1 = w[d];
+    float v_11 = (v_1 + 1.0f);
+    float v_12 = ((p[3] != 0u) ? v_11 : v_1);
+    float v_13 = (v_0 * s_9);
+    float v_14 = (v_13 * v_12);
+    out[base + d] = v_14;
   }
 }
 

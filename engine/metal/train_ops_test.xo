@@ -489,3 +489,64 @@ test "GPU bwd_attn_dq and bwd_attn_dkv match finite-difference gradients for cau
     expect(abs_f(got_dv[i] - (vop - vom) / 0.001) < 0.001) == true
   }
 }
+
+test "GPU compiler-derived fwd_rmsnorm + bwd_rmsnorm match CPU reference and FD gradients (< 1e-3)" {
+  let fks = load_train_fwd_kernels()?
+  let bks = load_train_bwd_kernels()?
+  let t_len = 3
+  let dim = 40
+  let eps = 0.00001
+  var x: List[Float] = []
+  var w: List[Float] = []
+  var dy: List[Float] = []
+  for i in 0..(t_len * dim) {
+    x.push(Float((i * 19) % 37 - 18) * 0.09)
+    dy.push(Float((i * 23) % 31 - 15) * 0.07)
+  }
+  for d in 0..dim {
+    w.push(Float((d * 13) % 29 - 14) * 0.08 + 0.5)
+  }
+  let bx = gpu_alloc_f32(x)?
+  let bw = gpu_alloc_f32(w)?
+  let bdy = gpu_alloc_f32(dy)?
+  let by = gpu_alloc_zero_f32(t_len * dim)?
+  let bdx = gpu_alloc_zero_f32(t_len * dim)?
+
+  for plus_one in [false, true] {
+    mg.xg_begin()
+    dispatch_fwd_rmsnorm(fks, bx, bw, by, t_len, dim, eps, plus_one)
+    dispatch_bwd_rmsnorm(bks, bx, bw, bdy, bdx, t_len, dim, eps, plus_one)
+    expect(mg.xg_commit() >= 0) == true
+    let got_y = gpu_read_f32(by, t_len * dim)
+    let got_dx = gpu_read_f32(bdx, t_len * dim)
+
+    let cpu_obj = fn(xv: List[Float]) -> (List[Float], Float) {
+      var out_y: List[Float] = []
+      var tot = 0.0
+      for t in 0..t_len {
+        var ss = 0.0
+        for d in 0..dim { ss += xv[t * dim + d] * xv[t * dim + d] }
+        let inv = 1.0 / (ss / Float(dim) + eps).sqrt()
+        for d in 0..dim {
+          let we = if plus_one { 1.0 + w[d] } else { w[d] }
+          let yv = xv[t * dim + d] * inv * we
+          out_y.push(yv)
+          tot += yv * dy[t * dim + d]
+        }
+      }
+      (out_y, tot)
+    }
+
+    let (ref_y, _) = cpu_obj(x)
+    expect(max_abs_diff(got_y, ref_y) < 0.0001) == true
+    var fd_dx: List[Float] = []
+    for i in 0..(t_len * dim) {
+      var xp = x.clone(); xp[i] = xp[i] + 0.0005
+      var xm = x.clone(); xm[i] = xm[i] - 0.0005
+      let (_, op) = cpu_obj(xp)
+      let (_, om) = cpu_obj(xm)
+      fd_dx.push((op - om) / 0.001)
+    }
+    expect(max_abs_diff(got_dx, fd_dx) < 0.001) == true
+  }
+}

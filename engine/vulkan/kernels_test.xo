@@ -596,3 +596,113 @@ test "lora_a and lora_b numerical parity" {
   vk.xv_free(bt)
   free_core_kernels(ks)
 }
+
+// Compile-time ADR 0770 GLSL (`.comp`) signature verification across Vulkan compute shaders.
+const COMP_ADD: Str = embed("shaders/add.comp")
+const COMP_ARGMAX: Str = embed("shaders/argmax.comp")
+const COMP_RMSNORM: Str = embed("shaders/rmsnorm.comp")
+const COMP_BWD_RMSNORM: Str = embed("shaders/bwd_rmsnorm.comp")
+const COMP_ROPE: Str = embed("shaders/rope.comp")
+const COMP_SILU_MUL: Str = embed("shaders/silu_mul.comp")
+const COMP_LORA_A: Str = embed("shaders/lora_a.comp")
+const COMP_LORA_B: Str = embed("shaders/lora_b.comp")
+
+/// @kernel_new
+fn vk_comp_sig_handle(comp_src: Str) -> Int {
+  comp_src.len()
+}
+
+/// @kernel_call: k bufs ps
+fn vk_comp_sig_call(k: Int, bufs: List[Int], ps: List[UInt32]) -> Int {
+  k + bufs.len() + ps.len()
+}
+
+struct VkCompPipes {
+  p_add: Int
+  p_argmax: Int
+  p_rmsnorm: Int
+  p_bwd_rmsnorm: Int
+  p_rope: Int
+  p_silu_mul: Int
+  p_lora_a: Int
+  p_lora_b: Int
+}
+
+fn verify_glsl_shader_sigs_compile_time(x: Int) -> Int {
+  let pipes = VkCompPipes{
+    p_add: vk_comp_sig_handle(COMP_ADD),
+    p_argmax: vk_comp_sig_handle(COMP_ARGMAX),
+    p_rmsnorm: vk_comp_sig_handle(COMP_RMSNORM),
+    p_bwd_rmsnorm: vk_comp_sig_handle(COMP_BWD_RMSNORM),
+    p_rope: vk_comp_sig_handle(COMP_ROPE),
+    p_silu_mul: vk_comp_sig_handle(COMP_SILU_MUL),
+    p_lora_a: vk_comp_sig_handle(COMP_LORA_A),
+    p_lora_b: vk_comp_sig_handle(COMP_LORA_B),
+  }
+  var acc = 0
+  acc += vk_comp_sig_call(pipes.p_add, [x, x], [u32(1)])
+  acc += vk_comp_sig_call(pipes.p_argmax, [x, x, x, x], [u32(64), u32(1)])
+  acc += vk_comp_sig_call(pipes.p_rmsnorm, [x, x, x], [u32(64), f32_bits(1e-5), u32(2)])
+  acc += vk_comp_sig_call(pipes.p_bwd_rmsnorm, [x, x, x, x], [u32(2), u32(64), f32_bits(1e-6), u32(1)])
+  acc += vk_comp_sig_call(pipes.p_rope, [x], [u32(0), u32(4), u32(64), u32(0), f32_bits(10000.0), u32(1)])
+  acc += vk_comp_sig_call(pipes.p_silu_mul, [x, x, x], [u32(64)])
+  acc += vk_comp_sig_call(pipes.p_lora_a, [x, x, x], [u32(64), u32(8), u32(0)])
+  acc += vk_comp_sig_call(pipes.p_lora_b, [x, x, x], [u32(64), u32(8), f32_bits(1.5), u32(0), u32(64)])
+  acc
+}
+
+test "ADR 0770 GLSL .comp and SPIR-V .spv shader signature parity and bwd_rmsnorm embed check" {
+  expect(COMP_BWD_RMSNORM.contains("// xo:kernel bwd_rmsnorm")) == true
+  expect(SPV_BWD_RMSNORM.len() > 20) == true
+  // Calling pure compile-time checked helper also keeps symbols reachable for xoc.
+  expect(verify_glsl_shader_sigs_compile_time(1) > 0) == true
+}
+
+test "compiler-derived bwd_rmsnorm SPIR-V kernel parity (Vulkan runtime)" {
+  let ks = match load_core_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      expect(e) == ""
+      return
+    }
+  }
+  let t_len = 2
+  let dim = 8
+  let eps = 0.00001
+  let xv = [Float32(0.5), Float32(-1.2), Float32(0.8), Float32(0.3), Float32(-0.7), Float32(0.4), Float32(1.5), Float32(-0.2), Float32(0.1), Float32(-0.4), Float32(0.9), Float32(-0.6), Float32(0.2), Float32(1.1), Float32(-0.3), Float32(0.5)]
+  let wv = [Float32(0.1), Float32(-0.2), Float32(0.3), Float32(0.05), Float32(0.4), Float32(-0.1), Float32(0.2), Float32(0.15)]
+  let dyv = [Float32(0.6), Float32(-0.3), Float32(0.2), Float32(0.9), Float32(-0.5), Float32(0.7), Float32(-0.1), Float32(0.4), Float32(0.3), Float32(-0.2), Float32(0.8), Float32(-0.1), Float32(0.4), Float32(-0.6), Float32(0.2), Float32(0.5)]
+  let bx = vk.xv_buffer(view_of(xv).as_bytes())
+  let bw = vk.xv_buffer(view_of(wv).as_bytes())
+  let bdy = vk.xv_buffer(view_of(dyv).as_bytes())
+  let bdx = vk.xv_alloc(t_len * dim * 4)
+
+  expect(vk.xv_begin() >= 0) == true
+  expect(dispatch_bwd_rmsnorm(ks, bx, bw, bdy, bdx, t_len, dim, eps, true) >= 0) == true
+  expect(vk.xv_commit() >= 0) == true
+
+  let got = vk.xv_read(bdx).view[Float32]()
+  for t in 0..t_len {
+    var ss = 0.0
+    var dot = 0.0
+    for d in 0..dim {
+      let xval = Float(xv[t * dim + d])
+      let we = 1.0 + Float(wv[d])
+      ss += xval * xval
+      dot += Float(dyv[t * dim + d]) * we * xval
+    }
+    let inv = 1.0 / (ss / Float(dim) + eps).sqrt()
+    let coeff = (dot / Float(dim)) * inv * inv
+    for d in 0..dim {
+      let we = 1.0 + Float(wv[d])
+      let want = inv * (Float(dyv[t * dim + d]) * we - Float(xv[t * dim + d]) * coeff)
+      expect((want - Float(got[t * dim + d])).abs() < 1e-4) == true
+    }
+  }
+
+  vk.xv_free(bx)
+  vk.xv_free(bw)
+  vk.xv_free(bdy)
+  vk.xv_free(bdx)
+  free_core_kernels(ks)
+}
