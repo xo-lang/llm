@@ -1,6 +1,72 @@
 // Pure-Xo Muon Optimizer: Nesterov momentum + 5-step quintic Newton-Schulz
 // orthogonalization (zero Python, zero C).
 
+use std/ndarray
+
+/// SIMD-accelerated 5-step quintic Newton-Schulz orthogonalization over `NdArray[Float32]`.
+/// Uses zero-copy `.transpose()` + `std/simd` dot/blend/scale kernels.
+/// @shape g: [R, C]
+/// @shape return: [R, C]
+pub fn nd_newton_schulz5(g: ndarray.NdArray[Float32], steps: Int = 5) -> ndarray.NdArray[Float32] ! Str {
+  let a = Float32(3.4445)
+  let b = Float32(-4.7750)
+  let c = Float32(2.0315)
+  let transposed = g.dim(0) > g.dim(1)
+  var x = if transposed { g.transpose().contiguous() } else { g.contiguous() }
+  let norm = nd_frob_norm(x) + 1e-7
+  x = nd_scale(x, Float32(1.0 / norm))?
+  for _ in 0..steps {
+    let gram = nd_matmul_nt(x, x)?
+    let gram2 = nd_matmul(gram, gram)?
+    let poly = nd_axpy(b, gram, c, gram2)?
+    let px = nd_matmul(poly, x)?
+    x = nd_axpy(a, x, Float32(1.0), px)?
+  }
+  if transposed { Ok(x.transpose().contiguous()) } else { Ok(x) }
+}
+
+pub struct NdMuonState {
+  pub buf: ndarray.NdArray[Float32]
+  pub initialized: Bool = false
+}
+
+pub fn new_nd_muon_state(rows: Int, cols: Int) -> NdMuonState {
+  NdMuonState{buf: ndarray.zeros[Float32]([rows, cols]), initialized: false}
+}
+
+/// SIMD-accelerated Muon optimizer step over `NdArray[Float32]`.
+/// @shape p: [R, C]
+/// @shape g: [R, C]
+pub fn nd_muon_step(
+  p: ndarray.NdArray[Float32],
+  g: ndarray.NdArray[Float32],
+  st: NdMuonState,
+  lr: Float,
+  beta: Float = 0.95,
+  weight_decay: Float = 0.01,
+  ns_steps: Int = 5,
+) -> (ndarray.NdArray[Float32], NdMuonState) ! Str {
+  let bf = Float32(beta)
+  let omb = Float32(1.0 - beta)
+  let m = if !st.initialized {
+    g
+  } else {
+    nd_axpy(bf, st.buf, omb, g)?
+  }
+  let next_st = NdMuonState{buf: m, initialized: true}
+  let u = nd_axpy(bf, m, omb, g)?
+  let unorm = nd_frob_norm(u)
+  let decay = Float32(1.0 - lr * weight_decay)
+  if unorm <= 1e-8 {
+    return Ok((nd_scale(p, decay)?, next_st))
+  }
+  let ortho = nd_newton_schulz5(u, ns_steps)?
+  let max_d = if p.dim(0) > p.dim(1) { p.dim(0) } else { p.dim(1) }
+  let rms_scale = 0.2 * Float(max_d).sqrt()
+  let next_p = nd_axpy(decay, p, Float32(-lr * rms_scale), ortho)?
+  Ok((next_p, next_st))
+}
+
 /// 5-step quintic Newton-Schulz orthogonalization for 2D matrices.
 /// Transposes tall matrices internally so the Gram matrix X @ X.T stays
 /// min(rows, cols) x min(rows, cols) (tiny r x r for LoRA adapters!).
