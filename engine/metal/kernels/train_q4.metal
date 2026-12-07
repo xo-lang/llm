@@ -643,134 +643,248 @@ kernel void bwd_gated_deltanet(
 }
 
 // ============================================================================
-// 5. Gated RMSNorm Forward & Backward (`out = rmsnorm(y, w) * act(z)`)
-//    use_sigmoid = 1 for Qwen4 (`sigmoid(z)`), 0 for Qwen3.5 (`silu(z)`).
-//    y, z, out, dy, dz: [N, Dv], w: [Dv] (F32)
-//    p = [N, Dv, as_type<uint>(eps), use_sigmoid]
-//    Dispatch: grid = (N * 32, 1, 1), tg = (32, 1, 1)
+// 5. Compiler-Derived Gated RMSNorm Forward & Backward (`compiler/autodiff`, ADR 0794)
+//    `out = rmsnorm(y, w) * act(z)` (`use_sigmoid = 1`: sigmoid, `0`: silu).
+//    y, z, out, dy, dz: [N, Dv], w: [Dv] (F32); p = [N, Dv, as_type<uint>(eps), use_sigmoid]
 // ============================================================================
 
-kernel void fwd_gnorm_gated(
-    device const float *y   [[buffer(0)]],
-    device const float *z   [[buffer(1)]],
-    device const float *w   [[buffer(2)]],
-    device float       *out [[buffer(3)]],
-    constant uint      *p   [[buffer(30)]],
-    uint gid                [[threadgroup_position_in_grid]],
-    uint lane               [[thread_index_in_simdgroup]]) {
-  uint N = p[0], Dv = p[1], use_sig = p[3];
-  float eps = as_type<float>(p[2]);
-  if (gid >= N) return;
-  ulong off = ulong(gid) * ulong(Dv);
-  float ss = 0.0f;
-  for (uint d = lane; d < Dv; d += 32u) {
-    float v = y[off + d];
-    ss += v * v;
+static inline float wg_sum_q4_ad(float v, threadgroup float *s_red, uint lid, uint lane, uint sidx, uint n_sg) {
+  float s = simd_sum(v);
+  if (n_sg == 1u) return s;
+  if (lane == 0u) s_red[sidx] = s;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sidx == 0u) {
+    float t = (lane < n_sg) ? s_red[lane] : 0.0f;
+    t = simd_sum(t);
+    if (lane == 0u) s_red[0] = t;
   }
-  float r = rsqrt(simd_sum(ss) / float(Dv) + eps);
-  for (uint d = lane; d < Dv; d += 32u) {
-    float zv = z[off + d];
-    float act = use_sig ? tq_sig(zv) : tq_silu(zv);
-    out[off + d] = y[off + d] * r * w[d] * act;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return s_red[0];
+}
+
+kernel void fwd_gnorm_gated(
+    device const float *y [[buffer(0)]],
+    device const float *z [[buffer(1)]],
+    device const float *w [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant uint *p [[buffer(30)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint2 ntg [[threadgroups_per_grid]],
+    uint2 tg_sz [[threads_per_threadgroup]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sidx [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]]) {
+  threadgroup float s_red[8];
+  uint row = tgp.y * ntg.x + tgp.x;
+  uint tg_w = tg_sz.x;
+  uint T_cnt = p[0];
+  uint D = p[1];
+  if (row >= T_cnt || D == 0u) return;
+  ulong base = ulong(row) * ulong(D);
+  float acc_6 = 0.0f;
+  for (uint d = lid; d < D; d += tg_w) {
+    float v_0 = y[base + d];
+    float v_5 = (v_0 * v_0);
+    acc_6 += v_5;
+  }
+  float s_6 = wg_sum_q4_ad(acc_6, s_red, lid, lane, sidx, n_sg);
+  float s_8 = (s_6 / float(D));
+  float s_9 = (s_8 + as_type<float>(p[2]));
+  float s_10 = rsqrt(s_9);
+  for (uint d = lid; d < D; d += tg_w) {
+    float v_0 = y[base + d];
+    float v_1 = z[base + d];
+    float v_2 = w[d];
+    float v_11 = (1.0f / (1.0f + exp(-v_1)));
+    float v_12 = (v_1 * v_11);
+    float v_13 = ((p[3] != 0u) ? v_11 : v_12);
+    float v_14 = (v_0 * s_10);
+    float v_15 = (v_14 * v_2);
+    float v_16 = (v_15 * v_13);
+    out[base + d] = v_16;
   }
 }
 
 kernel void bwd_gnorm_gated(
-    device const float *y    [[buffer(0)]],
-    device const float *z    [[buffer(1)]],
-    device const float *w    [[buffer(2)]],
+    device const float *y [[buffer(0)]],
+    device const float *z [[buffer(1)]],
+    device const float *w [[buffer(2)]],
     device const float *dout [[buffer(3)]],
-    device float       *dy   [[buffer(4)]],
-    device float       *dz   [[buffer(5)]],
-    constant uint      *p    [[buffer(30)]],
-    uint gid                 [[threadgroup_position_in_grid]],
-    uint lane                [[thread_index_in_simdgroup]]) {
-  uint N = p[0], Dv = p[1], use_sig = p[3];
-  float eps = as_type<float>(p[2]);
-  if (gid >= N) return;
-  ulong off = ulong(gid) * ulong(Dv);
-  float ss = 0.0f;
-  float dot_yr = 0.0f;
-  for (uint d = lane; d < Dv; d += 32u) {
-    float yv = y[off + d];
-    float zv = z[off + d];
-    float act = use_sig ? tq_sig(zv) : tq_silu(zv);
-    ss += yv * yv;
-    dot_yr += yv * (dout[off + d] * act * w[d]);
+    device float *dy [[buffer(4)]],
+    device float *dz [[buffer(5)]],
+    constant uint *p [[buffer(30)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint2 ntg [[threadgroups_per_grid]],
+    uint2 tg_sz [[threads_per_threadgroup]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sidx [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]]) {
+  threadgroup float s_red[8];
+  uint row = tgp.y * ntg.x + tgp.x;
+  uint tg_w = tg_sz.x;
+  uint T_cnt = p[0];
+  uint D = p[1];
+  if (row >= T_cnt || D == 0u) return;
+  ulong base = ulong(row) * ulong(D);
+  float acc_6 = 0.0f;
+  float acc_22 = 0.0f;
+  for (uint d = lid; d < D; d += tg_w) {
+    float v_0 = y[base + d];
+    float v_1 = z[base + d];
+    float v_2 = w[d];
+    float v_5 = (v_0 * v_0);
+    float v_11 = (1.0f / (1.0f + exp(-v_1)));
+    float v_12 = (v_1 * v_11);
+    float v_13 = ((p[3] != 0u) ? v_11 : v_12);
+    float v_16 = dout[base + d];
+    float v_17 = (v_16 * v_13);
+    float v_19 = (v_17 * v_2);
+    float v_21 = (v_19 * v_0);
+    acc_6 += v_5;
+    acc_22 += v_21;
   }
-  ss = simd_sum(ss);
-  dot_yr = simd_sum(dot_yr);
-  float r = rsqrt(ss / float(Dv) + eps);
-  float mean_dot = (r * r / float(Dv)) * dot_yr;
-  for (uint d = lane; d < Dv; d += 32u) {
-    float yv = y[off + d];
-    float zv = z[off + d];
-    float act = use_sig ? tq_sig(zv) : tq_silu(zv);
-    float dact = use_sig ? (act * (1.0f - act)) : tq_dsilu(zv);
-    float wv = w[d];
-    float dov = dout[off + d];
-    dz[off + d] = dov * (yv * r * wv) * dact;
-    dy[off + d] = r * (dov * act * wv - mean_dot * yv);
+  float s_6 = wg_sum_q4_ad(acc_6, s_red, lid, lane, sidx, n_sg);
+  float s_22 = wg_sum_q4_ad(acc_22, s_red, lid, lane, sidx, n_sg);
+  float s_8 = (s_6 / float(D));
+  float s_9 = (s_8 + as_type<float>(p[2]));
+  float s_10 = rsqrt(s_9);
+  float s_35 = (s_10 * s_10);
+  float s_36 = (s_35 * s_10);
+  float s_37 = (-0.5f * s_36);
+  float s_38 = (s_22 * s_37);
+  float s_39 = (s_38 / float(D));
+  for (uint d = lid; d < D; d += tg_w) {
+    float v_0 = y[base + d];
+    float v_1 = z[base + d];
+    float v_2 = w[d];
+    float v_11 = (1.0f / (1.0f + exp(-v_1)));
+    float v_12 = (v_1 * v_11);
+    float v_13 = ((p[3] != 0u) ? v_11 : v_12);
+    float v_14 = (v_0 * s_10);
+    float v_15 = (v_14 * v_2);
+    float v_16 = dout[base + d];
+    float v_17 = (v_16 * v_13);
+    float v_18 = (v_16 * v_15);
+    float v_19 = (v_17 * v_2);
+    float v_20 = (v_19 * s_10);
+    float v_24 = ((p[3] != 0u) ? v_18 : 0.0f);
+    float v_25 = ((p[3] != 0u) ? 0.0f : v_18);
+    float v_26 = (v_25 * v_11);
+    float v_27 = (v_25 * v_1);
+    float v_28 = (v_24 + v_27);
+    float v_30 = (1.0f - v_11);
+    float v_31 = (v_11 * v_30);
+    float v_32 = (v_28 * v_31);
+    float v_33 = (v_26 + v_32);
+    float v_40 = (s_39 * v_0);
+    float v_41 = (v_20 + v_40);
+    float v_42 = (v_41 + v_40);
+    dy[base + d] = v_42;
+    dz[base + d] = v_33;
   }
 }
 
 // ============================================================================
-// 6. Qwen4 4-Stream Hyper-Connection Forward & Backward
-//    Group RMSNorm: x [T, hc, D], w [hc, D] (F32) -> out [T, hc, D]
-//    p = [T, D, hc, as_type<uint>(eps)]
+// 6. Compiler-Derived Qwen4 4-Stream Group RMSNorm Forward & Backward (`compiler/autodiff`, ADR 0794)
+//    x [T, hc, D], w [hc, D] (F32) -> out [T, hc, D]; p = [T, D, hc, as_type<uint>(eps)]
 // ============================================================================
 
 kernel void fwd_q4_grms(
-    device const float *x   [[buffer(0)]],
-    device const float *w   [[buffer(1)]],
-    device float       *out [[buffer(2)]],
-    constant uint      *p   [[buffer(30)]],
-    uint gid                [[threadgroup_position_in_grid]],
-    uint lane               [[thread_index_in_simdgroup]]) {
-  uint T = p[0], D = p[1], hc = p[2];
-  float eps = as_type<float>(p[3]);
-  if (gid >= T * hc) return;
-  uint c = gid % hc;
-  ulong xoff = ulong(gid) * ulong(D);
-  ulong woff = ulong(c) * ulong(D);
-  float ss = 0.0f;
-  for (uint d = lane; d < D; d += 32u) {
-    float v = x[xoff + d];
-    ss += v * v;
+    device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint *p [[buffer(30)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint2 ntg [[threadgroups_per_grid]],
+    uint2 tg_sz [[threads_per_threadgroup]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sidx [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]]) {
+  threadgroup float s_red[8];
+  uint row = tgp.y * ntg.x + tgp.x;
+  uint tg_w = tg_sz.x;
+  uint T_cnt = p[0];
+  uint D = p[1];
+  uint HC = p[2];
+  if (row >= T_cnt * HC || D == 0u) return;
+  ulong base = ulong(row) * ulong(D);
+  ulong wbase = ulong(row % HC) * ulong(D);
+  float acc_4 = 0.0f;
+  for (uint d = lid; d < D; d += tg_w) {
+    float v_0 = x[base + d];
+    float v_3 = (v_0 * v_0);
+    acc_4 += v_3;
   }
-  float r = rsqrt(simd_sum(ss) / float(D) + eps);
-  for (uint d = lane; d < D; d += 32u) {
-    out[xoff + d] = x[xoff + d] * r * w[woff + d];
+  float s_4 = wg_sum_q4_ad(acc_4, s_red, lid, lane, sidx, n_sg);
+  float s_6 = (s_4 / float(D));
+  float s_7 = (s_6 + as_type<float>(p[3]));
+  float s_8 = rsqrt(s_7);
+  for (uint d = lid; d < D; d += tg_w) {
+    float v_0 = x[base + d];
+    float v_1 = w[wbase + d];
+    float v_9 = (v_0 * s_8);
+    float v_10 = (v_9 * v_1);
+    out[base + d] = v_10;
   }
 }
 
 kernel void bwd_q4_grms(
-    device const float *x   [[buffer(0)]],
-    device const float *w   [[buffer(1)]],
-    device const float *dy  [[buffer(2)]],
-    device float       *dx  [[buffer(3)]],
-    constant uint      *p   [[buffer(30)]],
-    uint gid                [[threadgroup_position_in_grid]],
-    uint lane               [[thread_index_in_simdgroup]]) {
-  uint T = p[0], D = p[1], hc = p[2];
-  float eps = as_type<float>(p[3]);
-  if (gid >= T * hc) return;
-  uint c = gid % hc;
-  ulong xoff = ulong(gid) * ulong(D);
-  ulong woff = ulong(c) * ulong(D);
-  float ss = 0.0f;
-  float dot_x = 0.0f;
-  for (uint d = lane; d < D; d += 32u) {
-    float xv = x[xoff + d];
-    ss += xv * xv;
-    dot_x += xv * dy[xoff + d] * w[woff + d];
+    device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device const float *dy [[buffer(2)]],
+    device float *dx [[buffer(3)]],
+    constant uint *p [[buffer(30)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint2 ntg [[threadgroups_per_grid]],
+    uint2 tg_sz [[threads_per_threadgroup]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sidx [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]]) {
+  threadgroup float s_red[8];
+  uint row = tgp.y * ntg.x + tgp.x;
+  uint tg_w = tg_sz.x;
+  uint T_cnt = p[0];
+  uint D = p[1];
+  uint HC = p[2];
+  if (row >= T_cnt * HC || D == 0u) return;
+  ulong base = ulong(row) * ulong(D);
+  ulong wbase = ulong(row % HC) * ulong(D);
+  float acc_4 = 0.0f;
+  float acc_13 = 0.0f;
+  for (uint d = lid; d < D; d += tg_w) {
+    float v_0 = x[base + d];
+    float v_1 = w[wbase + d];
+    float v_3 = (v_0 * v_0);
+    float v_9 = dy[base + d];
+    float v_10 = (v_9 * v_1);
+    float v_12 = (v_10 * v_0);
+    acc_4 += v_3;
+    acc_13 += v_12;
   }
-  ss = simd_sum(ss);
-  dot_x = simd_sum(dot_x);
-  float r = rsqrt(ss / float(D) + eps);
-  float coeff = (r * r / float(D)) * dot_x;
-  for (uint d = lane; d < D; d += 32u) {
-    dx[xoff + d] = r * (dy[xoff + d] * w[woff + d] - coeff * x[xoff + d]);
+  float s_4 = wg_sum_q4_ad(acc_4, s_red, lid, lane, sidx, n_sg);
+  float s_13 = wg_sum_q4_ad(acc_13, s_red, lid, lane, sidx, n_sg);
+  float s_6 = (s_4 / float(D));
+  float s_7 = (s_6 + as_type<float>(p[3]));
+  float s_8 = rsqrt(s_7);
+  float s_15 = (s_8 * s_8);
+  float s_16 = (s_15 * s_8);
+  float s_17 = (-0.5f * s_16);
+  float s_18 = (s_13 * s_17);
+  float s_19 = (s_18 / float(D));
+  for (uint d = lid; d < D; d += tg_w) {
+    float v_0 = x[base + d];
+    float v_1 = w[wbase + d];
+    float v_9 = dy[base + d];
+    float v_10 = (v_9 * v_1);
+    float v_11 = (v_10 * s_8);
+    float v_20 = (s_19 * v_0);
+    float v_21 = (v_11 + v_20);
+    float v_22 = (v_21 + v_20);
+    dx[base + d] = v_22;
   }
 }
 
@@ -975,22 +1089,29 @@ kernel void bwd_q4_ple_gate(
   }
 }
 
-// Elementwise sigmoid-gated multiply backward: y = a * sigmoid(b)
+// Compiler-derived sigmoid-gated multiply backward (`compiler/autodiff`, ADR 0794): y = a * sigmoid(b)
 //   p = [N]
 kernel void bwd_q4_sig_mul(
-    device const float *a  [[buffer(0)]],
-    device const float *b  [[buffer(1)]],
+    device const float *a [[buffer(0)]],
+    device const float *b [[buffer(1)]],
     device const float *dy [[buffer(2)]],
-    device float       *da [[buffer(3)]],
-    device float       *db [[buffer(4)]],
-    constant uint      *p  [[buffer(30)]],
-    uint idx               [[thread_position_in_grid]]) {
+    device float *da [[buffer(3)]],
+    device float *db [[buffer(4)]],
+    constant uint *p [[buffer(30)]],
+    uint idx [[thread_position_in_grid]]) {
   uint N = p[0];
   if (idx >= N) return;
-  float s = tq_sig(b[idx]);
-  float dyv = dy[idx];
-  da[idx] = dyv * s;
-  db[idx] = dyv * a[idx] * s * (1.0f - s);
+  float v_0 = a[idx];
+  float v_1 = b[idx];
+  float v_2 = (1.0f / (1.0f + exp(-v_1)));
+  float v_3 = dy[idx];
+  float v_4 = (v_3 * v_2);
+  float v_5 = (v_3 * v_0);
+  float v_7 = (1.0f - v_2);
+  float v_8 = (v_2 * v_7);
+  float v_9 = (v_5 * v_8);
+  da[idx] = v_4;
+  db[idx] = v_9;
 }
 
 // Top-K renormalized softmax backward for MoE router:

@@ -447,16 +447,22 @@ kernel void fwd_attn(
 // 7. SwiGLU Forward & Elementwise Utilities
 // ============================================================================
 
+// Compiler-derived from pure-Xo `fwd_swiglu` via `compiler/autodiff` (ADR 0794).
 // m[i] = silu(g[i]) * u[i], p = [N]
 kernel void fwd_swiglu(
     device const float *g [[buffer(0)]],
     device const float *u [[buffer(1)]],
-    device float       *m [[buffer(2)]],
-    constant uint      *p [[buffer(30)]],
-    uint idx              [[thread_position_in_grid]]) {
+    device float *out [[buffer(2)]],
+    constant uint *p [[buffer(30)]],
+    uint idx [[thread_position_in_grid]]) {
   uint N = p[0];
   if (idx >= N) return;
-  m[idx] = tf_silu(g[idx]) * u[idx];
+  float v_0 = g[idx];
+  float v_1 = u[idx];
+  float v_2 = (1.0f / (1.0f + exp(-v_0)));
+  float v_3 = (v_0 * v_2);
+  float v_4 = (v_3 * v_1);
+  out[idx] = v_4;
 }
 
 // out[i] = a[i] + b[i], p = [N]

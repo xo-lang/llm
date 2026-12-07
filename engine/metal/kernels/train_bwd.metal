@@ -271,28 +271,35 @@ kernel void bwd_rmsnorm(
 }
 
 // ============================================================================
-// 4. Exact SwiGLU Backward: y = silu(g) * u
-//    du = dy * silu(g)
-//    dg = dy * u * sig(g) * (1 + g * (1 - sig(g)))
+// 4. Compiler-Derived SwiGLU Backward (`compiler/autodiff`, ADR 0794): y = silu(g) * u
+//    Fused multi-output VJP computing both `dg` and `du` in one pass.
 //    p = [N]
 // ============================================================================
 kernel void bwd_swiglu(
-    device const float *g   [[buffer(0)]],
-    device const float *u   [[buffer(1)]],
-    device const float *dy  [[buffer(2)]],
-    device float       *dg  [[buffer(3)]],
-    device float       *du  [[buffer(4)]],
-    constant uint      *p   [[buffer(30)]],
-    uint idx                [[thread_position_in_grid]]) {
-  if (idx >= p[0]) return;
-  float gv = g[idx];
-  float uv = u[idx];
-  float dyv = dy[idx];
-  float sig = 1.0f / (1.0f + exp(-gv));
-  float silu_g = gv * sig;
-  float dsilu = sig * (1.0f + gv * (1.0f - sig));
-  du[idx] = dyv * silu_g;
-  dg[idx] = dyv * uv * dsilu;
+    device const float *g [[buffer(0)]],
+    device const float *u [[buffer(1)]],
+    device const float *dy [[buffer(2)]],
+    device float *dg [[buffer(3)]],
+    device float *du [[buffer(4)]],
+    constant uint *p [[buffer(30)]],
+    uint idx [[thread_position_in_grid]]) {
+  uint N = p[0];
+  if (idx >= N) return;
+  float v_0 = g[idx];
+  float v_1 = u[idx];
+  float v_2 = (1.0f / (1.0f + exp(-v_0)));
+  float v_3 = (v_0 * v_2);
+  float v_4 = dy[idx];
+  float v_5 = (v_4 * v_1);
+  float v_6 = (v_4 * v_3);
+  float v_7 = (v_5 * v_2);
+  float v_8 = (v_5 * v_0);
+  float v_10 = (1.0f - v_2);
+  float v_11 = (v_2 * v_10);
+  float v_12 = (v_8 * v_11);
+  float v_13 = (v_7 + v_12);
+  dg[idx] = v_13;
+  du[idx] = v_6;
 }
 
 // ============================================================================
