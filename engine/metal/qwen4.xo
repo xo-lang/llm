@@ -204,6 +204,7 @@ struct Q4 {
   k_xact_h: Int
   k_moe_red: Int
   k_sh_lora_inj: Int
+  k_sh_lora_inj_b: Int
   k_bf2h4: Int
   k_qsa_qk: Int
   k_qsa_bk: Int
@@ -252,6 +253,13 @@ struct Q4 {
   k_hc_up_mix_mv: Int
   k_shmlp8_mv: Int
   k_moe_down5_sh_mv: Int
+  k_bflin_mv: Int
+  k_ple_conv_batch: Int
+  k_conv_batch: Int
+  k_delta_batch: Int
+  k_qkv_batch: Int
+  k_flseg_batch: Int
+  k_flmerge_batch: Int
   // Single-token scratch buffers
   hbuf: Int
   normed: Int
@@ -359,11 +367,16 @@ struct Q4 {
   b_ffu: Int
   b_ffh: Int
   b_mpart: Int
-  // Multi-sequence batched decode logits/picks scratch (allocated lazily up to b_dcap)
+  // Multi-sequence batched decode logits/picks + batched FlashAttention scratch (allocated lazily up to b_dcap)
   b_dcap: Int = 0
   b_logits: Int = 0
   b_arg_part: Int = 0
   b_picks: Int = 0
+  b_sdd: Int = 0
+  b_qh_all: Int = 0
+  b_fpo_all: Int = 0
+  b_fpm_all: Int = 0
+  b_fps_all: Int = 0
   // Dynamic LoRA state
   lora_rank: Int = 0
   lora_scale: Float = 0.0
@@ -818,6 +831,7 @@ fn load_q4(fs: Fs, dir: Str, max_pos: Int) -> Q4 ! Str {
     k_xact_h: mk_kernel(src, "q4_xact_h")?,
     k_moe_red: mk_kernel(src, "q4_moe_reduce_inject")?,
     k_sh_lora_inj: mk_kernel(src, "q4_sh_lora_inject")?,
+    k_sh_lora_inj_b: mk_kernel(src, "q4_sh_lora_inject_b")?,
     k_bf2h4: mk_kernel(src, "q4_bf2h4")?,
     k_qsa_qk: mk_kernel(src, "q4_qsa_qk")?,
     k_qsa_bk: mk_kernel(src, "q4_qsa_bk")?,
@@ -866,6 +880,13 @@ fn load_q4(fs: Fs, dir: Str, max_pos: Int) -> Q4 ! Str {
     k_hc_up_mix_mv: mk_kernel(src, "q4_hc_up_mix_mv")?,
     k_shmlp8_mv: mk_kernel(src, "q4_shmlp8_mv")?,
     k_moe_down5_sh_mv: mk_kernel(src, "q4_moe_down5_sh_mv")?,
+    k_bflin_mv: mk_kernel(src, "q4_bflin_mv")?,
+    k_ple_conv_batch: mk_kernel(src, "q4_ple_conv_batch")?,
+    k_conv_batch: mk_kernel(src, "q4_conv_batch")?,
+    k_delta_batch: mk_kernel(src, "q4_delta_batch")?,
+    k_qkv_batch: mk_kernel(src, "q4_qkv_batch")?,
+    k_flseg_batch: mk_kernel(src, "q4_flseg_batch")?,
+    k_flmerge_batch: mk_kernel(src, "q4_flmerge_batch")?,
     hbuf: scratch(hc_dim)?,
     normed: scratch(hc_dim)?,
     hc_low: scratch(lowrank + 16)?,
@@ -1011,14 +1032,25 @@ fn (var m: Q4) ensure_decode_batch(want: Int) -> Bool {
     return true
   }
   let cap = if want < 8 { 8 } else { want }
-  for bh in [m.b_logits, m.b_arg_part, m.b_picks] {
+  for bh in [m.b_logits, m.b_arg_part, m.b_picks, m.b_sdd, m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all] {
     if bh != 0 { mg.xg_free(bh) }
   }
+  let qw = m.heads * m.hd
+  let max_segs = m.max_pos / 256 + 2
   m.b_logits = mg.xg_alloc(cap * m.vocab * 4)
   m.b_arg_part = mg.xg_alloc(cap * 64 * 8)
   m.b_picks = mg.xg_alloc(cap * 4)
+  m.b_sdd = mg.xg_alloc(cap * m.hidden * 4)
+  m.b_qh_all = mg.xg_alloc(cap * qw * 2)
+  m.b_fpo_all = mg.xg_alloc(cap * max_segs * qw * 4)
+  m.b_fpm_all = mg.xg_alloc(cap * max_segs * m.heads * 4)
+  m.b_fps_all = mg.xg_alloc(cap * max_segs * m.heads * 4)
+  if m.b_logits == 0 || m.b_arg_part == 0 || m.b_picks == 0 || m.b_sdd == 0 || m.b_qh_all == 0 || m.b_fpo_all == 0 || m.b_fpm_all == 0 || m.b_fps_all == 0 {
+    return false
+  }
+  mg.xg_zero(m.b_sdd)
   m.b_dcap = cap
-  m.b_logits != 0 && m.b_arg_part != 0 && m.b_picks != 0
+  true
 }
 
 fn (var m: Q4) reset() {
@@ -1192,6 +1224,85 @@ fn (var m: Q4) bind(slot: Int) {
   m.ple_tabs.sprev1 = s.sprev1
   m.mark = s.mark
   m.active_slot = slot
+}
+
+// Whether `step_many` will execute the true batched GPU path (writing `b_logits[0..n-1, 0..vocab-1]`).
+fn (m: Q4) can_batch(n: Int) -> Bool {
+  n >= 2 && n <= 8 && m.idx_budget >= m.max_pos
+}
+
+// Fast GPU-to-GPU slot state copy (`src -> dst`) for zero-prefill conversation forking.
+// When `from_mark` is true, copies `src`'s saved mark state (DeltaNet/PLE) and `kv_len` KV rows;
+// otherwise copies `src`'s live state and `kv_len` KV rows.
+fn (var m: Q4) copy_slot(src: Int, dst: Int, from_mark: Bool, kv_len: Int) -> Bool {
+  if src < 0 || dst < 0 || src >= m.slots.len() || dst >= m.slots.len() || src == dst {
+    return false
+  }
+  // Sync currently active slot's scalar PLE/mark fields into m.slots before reading.
+  if m.active_slot >= 0 && m.active_slot < m.slots.len() {
+    var cur = m.slots[m.active_slot]
+    cur.prev0 = m.ple_tabs.prev0
+    cur.prev1 = m.ple_tabs.prev1
+    cur.sprev0 = m.ple_tabs.sprev0
+    cur.sprev1 = m.ple_tabs.sprev1
+    cur.mark = m.mark
+    m.slots[m.active_slot] = cur
+  }
+  let cdim = 2 * m.hk * m.dk + m.hv * m.dv
+  let sb = m.hv * m.dv * m.dk * 4
+  let cb = 3 * cdim * 4
+  let pcb = 9 * m.hc * m.hidden * 4
+  let clamped_kv = if kv_len < 0 { 0 } else if kv_len > m.max_pos { m.max_pos } else { kv_len }
+  let ss_slot = m.slots[src]
+  var ds_slot = m.slots[dst]
+  for i in 0..m.layers.len() {
+    let ly = m.layers[i]
+    let sl = ss_slot.layers[i]
+    let dl = ds_slot.layers[i]
+    if ly.has_ple {
+      let src_p = if from_mark { sl.ple_scst } else { sl.ple_cst }
+      mg.xg_copy(dl.ple_cst, src_p, pcb)
+      mg.xg_copy(dl.ple_scst, src_p, pcb)
+    }
+    if ly.linear {
+      let src_st = if from_mark { sl.sstate } else { sl.state }
+      let src_c = if from_mark { sl.scst } else { sl.cst }
+      mg.xg_copy(dl.state, src_st, sb)
+      mg.xg_copy(dl.cst, src_c, cb)
+      mg.xg_copy(dl.sstate, src_st, sb)
+      mg.xg_copy(dl.scst, src_c, cb)
+    } else if clamped_kv > 0 {
+      let row_bytes = clamped_kv * m.hd * 2
+      for kh in 0..m.kvh {
+        let off = kh * m.max_pos * m.hd * 2
+        mg.xg_copy_at(dl.k16, off, sl.k16, off, row_bytes)
+        mg.xg_copy_at(dl.v16, off, sl.v16, off, row_bytes)
+      }
+      if m.idx_budget < m.max_pos {
+        mg.xg_copy(dl.idx_k, sl.idx_k, clamped_kv * m.idx_hd * 2)
+        let nblks = (clamped_kv + m.idx_cr - 1) / m.idx_cr
+        if nblks > 0 {
+          mg.xg_copy(dl.idx_bk, sl.idx_bk, nblks * m.idx_hd * 2)
+        }
+      }
+    }
+  }
+  let p0 = if from_mark { ss_slot.sprev0 } else { ss_slot.prev0 }
+  let p1 = if from_mark { ss_slot.sprev1 } else { ss_slot.prev1 }
+  ds_slot.prev0 = p0
+  ds_slot.prev1 = p1
+  ds_slot.sprev0 = p0
+  ds_slot.sprev1 = p1
+  ds_slot.mark = clamped_kv
+  m.slots[dst] = ds_slot
+  if m.active_slot == dst {
+    m.ple_tabs.prev0 = p0
+    m.ple_tabs.prev1 = p1
+    m.ple_tabs.sprev0 = p0
+    m.ple_tabs.sprev1 = p1
+    m.mark = clamped_kv
+  }
+  true
 }
 
 // Compute exact Qwen4 PLE n-gram embeddings for `ids` on CPU directly from mmap'd safetensors
@@ -1640,11 +1751,11 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
 
 // Continuous batched multi-sequence decode: advances `n` independent conversations
 // (`ids[b]` in `slots[b]` at `poss[b]`) in ONE pass over all 40 layers' dense weights,
-// shared experts, grouped MoE experts, and 248K-vocab lm_head (ONE Metal commit!).
+// shared experts, grouped MoE experts, dynamic LoRA adapters, and 248K-vocab lm_head (ONE Metal commit!).
 fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> List[Int] {
   let n = ids.len()
   if n == 0 { return [] }
-  if n == 1 || n > 8 || m.idx_budget < m.max_pos || m.lora_rank > 0 {
+  if !m.can_batch(n) {
     var out: List[Int] = []
     for i in 0..n {
       m.bind(slots[i])
@@ -1674,86 +1785,176 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
   let hd = m.hd
   let eps = fbits(m.eps)
   let none: List[UInt32] = []
+  let has_lora = m.lora_rank > 0
+  let hpg = m.heads / m.kvh
+  let inv_s = fbits(1.0 / Float(hd).sqrt())
+
+  // Precompute padded 8-slot index/position/segment tables once for all 40 layers
+  var s8: List[Int] = []
+  var pos8: List[UInt32] = []
+  var sg8: List[UInt32] = []
+  var segs8: List[UInt32] = []
+  var max_segs = 1
+  for bi in 0..8 {
+    let si = if bi < n { slots[bi] } else { slots[0] }
+    let pi = if bi < n { poss[bi] } else { 0 }
+    let sgi = if pi < 6144 { 256 } else { 512 }
+    let nsi = if bi < n { pi / sgi + 1 } else { 0 }
+    if nsi > max_segs { max_segs = nsi }
+    s8.push(si)
+    pos8.push(u(pi))
+    sg8.push(u(sgi))
+    segs8.push(u(nsi))
+  }
+  let qkv_ps: List[UInt32] = [u(hd), u(m.heads), u(m.kvh), eps, fbits(m.theta), u(m.max_pos), inv_s, u(m.rot), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7]]
+  let fls_ps: List[UInt32] = [u(hpg), u(hd), u(m.kvh), u(m.max_pos * hd), u(max_segs), u(m.heads), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7], sg8[0], sg8[1], sg8[2], sg8[3], sg8[4], sg8[5], sg8[6], sg8[7], segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
+  let flm_ps: List[UInt32] = [u(m.heads), u(hd), u(hpg), u(max_segs), u(n), segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
+  let ple_ps: List[UInt32] = [u(hc_dim), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7]]
 
   var idb = BytesBuilder.with_capacity(n * 4)
   for id in ids { idb.write_le(id, 4) }
   mg.xg_write_at(m.b_ids, 0, idb.freeze())
   m.ple_fill_many(ids, slots, m.b_ple_emb)
+  if has_lora {
+    mg.xg_zero(m.b_sdd)
+  }
 
   mg.xg_begin()
   run_plain(m.k_emb8b, [m.emb.w, m.emb.s, m.emb.b, m.b_ids, m.b_h], n * h, [u(h), u(n), u(hc)])
 
   for li in 0..m.layers.len() {
     let ly = m.layers[li]
-    // 1. Optional PLE layer (layer 1): multi-vector Q8 projections + per-slot dilated conv1d
+    // 1. Optional PLE layer (layer 1): multi-vector Q8 projections + single-dispatch batched dilated conv1d
     if ly.has_ple {
       let _pk = kadd(m.k_lin8_mv, [ly.ple_k.w, ly.ple_k.s, ly.ple_k.b, m.b_ple_emb, m.b_ple_key], 128, (hc_dim + 3) / 4, 128, [u(h), u(hc_dim), u(n)])
+      if has_lora {
+        m.lora(n, m.b_ple_emb, h, ly.la_pk, ly.lb_pk, m.b_ple_key, hc_dim)
+      }
       let _pv = kadd(m.k_lin8_mv, [ly.ple_v.w, ly.ple_v.s, ly.ple_v.b, m.b_ple_emb, m.b_ple_val], 128, (h + 3) / 4, 128, [u(h), u(h), u(n)])
+      if has_lora {
+        m.lora(n, m.b_ple_emb, h, ly.la_pv, ly.lb_pv, m.b_ple_val, h)
+      }
       let _nk = kadd(m.k_grms, [m.b_ple_key, ly.ple_nk, m.b_ple_keyn], 32, n * hc, 32, [u(h), u(hc), eps])
       let _nq = kadd(m.k_grms, [m.b_h, ly.ple_nq, m.b_ple_qn], 32, n * hc, 32, [u(h), u(hc), eps])
       let _pg = kadd(m.k_ple_gate, [m.b_ple_keyn, m.b_ple_qn, m.b_ple_val, m.b_ple_gated], 32, n * hc, 32, [u(h), u(hc)])
       let _nc = kadd(m.k_grms, [m.b_ple_gated, ly.ple_nc, m.b_ple_gnorm], 32, n * hc, 32, [u(h), u(hc), eps])
-      for b in 0..n {
-        let sl = m.slots[slots[b]].layers[li]
-        run_plain(m.k_ple_conv_at, [m.b_ple_gated, m.b_ple_gnorm, sl.ple_cst, ly.ple_conv, m.b_h], hc_dim, [u(hc_dim), u(poss[b]), u(b)])
-      }
+      let p0 = m.slots[s8[0]].layers[li].ple_cst
+      let p1 = m.slots[s8[1]].layers[li].ple_cst
+      let p2 = m.slots[s8[2]].layers[li].ple_cst
+      let p3 = m.slots[s8[3]].layers[li].ple_cst
+      let p4 = m.slots[s8[4]].layers[li].ple_cst
+      let p5 = m.slots[s8[5]].layers[li].ple_cst
+      let p6 = m.slots[s8[6]].layers[li].ple_cst
+      let p7 = m.slots[s8[7]].layers[li].ple_cst
+      run_plain(m.k_ple_conv_batch, [m.b_ple_gated, m.b_ple_gnorm, ly.ple_conv, m.b_h, p0, p1, p2, p3, p4, p5, p6, p7], n * hc_dim, ple_ps)
     }
 
-    // 2. Attention / DeltaNet hyper-connection mix (fused multi-vector, 1 weight read, 0 f2h4!)
+    // 2. Attention / DeltaNet hyper-connection mix (260-TG K-split down + fused multi-vector up!)
     let _an = kadd(m.k_grms, [m.b_h, ly.ahc.norm, m.b_norm], 32, n * hc, 32, [u(h), u(hc), eps])
-    let _ad = kadd(m.k_hc_down_mv, [ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, (lr + hc + 3) / 4, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(n)])
+    let _ad = kadd(m.k_hc_down_mv, [ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(n)])
     let _au = kadd(m.k_hc_up_mix_mv, [ly.ahc.up.w, ly.ahc.up.s, ly.ahc.up.b, m.b_hc_low, m.b_norm, m.b_x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc), u(n)])
 
     if ly.linear {
       let tot4 = cdim + m.hv * m.dv + 2 * m.hv
       let _l4 = kadd(m.k_lin8_4_mv, [ly.qkv.w, ly.qkv.s, ly.qkv.b, ly.z.w, ly.z.s, ly.z.b, ly.a.w, ly.a.s, ly.a.b, ly.b.w, ly.b.s, ly.b.b, m.b_x, m.b_qkv, m.b_z, m.b_a, m.b_b], 128, (tot4 + 3) / 4, 128, [u(h), u(cdim), u(m.hv * m.dv), u(m.hv), u(tot4), u(n)])
-      for b in 0..n {
-        let sl = m.slots[slots[b]].layers[li]
-        run_plain(m.k_conv_at, [m.b_qkv, sl.cst, ly.conv, m.b_c], cdim, [u(cdim), u(b)])
+      if has_lora {
+        m.lora(n, m.b_x, h, ly.la_qkv, ly.lb_qkv, m.b_qkv, cdim)
+        m.lora(n, m.b_x, h, ly.la_z, ly.lb_z, m.b_z, m.hv * m.dv)
       }
+      let c0 = m.slots[s8[0]].layers[li].cst
+      let c1 = m.slots[s8[1]].layers[li].cst
+      let c2 = m.slots[s8[2]].layers[li].cst
+      let c3 = m.slots[s8[3]].layers[li].cst
+      let c4 = m.slots[s8[4]].layers[li].cst
+      let c5 = m.slots[s8[5]].layers[li].cst
+      let c6 = m.slots[s8[6]].layers[li].cst
+      let c7 = m.slots[s8[7]].layers[li].cst
+      run_plain(m.k_conv_batch, [m.b_qkv, ly.conv, m.b_c, c0, c1, c2, c3, c4, c5, c6, c7], n * cdim, [u(cdim), u(n)])
       run(m.k_qkb, [m.b_c, m.b_qn, m.b_kn], n * 2 * m.hk, [u(m.dk), u(m.hk), fbits(0.000001), u(cdim)])
-      for b in 0..n {
-        let sl = m.slots[slots[b]].layers[li]
-        run(m.k_delta_at, [m.b_qn, m.b_kn, m.b_c, m.b_a, m.b_b, ly.alog, ly.dtb, sl.state, m.b_y], m.hv * m.dv, [u(m.dk), u(m.hk), u(m.hv), u(m.dv), u(2 * m.hk * m.dk), u(b), u(cdim)])
-      }
+      let st0 = m.slots[s8[0]].layers[li].state
+      let st1 = m.slots[s8[1]].layers[li].state
+      let st2 = m.slots[s8[2]].layers[li].state
+      let st3 = m.slots[s8[3]].layers[li].state
+      let st4 = m.slots[s8[4]].layers[li].state
+      let st5 = m.slots[s8[5]].layers[li].state
+      let st6 = m.slots[s8[6]].layers[li].state
+      let st7 = m.slots[s8[7]].layers[li].state
+      run(m.k_delta_batch, [m.b_qn, m.b_kn, m.b_c, m.b_a, m.b_b, ly.alog, ly.dtb, m.b_y, st0, st1, st2, st3, st4, st5, st6, st7], n * m.hv * m.dv, [u(m.dk), u(m.hk), u(m.hv), u(m.dv), u(2 * m.hk * m.dk), u(n), u(cdim)])
       let _gn = kadd(m.k_gnorm_sig, [m.b_y, m.b_z, ly.gn, m.b_g], 32, n * m.hv, 32, [u(m.dv), eps])
-      let _oi = kadd(m.k_lin8_inject_mv, [ly.outp.w, ly.outp.s, ly.outp.b, m.b_g, m.b_inj, m.b_h], 128, (h + 3) / 4, 128, [u(m.hv * m.dv), u(h), u(hc), u(n)])
+      if has_lora && ly.la_outp != 0 {
+        let _oo = kadd(m.k_lin8_mv, [ly.outp.w, ly.outp.s, ly.outp.b, m.b_g, m.b_o], 128, (h + 3) / 4, 128, [u(m.hv * m.dv), u(h), u(n)])
+        m.lora(n, m.b_g, m.hv * m.dv, ly.la_outp, ly.lb_outp, m.b_o, h)
+        run_plain(m.k_injectb, [m.b_h, m.b_o, m.b_inj], n * h, [u(h), u(hc)])
+      } else {
+        let _oi = kadd(m.k_lin8_inject_mv, [ly.outp.w, ly.outp.s, ly.outp.b, m.b_g, m.b_inj, m.b_h], 128, (h + 3) / 4, 128, [u(m.hv * m.dv), u(h), u(hc), u(n)])
+      }
     } else {
       let tot3 = 2 * qw + 2 * m.kvh * hd
       let _l3 = kadd(m.k_lin8_3_mv, [ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, m.b_x, m.b_qraw, m.b_kraw, m.b_vraw], 128, (tot3 + 3) / 4, 128, [u(h), u(2 * qw), u(m.kvh * hd), u(tot3), u(n)])
-      let hpg = m.heads / m.kvh
-      let inv_s = fbits(1.0 / Float(hd).sqrt())
-      for b in 0..n {
-        let sl = m.slots[slots[b]].layers[li]
-        let pos = poss[b]
-        run(m.k_qkv_at, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qb, m.b_gate, sl.k16, sl.v16], m.heads + 2 * m.kvh, [u(hd), u(m.heads), u(m.kvh), eps, u(pos), fbits(m.theta), u(m.max_pos), inv_s, u(m.rot), u(b)])
-        let sg = if pos < 6144 { 256 } else { 512 }
-        let segs = pos / sg + 1
-        run_plain(m.k_slice_toh, [m.b_qb, m.qh], qw / 4, [u(qw), u(b)])
-        let _f = kadd(m.k_flseg, [m.qh, sl.k16, sl.v16, m.fpo, m.fpm, m.fps], 128 * segs, m.kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(m.max_pos * hd), u(segs)])
-        run_plain(m.k_flmerge, [m.fpo, m.fpm, m.fps, m.att], qw / 4, [u(m.heads), u(hd), u(hpg), u(segs)])
-        run_plain(m.k_copy_to, [m.att, m.b_att], qw, [u(qw), u(b)])
+      if has_lora {
+        m.lora(n, m.b_x, h, ly.la_q, ly.lb_q, m.b_qraw, 2 * qw)
+        m.lora(n, m.b_x, h, ly.la_k, ly.lb_k, m.b_kraw, m.kvh * hd)
+        m.lora(n, m.b_x, h, ly.la_v, ly.lb_v, m.b_vraw, m.kvh * hd)
       }
+      let k0 = m.slots[s8[0]].layers[li].k16
+      let k1 = m.slots[s8[1]].layers[li].k16
+      let k2 = m.slots[s8[2]].layers[li].k16
+      let k3 = m.slots[s8[3]].layers[li].k16
+      let k4 = m.slots[s8[4]].layers[li].k16
+      let k5 = m.slots[s8[5]].layers[li].k16
+      let k6 = m.slots[s8[6]].layers[li].k16
+      let k7 = m.slots[s8[7]].layers[li].k16
+      let v0 = m.slots[s8[0]].layers[li].v16
+      let v1 = m.slots[s8[1]].layers[li].v16
+      let v2 = m.slots[s8[2]].layers[li].v16
+      let v3 = m.slots[s8[3]].layers[li].v16
+      let v4 = m.slots[s8[4]].layers[li].v16
+      let v5 = m.slots[s8[5]].layers[li].v16
+      let v6 = m.slots[s8[6]].layers[li].v16
+      let v7 = m.slots[s8[7]].layers[li].v16
+      // All `n` slots' QKV norm+RoPE, Metal 4 FlashAttention segments, and merge in 3 single dispatches!
+      run(m.k_qkv_batch, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qh_all, m.b_gate, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7], n * (m.heads + 2 * m.kvh), qkv_ps)
+      let _f = kadd(m.k_flseg_batch, [m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7], 128 * max_segs, n * m.kvh, 128, fls_ps)
+      run_plain(m.k_flmerge_batch, [m.b_fpo_all, m.b_fpm_all, m.b_fps_all, m.b_att], (n * qw) / 4, flm_ps)
       run_plain(m.k_agate, [m.b_att, m.b_gate], n * qw, none)
-      let _oi = kadd(m.k_lin8_inject_mv, [ly.o.w, ly.o.s, ly.o.b, m.b_att, m.b_inj, m.b_h], 128, (h + 3) / 4, 128, [u(qw), u(h), u(hc), u(n)])
+      if has_lora && ly.la_o != 0 {
+        let _oo = kadd(m.k_lin8_mv, [ly.o.w, ly.o.s, ly.o.b, m.b_att, m.b_o], 128, (h + 3) / 4, 128, [u(qw), u(h), u(n)])
+        m.lora(n, m.b_att, qw, ly.la_o, ly.lb_o, m.b_o, h)
+        run_plain(m.k_injectb, [m.b_h, m.b_o, m.b_inj], n * h, [u(h), u(hc)])
+      } else {
+        let _oi = kadd(m.k_lin8_inject_mv, [ly.o.w, ly.o.s, ly.o.b, m.b_att, m.b_inj, m.b_h], 128, (h + 3) / 4, 128, [u(qw), u(h), u(hc), u(n)])
+      }
     }
 
-    // 3. MLP hyper-connection mix (fused multi-vector, 1 weight read, 0 f2h4!)
+    // 3. MLP hyper-connection mix (260-TG K-split down + fused multi-vector up!)
     let _mn = kadd(m.k_grms, [m.b_h, ly.mhc.norm, m.b_norm], 32, n * hc, 32, [u(h), u(hc), eps])
-    let _md = kadd(m.k_hc_down_mv, [ly.mhc.down.w, ly.mhc.down.s, ly.mhc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, (lr + hc + 3) / 4, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(n)])
+    let _md = kadd(m.k_hc_down_mv, [ly.mhc.down.w, ly.mhc.down.s, ly.mhc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(n)])
     let _mu = kadd(m.k_hc_up_mix_mv, [ly.mhc.up.w, ly.mhc.up.s, ly.mhc.up.b, m.b_hc_low, m.b_norm, m.b_x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc), u(n)])
 
-    // 4. Sparse MoE (direct 4-bit gu + fused 5-bit down + multi-vector 8-bit shared expert read ONCE!)
-    let _rt = kadd(m.k_bflinb, [ly.gate, m.b_x, m.b_rsc], 128, (n * m.experts + 3) / 4, 128, [u(h), u(m.experts), u(n)])
+    // 4. Sparse MoE (multi-vector BF16 router + direct parallel 4-bit gu / 5-bit down + multi-vector shared expert!)
+    let _rt = kadd(m.k_bflin_mv, [ly.gate, m.b_x, m.b_rsc], 128, m.experts, 128, [u(h), u(m.experts), u(n)])
     let _rk = kadd(m.k_top8, [m.b_rsc, m.b_seli, m.b_selw], 32, n, 32, [u(m.experts), u(m.top_k)])
     let _gu = kadd(m.k_moe_gu4, [ly.eg.w, ly.eg.s, ly.eg.b, ly.eu.w, ly.eu.s, ly.eu.b, m.b_seli, m.b_x, m.b_ff], 128, (n * m.top_k * m.inter + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(n)])
-    let _sh = kadd(m.k_shmlp8_mv, [ly.sgp.w, ly.sgp.s, ly.sgp.b, ly.sup.w, ly.sup.s, ly.sup.b, ly.sg.w, ly.sg.s, ly.sg.b, m.b_x, m.b_sff, m.b_sg1], 128, (m.sinter + 1 + 3) / 4, 128, [u(h), u(m.sinter), u(n)])
-    let _dn = kadd(m.k_moe_down5_sh_mv, [ly.ed.w, ly.ed.s, ly.ed.b, ly.sdp.w, ly.sdp.s, ly.sdp.b, m.b_seli, m.b_selw, m.b_ff, m.b_sff, m.b_sg1, m.b_inj, m.b_h], 128, (h + 3) / 4, 128, [u(h), u(m.inter), u(m.sinter), u(m.top_k), u(hc), u(n)])
+    if has_lora && (ly.la_sgp != 0 || ly.la_sup != 0) {
+      let _sg = kadd(m.k_lin8_mv, [ly.sgp.w, ly.sgp.s, ly.sgp.b, m.b_x, m.b_sgg], 128, (m.sinter + 3) / 4, 128, [u(h), u(m.sinter), u(n)])
+      m.lora(n, m.b_x, h, ly.la_sgp, ly.lb_sgp, m.b_sgg, m.sinter)
+      let _su = kadd(m.k_lin8_mv, [ly.sup.w, ly.sup.s, ly.sup.b, m.b_x, m.b_sgu], 128, (m.sinter + 3) / 4, 128, [u(h), u(m.sinter), u(n)])
+      m.lora(n, m.b_x, h, ly.la_sup, ly.lb_sup, m.b_sgu, m.sinter)
+      run_plain(m.k_act, [m.b_sgg, m.b_sgu, m.b_sff], n * m.sinter, none)
+      let _sgv = kadd(m.k_shmlp8_mv, [ly.sgp.w, ly.sgp.s, ly.sgp.b, ly.sup.w, ly.sup.s, ly.sup.b, ly.sg.w, ly.sg.s, ly.sg.b, m.b_x, m.b_sgg, m.b_sg1], 128, 1, 128, [u(h), u(0), u(n)])
+    } else {
+      let _sh = kadd(m.k_shmlp8_mv, [ly.sgp.w, ly.sgp.s, ly.sgp.b, ly.sup.w, ly.sup.s, ly.sup.b, ly.sg.w, ly.sg.s, ly.sg.b, m.b_x, m.b_sff, m.b_sg1], 128, (m.sinter + 1 + 3) / 4, 128, [u(h), u(m.sinter), u(n)])
+    }
+    let _dn = kadd(m.k_moe_down5, [ly.ed.w, ly.ed.s, ly.ed.b, ly.sdp.w, ly.sdp.s, ly.sdp.b, m.b_seli, m.b_selw, m.b_ff, m.b_sff, m.b_sg1, m.b_inj, m.b_h], 128, (n * h + 3) / 4, 128, [u(h), u(m.inter), u(m.sinter), u(m.top_k), u(hc), u(n)])
+    if has_lora && ly.la_sdp != 0 {
+      m.lora(n, m.b_sff, m.sinter, ly.la_sdp, ly.lb_sdp, m.b_sdd, h)
+      run_plain(m.k_sh_lora_inj_b, [m.b_sdd, m.b_sg1, m.b_inj, m.b_h], n * h, [u(h), u(hc)])
+    }
   }
 
   // Final hyper-connection mixer + multi-vector 248K-vocab lm_head (1 weight read for all n!) + argmax
   let _fn = kadd(m.k_grms, [m.b_h, m.fhc.norm, m.b_norm], 32, n * hc, 32, [u(h), u(hc), eps])
-  let _fd = kadd(m.k_hc_down_mv, [m.fhc.down.w, m.fhc.down.s, m.fhc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, (lr + 3) / 4, 128, [u(hc_dim), u(lr), u(lr), u(hc), u(n)])
+  let _fd = kadd(m.k_hc_down_mv, [m.fhc.down.w, m.fhc.down.s, m.fhc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, lr, 128, [u(hc_dim), u(lr), u(lr), u(hc), u(n)])
   let _fu = kadd(m.k_hc_up_mix_mv, [m.fhc.up.w, m.fhc.up.s, m.fhc.up.b, m.b_hc_low, m.b_norm, m.b_x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc), u(n)])
   let _hd = kadd(m.k_lin8_mv, [m.head.w, m.head.s, m.head.b, m.b_x, m.b_logits], 128, (m.vocab + 3) / 4, 128, [u(h), u(m.vocab), u(n)])
   let _ap = kadd(m.k_argp, [m.b_logits, m.b_arg_part], 256, 64 * n, 256, [u(m.vocab), u(64)])
@@ -1974,77 +2175,112 @@ fn q4_bench(os: Os, dir: Str) -> () ! Str {
   Ok(())
 }
 
-// Parity + throughput benchmark for Q4 continuous batched multi-sequence decode (B=1,2,3,4).
+// Parity + throughput benchmark for Q4 continuous batched multi-sequence decode (B=1,2,4,8).
 fn q4_batch_bench(os: Os, dir: Str) -> () ! Str {
   if os.env.get("XO_METAL_CONC").is_none() {
     mg.xg_conc_set(7)
   }
   let mp = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 8192
+  let max_b = Int.parse(os.env.get("XO_Q4_MAXB") ?? "") ?? 8
+  let n_slots = if max_b < 4 { 4 } else if max_b > 8 { 8 } else { max_b }
   var m = load_q4(os.fs, dir, mp)?
+  let lora_dir = os.env.get("XO_Q4_LORA") ?? ""
+  if !lora_dir.is_empty() {
+    let np = m.load_lora(os.fs, lora_dir)?
+    os.stdio.println("q4batch: loaded LoRA ${lora_dir} (r=${m.lora_rank}, pairs=${np})")
+  }
   m.idx_budget = m.max_pos
-  if !m.ensure_slots(4) {
-    return Err("ensure_slots(4): ${mg.xg_last_error()}")
+  if !m.ensure_slots(n_slots) {
+    return Err("ensure_slots(${n_slots}): ${mg.xg_last_error()}")
   }
-  os.stdio.println("q4batch: loaded ${m.bytes / 1048576} MB, 4 slots, max_pos=${mp}")
+  os.stdio.println("q4batch: loaded ${m.bytes / 1048576} MB, ${n_slots} slots, max_pos=${mp}")
 
-  // 1. Exact token parity check: 3 distinct prompts run serially vs step_many(B=3) for 16 steps
-  let seeds = [[9707, 11, 1265, 374], [3838, 374, 220, 17, 489], [785, 4221, 315, 9625]]
-  var serial_outs: List[List[Int]] = []
-  for s in 0..3 {
-    m.bind(s)
-    m.reset()
-    var tok = m.run_many(seeds[s], 0, 512)
-    var pos = seeds[s].len()
-    var seq: List[Int] = [tok]
+  // 1a. Exact token parity check: 4 completely different prompts of different lengths (B=4 vs serial B=1)
+  let diverse_seeds = [
+    [9707, 11, 1265, 374],
+    [3838, 374, 220, 17, 489, 220, 18],
+    [785, 4221, 315, 9625, 374],
+    [2028, 374, 264, 1296, 315, 279, 1695, 198, 1255, 11],
+  ]
+  for (label, seeds) in [
+    ("4 diverse prompts (diff lengths)", diverse_seeds),
+    ("4 identical prompts", [diverse_seeds[0], diverse_seeds[0], diverse_seeds[0], diverse_seeds[0]]),
+  ] {
+    var serial_outs: List[List[Int]] = []
+    for s in 0..4 {
+      m.bind(s)
+      m.reset()
+      var tok = m.run_many(seeds[s], 0, 512)
+      var pos = seeds[s].len()
+      var seq: List[Int] = [tok]
+      for _step in 0..16 {
+        tok = m.step(tok, pos)
+        pos += 1
+        seq.push(tok)
+      }
+      serial_outs.push(seq)
+    }
+
+    var cur_toks: List[Int] = []
+    var cur_poss: List[Int] = []
+    var batch_outs: List[List[Int]] = [[], [], [], []]
+    for s in 0..4 {
+      m.bind(s)
+      m.reset()
+      let tok = m.run_many(seeds[s], 0, 512)
+      cur_toks.push(tok)
+      cur_poss.push(seeds[s].len())
+      batch_outs[s].push(tok)
+    }
     for _step in 0..16 {
-      tok = m.step(tok, pos)
-      pos += 1
-      seq.push(tok)
-    }
-    serial_outs.push(seq)
-  }
-
-  // Now run the exact same 3 prompts in lockstep with step_many(B=3)
-  var cur_toks: List[Int] = []
-  var cur_poss: List[Int] = []
-  var batch_outs: List[List[Int]] = [[], [], []]
-  for s in 0..3 {
-    m.bind(s)
-    m.reset()
-    let tok = m.run_many(seeds[s], 0, 512)
-    cur_toks.push(tok)
-    cur_poss.push(seeds[s].len())
-    batch_outs[s].push(tok)
-  }
-  for _step in 0..16 {
-    let next = m.step_many(cur_toks, [0, 1, 2], cur_poss)
-    if next.len() != 3 {
-      return Err("step_many failed: ${mg.xg_last_error()}")
-    }
-    for s in 0..3 {
-      cur_toks[s] = next[s]
-      cur_poss[s] = cur_poss[s] + 1
-      batch_outs[s].push(next[s])
-    }
-  }
-  var exact = 0
-  var total = 0
-  for s in 0..3 {
-    var m_s = 0
-    for k in 0..serial_outs[s].len() {
-      total += 1
-      if serial_outs[s][k] == batch_outs[s][k] {
-        exact += 1
-        m_s += 1
+      let next = m.step_many(cur_toks, [0, 1, 2, 3], cur_poss)
+      if next.len() != 4 {
+        return Err("step_many failed: ${mg.xg_last_error()}")
+      }
+      for s in 0..4 {
+        cur_toks[s] = next[s]
+        cur_poss[s] = cur_poss[s] + 1
+        batch_outs[s].push(next[s])
       }
     }
-    os.stdio.println("  parity seq ${s}: ${m_s}/${serial_outs[s].len()} exact")
+    var exact = 0
+    var total = 0
+    for s in 0..4 {
+      for k in 0..serial_outs[s].len() {
+        total += 1
+        if serial_outs[s][k] == batch_outs[s][k] {
+          exact += 1
+        }
+      }
+    }
+    os.stdio.println("  parity [${label}]: ${exact}/${total} exact tokens")
+    if exact != total {
+      return Err("parity mismatch on ${label}: ${exact}/${total}")
+    }
   }
-  os.stdio.println("  parity total: ${exact}/${total} exact tokens")
 
-  // 2. Throughput sweep B = 1, 2, 3, 4 (64 decode steps each)
+  // 1b. Verify zero-prefill GPU copy_slot parity (slot 0 -> slot 1 at mark & live)
+  m.bind(0)
+  m.reset()
+  let _fk0 = m.run_many(diverse_seeds[3], 0, 512)
+  let t_fork_ref = m.step(_fk0, diverse_seeds[3].len())
+  m.bind(0)
+  m.reset()
+  let _fk1 = m.run_many(diverse_seeds[3], 0, 512)
+  let ok_cp = m.copy_slot(0, 1, false, diverse_seeds[3].len())
+  if !ok_cp { return Err("copy_slot failed") }
+  m.bind(1)
+  let t_fork_got = m.step(_fk1, diverse_seeds[3].len())
+  os.stdio.println("  copy_slot parity: ref=${t_fork_ref} got=${t_fork_got} (${if t_fork_ref == t_fork_got { "EXACT" } else { "MISMATCH" }})")
+  if t_fork_ref != t_fork_got {
+    return Err("copy_slot mismatch: ref=${t_fork_ref} got=${t_fork_got}")
+  }
+
+  // 2. Throughput sweep B = 1, 2, 4, (and 8 if n_slots >= 8) (64 decode steps each)
   let steps = 64
-  for bs in [1, 2, 3, 4] {
+  var bs_list = [1, 2, 4]
+  if n_slots >= 8 { bs_list.push(8) }
+  for bs in bs_list {
     var toks: List[Int] = []
     var sls: List[Int] = []
     var poss: List[Int] = []
@@ -2061,7 +2297,7 @@ fn q4_batch_bench(os: Os, dir: Str) -> () ! Str {
       let nx = m.step_many(toks, sls, poss)
       for s in 0..bs { toks[s] = nx[s]; poss[s] = poss[s] + 1 }
     }
-    let prof = os.env.get("XO_Q4_PROF").is_some() && (bs == 1 || bs == 4)
+    let prof = os.env.get("XO_Q4_PROF").is_some() && (bs == 1 || bs == 4 || bs == 8)
     if prof { let _ = mg.xg_prof(1) }
     let t0 = os.clock.now()
     for _k in 0..steps {

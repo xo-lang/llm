@@ -4,6 +4,7 @@
 
 use c "xometal.h" link "libxometal.dylib" as mg
 use std/json
+use github.com/xo-lang/llm/engine/chat
 
 const Q4_BACK = 8
 
@@ -244,6 +245,79 @@ fn (n: Q4Lm) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[Li
   (os, cs)
 }
 
+fn (n: Q4Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[Bool], opts: List[SampleOpts]) -> (List[Int], List[Cache]) {
+  let k = toks.len()
+  if k == 0 {
+    return ([], caches)
+  }
+  var all_bound = true
+  var slots: List[Int] = []
+  var poss: List[Int] = []
+  for i in 0..k {
+    if caches[i].keys.is_empty() {
+      all_bound = false
+      break
+    }
+    slots.push(caches[i].keys[0])
+    poss.push(caches[i].len)
+  }
+  if k == 1 || !all_bound {
+    return chat.default_multi_sample(n, toks, caches, has_opts, opts)
+  }
+  let picks = n.cell.with(fn(var r) {
+    for i in 0..k {
+      let s = slots[i]
+      if s < 0 || s >= r.held.len() || r.held[s].len() != poss[i] {
+        return []
+      }
+    }
+    if r.m.can_batch(k) {
+      var out = r.m.step_many(toks, slots, poss)
+      if out.len() != k {
+        return []
+      }
+      for i in 0..k {
+        r.held[slots[i]].push(toks[i])
+        if has_opts[i] {
+          let o = opts[i]
+          let d = sample_buf_at(r.m.b_logits, i * r.m.vocab, r.m.vocab, 0.0, o.temp, o.top_p, Float(o.seed) / 2147483648.0, o.banned, o.allowed, o.allow_mask)
+          if d >= 0 {
+            out[i] = d
+          }
+        }
+      }
+      return out
+    }
+    var out: List[Int] = []
+    for i in 0..k {
+      r.m.bind(slots[i])
+      let t = r.m.step(toks[i], poss[i])
+      if t < 0 {
+        return []
+      }
+      r.held[slots[i]].push(toks[i])
+      var pick = t
+      if has_opts[i] {
+        let o = opts[i]
+        let d = sample_buf(r.m.logits, r.m.vocab, 0.0, o.temp, o.top_p, Float(o.seed) / 2147483648.0, o.banned, o.allowed, o.allow_mask)
+        if d >= 0 {
+          pick = d
+        }
+      }
+      out.push(pick)
+    }
+    out
+  })
+  if picks.len() != k {
+    return ([], caches)
+  }
+  var cs: List[Cache] = []
+  for i in 0..k {
+    cs.push(Cache{keys: caches[i].keys, values: [], len: caches[i].len + 1})
+  }
+  (picks, cs)
+}
+
 fn (n: Q4Lm) sample_last(opts: SampleOpts) -> Int {
   let (buf, vocab) = n.cell.with(fn(var r) { (r.m.logits, r.m.vocab) })
   sample_buf(buf, vocab, 0.0, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0, opts.banned, opts.allowed, opts.allow_mask)
@@ -288,6 +362,31 @@ fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache {
   let ok = n.cell.with(fn(var r) {
     if k > r.held[src].len() { return false }
     let keep = r.held[src][0..k]
+    r.m.bind(src)
+    let src_mark = r.m.mark
+    if k == r.held[src].len() {
+      // Exact live-state GPU copy (zero prefill!)
+      if !r.m.copy_slot(src, dst, false, k) {
+        return false
+      }
+      r.held[dst] = keep
+      return true
+    }
+    if src_mark >= 0 && k >= src_mark {
+      // GPU-copy saved mark state and only prefill the tiny tail [src_mark..k]
+      if !r.m.copy_slot(src, dst, true, src_mark) {
+        return false
+      }
+      r.m.bind(dst)
+      if k > src_mark {
+        if r.m.run_many(keep[src_mark..k], src_mark, n.chunk) < 0 {
+          return false
+        }
+        r.m.save_mark(k)
+      }
+      r.held[dst] = keep
+      return true
+    }
     r.m.bind(dst)
     r.m.reset()
     let t = r.m.run_many(keep, 0, n.chunk)
@@ -303,7 +402,17 @@ fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache {
   Cache{keys: [dst], values: [], len: k}
 }
 
-fn (n: Q4Lm) mark(cache: Cache) {}
+fn (n: Q4Lm) mark(cache: Cache) {
+  if cache.keys.is_empty() { return }
+  let slot = cache.keys[0]
+  n.cell.with(fn(var r) {
+    if slot >= 0 && slot < r.held.len() && cache.len == r.held[slot].len() {
+      r.m.bind(slot)
+      r.m.save_mark(cache.len)
+    }
+    0
+  })
+}
 
 fn (n: Q4Lm) resume(ids: List[Int], marks: List[Int], cache: Cache) -> (Cache, Int) { (cache, 0) }
 
