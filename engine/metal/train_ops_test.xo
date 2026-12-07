@@ -80,6 +80,45 @@ fn cpu_grpo_loss(
   tot / sup
 }
 
+fn cpu_sapo_loss(
+  logits: List[Float],
+  targets: List[Int],
+  mask: List[Float],
+  old_lp: List[Float],
+  ref_lp: List[Float],
+  t_len: Int,
+  vocab: Int,
+  adv: Float,
+  tau_pos: Float,
+  tau_neg: Float,
+  kl_beta: Float,
+) -> Float {
+  var sup = 0.0
+  for m in mask { sup += m }
+  var tot = 0.0
+  let tau = if adv >= 0.0 { tau_pos } else { tau_neg }
+  for t in 0..t_len {
+    if mask[t] == 0.0 { continue }
+    var mx = logits[t * vocab]
+    for v in 1..vocab {
+      let x = logits[t * vocab + v]
+      if x > mx { mx = x }
+    }
+    var sum_e = 0.0
+    for v in 0..vocab {
+      sum_e += (logits[t * vocab + v] - mx).exp()
+    }
+    let lp = logits[t * vocab + targets[t]] - (mx + sum_e.log())
+    let ratio = (lp - old_lp[t]).exp()
+    let sig = 1.0 / (1.0 + (-(tau * (ratio - 1.0))).exp())
+    let pg = -(4.0 / tau) * sig * adv
+    let r_kl = ref_lp[t] - lp
+    let kl = r_kl.exp() - r_kl - 1.0
+    tot += (pg + kl_beta * kl) * mask[t]
+  }
+  tot / sup
+}
+
 test "train_bwd.metal declares exact kernels train_ops.xo loads and all compile on Metal" {
   expect(kernel_names(K_TRAIN_BWD).sort()) == asked_names(TRAIN_OPS_XO).sort()
   let ks = load_train_bwd_kernels()?
@@ -148,6 +187,29 @@ test "GPU bwd_ce_loss and bwd_grpo_loss match finite-difference gradients" {
     fd_gdl.push((cpu_grpo_loss(lp, targets, mask, old_lp, ref_lp, t_len, vocab, adv, clip_eps, kl_beta) - cpu_grpo_loss(lm, targets, mask, old_lp, ref_lp, t_len, vocab, adv, clip_eps, kl_beta)) / (2.0 * eps))
   }
   expect(max_abs_diff(got_gdl, fd_gdl) < 0.001) == true
+
+  // 3. SAPO (arXiv:2511.20347) asymmetric smooth-gated MoE RL loss + KL finite-difference parity
+  let tau_pos = 1.0
+  let tau_neg = 1.05
+  for adv_s in [1.15, -0.85] {
+    let b_sdl = gpu_alloc_zero_f32(t_len * vocab)?
+    let b_smet = gpu_alloc_zero_f32(t_len * 4)?
+    mg.xg_begin()
+    dispatch_bwd_grpo_ext(ks, b_l, b_t, b_m, b_old, b_ref, b_sdl, b_smet, t_len, vocab, inv_sup, adv_s, tau_pos, kl_beta, 1, tau_neg)
+    expect(mg.xg_commit() >= 0) == true
+    let got_sdl = gpu_read_f32(b_sdl, t_len * vocab)
+    var fd_sdl: List[Float] = []
+    for i in 0..(t_len * vocab) {
+      var lp = logits.clone()
+      var lm = logits.clone()
+      lp[i] = lp[i] + eps
+      lm[i] = lm[i] - eps
+      let l_plus = cpu_sapo_loss(lp, targets, mask, old_lp, ref_lp, t_len, vocab, adv_s, tau_pos, tau_neg, kl_beta)
+      let l_minus = cpu_sapo_loss(lm, targets, mask, old_lp, ref_lp, t_len, vocab, adv_s, tau_pos, tau_neg, kl_beta)
+      fd_sdl.push((l_plus - l_minus) / (2.0 * eps))
+    }
+    expect(max_abs_diff(got_sdl, fd_sdl) < 0.001) == true
+  }
 }
 
 test "GPU bwd_rmsnorm, bwd_swiglu, bwd_lora, and bwd_q4_dx match exact analytical/FD gradients" {

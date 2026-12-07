@@ -157,6 +157,7 @@ pub fn fuse_lora_dir(
 
   let src = metal_src(K_FUSE_LORA, "fuse_lora.metal", [])
   let k_q = mk_kernel(src, "fuse_affine_q")?
+  let k_q3d = mk_kernel(src, "fuse_affine_q_3d")?
   let k_d = mk_kernel(src, "fuse_dense_w")?
 
   let _ = fs.create_dir_all(out_dir).ignore_err("create fuse output dir")
@@ -208,8 +209,115 @@ pub fn fuse_lora_dir(
 
       let ta = ad.get("${lpref}.lora_a") ?? fault("missing lora_a")
       let tb = ad.get("${lpref}.lora_b") ?? fault("missing lora_b")
+
+      if ta.shape.len() == 3 && tb.shape.len() == 3 {
+        // 3D MoE-Sieve routed-expert LoRA: lora_a [M, D_in, R], lora_b [M, R, D_out], optional lora_experts [M] I32.
+        let m_hot = ta.shape[0]
+        let d_in = ta.shape[1]
+        let rank = ta.shape[2]
+        if tb.shape[0] != m_hot || tb.shape[1] != rank {
+          return Err("fuse-lora: 3D shape mismatch for ${lpref}: lora_a=${ta.shape}, lora_b=${tb.shape}")
+        }
+        let d_out = tb.shape[2]
+        if t.shape.len() != 3 || t.shape[1] != d_out {
+          return Err("fuse-lora: 3D weight shape mismatch for ${t.name}: weight=${t.shape}, expected [E, ${d_out}, *]")
+        }
+        let n_exp = t.shape[0]
+        var exp_ids: List[Int] = []
+        match ad.get("${lpref}.lora_experts") {
+          Some(te) => {
+            let eb = match ad.mapped(fs, te) {
+              Ok(b) => b
+              Err(e) => return Err("map ${te.name}: ${e.display()}")
+            }
+            let ev = eb.view[UInt32]()
+            if ev.len() != m_hot {
+              return Err("fuse-lora: lora_experts len mismatch for ${lpref}: ${ev.len()} vs ${m_hot}")
+            }
+            for idx_e in 0..m_hot {
+              let eid = Int(ev[idx_e])
+              if eid < 0 || eid >= n_exp {
+                return Err("fuse-lora: expert id ${eid} out of range [0, ${n_exp}) for ${lpref}")
+              }
+              exp_ids.push(eid)
+            }
+          }
+          None => {
+            for idx_e in 0..m_hot { exp_ids.push(idx_e) }
+          }
+        }
+        let a_vals = match ad.floats(ta) {
+          Ok(v) => v
+          Err(e) => return Err("read ${ta.name}: ${e.display()}")
+        }
+        let b_vals = match ad.floats(tb) {
+          Ok(v) => v
+          Err(e) => return Err("read ${tb.name}: ${e.display()}")
+        }
+        let ba = mg.xg_buffer(view_of(a_vals).as_bytes())
+        let blb = mg.xg_buffer(view_of(b_vals).as_bytes())
+        let beids = mg.xg_buffer(u32_to_bytes(exp_ids))
+        let w_raw = match sf.mapped(fs, t) {
+          Ok(b) => b
+          Err(e) => return Err("map ${t.name}: ${e.display()}")
+        }
+        let bw = mg.xg_buffer(w_raw)
+
+        match (sf.get("${pref}.scales"), sf.get("${pref}.biases")) {
+          (Some(ts), Some(tbias)) => {
+            if ts.shape.len() != 3 || ts.shape[0] != n_exp || ts.shape[1] != d_out {
+              return Err("fuse-lora: 3D scales shape mismatch for ${pref}: ${ts.shape}")
+            }
+            let n_groups = ts.shape[2]
+            let gs = d_in / n_groups
+            if n_groups * gs != d_in || gs > 256 {
+              return Err("fuse-lora: unsupported 3D group_size ${gs} for ${pref}")
+            }
+            let bits = (t.shape[2] * 32) / d_in
+            if bits != 4 && bits != 5 && bits != 8 {
+              return Err("fuse-lora: unsupported 3D bitwidth ${bits} for ${pref}")
+            }
+            let sb_dtype = fl_dtype_code(ts.dtype)?
+            let s_raw = match sf.mapped(fs, ts) {
+              Ok(b) => b
+              Err(e) => return Err("map ${ts.name}: ${e.display()}")
+            }
+            let bi_raw = match sf.mapped(fs, tbias) {
+              Ok(b) => b
+              Err(e) => return Err("map ${tbias.name}: ${e.display()}")
+            }
+            let bs = mg.xg_buffer(s_raw)
+            let bbi = mg.xg_buffer(bi_raw)
+
+            mg.xg_begin()
+            run_simd1d(
+              k_q3d,
+              [bw, bs, bbi, ba, blb, beids],
+              m_hot * d_out * n_groups,
+              [u(m_hot), u(d_out), u(d_in), u(rank), u(bits), u(gs), u(sb_dtype), fbits(scale)],
+            )
+            if mg.xg_commit() < 0 {
+              return Err("fuse-lora 3D GPU commit failed on ${pref}: ${mg.xg_last_error()}")
+            }
+            replaced.put(t.name, mg.xg_read(bw))
+            replaced.put(ts.name, mg.xg_read(bs))
+            replaced.put(tbias.name, mg.xg_read(bbi))
+            mg.xg_free(bs)
+            mg.xg_free(bbi)
+            if bits == 4 { stats.fused_q4 += 1 } else if bits == 5 { stats.fused_q5 += 1 } else { stats.fused_q8 += 1 }
+          }
+          _ => return Err("fuse-lora: 3D dense weight fusion unsupported for ${pref}")
+        }
+        mg.xg_free(bw)
+        mg.xg_free(ba)
+        mg.xg_free(blb)
+        mg.xg_free(beids)
+        stats.fused += 1
+        continue
+      }
+
       if ta.shape.len() != 2 || tb.shape.len() != 2 {
-        return Err("fuse-lora: expected 2D LoRA tensors for ${lpref}")
+        return Err("fuse-lora: expected 2D or 3D LoRA tensors for ${lpref}")
       }
       let d_in = ta.shape[0]
       let rank = ta.shape[1]
@@ -376,6 +484,7 @@ pub fn fuse_lora_dir(
   }
 
   mg.xg_free(k_q)
+  mg.xg_free(k_q3d)
   mg.xg_free(k_d)
   Ok(stats)
 }
@@ -413,5 +522,278 @@ pub fn cmd_fuse_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () 
   let st = fuse_lora_dir(fs, model_dir, adapter_path, out_dir, scale_override, align_to)?
   let ms = clock.since(t0).millis()
   stdio.println("fuse-lora: ${st.fused} tensors fused (q8=${st.fused_q8} q5=${st.fused_q5} q4=${st.fused_q4} dense=${st.fused_dense}) across ${st.shards} shards, ${align_to}-byte aligned (${st.total_pads} pads) -> ${out_dir} in ${ms} ms")
+  Ok(())
+}
+
+fn fl_resolve_adapter(path: Str) -> (Str, Str) {
+  if path.ends_with(".safetensors") {
+    let parts = path.split("/")
+    let dir = if parts.len() > 1 { parts[0..(parts.len() - 1)].join("/") } else { "." }
+    (path, dir)
+  } else {
+    ("${path}/adapters.safetensors", path)
+  }
+}
+
+/// Linearly interpolate two FP32 LoRA adapters in `param` space (same rank `r`,
+/// `alpha * A1 + (1-alpha) * A2` and `alpha * B1 + (1-alpha) * B2`) or `exact`
+/// full-delta-W space (`[A1, A2]` of shape `[d_in, r1+r2]` and `[w1*B1; w2*B2]`
+/// of shape `[r1+r2, d_out]`, yielding exact `alpha*ΔW1 + (1-alpha)*ΔW2`).
+pub fn soup_lora_dirs(
+  fs: Fs,
+  path_a: Str,
+  path_b: Str,
+  alpha_mix: Float,
+  mode: Str,
+  out_dir: Str,
+) -> (Int, Int) ! Str uses (fs.read, fs.write) {
+  if alpha_mix < 0.0 || alpha_mix > 1.0 {
+    return Err("soup-lora: --alpha must be in [0.0, 1.0], got ${alpha_mix}")
+  }
+  if mode != "param" && mode != "exact" {
+    return Err("soup-lora: --mode must be 'param' or 'exact', got '${mode}'")
+  }
+  let (sf_a_path, dir_a) = fl_resolve_adapter(path_a)
+  let (sf_b_path, dir_b) = fl_resolve_adapter(path_b)
+  let scale_a = fl_read_adapter_scale(fs, dir_a)
+  let scale_b = fl_read_adapter_scale(fs, dir_b)
+
+  let sfa = match safetensors.load(fs, sf_a_path) {
+    Ok(f) => f
+    Err(e) => return Err("soup-lora: load ${sf_a_path}: ${e.display()}")
+  }
+  let sfb = match safetensors.load(fs, sf_b_path) {
+    Ok(f) => f
+    Err(e) => return Err("soup-lora: load ${sf_b_path}: ${e.display()}")
+  }
+
+  let _ = fs.create_dir_all(out_dir).ignore_err("ensure soup-lora output dir")
+  var header_entries: List[Str] = []
+  var payload = BytesBuilder.new()
+  var offset = 0
+  var pairs = 0
+  var out_rank = 0
+  let beta_mix = 1.0 - alpha_mix
+
+  for ta in sfa.tensors {
+    if !ta.name.ends_with(".lora_a") { continue }
+    let pref = ta.name[0..(ta.name.len() - 7)]
+    let tb = match sfa.get("${pref}.lora_b") {
+      Some(t) => t
+      None => continue
+    }
+    let ta2 = match sfb.get("${pref}.lora_a") {
+      Some(t) => t
+      None => return Err("soup-lora: missing ${pref}.lora_a in ${sf_b_path}")
+    }
+    let tb2 = match sfb.get("${pref}.lora_b") {
+      Some(t) => t
+      None => return Err("soup-lora: missing ${pref}.lora_b in ${sf_b_path}")
+    }
+    if ta.shape.len() == 3 && tb.shape.len() == 3 && ta2.shape.len() == 3 && tb2.shape.len() == 3 {
+      let m_hot = ta.shape[0]
+      let d_in = ta.shape[1]
+      let r1 = ta.shape[2]
+      let d_out = tb.shape[2]
+      let r2 = ta2.shape[2]
+      if ta2.shape[0] != m_hot || ta2.shape[1] != d_in || tb.shape[0] != m_hot || tb.shape[1] != r1 || tb2.shape[0] != m_hot || tb2.shape[1] != r2 || tb2.shape[2] != d_out {
+        return Err("soup-lora: 3D shape mismatch for ${pref}")
+      }
+      let a1 = match sfa.floats(ta) {
+        Ok(v) => v
+        Err(e) => return Err("soup-lora: read ${ta.name}: ${e.display()}")
+      }
+      let b1 = match sfa.floats(tb) {
+        Ok(v) => v
+        Err(e) => return Err("soup-lora: read ${tb.name}: ${e.display()}")
+      }
+      let a2 = match sfb.floats(ta2) {
+        Ok(v) => v
+        Err(e) => return Err("soup-lora: read ${ta2.name}: ${e.display()}")
+      }
+      let b2 = match sfb.floats(tb2) {
+        Ok(v) => v
+        Err(e) => return Err("soup-lora: read ${tb2.name}: ${e.display()}")
+      }
+      var a_out: List[Float] = []
+      var b_out: List[Float] = []
+      var r_eff = r1
+      if mode == "param" {
+        if r1 != r2 {
+          return Err("soup-lora: --mode param requires equal 3D ranks for ${pref}")
+        }
+        for idx in 0..a1.len() { a_out.push(alpha_mix * Float(a1[idx]) + beta_mix * Float(a2[idx])) }
+        for idx in 0..b1.len() { b_out.push(alpha_mix * Float(b1[idx]) + beta_mix * Float(b2[idx])) }
+      } else {
+        r_eff = r1 + r2
+        let wa = alpha_mix * scale_a
+        let wb = beta_mix * scale_b
+        for s in 0..m_hot {
+          let sa1 = s * d_in * r1
+          let sa2 = s * d_in * r2
+          for k in 0..d_in {
+            for j in 0..r1 { a_out.push(Float(a1[sa1 + k * r1 + j])) }
+            for j in 0..r2 { a_out.push(Float(a2[sa2 + k * r2 + j])) }
+          }
+          let sb1 = s * r1 * d_out
+          let sb2 = s * r2 * d_out
+          for idx in 0..(r1 * d_out) { b_out.push(wa * Float(b1[sb1 + idx])) }
+          for idx in 0..(r2 * d_out) { b_out.push(wb * Float(b2[sb2 + idx])) }
+        }
+      }
+      let a_bytes = f32_to_bytes(a_out)
+      let a_end = offset + a_bytes.len()
+      header_entries.push("${fl_json_quoted("${pref}.lora_a")}:{\"dtype\":\"F32\",\"shape\":[${m_hot},${d_in},${r_eff}],\"data_offsets\":[${offset},${a_end}]}")
+      payload.write(a_bytes)
+      offset = a_end
+
+      let b_bytes = f32_to_bytes(b_out)
+      let b_end = offset + b_bytes.len()
+      header_entries.push("${fl_json_quoted("${pref}.lora_b")}:{\"dtype\":\"F32\",\"shape\":[${m_hot},${r_eff},${d_out}],\"data_offsets\":[${offset},${b_end}]}")
+      payload.write(b_bytes)
+      offset = b_end
+
+      match sfa.get("${pref}.lora_experts") {
+        Some(te) => {
+          let eb = match sfa.mapped(fs, te) {
+            Ok(b) => b
+            Err(e) => return Err("soup-lora: map ${te.name}: ${e.display()}")
+          }
+          let e_end = offset + eb.len()
+          header_entries.push("${fl_json_quoted("${pref}.lora_experts")}:{\"dtype\":\"${te.dtype}\",\"shape\":[${m_hot}],\"data_offsets\":[${offset},${e_end}]}")
+          payload.write(eb)
+          offset = e_end
+        }
+        None => {}
+      }
+      if out_rank == 0 { out_rank = r_eff }
+      pairs += 1
+      continue
+    }
+
+    if ta.shape.len() != 2 || tb.shape.len() != 2 || ta2.shape.len() != 2 || tb2.shape.len() != 2 {
+      return Err("soup-lora: expected 2D or 3D LoRA tensors for ${pref}")
+    }
+    let d_in = ta.shape[0]
+    let r1 = ta.shape[1]
+    let d_out = tb.shape[1]
+    let r2 = ta2.shape[1]
+    if ta2.shape[0] != d_in || tb.shape[0] != r1 || tb2.shape[0] != r2 || tb2.shape[1] != d_out {
+      return Err("soup-lora: shape mismatch for ${pref}")
+    }
+
+    let a1 = match sfa.floats(ta) {
+      Ok(v) => v
+      Err(e) => return Err("soup-lora: read ${ta.name}: ${e.display()}")
+    }
+    let b1 = match sfa.floats(tb) {
+      Ok(v) => v
+      Err(e) => return Err("soup-lora: read ${tb.name}: ${e.display()}")
+    }
+    let a2 = match sfb.floats(ta2) {
+      Ok(v) => v
+      Err(e) => return Err("soup-lora: read ${ta2.name}: ${e.display()}")
+    }
+    let b2 = match sfb.floats(tb2) {
+      Ok(v) => v
+      Err(e) => return Err("soup-lora: read ${tb2.name}: ${e.display()}")
+    }
+
+    var a_out: List[Float] = []
+    var b_out: List[Float] = []
+    var r_eff = r1
+    if mode == "param" {
+      if r1 != r2 {
+        return Err("soup-lora: --mode param requires equal ranks for ${pref} (r1=${r1}, r2=${r2}); use --mode exact")
+      }
+      for idx in 0..a1.len() {
+        a_out.push(alpha_mix * Float(a1[idx]) + beta_mix * Float(a2[idx]))
+      }
+      for idx in 0..b1.len() {
+        b_out.push(alpha_mix * Float(b1[idx]) + beta_mix * Float(b2[idx]))
+      }
+      r_eff = r1
+    } else {
+      // Exact convex combination in ΔW space: out_scale = 1.0
+      // A = [A1, A2] ([d_in, r1+r2]), B = [alpha*scale_a*B1; (1-alpha)*scale_b*B2] ([r1+r2, d_out])
+      r_eff = r1 + r2
+      let wa = alpha_mix * scale_a
+      let wb = beta_mix * scale_b
+      for k in 0..d_in {
+        let base1 = k * r1
+        for j in 0..r1 { a_out.push(Float(a1[base1 + j])) }
+        let base2 = k * r2
+        for j in 0..r2 { a_out.push(Float(a2[base2 + j])) }
+      }
+      for idx in 0..b1.len() { b_out.push(wa * Float(b1[idx])) }
+      for idx in 0..b2.len() { b_out.push(wb * Float(b2[idx])) }
+    }
+    out_rank = r_eff
+
+    let a_bytes = f32_to_bytes(a_out)
+    let a_end = offset + a_bytes.len()
+    header_entries.push("${fl_json_quoted("${pref}.lora_a")}:{\"dtype\":\"F32\",\"shape\":[${d_in},${r_eff}],\"data_offsets\":[${offset},${a_end}]}")
+    payload.write(a_bytes)
+    offset = a_end
+
+    let b_bytes = f32_to_bytes(b_out)
+    let b_end = offset + b_bytes.len()
+    header_entries.push("${fl_json_quoted("${pref}.lora_b")}:{\"dtype\":\"F32\",\"shape\":[${r_eff},${d_out}],\"data_offsets\":[${offset},${b_end}]}")
+    payload.write(b_bytes)
+    offset = b_end
+    pairs += 1
+  }
+
+  if pairs == 0 {
+    return Err("soup-lora: no .lora_a/.lora_b tensor pairs found in ${sf_a_path}")
+  }
+
+  let header_str = "{${header_entries.join(",")}}"
+  let header_bytes = header_str.bytes()
+  var out = BytesBuilder.with_capacity(8 + header_bytes.len() + offset)
+  out.write_le(header_bytes.len(), 8)
+  out.write(header_bytes)
+  out.write(payload.freeze())
+
+  fs.write("${out_dir}/adapters.safetensors", out.freeze()) ?? e => return Err("soup-lora: write adapters.safetensors: ${e}")
+  let out_scale = if mode == "exact" { 1.0 } else { alpha_mix * scale_a + beta_mix * scale_b }
+  let out_alpha = out_scale * Float(out_rank)
+  let cfg_json = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":${out_rank},\"alpha\":${out_alpha},\"scale\":${out_scale},\"dropout\":0.0}}\n"
+  fs.write("${out_dir}/adapter_config.json", cfg_json.bytes()) ?? e => return Err("soup-lora: write adapter_config.json: ${e}")
+  Ok((header_entries.len(), out_rank))
+}
+
+/// CLI entrypoint: `bin/metal soup-lora --a DIR --b DIR --alpha 0.8 --out DIR [--mode param|exact]`
+pub fn cmd_soup_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock) {
+  var path_a = ""
+  var path_b = ""
+  var out_dir = ""
+  var alpha_mix = 0.8
+  var mode = "exact"
+
+  var i = 1
+  while i < args.len() {
+    let a = args[i]
+    if a == "--a" && i + 1 < args.len() {
+      path_a = args[i + 1]; i += 2
+    } else if a == "--b" && i + 1 < args.len() {
+      path_b = args[i + 1]; i += 2
+    } else if a == "--out" && i + 1 < args.len() {
+      out_dir = args[i + 1]; i += 2
+    } else if a == "--alpha" && i + 1 < args.len() {
+      alpha_mix = Float.parse(args[i + 1]) ?? 0.8; i += 2
+    } else if a == "--mode" && i + 1 < args.len() {
+      mode = args[i + 1]; i += 2
+    } else {
+      i += 1
+    }
+  }
+  if path_a == "" || path_b == "" || out_dir == "" {
+    return Err("usage: bin/metal soup-lora --a DIR --b DIR --out DIR [--alpha 0.8] [--mode exact|param]")
+  }
+  let t0 = clock.now()
+  let (nt, rk) = soup_lora_dirs(fs, path_a, path_b, alpha_mix, mode, out_dir)?
+  let ms = clock.since(t0).millis()
+  stdio.println("soup-lora: merged ${nt} tensors (mode=${mode}, alpha=${alpha_mix.to_fixed(3)}, rank=${rk}) -> ${out_dir} in ${ms} ms")
   Ok(())
 }

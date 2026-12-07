@@ -3,6 +3,8 @@
 // Layer-1 PLE n-gram block, 256-expert Top-8 4-bit/5-bit MoE + 8-bit shared expert).
 // Reuses `load_q4`'s in-memory 20 GB quantized weights with zero duplicate weight copies!
 use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+use std/safetensors
 
 pub enum Q4Weight {
   F32(w: Int)
@@ -45,6 +47,104 @@ pub struct Q4TrainConfig {
   pub eps: Float
   pub theta: Float
   pub delta_chunk: Int
+}
+
+pub struct MoeLoraParam {
+  pub name: Str
+  pub n_exp: Int
+  pub m_hot: Int
+  pub d_in: Int
+  pub d_out: Int
+  pub rank: Int
+  pub scale: Float
+  pub expert_ids: List[Int]
+  pub e_to_slot: Int // GPU int32[E]: 0..M-1 or -1
+  pub slot_to_e: Int // GPU uint32[M]: expert index in 0..E-1
+  pub a: Int         // GPU f32[M, R, I]
+  pub b: Int         // GPU f32[M, H, R]
+  pub da: Int
+  pub db: Int
+  pub ma: Int
+  pub va: Int
+  pub mb: Int
+  pub vb: Int
+}
+
+fn i32_to_bytes(xs: List[Int]) -> Bytes {
+  var bb = BytesBuilder.with_capacity(xs.len() * 4)
+  for x in xs {
+    let uval = if x < 0 { 4294967296 + x } else { x }
+    bb.write_le(uval, 4)
+  }
+  bb.freeze()
+}
+
+pub fn new_moe_lora_param(
+  name: Str,
+  n_exp: Int,
+  expert_ids: List[Int],
+  d_in: Int,
+  d_out: Int,
+  rank: Int,
+  scale: Float,
+  seed: Int,
+  init_b_nonzero: Bool,
+) -> MoeLoraParam ! Str uses ffi {
+  let m_hot = expert_ids.len()
+  var e2s: List[Int] = []
+  for _ in 0..n_exp { e2s.push(-1) }
+  for s in 0..m_hot {
+    let eid = expert_ids[s]
+    if eid >= 0 && eid < n_exp {
+      e2s[eid] = s
+    }
+  }
+  let b_e2s = mg.xg_buffer(i32_to_bytes(e2s))
+  let b_s2e = mg.xg_buffer(u32_to_bytes(expert_ids))
+  if b_e2s == 0 || b_s2e == 0 {
+    return Err("new_moe_lora_param index alloc failed: ${mg.xg_last_error()}")
+  }
+  let n_a = m_hot * rank * d_in
+  let n_b = m_hot * d_out * rank
+  let lim_a = 1.0 / Float(d_in).sqrt()
+  var a_init: List[Float] = []
+  var st = seed
+  for _ in 0..n_a {
+    st = (st * 1103515245 + 12345) % 2147483648
+    let f = (Float(st % 20001) / 10000.0) - 1.0
+    a_init.push(f * lim_a)
+  }
+  var b_init: List[Float] = []
+  if init_b_nonzero {
+    let lim_b = 0.05 / Float(rank).sqrt()
+    for _ in 0..n_b {
+      st = (st * 1103515245 + 12345) % 2147483648
+      let f = (Float(st % 20001) / 10000.0) - 1.0
+      b_init.push(f * lim_b)
+    }
+  } else {
+    for _ in 0..n_b { b_init.push(0.0) }
+  }
+  Ok(MoeLoraParam{
+    name: name,
+    n_exp: n_exp,
+    m_hot: m_hot,
+    d_in: d_in,
+    d_out: d_out,
+    rank: rank,
+    scale: scale,
+    expert_ids: expert_ids,
+    e_to_slot: b_e2s,
+    slot_to_e: b_s2e,
+    a: gpu_alloc_f32(a_init)?,
+    b: gpu_alloc_f32(b_init)?,
+    da: gpu_alloc_zero_f32(n_a)?,
+    db: gpu_alloc_zero_f32(n_b)?,
+    ma: gpu_alloc_zero_f32(n_a)?,
+    va: gpu_alloc_zero_f32(n_a)?,
+    mb: gpu_alloc_zero_f32(n_b)?,
+    vb: gpu_alloc_zero_f32(n_b)?,
+  })
 }
 
 pub struct Q4TrainLayer {
@@ -95,6 +195,7 @@ pub struct Q4TrainLayer {
   pub l_sgp: LoraParam
   pub l_sup: LoraParam
   pub l_sdp: LoraParam
+  pub l_moe_dn: MoeLoraParam? = None
 }
 
 pub struct Q4TrainModel {
@@ -246,6 +347,8 @@ pub struct Q4TrainModel {
   pub s_tmp_h: Int
   pub s_lora_h: Int
   pub s_lora_dh: Int
+  pub s_moe_lh: Int
+  pub s_moe_dlh: Int
 }
 
 fn q4_lin_fwd(fks: TrainFwdKernels, qks: TrainQ4Kernels, x: Int, w: Q4Weight, y: Int, t_len: Int, d_out: Int, d_in: Int, accum: Bool) uses ffi {
@@ -301,7 +404,7 @@ fn q4_opt_lora_bwd(bks: TrainBwdKernels, x: Int, dy: Int, lp_opt: LoraParam?, h_
   }
 }
 
-pub fn build_q4_train_model(
+pub fn build_q4_train_model_ext(
   cfg: Q4TrainConfig,
   max_t: Int,
   max_rank: Int,
@@ -310,6 +413,8 @@ pub fn build_q4_train_model(
   head: Q4Weight,
   layers: List[Q4TrainLayer],
   ple_host: Q4?,
+  lm_chunk_cap: Int,
+  moe_rank: Int,
 ) -> Q4TrainModel ! Str uses ffi {
   let fks = load_train_fwd_kernels()?
   let bks = load_train_bwd_kernels()?
@@ -330,7 +435,17 @@ pub fn build_q4_train_model(
     h_ckpt.push(gpu_alloc_zero_f32(max_t * hc_dim)?)
   }
 
-  let lm_chunk = if max_t < 512 { max_t } else { 512 }
+  let cap = if lm_chunk_cap > 0 { lm_chunk_cap } else { 512 }
+  let lm_chunk = if max_t < cap { max_t } else { cap }
+  var eff_moe_r = if moe_rank > 0 { moe_rank } else { 1 }
+  for ly in layers {
+    match ly.l_moe_dn {
+      Some(ml) => {
+        if ml.rank > eff_moe_r { eff_moe_r = ml.rank }
+      }
+      None => {}
+    }
+  }
   Ok(Q4TrainModel{
     cfg: cfg,
     max_t: max_t,
@@ -475,7 +590,22 @@ pub fn build_q4_train_model(
     s_tmp_h: gpu_alloc_zero_f32(max_t * h)?,
     s_lora_h: gpu_alloc_zero_f32(max_t * max_rank)?,
     s_lora_dh: gpu_alloc_zero_f32(max_t * max_rank)?,
+    s_moe_lh: gpu_alloc_zero_f32(max_t * cfg.top_k * eff_moe_r)?,
+    s_moe_dlh: gpu_alloc_zero_f32(max_t * cfg.top_k * eff_moe_r)?,
   })
+}
+
+pub fn build_q4_train_model(
+  cfg: Q4TrainConfig,
+  max_t: Int,
+  max_rank: Int,
+  emb: Q4Weight,
+  fhc: Q4TrainHC,
+  head: Q4Weight,
+  layers: List[Q4TrainLayer],
+  ple_host: Q4?,
+) -> Q4TrainModel ! Str uses ffi {
+  build_q4_train_model_ext(cfg, max_t, max_rank, emb, fhc, head, layers, ple_host, 512, 0)
 }
 
 fn push_opt_lora(var out: List[LoraParam], lp: LoraParam?) {
@@ -504,10 +634,25 @@ pub fn (m: Q4TrainModel) all_loras() -> List[LoraParam] {
   out
 }
 
+pub fn (m: Q4TrainModel) all_moe_loras() -> List[MoeLoraParam] {
+  var out: List[MoeLoraParam] = []
+  for ly in m.layers {
+    match ly.l_moe_dn {
+      Some(ml) => out.push(ml)
+      None => {}
+    }
+  }
+  out
+}
+
 pub fn (m: Q4TrainModel) zero_grads() uses ffi {
   for lp in m.all_loras() {
     mg.xg_zero(lp.da)
     mg.xg_zero(lp.db)
+  }
+  for ml in m.all_moe_loras() {
+    mg.xg_zero(ml.da)
+    mg.xg_zero(ml.db)
   }
 }
 
@@ -649,6 +794,14 @@ fn (m: Q4TrainModel) encode_layer_fwd(l: Int, h_in: Int, h_out: Int, t_len: Int)
       let _mg2 = mg.xg_add(m.qks.fwd_moe_dn_q5, view_of([m.s_mm, ed.w, ed.s, ed.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_mpart]), ((h + 31) / 32) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
     }
   }
+  match ly.l_moe_dn {
+    Some(ml) => {
+      let tk = t_len * c.top_k
+      run_simd1d(m.qks.fwd_moe_dn_lora_h, [m.s_mm, ml.a, m.s_seli, ml.e_to_slot, m.s_moe_lh], tk * ml.rank, [u(tk), u(c.inter), u(ml.rank)])
+      run_plain(m.qks.fwd_moe_dn_lora_add, [m.s_moe_lh, ml.b, m.s_seli, ml.e_to_slot, m.s_mpart], tk * h, [u(tk), u(h), u(ml.rank), fbits(ml.scale)])
+    }
+    None => {}
+  }
   run_plain(m.qks.fwd_moe_red, [m.s_mpart, m.s_selw, m.s_moe_out], t_len * h, [u(t_len), u(h), u(c.top_k)])
 
   // Shared expert (+ LoRA)
@@ -733,10 +886,32 @@ fn (m: Q4TrainModel) encode_body_bwd(t_len: Int) uses ffi {
     match ly.moe {
       Q4TrainMoE.F32(eg, eu, ed) => {
         run_plain(m.qks.bwd_moe_dn_f32, [m.s_dtot, ed, m.s_seli, m.s_selw, m.s_mg, m.s_mu, m.s_dmg, m.s_dmu], t_len * c.top_k * c.inter, [u(t_len), u(h), u(c.inter), u(c.top_k)])
+        match ly.l_moe_dn {
+          Some(ml) => {
+            let tk = t_len * c.top_k
+            let _mgf = mg.xg_add(m.qks.moe_group, view_of([m.s_seli, m.s_xoff, m.s_xcnt, m.s_xslot]), 256, 1, 256, view_of([u(c.experts), u(tk)]))
+            run_simd1d(m.qks.bwd_moe_dn_lora_dlh, [m.s_dtot, m.s_selw, ml.b, m.s_seli, ml.e_to_slot, m.s_moe_dlh], tk * ml.rank, [u(tk), u(h), u(ml.rank), u(c.top_k), fbits(ml.scale)])
+            run_plain(m.qks.bwd_moe_dn_lora_db, [m.s_dtot, m.s_selw, m.s_moe_lh, m.s_xoff, m.s_xcnt, m.s_xslot, ml.slot_to_e, ml.db], ml.m_hot * h * ml.rank, [u(ml.m_hot), u(h), u(ml.rank), u(c.top_k), fbits(ml.scale)])
+            run_plain(m.qks.bwd_moe_dn_lora_da, [m.s_moe_dlh, m.s_mm, m.s_xoff, m.s_xcnt, m.s_xslot, ml.slot_to_e, ml.da], ml.m_hot * ml.rank * c.inter, [u(ml.m_hot), u(ml.rank), u(c.inter)])
+            run_plain(m.qks.bwd_moe_dn_lora_dgu, [m.s_moe_dlh, ml.a, m.s_seli, ml.e_to_slot, m.s_mg, m.s_mu, m.s_dmg, m.s_dmu], tk * c.inter, [u(tk), u(c.inter), u(ml.rank)])
+          }
+          None => {}
+        }
         run_plain(m.qks.bwd_moe_gu_f32, [m.s_dmg, m.s_dmu, eg, eu, m.s_seli, m.s_dx], t_len * h, [u(t_len), u(h), u(c.inter), u(c.top_k)])
       }
       Q4TrainMoE.Q45(eg, eu, ed) => {
         let _m1 = mg.xg_add(m.qks.bwd_moe_dn_q5, view_of([m.s_dtot, ed.w, ed.s, ed.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_selw, m.s_mg, m.s_mu, m.s_dmg, m.s_dmu]), ((c.inter + 31) / 32) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
+        match ly.l_moe_dn {
+          Some(ml) => {
+            let tk = t_len * c.top_k
+            // Note: s_moe_lh was freshly computed during encode_layer_fwd(l) right above!
+            run_simd1d(m.qks.bwd_moe_dn_lora_dlh, [m.s_dtot, m.s_selw, ml.b, m.s_seli, ml.e_to_slot, m.s_moe_dlh], tk * ml.rank, [u(tk), u(h), u(ml.rank), u(c.top_k), fbits(ml.scale)])
+            run_plain(m.qks.bwd_moe_dn_lora_db, [m.s_dtot, m.s_selw, m.s_moe_lh, m.s_xoff, m.s_xcnt, m.s_xslot, ml.slot_to_e, ml.db], ml.m_hot * h * ml.rank, [u(ml.m_hot), u(h), u(ml.rank), u(c.top_k), fbits(ml.scale)])
+            run_plain(m.qks.bwd_moe_dn_lora_da, [m.s_moe_dlh, m.s_mm, m.s_xoff, m.s_xcnt, m.s_xslot, ml.slot_to_e, ml.da], ml.m_hot * ml.rank * c.inter, [u(ml.m_hot), u(ml.rank), u(c.inter)])
+            run_plain(m.qks.bwd_moe_dn_lora_dgu, [m.s_moe_dlh, ml.a, m.s_seli, ml.e_to_slot, m.s_mg, m.s_mu, m.s_dmg, m.s_dmu], tk * c.inter, [u(tk), u(c.inter), u(ml.rank)])
+          }
+          None => {}
+        }
         let _m2 = mg.xg_add(m.qks.bwd_moe_gu_q4, view_of([m.s_dmg, m.s_dmu, eg.w, eg.s, eg.b, eu.w, eu.s, eu.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_dx]), ((h + 31) / 32) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
       }
     }
@@ -1097,16 +1272,19 @@ pub fn (m: Q4TrainModel) eval_grpo_loss(
   Ok(GrpoStepMetrics{pg_loss: pg_m, kl: kl_m, ratio: rat / sup, clipped_frac: clp / sup, total_loss: pg_m + kl_beta * kl_m})
 }
 
-pub fn (m: Q4TrainModel) backward_grpo(
+pub fn (m: Q4TrainModel) backward_grpo_ext(
   ids: List[Int],
   targets: List[Int],
   mask: List[Float],
   old_lp: List[Float],
   ref_lp: List[Float],
   adv: Float,
-  clip_eps: Float,
+  p4: Float,
   kl_beta: Float,
   loss_scale: Float,
+  rl_mode: Int,
+  p7: Float,
+  len_denom: Float,
 ) -> GrpoStepMetrics ! Str uses ffi {
   let t_len = ids.len()
   let h = m.cfg.hidden
@@ -1129,7 +1307,8 @@ pub fn (m: Q4TrainModel) backward_grpo(
   if sup <= 0.0 {
     return Ok(GrpoStepMetrics{pg_loss: 0.0, kl: 0.0, ratio: 1.0, clipped_frac: 0.0, total_loss: 0.0})
   }
-  let inv_sup = loss_scale / sup
+  // Dr. GRPO: when len_denom > 0.0, divide by constant length instead of per-sequence sup to remove length bias.
+  let inv_sup = if len_denom > 0.0 { loss_scale / len_denom } else { loss_scale / sup }
   let m_cnt = sup_idx.len()
   m.prep_inputs(ids)
 
@@ -1148,7 +1327,7 @@ pub fn (m: Q4TrainModel) backward_grpo(
     m.encode_body_fwd(t_len)
     run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], m_cnt * h, [u(m_cnt), u(h)])
     q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, m_cnt, m.cfg.vocab, h, false)
-    dispatch_bwd_grpo(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, m_cnt, m.cfg.vocab, inv_sup, adv, clip_eps, kl_beta)
+    dispatch_bwd_grpo_ext(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, m_cnt, m.cfg.vocab, inv_sup, adv, p4, kl_beta, rl_mode, p7)
     q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dlogits, m.head, m.s_dx_sup, m_cnt, m.cfg.vocab, h, false)
     dispatch_vec_zero(m.qks, m.s_dx, t_len * h)
     run_plain(m.qks.scatter_rows, [m.s_dx_sup, m.s_sup_idx, m.s_dx], m_cnt * h, [u(m_cnt), u(h)])
@@ -1179,7 +1358,7 @@ pub fn (m: Q4TrainModel) backward_grpo(
       mg.xg_begin()
       run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], cl * h, [u(cl), u(h)])
       q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, cl, m.cfg.vocab, h, false)
-      dispatch_bwd_grpo(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, cl, m.cfg.vocab, inv_sup, adv, clip_eps, kl_beta)
+      dispatch_bwd_grpo_ext(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_old_lp, m.s_ref_lp, m.s_dlogits, m.s_grpo_met, cl, m.cfg.vocab, inv_sup, adv, p4, kl_beta, rl_mode, p7)
       q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dlogits, m.head, m.s_dx_sup, cl, m.cfg.vocab, h, false)
       run_plain(m.qks.scatter_rows, [m.s_dx_sup, m.s_sup_idx, m.s_dx], cl * h, [u(cl), u(h)])
       if mg.xg_commit() < 0 { return Err("q4 backward_grpo chunk: ${mg.xg_last_error()}") }
@@ -1202,13 +1381,34 @@ pub fn (m: Q4TrainModel) backward_grpo(
   Ok(GrpoStepMetrics{pg_loss: pg_m, kl: kl_m, ratio: rat / sup, clipped_frac: clp / sup, total_loss: pg_m + kl_beta * kl_m})
 }
 
-pub fn (m: Q4TrainModel) optimizer_step(lr: Float, wd: Float, max_grad_norm: Float, step: Int) -> Float ! Str uses ffi {
+pub fn (m: Q4TrainModel) backward_grpo(
+  ids: List[Int],
+  targets: List[Int],
+  mask: List[Float],
+  old_lp: List[Float],
+  ref_lp: List[Float],
+  adv: Float,
+  clip_eps: Float,
+  kl_beta: Float,
+  loss_scale: Float,
+) -> GrpoStepMetrics ! Str uses ffi {
+  m.backward_grpo_ext(ids, targets, mask, old_lp, ref_lp, adv, clip_eps, kl_beta, loss_scale, 0, clip_eps, 0.0)
+}
+
+pub fn (m: Q4TrainModel) optimizer_step_ext(lr: Float, wd: Float, max_grad_norm: Float, step: Int, lora_plus: Float) -> Float ! Str uses ffi {
   let loras = m.all_loras()
+  let moes = m.all_moe_loras()
   var sq_sum = 0.0
   for lp in loras {
     let ga = gpu_read_f32(lp.da, lp.rank * lp.d_in)
     for v in ga { sq_sum += v * v }
     let gb = gpu_read_f32(lp.db, lp.d_out * lp.rank)
+    for v in gb { sq_sum += v * v }
+  }
+  for ml in moes {
+    let ga = gpu_read_f32(ml.da, ml.m_hot * ml.rank * ml.d_in)
+    for v in ga { sq_sum += v * v }
+    let gb = gpu_read_f32(ml.db, ml.m_hot * ml.d_out * ml.rank)
     for v in gb { sq_sum += v * v }
   }
   let gnorm = sq_sum.sqrt()
@@ -1217,14 +1417,23 @@ pub fn (m: Q4TrainModel) optimizer_step(lr: Float, wd: Float, max_grad_norm: Flo
     return Ok(gnorm)
   }
   let grad_scale = if max_grad_norm > 0.0 && gnorm > max_grad_norm { max_grad_norm / (gnorm + 0.000001) } else { 1.0 }
+  let lr_b = if lora_plus > 0.0 { lr * lora_plus } else { lr }
   mg.xg_begin()
   for lp in loras {
     dispatch_adamw(m.bks, lp.a, lp.da, lp.ma, lp.va, lp.rank * lp.d_in, lr, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
-    dispatch_adamw(m.bks, lp.b, lp.db, lp.mb, lp.vb, lp.d_out * lp.rank, lr, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
+    dispatch_adamw(m.bks, lp.b, lp.db, lp.mb, lp.vb, lp.d_out * lp.rank, lr_b, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
+  }
+  for ml in moes {
+    dispatch_adamw(m.bks, ml.a, ml.da, ml.ma, ml.va, ml.m_hot * ml.rank * ml.d_in, lr, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
+    dispatch_adamw(m.bks, ml.b, ml.db, ml.mb, ml.vb, ml.m_hot * ml.d_out * ml.rank, lr_b, 0.9, 0.999, 0.00000001, wd, step, grad_scale)
   }
   if mg.xg_commit() < 0 { return Err("q4 optimizer_step: ${mg.xg_last_error()}") }
   m.zero_grads()
   Ok(gnorm)
+}
+
+pub fn (m: Q4TrainModel) optimizer_step(lr: Float, wd: Float, max_grad_norm: Float, step: Int) -> Float ! Str uses ffi {
+  m.optimizer_step_ext(lr, wd, max_grad_norm, step, 1.0)
 }
 
 fn bf16_gpu_to_f32_gpu(qks: TrainQ4Kernels, buf: Int, n: Int) -> Int ! Str uses ffi {
@@ -1241,7 +1450,16 @@ fn qp_to_q8(q: QP) -> Q4Weight {
 
 /// Wrap an already-loaded `Q4` engine (`load_q4`) into a zero-copy native Metal trainer!
 /// Reuses all ~20 GB of quantized GPU weights in-place; converts only tiny 1D BF16 norm/conv vectors (~4 MB) to F32 on GPU.
-pub fn wrap_q4_for_training(q4: Q4, max_t: Int, rank: Int, alpha: Float) -> Q4TrainModel ! Str uses ffi {
+/// When `moe_rank > 0` and `moe_experts` has per-layer hot expert IDs (MoE-Sieve), attaches 3D LoRA to `switch_mlp.down_proj`.
+pub fn wrap_q4_for_training_ext(
+  q4: Q4,
+  max_t: Int,
+  rank: Int,
+  alpha: Float,
+  lm_chunk_cap: Int,
+  moe_rank: Int,
+  moe_experts: List[List[Int]],
+) -> Q4TrainModel ! Str uses ffi {
   let qks = load_train_q4_kernels()?
   let h = q4.hidden
   let hc = q4.hc
@@ -1357,6 +1575,22 @@ pub fn wrap_q4_for_training(q4: Q4, max_t: Int, rank: Int, alpha: Float) -> Q4Tr
       l_o = Some(new_lora_param("${pfx}.self_attn.o_proj", q_dim, h, rank, alpha, sd + 24, false)?)
     }
 
+    var l_moe_dn: MoeLoraParam? = None
+    if moe_rank > 0 && li < moe_experts.len() && moe_experts[li].len() > 0 {
+      let moe_scale = alpha / Float(rank)
+      l_moe_dn = Some(new_moe_lora_param(
+        "${pfx}.mlp.switch_mlp.down_proj",
+        q4.experts,
+        moe_experts[li],
+        q4.inter,
+        h,
+        moe_rank,
+        moe_scale,
+        sd + 41,
+        false,
+      )?)
+    }
+
     let tly = Q4TrainLayer{
       linear: ly.linear,
       has_ple: ly.has_ple,
@@ -1401,11 +1635,345 @@ pub fn wrap_q4_for_training(q4: Q4, max_t: Int, rank: Int, alpha: Float) -> Q4Tr
       l_sgp: new_lora_param("${pfx}.mlp.shared_expert.gate_proj", h, q4.sinter, rank, alpha, sd + 31, false)?,
       l_sup: new_lora_param("${pfx}.mlp.shared_expert.up_proj", h, q4.sinter, rank, alpha, sd + 32, false)?,
       l_sdp: new_lora_param("${pfx}.mlp.shared_expert.down_proj", q4.sinter, h, rank, alpha, sd + 33, false)?,
+      l_moe_dn: l_moe_dn,
     }
     tlayers.push(tly)
   }
 
-  build_q4_train_model(cfg, max_t, rank, qp_to_q8(q4.emb), fhc, qp_to_q8(q4.head), tlayers, Some(q4))
+  build_q4_train_model_ext(cfg, max_t, rank, qp_to_q8(q4.emb), fhc, qp_to_q8(q4.head), tlayers, Some(q4), lm_chunk_cap, moe_rank)
+}
+
+pub fn wrap_q4_for_training(q4: Q4, max_t: Int, rank: Int, alpha: Float) -> Q4TrainModel ! Str uses ffi {
+  wrap_q4_for_training_ext(q4, max_t, rank, alpha, 512, 0, [])
+}
+
+/// Save both 2D dense-spine LoRAs and optional 3D MoE-Sieve routed-expert LoRAs to `adapters.safetensors`.
+pub fn save_q4_lora_safetensors(
+  fs: Fs,
+  out_dir: Str,
+  loras: List[LoraParam],
+  moes: List[MoeLoraParam],
+  rank: Int,
+  alpha: Float,
+) -> Int ! Str uses (fs.write, ffi) {
+  if moes.len() == 0 {
+    return save_lora_safetensors(fs, out_dir, loras, rank, alpha)
+  }
+  let _ = fs.create_dir_all(out_dir).ignore_err("ensure adapter output dir")
+  var header_entries: List[Str] = []
+  var payload = BytesBuilder.new()
+  var offset = 0
+  var n_tensors = 0
+
+  for lp in loras {
+    let a_vals = gpu_read_f32(lp.a, lp.rank * lp.d_in)
+    var a_t: List[Float] = []
+    for k in 0..lp.d_in {
+      for r in 0..lp.rank { a_t.push(a_vals[r * lp.d_in + k]) }
+    }
+    let a_bytes = f32_to_bytes(a_t)
+    let a_end = offset + a_bytes.len()
+    header_entries.push("\"${lp.name}.lora_a\":{\"dtype\":\"F32\",\"shape\":[${lp.d_in},${lp.rank}],\"data_offsets\":[${offset},${a_end}]}")
+    payload.write(a_bytes)
+    offset = a_end
+
+    let b_vals = gpu_read_f32(lp.b, lp.d_out * lp.rank)
+    var b_t: List[Float] = []
+    for r in 0..lp.rank {
+      for o in 0..lp.d_out { b_t.push(b_vals[o * lp.rank + r]) }
+    }
+    let b_bytes = f32_to_bytes(b_t)
+    let b_end = offset + b_bytes.len()
+    header_entries.push("\"${lp.name}.lora_b\":{\"dtype\":\"F32\",\"shape\":[${lp.rank},${lp.d_out}],\"data_offsets\":[${offset},${b_end}]}")
+    payload.write(b_bytes)
+    offset = b_end
+    n_tensors += 2
+  }
+
+  for ml in moes {
+    // 3D lora_a: internal [M, R, I] -> file [M, I, R]
+    let a_vals = gpu_read_f32(ml.a, ml.m_hot * ml.rank * ml.d_in)
+    var a_t: List[Float] = []
+    for s in 0..ml.m_hot {
+      let s_base = s * ml.rank * ml.d_in
+      for k in 0..ml.d_in {
+        for r in 0..ml.rank { a_t.push(a_vals[s_base + r * ml.d_in + k]) }
+      }
+    }
+    let a_bytes = f32_to_bytes(a_t)
+    let a_end = offset + a_bytes.len()
+    header_entries.push("\"${ml.name}.lora_a\":{\"dtype\":\"F32\",\"shape\":[${ml.m_hot},${ml.d_in},${ml.rank}],\"data_offsets\":[${offset},${a_end}]}")
+    payload.write(a_bytes)
+    offset = a_end
+
+    // 3D lora_b: internal [M, H, R] -> file [M, R, H]
+    let b_vals = gpu_read_f32(ml.b, ml.m_hot * ml.d_out * ml.rank)
+    var b_t: List[Float] = []
+    for s in 0..ml.m_hot {
+      let s_base = s * ml.d_out * ml.rank
+      for r in 0..ml.rank {
+        for o in 0..ml.d_out { b_t.push(b_vals[s_base + o * ml.rank + r]) }
+      }
+    }
+    let b_bytes = f32_to_bytes(b_t)
+    let b_end = offset + b_bytes.len()
+    header_entries.push("\"${ml.name}.lora_b\":{\"dtype\":\"F32\",\"shape\":[${ml.m_hot},${ml.rank},${ml.d_out}],\"data_offsets\":[${offset},${b_end}]}")
+    payload.write(b_bytes)
+    offset = b_end
+
+    let e_bytes = u32_to_bytes(ml.expert_ids)
+    let e_end = offset + e_bytes.len()
+    header_entries.push("\"${ml.name}.lora_experts\":{\"dtype\":\"I32\",\"shape\":[${ml.m_hot}],\"data_offsets\":[${offset},${e_end}]}")
+    payload.write(e_bytes)
+    offset = e_end
+    n_tensors += 3
+  }
+
+  let header_str = "{${header_entries.join(",")}}"
+  let header_bytes = header_str.bytes()
+  var out = BytesBuilder.with_capacity(8 + header_bytes.len() + offset)
+  out.write_le(header_bytes.len(), 8)
+  out.write(header_bytes)
+  out.write(payload.freeze())
+  fs.write("${out_dir}/adapters.safetensors", out.freeze()) ?? e => return Err("write adapters.safetensors: ${e}")
+  let scale = alpha / Float(rank)
+  let cfg_json = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":${rank},\"alpha\":${alpha},\"scale\":${scale},\"dropout\":0.0}}\n"
+  fs.write("${out_dir}/adapter_config.json", cfg_json.bytes()) ?? e => return Err("write adapter_config.json: ${e}")
+  Ok(n_tensors)
+}
+
+/// Load both 2D dense-spine LoRAs and optional 3D MoE-Sieve LoRAs from `adapters.safetensors`.
+pub fn load_q4_lora_safetensors(
+  fs: Fs,
+  adapter_path: Str,
+  loras: List[LoraParam],
+  moes: List[MoeLoraParam],
+) -> Int ! Str uses (fs.read, ffi) {
+  var loaded = load_lora_safetensors(fs, adapter_path, loras)?
+  if moes.len() == 0 {
+    return Ok(loaded)
+  }
+  let sf = match safetensors.load(fs, adapter_path) {
+    Ok(f) => f
+    Err(e) => return Err("load safetensors ${adapter_path}: ${e.display()}")
+  }
+  for ml in moes {
+    match sf.get("${ml.name}.lora_a") {
+      Some(ta) => {
+        let vals = match sf.floats(ta) {
+          Ok(v) => v
+          Err(e) => return Err("read ${ta.name}: ${e.display()}")
+        }
+        // File [M, I, R] -> internal [M, R, I]
+        var a_int: List[Float] = []
+        for s in 0..ml.m_hot {
+          let s_base = s * ml.d_in * ml.rank
+          for r in 0..ml.rank {
+            for k in 0..ml.d_in { a_int.push(Float(vals[s_base + k * ml.rank + r])) }
+          }
+        }
+        mg.xg_write_at(ml.a, 0, f32_to_bytes(a_int))
+        loaded += 1
+      }
+      None => {}
+    }
+    match sf.get("${ml.name}.lora_b") {
+      Some(tb) => {
+        let vals = match sf.floats(tb) {
+          Ok(v) => v
+          Err(e) => return Err("read ${tb.name}: ${e.display()}")
+        }
+        // File [M, R, H] -> internal [M, H, R]
+        var b_int: List[Float] = []
+        for s in 0..ml.m_hot {
+          let s_base = s * ml.rank * ml.d_out
+          for o in 0..ml.d_out {
+            for r in 0..ml.rank { b_int.push(Float(vals[s_base + r * ml.d_out + o])) }
+          }
+        }
+        mg.xg_write_at(ml.b, 0, f32_to_bytes(b_int))
+        loaded += 1
+      }
+      None => {}
+    }
+  }
+  Ok(loaded)
+}
+
+fn load_moe_sieve_json(fs: Fs, path: Str, n_layers: Int, n_exp: Int) -> List[List[Int]] ! Str uses fs.read {
+  let raw = fs.read_text(path) ?? e => return Err("read moe-sieve ${path}: ${e}")
+  let v = json.parse_value(raw) ?? e => return Err("parse moe-sieve ${path}: ${e}")
+  var out: List[List[Int]] = []
+  match v {
+    json.Value.List(rows) => {
+      for row in rows {
+        var ids: List[Int] = []
+        match row {
+          json.Value.List(xs) => {
+            for x in xs {
+              match x {
+                json.Value.Int(n) => {
+                  if n >= 0 && n < n_exp { ids.push(n) }
+                }
+                _ => {}
+              }
+            }
+          }
+          _ => {}
+        }
+        out.push(ids)
+      }
+    }
+    _ => return Err("moe-sieve ${path} must be a JSON array of [layer][expert_id]")
+  }
+  if out.len() != n_layers {
+    return Err("moe-sieve ${path}: got ${out.len()} layers, expected ${n_layers}")
+  }
+  Ok(out)
+}
+
+/// CLI entrypoint: `bin/metal profile-moe --model DIR --data JSONL --top-m 64 --samples 128 --max-len 2048 --out FILE`
+/// Profiles top-K router hits across a calibration sample of the target corpus (MoE-Sieve, arXiv:2603.24044)
+/// and writes the top-M hottest expert IDs per layer as JSON `[[e0, ...], ...]`.
+pub fn cmd_profile_moe(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
+  let model_dir = parse_flag(args, "--model", "")
+  let data_path = parse_flag(args, "--data", "")
+  let out_path  = parse_flag(args, "--out", "moe_sieve.json")
+  let top_m     = Int.parse(parse_flag(args, "--top-m", "64")) ?? 64
+  let n_samp    = Int.parse(parse_flag(args, "--samples", "128")) ?? 128
+  let max_len   = Int.parse(parse_flag(args, "--max-len", "2048")) ?? 2048
+  let seed      = Int.parse(parse_flag(args, "--seed", "42")) ?? 42
+  if model_dir.len() == 0 || data_path.len() == 0 {
+    return Err("usage: bin/metal profile-moe --model DIR --data JSONL --out FILE [--top-m 64 --samples 128 --max-len 2048]")
+  }
+  let t0 = clock.now()
+  stdio.eprintln("[profile-moe] loading ${model_dir} (top_m=${top_m}, samples=${n_samp}, max_len=${max_len})...")
+  let q4 = load_q4(fs, model_dir, max_len)?
+  let m = wrap_q4_for_training(q4, max_len, 4, 8.0)?
+  let raw_samples = load_training_jsonl(fs, model_dir, data_path, max_len, false)?
+  if raw_samples.len() == 0 { return Err("profile-moe: no valid rows in ${data_path}") }
+  let shuffled = shuffle_token_samples(raw_samples, seed)
+  let lim = if shuffled.len() > n_samp { n_samp } else { shuffled.len() }
+  let c = m.cfg
+
+  var counts: List[List[Int]] = []
+  for _l in 0..c.layers {
+    var row: List[Int] = []
+    for _e in 0..c.experts { row.push(0) }
+    counts.push(row)
+  }
+
+  var tot_toks = 0
+  for si in 0..lim {
+    let sp = shuffled[si]
+    let t_len = sp.ids.len()
+    tot_toks += t_len
+    m.prep_inputs(sp.ids)
+    // Run layer-by-layer forward, reading selected expert IDs (m.s_seli) after each layer!
+    mg.xg_begin()
+    match m.ple_host {
+      Some(q4h) => run_plain(q4h.k_emb8b, [q4h.emb.w, q4h.emb.s, q4h.emb.b, m.s_ids, m.h_ckpt[0]], t_len * c.hidden, [u(c.hidden), u(t_len), u(c.hc)])
+      None => {
+        q4_emb_fwd(m.fks, m.qks, m.s_ids, m.emb, m.s_emb, t_len, c.hidden)
+        run_plain(m.qks.fwd_tile_hc, [m.s_emb, m.h_ckpt[0]], t_len * c.hc * c.hidden, [u(t_len), u(c.hidden), u(c.hc)])
+      }
+    }
+    if mg.xg_commit() < 0 { return Err("profile-moe emb: ${mg.xg_last_error()}") }
+    for l in 0..c.layers {
+      let h_out = if l + 1 < c.layers { m.h_ckpt[l + 1] } else { m.h_final }
+      mg.xg_begin()
+      m.encode_layer_fwd(l, m.h_ckpt[l], h_out, t_len)
+      if mg.xg_commit() < 0 { return Err("profile-moe layer ${l}: ${mg.xg_last_error()}") }
+      let raw_sel = mg.xg_read_at(m.s_seli, 0, t_len * c.top_k * 4)
+      let sv = raw_sel.view[UInt32]()
+      for k in 0..(t_len * c.top_k) {
+        let eid = Int(sv[k])
+        if eid >= 0 && eid < c.experts {
+          counts[l][eid] = counts[l][eid] + 1
+        }
+      }
+    }
+    if (si + 1) % 16 == 0 || si + 1 == lim {
+      stdio.eprintln("[profile-moe] ${si + 1}/${lim} chunks (${tot_toks} tokens)")
+    }
+  }
+
+  let m_keep = if top_m > c.experts { c.experts } else { top_m }
+  var json_rows: List[Str] = []
+  var cov_sum = 0.0
+  for l in 0..c.layers {
+    var used: List[Bool] = []
+    for _e in 0..c.experts { used.push(false) }
+    var picks: List[Int] = []
+    var hit_top = 0
+    var hit_all = 0
+    for e in 0..c.experts { hit_all += counts[l][e] }
+    for _ in 0..m_keep {
+      var best_e = -1
+      var best_c = -1
+      for e in 0..c.experts {
+        if !used[e] && counts[l][e] > best_c {
+          best_c = counts[l][e]
+          best_e = e
+        }
+      }
+      if best_e >= 0 {
+        used[best_e] = true
+        picks.push(best_e)
+        hit_top += best_c
+      }
+    }
+    let sorted = picks.sort()
+    var s_ids: List[Str] = []
+    for eid in sorted { s_ids.push("${eid}") }
+    json_rows.push("[${s_ids.join(",")}]")
+    if hit_all > 0 {
+      cov_sum += Float(hit_top) / Float(hit_all)
+    }
+  }
+  let mean_cov = (cov_sum / Float(c.layers)) * 100.0
+  fs.write(out_path, ("[\n  " + json_rows.join(",\n  ") + "\n]\n").bytes()) ?? e => return Err("write ${out_path}: ${e}")
+  let tot_s = Float(clock.since(t0).millis()) / 1000.0
+  stdio.eprintln("[profile-moe] wrote top-${m_keep}/${c.experts} experts x ${c.layers} layers (avg routing coverage=${mean_cov.to_fixed(1)}%, ${tot_toks} tok) -> ${out_path} in ${tot_s.to_fixed(1)}s")
+  Ok(())
+}
+
+/// CLI entrypoint: `bin/metal tokenize-data --model DIR --data IN.jsonl --out OUT.jsonl [--max-len 2048]`
+/// Pre-tokenizes `text` or `messages` JSONL once into fast-loading `input_ids`+`loss_mask` JSONL,
+/// cutting multi-thousand-chunk CPT startup time from minutes to <2 seconds.
+pub fn cmd_tokenize_data(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock) {
+  let model_dir = parse_flag(args, "--model", "")
+  let data_path = parse_flag(args, "--data", "")
+  let out_path  = parse_flag(args, "--out", "")
+  let max_len   = Int.parse(parse_flag(args, "--max-len", "2048")) ?? 2048
+  if model_dir.len() == 0 || data_path.len() == 0 || out_path.len() == 0 {
+    return Err("usage: bin/metal tokenize-data --model DIR --data IN.jsonl --out OUT.jsonl [--max-len 2048]")
+  }
+  let t0 = clock.now()
+  let samples = load_training_jsonl(fs, model_dir, data_path, max_len, false)?
+  var sb = StrBuilder.new()
+  var tot_toks = 0
+  for sp in samples {
+    // Reconstruct full sequence [ids..., last_target] and mask [0.0, mask...] so load_training_jsonl reproduces exact (ids, targets, mask).
+    sb.write("{\"input_ids\":[")
+    for (i, id) in sp.ids.indexed() {
+      if i > 0 { sb.write(",") }
+      sb.write("${id}")
+    }
+    if sp.targets.len() > 0 {
+      sb.write(",${sp.targets[sp.targets.len() - 1]}")
+    }
+    sb.write("],\"loss_mask\":[0")
+    for mv in sp.mask {
+      if mv > 0.5 { sb.write(",1") } else { sb.write(",0") }
+    }
+    sb.write("]}\n")
+    tot_toks += sp.ids.len() + 1
+  }
+  fs.write(out_path, sb.freeze().bytes()) ?? e => return Err("write ${out_path}: ${e}")
+  let tot_s = Float(clock.since(t0).millis()) / 1000.0
+  stdio.eprintln("[tokenize-data] wrote ${samples.len()} rows (${tot_toks} tokens) -> ${out_path} in ${tot_s.to_fixed(1)}s")
+  Ok(())
 }
 
 /// CLI entrypoint: `bin/metal train-q4-lora --model DIR --data JSONL --out DIR [...]`
@@ -1422,24 +1990,37 @@ pub fn cmd_train_q4_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   let steps      = Int.parse(parse_flag(args, "--steps", "50")) ?? 50
   let accum      = Int.parse(parse_flag(args, "--grad-accum", "4")) ?? 4
   let max_len    = Int.parse(parse_flag(args, "--max-len", "512")) ?? 512
+  let lm_chunk   = Int.parse(parse_flag(args, "--lm-chunk", "512")) ?? 512
+  let moe_rank   = Int.parse(parse_flag(args, "--moe-rank", "0")) ?? 0
+  let moe_sieve  = parse_flag(args, "--moe-sieve", "")
   let max_gnorm  = Float.parse(parse_flag(args, "--max-grad-norm", "1.0")) ?? 1.0
   let wd         = Float.parse(parse_flag(args, "--wd", "0.01")) ?? 0.01
   let warmup     = Int.parse(parse_flag(args, "--warmup", "5")) ?? 5
   let seed       = Int.parse(parse_flag(args, "--seed", "42")) ?? 42
   let eval_every = Int.parse(parse_flag(args, "--eval-every", "0")) ?? 0
   let save_every = Int.parse(parse_flag(args, "--save-every", "0")) ?? 0
+  let lora_plus  = Float.parse(parse_flag(args, "--lora-plus", "1.0")) ?? 1.0
+  let use_rslora = parse_flag(args, "--rslora", "0") == "1"
   let do_prof    = parse_flag(args, "--prof", "0") == "1"
 
   if model_dir.len() == 0 || data_path.len() == 0 {
-    return Err("usage: metal train-q4-lora --model DIR --data JSONL --out DIR [--val-data JSONL --rank 32 --alpha 64 --lr 3e-5 --steps 50 --grad-accum 4 --max-len 512]")
+    return Err("usage: metal train-q4-lora --model DIR --data JSONL --out DIR [--val-data JSONL --rank 32 --alpha 64 --moe-rank 0 --moe-sieve FILE --lm-chunk 512 --lr 3e-5 --lora-plus 8.0 --rslora 0 --steps 50 --grad-accum 4 --max-len 512]")
   }
 
-  stdio.println("[metal train-q4-lora] loading Qwen4 model ${model_dir} (rank=${rank}, alpha=${alpha}, max_len=${max_len})...")
+  let eff_alpha = if use_rslora { alpha * Float(rank).sqrt() } else { alpha }
+  stdio.eprintln("[metal train-q4-lora] loading Qwen4 model ${model_dir} (rank=${rank}, alpha=${alpha}, eff_scale=${(eff_alpha / Float(rank)).to_fixed(3)}, lora_plus=${lora_plus.to_fixed(1)}x, moe_rank=${moe_rank}, lm_chunk=${lm_chunk}, max_len=${max_len})...")
   let q4 = load_q4(fs, model_dir, max_len)?
-  let m = wrap_q4_for_training(q4, max_len, rank, alpha)?
+  var moe_experts: List[List[Int]] = []
+  if moe_rank > 0 {
+    if moe_sieve.len() == 0 {
+      return Err("--moe-rank ${moe_rank} requires --moe-sieve FILE (run `bin/metal profile-moe` first)")
+    }
+    moe_experts = load_moe_sieve_json(fs, moe_sieve, q4.layers.len(), q4.experts)?
+  }
+  let m = wrap_q4_for_training_ext(q4, max_len, rank, eff_alpha, lm_chunk, moe_rank, moe_experts)?
   if init_ad.len() > 0 {
-    let n = load_lora_safetensors(fs, init_ad, m.all_loras())?
-    stdio.println("[metal train-q4-lora] loaded ${n} adapter tensors from ${init_ad}")
+    let n = load_q4_lora_safetensors(fs, init_ad, m.all_loras(), m.all_moe_loras())?
+    stdio.eprintln("[metal train-q4-lora] loaded ${n} adapter tensors from ${init_ad}")
   }
   let raw_samples = load_training_jsonl(fs, model_dir, data_path, max_len, false)?
   if raw_samples.len() == 0 { return Err("no valid token rows in ${data_path}") }
@@ -1448,7 +2029,7 @@ pub fn cmd_train_q4_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   if val_path.len() > 0 {
     val_samples = load_training_jsonl(fs, model_dir, val_path, max_len, false)?
   }
-  stdio.println("[metal train-q4-lora] ${samples.len()} train | ${val_samples.len()} val | ${m.cfg.layers} layers | ${m.all_loras().len()} LoRA adapters | ${steps} steps (accum=${accum})")
+  stdio.eprintln("[metal train-q4-lora] ${samples.len()} train | ${val_samples.len()} val | ${m.cfg.layers} layers | ${m.all_loras().len()} 2D + ${m.all_moe_loras().len()} 3D MoE adapters | ${steps} steps (accum=${accum})")
 
   var cursor = 0
   var epoch_idx = 0
@@ -1481,20 +2062,20 @@ pub fn cmd_train_q4_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
     if valid_micro < accum || loss_avg.is_nan() || loss_avg.is_inf() {
       m.zero_grads()
       skipped += 1
-      stdio.println("[Q4-SFT ${step}/${steps}] WARN non-finite loss — skipped update (skipped=${skipped})")
+      stdio.eprintln("[Q4-SFT ${step}/${steps}] WARN non-finite loss — skipped update (skipped=${skipped})")
     } else {
       opt_step += 1
-      let gnorm = m.optimizer_step(lr, wd, max_gnorm, opt_step)?
+      let gnorm = m.optimizer_step_ext(lr, wd, max_gnorm, opt_step, lora_plus)?
       if do_prof && step == steps {
-        stdio.println("=== GPU KERNEL PROFILE (step ${step}) ===\n${mg.xg_prof_report()}")
+        stdio.eprintln("=== GPU KERNEL PROFILE (step ${step}) ===\n${mg.xg_prof_report()}")
         let _ = mg.xg_prof(0)
       }
       let dt_ms = clock.since(st0).millis()
       if gnorm.is_nan() || gnorm.is_inf() {
         skipped += 1
-        stdio.println("[Q4-SFT ${step}/${steps}] WARN non-finite gnorm — skipped update (skipped=${skipped})")
+        stdio.eprintln("[Q4-SFT ${step}/${steps}] WARN non-finite gnorm — skipped update (skipped=${skipped})")
       } else {
-        stdio.println("[Q4-SFT ${step}/${steps}] loss=${loss_avg.to_fixed(4)} gnorm=${gnorm.to_fixed(3)} lr=${lr.to_exp(2)} dt=${dt_ms}ms")
+        stdio.eprintln("[Q4-SFT ${step}/${steps}] loss=${loss_avg.to_fixed(4)} gnorm=${gnorm.to_fixed(3)} lr=${lr.to_exp(2)} dt=${dt_ms}ms")
       }
     }
 
@@ -1504,20 +2085,20 @@ pub fn cmd_train_q4_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
         vs += m.eval_sft_loss(vsp.ids, vsp.targets, vsp.mask)?
       }
       let vmean = vs / Float(val_samples.len())
-      stdio.println("[Q4-VAL step=${step}] val_loss=${vmean.to_fixed(4)} (best=${best_val.to_fixed(4)})")
+      stdio.eprintln("[Q4-VAL step=${step}] val_loss=${vmean.to_fixed(4)} (best=${best_val.to_fixed(4)})")
       if vmean < best_val {
         best_val = vmean
-        let _ = save_lora_safetensors(fs, "${out_dir}/best", m.all_loras(), rank, alpha)?
+        let _ = save_q4_lora_safetensors(fs, "${out_dir}/best", m.all_loras(), m.all_moe_loras(), rank, eff_alpha)?
       }
     }
     if save_every > 0 && step % save_every == 0 && step < steps {
-      let _ = save_lora_safetensors(fs, "${out_dir}/step_${step}", m.all_loras(), rank, alpha)?
+      let _ = save_q4_lora_safetensors(fs, "${out_dir}/step_${step}", m.all_loras(), m.all_moe_loras(), rank, eff_alpha)?
     }
   }
-  let saved = save_lora_safetensors(fs, out_dir, m.all_loras(), rank, alpha)?
-  let _ = save_lora_safetensors(fs, "${out_dir}/final", m.all_loras(), rank, alpha)?
+  let saved = save_q4_lora_safetensors(fs, out_dir, m.all_loras(), m.all_moe_loras(), rank, eff_alpha)?
+  let _ = save_q4_lora_safetensors(fs, "${out_dir}/final", m.all_loras(), m.all_moe_loras(), rank, eff_alpha)?
   let tot_s = Float(clock.since(t0).millis()) / 1000.0
-  stdio.println("[metal train-q4-lora] saved ${saved} tensors to ${out_dir}/adapters.safetensors (and final/) in ${tot_s.to_fixed(1)}s (skipped=${skipped})")
+  stdio.eprintln("[metal train-q4-lora] saved ${saved} tensors to ${out_dir}/adapters.safetensors (and final/) in ${tot_s.to_fixed(1)}s (skipped=${skipped})")
   Ok(())
 }
 
@@ -1536,24 +2117,44 @@ pub fn cmd_train_q4_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   let epochs    = Int.parse(parse_flag(args, "--epochs", "1")) ?? 1
   let accum     = Int.parse(parse_flag(args, "--grad-accum", "4")) ?? 4
   let max_len   = Int.parse(parse_flag(args, "--max-len", "512")) ?? 512
+  let lm_chunk  = Int.parse(parse_flag(args, "--lm-chunk", "512")) ?? 512
+  let moe_rank  = Int.parse(parse_flag(args, "--moe-rank", "0")) ?? 0
+  let moe_sieve = parse_flag(args, "--moe-sieve", "")
   let clip_eps  = Float.parse(parse_flag(args, "--clip-eps", "0.2")) ?? 0.2
+  let clip_hi   = Float.parse(parse_flag(args, "--clip-hi", "${clip_eps}")) ?? clip_eps
+  let rl_mode_s = parse_flag(args, "--rl-mode", "grpo")
+  let rl_mode   = if rl_mode_s == "sapo" { 1 } else { 0 }
+  let tau_pos   = Float.parse(parse_flag(args, "--tau-pos", "1.0")) ?? 1.0
+  let tau_neg   = Float.parse(parse_flag(args, "--tau-neg", "1.05")) ?? 1.05
+  let len_norm  = parse_flag(args, "--len-norm", "seq")
+  let len_denom = if len_norm == "const" { Float(max_len) } else { 0.0 }
+  let lora_plus = Float.parse(parse_flag(args, "--lora-plus", "1.0")) ?? 1.0
+  let use_rslora = parse_flag(args, "--rslora", "0") == "1"
   let kl_beta   = Float.parse(parse_flag(args, "--kl-beta", "0.08")) ?? 0.08
   let kl_stop   = Float.parse(parse_flag(args, "--kl-stop", "0.0")) ?? 0.0
   let max_gnorm = Float.parse(parse_flag(args, "--max-grad-norm", "1.0")) ?? 1.0
   let seed      = Int.parse(parse_flag(args, "--seed", "42")) ?? 42
 
   if model_dir.len() == 0 || data_path.len() == 0 {
-    return Err("usage: metal train-q4-grpo --model DIR --data JSONL --out DIR [--init-adapter FILE --ref-adapter FILE --kl-beta 0.08]")
+    return Err("usage: metal train-q4-grpo --model DIR --data JSONL --out DIR [--init-adapter FILE --ref-adapter FILE --moe-rank 0 --moe-sieve FILE --lm-chunk 512 --rl-mode grpo|sapo --kl-beta 0.01 --len-norm seq|const]")
   }
 
   let t0 = clock.now()
+  let eff_alpha = if use_rslora { alpha * Float(rank).sqrt() } else { alpha }
   let q4 = load_q4(fs, model_dir, max_len)?
-  let m = wrap_q4_for_training(q4, max_len, rank, alpha)?
+  var moe_experts: List[List[Int]] = []
+  if moe_rank > 0 {
+    if moe_sieve.len() == 0 {
+      return Err("--moe-rank ${moe_rank} requires --moe-sieve FILE (run `bin/metal profile-moe` first)")
+    }
+    moe_experts = load_moe_sieve_json(fs, moe_sieve, q4.layers.len(), q4.experts)?
+  }
+  let m = wrap_q4_for_training_ext(q4, max_len, rank, eff_alpha, lm_chunk, moe_rank, moe_experts)?
   let raw_samples = load_training_jsonl(fs, model_dir, data_path, max_len, true)?
   if raw_samples.len() == 0 { return Err("no valid GRPO rows in ${data_path}") }
   let samples = shuffle_token_samples(raw_samples, seed)
 
-  if ref_ad.len() > 0 { let _ = load_lora_safetensors(fs, ref_ad, m.all_loras())? }
+  if ref_ad.len() > 0 { let _ = load_q4_lora_safetensors(fs, ref_ad, m.all_loras(), m.all_moe_loras())? }
   var ref_lps: List[List[Float]] = []
   for sp in samples { ref_lps.push(m.compute_token_logps_masked(sp.ids, sp.targets, sp.mask)?) }
 
@@ -1561,17 +2162,20 @@ pub fn cmd_train_q4_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   if init_ad == ref_ad {
     old_lps = ref_lps
   } else {
-    if init_ad.len() > 0 { let _ = load_lora_safetensors(fs, init_ad, m.all_loras())? }
+    if init_ad.len() > 0 { let _ = load_q4_lora_safetensors(fs, init_ad, m.all_loras(), m.all_moe_loras())? }
     for sp in samples { old_lps.push(m.compute_token_logps_masked(sp.ids, sp.targets, sp.mask)?) }
   }
 
   let total_rows = samples.len() * epochs
   let total_steps = (total_rows + accum - 1) / accum
-  stdio.println("[metal train-q4-grpo] ${samples.len()} rows x ${epochs} epochs = ${total_steps} steps | kl_beta=${kl_beta} clip_eps=${clip_eps}")
+  let p4_val = if rl_mode == 1 { tau_pos } else { clip_eps }
+  let p7_val = if rl_mode == 1 { tau_neg } else { clip_hi }
+  stdio.eprintln("[metal train-q4-grpo] ${samples.len()} rows x ${epochs} epochs = ${total_steps} steps | mode=${rl_mode_s} len_norm=${len_norm} kl_beta=${kl_beta} kl_stop=${kl_stop} (EMA) p4=${p4_val} p7=${p7_val} lora_plus=${lora_plus.to_fixed(1)}x moe_rank=${moe_rank} lm_chunk=${lm_chunk}")
 
   var step = 0
   var opt_step = 0
   var skipped = 0
+  var kl_ema = 0.0
   var early_stopped = false
   for ep in 0..epochs {
     if early_stopped { break }
@@ -1589,7 +2193,7 @@ pub fn cmd_train_q4_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
       var bad_batch = false
       for j in i..batch_end {
         let sp = samples[j]
-        let met = m.backward_grpo(sp.ids, sp.targets, sp.mask, old_lps[j], ref_lps[j], sp.advantage, clip_eps, kl_beta, 1.0 / Float(bsz))?
+        let met = m.backward_grpo_ext(sp.ids, sp.targets, sp.mask, old_lps[j], ref_lps[j], sp.advantage, p4_val, kl_beta, 1.0 / Float(bsz), rl_mode, p7_val, len_denom)?
         if met.total_loss.is_nan() || met.total_loss.is_inf() {
           bad_batch = true
         }
@@ -1603,29 +2207,30 @@ pub fn cmd_train_q4_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
       if bad_batch {
         m.zero_grads()
         skipped += 1
-        stdio.println("[Q4-GRPO ep=${ep + 1} ${step}/${total_steps}] WARN non-finite loss — skipped update")
+        stdio.eprintln("[Q4-GRPO ep=${ep + 1} ${step}/${total_steps}] WARN non-finite loss — skipped update")
       } else {
         opt_step += 1
-        let gnorm = m.optimizer_step(lr, 0.0, max_gnorm, opt_step)?
+        kl_ema = if opt_step == 1 { kl_mean } else { 0.8 * kl_ema + 0.2 * kl_mean }
+        let gnorm = m.optimizer_step_ext(lr, 0.0, max_gnorm, opt_step, lora_plus)?
         let dt_ms = clock.since(st0).millis()
         if gnorm.is_nan() || gnorm.is_inf() {
           skipped += 1
-          stdio.println("[Q4-GRPO ep=${ep + 1} ${step}/${total_steps}] WARN non-finite gnorm — skipped update")
+          stdio.eprintln("[Q4-GRPO ep=${ep + 1} ${step}/${total_steps}] WARN non-finite gnorm — skipped update")
         } else {
-          stdio.println("[Q4-GRPO ep=${ep + 1} ${step}/${total_steps}] pg=${(pg_sum / Float(bsz)).to_fixed(4)} kl=${kl_mean.to_fixed(4)} ratio=${(rat_sum / Float(bsz)).to_fixed(3)} clip=${(clp_sum * 100.0 / Float(bsz)).to_fixed(1)}% gnorm=${gnorm.to_fixed(2)} lr=${lr.to_exp(2)} dt=${dt_ms}ms")
+          stdio.eprintln("[Q4-GRPO ep=${ep + 1} ${step}/${total_steps}] pg=${(pg_sum / Float(bsz)).to_fixed(4)} kl=${kl_mean.to_fixed(4)} (ema=${kl_ema.to_fixed(4)}) ratio=${(rat_sum / Float(bsz)).to_fixed(3)} clip=${(clp_sum * 100.0 / Float(bsz)).to_fixed(1)}% gnorm=${gnorm.to_fixed(2)} lr=${lr.to_exp(2)} dt=${dt_ms}ms")
         }
       }
-      if kl_stop > 0.0 && kl_mean > kl_stop {
-        stdio.println("[Q4-GRPO] KL=${kl_mean.to_fixed(4)} > kl_stop=${kl_stop.to_fixed(4)} — early stopping cleanly")
+      if kl_stop > 0.0 && opt_step >= 5 && kl_ema > kl_stop {
+        stdio.eprintln("[Q4-GRPO] KL_EMA=${kl_ema.to_fixed(4)} (batch=${kl_mean.to_fixed(4)}) > kl_stop=${kl_stop.to_fixed(4)} — early stopping cleanly")
         early_stopped = true
         break
       }
       i = batch_end
     }
   }
-  let saved = save_lora_safetensors(fs, out_dir, m.all_loras(), rank, alpha)?
-  let _ = save_lora_safetensors(fs, "${out_dir}/final", m.all_loras(), rank, alpha)?
+  let saved = save_q4_lora_safetensors(fs, out_dir, m.all_loras(), m.all_moe_loras(), rank, eff_alpha)?
+  let _ = save_q4_lora_safetensors(fs, "${out_dir}/final", m.all_loras(), m.all_moe_loras(), rank, eff_alpha)?
   let tot_s = Float(clock.since(t0).millis()) / 1000.0
-  stdio.println("[metal train-q4-grpo] saved ${saved} tensors to ${out_dir}/adapters.safetensors in ${tot_s.to_fixed(1)}s (skipped=${skipped})")
+  stdio.eprintln("[metal train-q4-grpo] saved ${saved} tensors to ${out_dir}/adapters.safetensors in ${tot_s.to_fixed(1)}s (skipped=${skipped})")
   Ok(())
 }

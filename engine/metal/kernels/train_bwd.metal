@@ -104,8 +104,10 @@ kernel void bwd_grpo_loss(
   uint V = p[1];
   float inv_sup  = as_type<float>(p[2]);
   float adv      = as_type<float>(p[3]);
-  float clip_eps = as_type<float>(p[4]);
+  float p4       = as_type<float>(p[4]); // GRPO: clip_lo; SAPO: tau_pos
   float kl_beta  = as_type<float>(p[5]);
+  uint rl_mode   = p[6];                 // 0 = GRPO/DAPO, 1 = SAPO (arXiv:2511.20347)
+  float p7       = as_type<float>(p[7]); // GRPO: clip_hi; SAPO: tau_neg
   if (gid >= T) return;
 
   ulong row_off = ulong(gid) * ulong(V);
@@ -140,15 +142,29 @@ kernel void bwd_grpo_loss(
   float lp = ((tgt < V) ? logits[row_off + tgt] : 0.0f) - lse;
   float diff_old = clamp(lp - old_logp[gid], -10.0f, 10.0f);
   float ratio = exp(diff_old);
-  float lo = 1.0f - clip_eps;
-  float hi = 1.0f + clip_eps;
-  float ratio_c = clamp(ratio, lo, hi);
-
-  float surr1 = ratio * adv;
-  float surr2 = ratio_c * adv;
-  bool unclipped = (surr1 <= surr2);
-  float pg_loss = -min(surr1, surr2);
-  float dpg_dlp = unclipped ? (-ratio * adv) : 0.0f;
+  bool unclipped = true;
+  float pg_loss = 0.0f;
+  float dpg_dlp = 0.0f;
+  if (rl_mode == 1u) {
+    // SAPO (Qwen Team, Nov 2025, arXiv:2511.20347): smooth asymmetric sigmoid gate for MoE stability.
+    // f(r) = (4 / tau) * sigmoid(tau * (r - 1)), df/d(log pi) = 4 * sig * (1 - sig) * r
+    float tau = (adv >= 0.0f) ? p4 : p7;
+    float z = clamp(tau * (ratio - 1.0f), -20.0f, 20.0f);
+    float sig = 1.0f / (1.0f + exp(-z));
+    float gate_grad = 4.0f * sig * (1.0f - sig);
+    pg_loss = -(4.0f / tau) * sig * adv;
+    dpg_dlp = -gate_grad * ratio * adv;
+    unclipped = (gate_grad >= 0.5f);
+  } else {
+    float lo = 1.0f - p4;
+    float hi = 1.0f + p7;
+    float ratio_c = clamp(ratio, lo, hi);
+    float surr1 = ratio * adv;
+    float surr2 = ratio_c * adv;
+    unclipped = (surr1 <= surr2);
+    pg_loss = -min(surr1, surr2);
+    dpg_dlp = unclipped ? (-ratio * adv) : 0.0f;
+  }
 
   float r_kl = clamp(ref_logp[gid] - lp, -10.0f, 10.0f);
   float exp_rkl = exp(r_kl);

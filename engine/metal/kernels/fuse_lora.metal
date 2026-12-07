@@ -200,3 +200,126 @@ kernel void fuse_dense_w(
   }
   fl_write_sb(w, ulong(idx), w_dtype, w_old + lscale * dot);
 }
+
+// Sparse 3D MoE-Sieve affine quantized LoRA fusion in place for `[E, D_out, D_in]` weights.
+// One 32-lane SIMD threadgroup per (active_slot s, row o, group g).
+// Grid: ((M * D_out * n_groups) * 32, 1, 1), threadgroup: (32, 1, 1).
+// lora_a is [M, D_in, R] F32, lora_b is [M, R, D_out] F32, expert_ids is uint[M].
+kernel void fuse_affine_q_3d(
+    device uchar       *w_packed   [[buffer(0)]],
+    device uchar       *scales     [[buffer(1)]],
+    device uchar       *biases     [[buffer(2)]],
+    device const float *lora_a     [[buffer(3)]],
+    device const float *lora_b     [[buffer(4)]],
+    device const uint  *expert_ids [[buffer(5)]],
+    constant uint      *p          [[buffer(30)]],
+    uint gid                       [[threadgroup_position_in_grid]],
+    uint lane                      [[thread_index_in_simdgroup]]) {
+  uint M        = p[0];
+  uint D_out    = p[1];
+  uint D_in     = p[2];
+  uint R        = p[3];
+  uint bits     = p[4];
+  uint gs       = p[5];
+  uint sb_dtype = p[6];
+  float lscale  = as_type<float>(p[7]);
+
+  uint n_groups = D_in / gs;
+  uint per_e = D_out * n_groups;
+  if (gid >= M * per_e) return;
+  uint s = gid / per_e;
+  uint rem = gid % per_e;
+  uint o = rem / n_groups;
+  uint g = rem % n_groups;
+  uint e = expert_ids[s];
+
+  uint row_bytes = (bits == 8u) ? D_in
+                 : (bits == 4u) ? (D_in >> 1)
+                 : ((D_in >> 3) * 5u);
+  ulong row_id = ulong(e) * ulong(D_out) + ulong(o);
+  device uchar *wrow = w_packed + row_id * ulong(row_bytes);
+  ulong goff = row_id * ulong(n_groups) + ulong(g);
+
+  float old_s = fl_read_sb(scales, goff, sb_dtype);
+  float old_b = fl_read_sb(biases, goff, sb_dtype);
+
+  ulong a_slot_off = ulong(s) * ulong(D_in) * ulong(R);
+  ulong b_slot_off = ulong(s) * ulong(R) * ulong(D_out);
+
+  float vals[8];
+  uint n_it = (gs + 31u) >> 5;
+  float lmin = INFINITY;
+  float lmax = -INFINITY;
+
+  uint k0 = g * gs;
+  for (uint it = 0u; it < n_it; it++) {
+    uint j = it * 32u + lane;
+    if (j < gs) {
+      uint k = k0 + j;
+      float w_old = float(fl_unpack_q(wrow, k, bits)) * old_s + old_b;
+      float dot = 0.0f;
+      ulong a_off = a_slot_off + ulong(k) * ulong(R);
+      for (uint r = 0u; r < R; r++) {
+        dot += lora_b[b_slot_off + ulong(r) * ulong(D_out) + ulong(o)] * lora_a[a_off + ulong(r)];
+      }
+      float w_new = w_old + lscale * dot;
+      vals[it] = w_new;
+      lmin = min(lmin, w_new);
+      lmax = max(lmax, w_new);
+    }
+  }
+
+  float gmin = simd_min(lmin);
+  float gmax = simd_max(lmax);
+  float qmax = float((1u << bits) - 1u);
+  float s_raw = (gmax - gmin) / qmax;
+  float new_s = fl_round_sb(s_raw, sb_dtype);
+  float new_b = fl_round_sb(gmin, sb_dtype);
+  float inv_s = (new_s > 0.0f) ? (1.0f / new_s) : 0.0f;
+
+  if (lane == 0u) {
+    fl_write_sb(scales, goff, sb_dtype, new_s);
+    fl_write_sb(biases, goff, sb_dtype, new_b);
+  }
+
+  threadgroup uchar qbuf[256];
+  for (uint it = 0u; it < n_it; it++) {
+    uint j = it * 32u + lane;
+    if (j < gs) {
+      float qf = rint((vals[it] - new_b) * inv_s);
+      qf = clamp(qf, 0.0f, qmax);
+      qbuf[j] = uchar(uint(qf));
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (bits == 8u) {
+    for (uint it = 0u; it < n_it; it++) {
+      uint j = it * 32u + lane;
+      if (j < gs) wrow[k0 + j] = qbuf[j];
+    }
+  } else if (bits == 4u) {
+    uint n_bytes = gs >> 1;
+    for (uint b = lane; b < n_bytes; b += 32u) {
+      uchar lo = qbuf[b * 2u] & 0xFu;
+      uchar hi = qbuf[b * 2u + 1u] & 0xFu;
+      wrow[(k0 >> 1) + b] = lo | uchar(hi << 4);
+    }
+  } else {
+    uint n_chunks = gs >> 3;
+    for (uint c = lane; c < n_chunks; c += 32u) {
+      uint base = c * 8u;
+      uint q0 = qbuf[base + 0u], q1 = qbuf[base + 1u], q2 = qbuf[base + 2u], q3 = qbuf[base + 3u];
+      uint q4 = qbuf[base + 4u], q5 = qbuf[base + 5u], q6 = qbuf[base + 6u], q7 = qbuf[base + 7u];
+      uint lo = q0 | (q1 << 5) | (q2 << 10) | (q3 << 15) | (q4 << 20) | (q5 << 25) | ((q6 & 3u) << 30);
+      uint hi = (q6 >> 2) | (q7 << 3);
+      device uchar *dst = wrow + ulong((k0 >> 3) + c) * 5ul;
+      dst[0] = uchar(lo & 0xFFu);
+      dst[1] = uchar((lo >> 8) & 0xFFu);
+      dst[2] = uchar((lo >> 16) & 0xFFu);
+      dst[3] = uchar((lo >> 24) & 0xFFu);
+      dst[4] = uchar(hi & 0xFFu);
+    }
+  }
+}
+

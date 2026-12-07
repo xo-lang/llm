@@ -1904,3 +1904,200 @@ kernel void scatter_rows_f32(
   dst[ulong(idx[i]) * ulong(H) + ulong(d)] = src[g];
 }
 
+// ============================================================================
+// MoE-Sieve Sparse Routed-Expert LoRA (`switch_mlp.down_proj`, M hot experts).
+// Layouts:
+//   moe_a: [M, R, I], moe_b: [M, H, R], lh/dlh: [T*K, R]
+//   e_to_slot: int[E] (-1 if cold/frozen, 0..M-1 if hot), slot_to_e: uint[M]
+// Zero atomics (100% deterministic) using existing q4_moe_group x_off/x_cnt/x_slot.
+// ============================================================================
+
+// Forward step 1: lh[tk, r] = sum_i m_in[tk, i] * moe_a[slot, r, i].
+// Dispatch: run_simd1d, groups = T * K * R. p = [TK, I, R]
+kernel void fwd_q4_moe_dn_lora_h(
+    device const float *m_in      [[buffer(0)]],
+    device const float *moe_a     [[buffer(1)]],
+    device const uint  *sel_i     [[buffer(2)]],
+    device const int   *e_to_slot [[buffer(3)]],
+    device float       *lh        [[buffer(4)]],
+    constant uint      *p         [[buffer(30)]],
+    uint gid                      [[threadgroup_position_in_grid]],
+    uint lane                     [[thread_index_in_simdgroup]]) {
+  uint TK = p[0], I = p[1], R = p[2];
+  if (gid >= TK * R) return;
+  uint tk = gid / R;
+  uint r = gid % R;
+  int slot = e_to_slot[sel_i[tk]];
+  if (slot < 0) {
+    if (lane == 0u) lh[gid] = 0.0f;
+    return;
+  }
+  ulong m_off = ulong(tk) * ulong(I);
+  ulong a_off = (ulong(slot) * ulong(R) + ulong(r)) * ulong(I);
+  float acc = 0.0f;
+  for (uint i = lane; i < I; i += 32u) {
+    acc += m_in[m_off + i] * moe_a[a_off + i];
+  }
+  acc = simd_sum(acc);
+  if (lane == 0u) lh[gid] = acc;
+}
+
+// Forward step 2: part[tk, h] += scale * sum_r lh[tk, r] * moe_b[slot, h, r].
+// Dispatch: run_plain, n = T * K * H. p = [TK, H, R, scale_bits]
+kernel void fwd_q4_moe_dn_lora_add(
+    device const float *lh        [[buffer(0)]],
+    device const float *moe_b     [[buffer(1)]],
+    device const uint  *sel_i     [[buffer(2)]],
+    device const int   *e_to_slot [[buffer(3)]],
+    device float       *part      [[buffer(4)]],
+    constant uint      *p         [[buffer(30)]],
+    uint g                        [[thread_position_in_grid]]) {
+  uint TK = p[0], H = p[1], R = p[2];
+  float scale = as_type<float>(p[3]);
+  if (g >= TK * H) return;
+  uint tk = g / H;
+  uint h = g % H;
+  int slot = e_to_slot[sel_i[tk]];
+  if (slot < 0) return;
+  ulong lh_off = ulong(tk) * ulong(R);
+  ulong b_off = (ulong(slot) * ulong(H) + ulong(h)) * ulong(R);
+  float acc = 0.0f;
+  for (uint r = 0u; r < R; r++) {
+    acc += lh[lh_off + r] * moe_b[b_off + r];
+  }
+  part[g] += scale * acc;
+}
+
+// Backward step 1: dlh[tk, r] = scale * sel_w[tk] * sum_h dmoe[tk/K, h] * moe_b[slot, h, r].
+// Dispatch: run_simd1d, groups = T * K * R. p = [TK, H, R, K, scale_bits]
+kernel void bwd_q4_moe_dn_lora_dlh(
+    device const float *dmoe      [[buffer(0)]],
+    device const float *sel_w     [[buffer(1)]],
+    device const float *moe_b     [[buffer(2)]],
+    device const uint  *sel_i     [[buffer(3)]],
+    device const int   *e_to_slot [[buffer(4)]],
+    device float       *dlh       [[buffer(5)]],
+    constant uint      *p         [[buffer(30)]],
+    uint gid                      [[threadgroup_position_in_grid]],
+    uint lane                     [[thread_index_in_simdgroup]]) {
+  uint TK = p[0], H = p[1], R = p[2], K = p[3];
+  float scale = as_type<float>(p[4]);
+  if (gid >= TK * R) return;
+  uint tk = gid / R;
+  uint r = gid % R;
+  int slot = e_to_slot[sel_i[tk]];
+  if (slot < 0) {
+    if (lane == 0u) dlh[gid] = 0.0f;
+    return;
+  }
+  uint t = tk / K;
+  ulong dm_off = ulong(t) * ulong(H);
+  ulong b_base = ulong(slot) * ulong(H) * ulong(R) + ulong(r);
+  float acc = 0.0f;
+  for (uint h = lane; h < H; h += 32u) {
+    acc += dmoe[dm_off + h] * moe_b[b_base + ulong(h) * ulong(R)];
+  }
+  acc = simd_sum(acc) * sel_w[tk] * scale;
+  if (lane == 0u) dlh[gid] = acc;
+}
+
+// Backward step 2: moe_db[slot, h, r] += scale * sum_{tk in expert} dmoe[tk/K, h] * sel_w[tk] * lh[tk, r].
+// Dispatch: run_plain, n = M * H * R. p = [M, H, R, K, scale_bits]
+kernel void bwd_q4_moe_dn_lora_db(
+    device const float *dmoe      [[buffer(0)]],
+    device const float *sel_w     [[buffer(1)]],
+    device const float *lh        [[buffer(2)]],
+    device const uint  *x_off     [[buffer(3)]],
+    device const uint  *x_cnt     [[buffer(4)]],
+    device const uint  *x_slot    [[buffer(5)]],
+    device const uint  *slot_to_e [[buffer(6)]],
+    device float       *moe_db    [[buffer(7)]],
+    constant uint      *p         [[buffer(30)]],
+    uint g                        [[thread_position_in_grid]]) {
+  uint M = p[0], H = p[1], R = p[2], K = p[3];
+  float scale = as_type<float>(p[4]);
+  uint HR = H * R;
+  if (g >= M * HR) return;
+  uint slot = g / HR;
+  uint rem = g % HR;
+  uint h = rem / R;
+  uint r = rem % R;
+  uint e = slot_to_e[slot];
+  uint base = x_off[e];
+  uint cnt = x_cnt[e];
+  if (cnt == 0u) return;
+  float acc = 0.0f;
+  for (uint j = 0u; j < cnt; j++) {
+    uint tk = x_slot[base + j];
+    uint t = tk / K;
+    acc += dmoe[ulong(t) * ulong(H) + ulong(h)] * sel_w[tk] * lh[ulong(tk) * ulong(R) + ulong(r)];
+  }
+  moe_db[g] += scale * acc;
+}
+
+// Backward step 3: moe_da[slot, r, i] += sum_{tk in expert} dlh[tk, r] * m_in[tk, i].
+// Dispatch: run_plain, n = M * R * I. p = [M, R, I]
+kernel void bwd_q4_moe_dn_lora_da(
+    device const float *dlh       [[buffer(0)]],
+    device const float *m_in      [[buffer(1)]],
+    device const uint  *x_off     [[buffer(2)]],
+    device const uint  *x_cnt     [[buffer(3)]],
+    device const uint  *x_slot    [[buffer(4)]],
+    device const uint  *slot_to_e [[buffer(5)]],
+    device float       *moe_da    [[buffer(6)]],
+    constant uint      *p         [[buffer(30)]],
+    uint g                        [[thread_position_in_grid]]) {
+  uint M = p[0], R = p[1], I = p[2];
+  uint RI = R * I;
+  if (g >= M * RI) return;
+  uint slot = g / RI;
+  uint rem = g % RI;
+  uint r = rem / I;
+  uint i = rem % I;
+  uint e = slot_to_e[slot];
+  uint base = x_off[e];
+  uint cnt = x_cnt[e];
+  if (cnt == 0u) return;
+  float acc = 0.0f;
+  for (uint j = 0u; j < cnt; j++) {
+    uint tk = x_slot[base + j];
+    acc += dlh[ulong(tk) * ulong(R) + ulong(r)] * m_in[ulong(tk) * ulong(I) + ulong(i)];
+  }
+  moe_da[g] += acc;
+}
+
+// Backward step 4: add dm_in_lora * dswiglu(g_in, u_in) into dg and du.
+// Dispatch: run_plain, n = T * K * I. p = [TK, I, R]
+kernel void bwd_q4_moe_dn_lora_dgu(
+    device const float *dlh       [[buffer(0)]],
+    device const float *moe_a     [[buffer(1)]],
+    device const uint  *sel_i     [[buffer(2)]],
+    device const int   *e_to_slot [[buffer(3)]],
+    device const float *g_in      [[buffer(4)]],
+    device const float *u_in      [[buffer(5)]],
+    device float       *dg        [[buffer(6)]],
+    device float       *du        [[buffer(7)]],
+    constant uint      *p         [[buffer(30)]],
+    uint g                        [[thread_position_in_grid]]) {
+  uint TK = p[0], I = p[1], R = p[2];
+  if (g >= TK * I) return;
+  uint tk = g / I;
+  uint i = g % I;
+  int slot = e_to_slot[sel_i[tk]];
+  if (slot < 0) return;
+  ulong dlh_off = ulong(tk) * ulong(R);
+  ulong a_base = ulong(slot) * ulong(R) * ulong(I) + ulong(i);
+  float dm = 0.0f;
+  for (uint r = 0u; r < R; r++) {
+    dm += dlh[dlh_off + r] * moe_a[a_base + ulong(r) * ulong(I)];
+  }
+  float gv = g_in[g];
+  float uv = u_in[g];
+  float sv = 1.0f / (1.0f + exp(-gv));
+  float silu = gv * sv;
+  float dsilu = sv * (1.0f + gv * (1.0f - sv));
+  dg[g] += dm * dsilu * uv;
+  du[g] += dm * silu;
+}
+
+

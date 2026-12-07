@@ -442,3 +442,137 @@ test "GPU Qwen4 Q8/Q5 backward, Hyper-Connections, PLE Gate, SigMul, and Top-K S
   expect(abs_f(got_dl[2]) < 0.0001) == true
   expect(abs_f(got_dl[3] - (-0.315)) < 0.0005) == true
 }
+
+test "GPU MoE-Sieve routed down_proj LoRA forward & backward match exact FD gradients (hot & cold experts)" {
+  let ks = load_train_q4_kernels()?
+  let eps = 0.001
+  let t_len = 3
+  let top_k = 2
+  let tk = t_len * top_k
+  let n_exp = 6
+  let m_hot = 3
+  let inter = 8
+  let h = 6
+  let rank = 2
+  let scale = 1.5
+
+  // Hot experts: slots 0->1, 1->4, 2->5; cold experts: 0, 2, 3.
+  let slot_to_e = [1, 4, 5]
+  let e_to_slot = [-1, 0, -1, -1, 1, 2]
+  // Routed pairs per token: t=0 -> (1 hot, 0 cold), t=1 -> (4 hot, 1 hot), t=2 -> (2 cold, 5 hot)
+  let sel_i = [1, 0, 4, 1, 2, 5]
+  let sel_w = [0.65, 0.35, 0.4, 0.6, 0.55, 0.45]
+
+  let mg_v = det_floats(tk * inter, 701, 0.7)
+  let mu_v = det_floats(tk * inter, 702, 0.7)
+  let a_v  = det_floats(m_hot * rank * inter, 703, 0.6)
+  let b_v  = det_floats(m_hot * h * rank, 704, 0.6)
+  let dtot = det_floats(t_len * h, 705, 0.5)
+
+  // Compute mm = silu(mg) * mu on CPU for helper
+  let eval_loss = fn(mg_in: List[Float], mu_in: List[Float], a_in: List[Float], b_in: List[Float]) -> Float ! Str uses ffi {
+    var mm_in: List[Float] = []
+    for i in 0..(tk * inter) {
+      let g = mg_in[i]
+      let sig = 1.0 / (1.0 + (-g).exp())
+      mm_in.push(g * sig * mu_in[i])
+    }
+    let b_mm = gpu_alloc_f32(mm_in)?
+    let b_a  = gpu_alloc_f32(a_in)?
+    let b_b  = gpu_alloc_f32(b_in)?
+    let b_si = gpu_alloc_u32(sel_i)?
+    let b_sw = gpu_alloc_f32(sel_w)?
+    let b_ets = gpu_alloc_u32(e_to_slot)?
+    let b_lh = gpu_alloc_zero_f32(tk * rank)?
+    let b_mp = gpu_alloc_zero_f32(tk * h)?
+    let b_out = gpu_alloc_zero_f32(t_len * h)?
+    mg.xg_begin()
+    run_simd1d(ks.fwd_moe_dn_lora_h, [b_mm, b_a, b_si, b_ets, b_lh], tk * rank, [u(tk), u(inter), u(rank)])
+    run_plain(ks.fwd_moe_dn_lora_add, [b_lh, b_b, b_si, b_ets, b_mp], tk * h, [u(tk), u(h), u(rank), fbits(scale)])
+    run_plain(ks.fwd_moe_red, [b_mp, b_sw, b_out], t_len * h, [u(t_len), u(h), u(top_k)])
+    if mg.xg_commit() < 0 { return Err("commit failed") }
+    let out_v = gpu_read_f32(b_out, t_len * h)
+    // Verify cold slots (p=1 -> e=0, p=4 -> e=2) wrote exact 0.0 to mpart
+    let mp_v = gpu_read_f32(b_mp, tk * h)
+    for o in 0..h {
+      expect(abs_f(mp_v[1 * h + o]) < 0.000001) == true
+      expect(abs_f(mp_v[4 * h + o]) < 0.000001) == true
+    }
+    Ok(dot_list(out_v, dtot))
+  }
+
+  // Run forward + backward once
+  var mm_v: List[Float] = []
+  for i in 0..(tk * inter) {
+    let g = mg_v[i]
+    mm_v.push(g * (1.0 / (1.0 + (-g).exp())) * mu_v[i])
+  }
+  let b_mg = gpu_alloc_f32(mg_v)?
+  let b_mu = gpu_alloc_f32(mu_v)?
+  let b_mm = gpu_alloc_f32(mm_v)?
+  let b_a  = gpu_alloc_f32(a_v)?
+  let b_b  = gpu_alloc_f32(b_v)?
+  let b_si = gpu_alloc_u32(sel_i)?
+  let b_sw = gpu_alloc_f32(sel_w)?
+  let b_ets = gpu_alloc_u32(e_to_slot)?
+  let b_ste = gpu_alloc_u32(slot_to_e)?
+  let b_dtot = gpu_alloc_f32(dtot)?
+  let b_lh = gpu_alloc_zero_f32(tk * rank)?
+  let b_dlh = gpu_alloc_zero_f32(tk * rank)?
+  let b_da = gpu_alloc_zero_f32(m_hot * rank * inter)?
+  let b_db = gpu_alloc_zero_f32(m_hot * h * rank)?
+  let b_dmg = gpu_alloc_zero_f32(tk * inter)?
+  let b_dmu = gpu_alloc_zero_f32(tk * inter)?
+  let b_xoff = gpu_alloc_u32(List.filled(n_exp, 0))?
+  let b_xcnt = gpu_alloc_u32(List.filled(n_exp, 0))?
+  let b_xslot = gpu_alloc_u32(List.filled(tk, 0))?
+
+  mg.xg_begin()
+  let _mg = mg.xg_add(ks.moe_group, view_of([b_si, b_xoff, b_xcnt, b_xslot]), 256, 1, 256, view_of([u(n_exp), u(tk)]))
+  run_simd1d(ks.fwd_moe_dn_lora_h, [b_mm, b_a, b_si, b_ets, b_lh], tk * rank, [u(tk), u(inter), u(rank)])
+  run_simd1d(ks.bwd_moe_dn_lora_dlh, [b_dtot, b_sw, b_b, b_si, b_ets, b_dlh], tk * rank, [u(tk), u(h), u(rank), u(top_k), fbits(scale)])
+  run_plain(ks.bwd_moe_dn_lora_db, [b_dtot, b_sw, b_lh, b_xoff, b_xcnt, b_xslot, b_ste, b_db], m_hot * h * rank, [u(m_hot), u(h), u(rank), u(top_k), fbits(scale)])
+  run_plain(ks.bwd_moe_dn_lora_da, [b_dlh, b_mm, b_xoff, b_xcnt, b_xslot, b_ste, b_da], m_hot * rank * inter, [u(m_hot), u(rank), u(inter)])
+  run_plain(ks.bwd_moe_dn_lora_dgu, [b_dlh, b_a, b_si, b_ets, b_mg, b_mu, b_dmg, b_dmu], tk * inter, [u(tk), u(inter), u(rank)])
+  expect(mg.xg_commit() >= 0) == true
+
+  let got_da  = gpu_read_f32(b_da, m_hot * rank * inter)
+  let got_db  = gpu_read_f32(b_db, m_hot * h * rank)
+  let got_dmg = gpu_read_f32(b_dmg, tk * inter)
+  let got_dmu = gpu_read_f32(b_dmu, tk * inter)
+
+  // Cold pairs p=1 (e=0) and p=4 (e=2) must have exact zero dmg/dmu
+  for d in 0..inter {
+    expect(abs_f(got_dmg[1 * inter + d]) < 0.000001) == true
+    expect(abs_f(got_dmu[1 * inter + d]) < 0.000001) == true
+    expect(abs_f(got_dmg[4 * inter + d]) < 0.000001) == true
+    expect(abs_f(got_dmu[4 * inter + d]) < 0.000001) == true
+  }
+
+  // FD check on da (across all 3 hot slots, including expert 1 hit twice!)
+  for i in [0, 5, 11, 17, 29, 35, 44] {
+    var ap = a_v.clone(); ap[i] = ap[i] + eps
+    var am = a_v.clone(); am[i] = am[i] - eps
+    let fd = (eval_loss(mg_v, mu_v, ap, b_v)? - eval_loss(mg_v, mu_v, am, b_v)?) / (2.0 * eps)
+    expect(abs_f(got_da[i] - fd) < 0.001) == true
+  }
+  // FD check on db
+  for i in [0, 3, 11, 14, 23, 29, 35] {
+    var bp = b_v.clone(); bp[i] = bp[i] + eps
+    var bm = b_v.clone(); bm[i] = bm[i] - eps
+    let fd = (eval_loss(mg_v, mu_v, a_v, bp)? - eval_loss(mg_v, mu_v, a_v, bm)?) / (2.0 * eps)
+    expect(abs_f(got_db[i] - fd) < 0.001) == true
+  }
+  // FD check on dmg and dmu (hot pairs p=0, 2, 3, 5)
+  for i in [0, 4, 16, 21, 27, 40, 47] {
+    var gp = mg_v.clone(); gp[i] = gp[i] + eps
+    var gm = mg_v.clone(); gm[i] = gm[i] - eps
+    let fdg = (eval_loss(gp, mu_v, a_v, b_v)? - eval_loss(gm, mu_v, a_v, b_v)?) / (2.0 * eps)
+    expect(abs_f(got_dmg[i] - fdg) < 0.001) == true
+
+    var up = mu_v.clone(); up[i] = up[i] + eps
+    var um = mu_v.clone(); um[i] = um[i] - eps
+    let fdu = (eval_loss(mg_v, up, a_v, b_v)? - eval_loss(mg_v, um, a_v, b_v)?) / (2.0 * eps)
+    expect(abs_f(got_dmu[i] - fdu) < 0.001) == true
+  }
+}
