@@ -1,0 +1,226 @@
+// Synthetic GPU micro-benchmark for native Metal training kernels (`bin/metal train-bench [ROUNDS]`).
+// Measures median GPU microseconds per kernel at T=512 and T=2048 with zero external model files.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+fn tb_time_us(rounds: Int, run_fn: fn() uses ffi) -> Int uses ffi {
+  // 1 warmup run (not counted)
+  let _ = mg.xg_begin()
+  run_fn()
+  let _ = mg.xg_commit()
+  let _ = mg.xg_last_gpu_us()
+
+  var ts: List[Int] = []
+  for _ in 0..rounds {
+    let _ = mg.xg_begin()
+    run_fn()
+    let _ = mg.xg_commit()
+    ts.push(mg.xg_last_gpu_us())
+  }
+  mmb_median(ts)
+}
+
+fn tb_alloc_filled_f32(k_fill: Int, n: Int, seed: Int) -> Int ! Str uses ffi {
+  let b = mg.xg_alloc(n * 4)
+  if b == 0 { return Err("xg_alloc f32 failed: ${mg.xg_last_error()}") }
+  let _ = mg.xg_begin()
+  let _ = mg.xg_add(k_fill, view_of([b]), n, 1, 256, view_of([u(seed)]))
+  let _ = mg.xg_commit()
+  Ok(b)
+}
+
+fn tb_alloc_filled_u16(k_fill_bf: Int, n: Int, seed: Int) -> Int ! Str uses ffi {
+  let b = mg.xg_alloc(n * 2)
+  if b == 0 { return Err("xg_alloc bf16 failed: ${mg.xg_last_error()}") }
+  let _ = mg.xg_begin()
+  let _ = mg.xg_add(k_fill_bf, view_of([b]), n, 1, 256, view_of([u(seed)]))
+  let _ = mg.xg_commit()
+  Ok(b)
+}
+
+fn tb_alloc_zero_bytes(nbytes: Int) -> Int ! Str uses ffi {
+  let b = mg.xg_alloc(nbytes)
+  if b == 0 { return Err("xg_alloc(${nbytes}) failed: ${mg.xg_last_error()}") }
+  mg.xg_zero(b)
+  Ok(b)
+}
+
+pub fn train_bench(os: Os, rounds_in: Int) uses (stdio, ffi) {
+  let rounds = if rounds_in < 1 { 5 } else { rounds_in }
+  let fks = match load_train_fwd_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      os.stdio.println("train-bench: load fwd kernels: ${e}")
+      return
+    }
+  }
+  let bks = match load_train_bwd_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      os.stdio.println("train-bench: load bwd kernels: ${e}")
+      return
+    }
+  }
+  let qks = match load_train_q4_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      os.stdio.println("train-bench: load q4 kernels: ${e}")
+      return
+    }
+  }
+  let k_fill = match mk_kernel(mmb_fill_src("float"), "fill") {
+    Ok(k) => k
+    Err(e) => {
+      os.stdio.println("train-bench: fill f32: ${e}")
+      return
+    }
+  }
+  let k_fill_bf = match mk_kernel(mmb_fill_src("bfloat"), "fill") {
+    Ok(k) => k
+    Err(e) => {
+      os.stdio.println("train-bench: fill bf16: ${e}")
+      return
+    }
+  }
+
+  let max_t = 2048
+  let d_in = 2048
+  let d_out = 4096
+  let rank = 32
+  let n_exp = 64
+  let top_k = 8
+  let moe_i = 512
+
+  let x = tb_alloc_filled_f32(k_fill, max_t * d_in, 11) ?? e => { os.stdio.println(e); return }
+  let y = tb_alloc_zero_bytes(max_t * d_out * 4) ?? e => { os.stdio.println(e); return }
+  let dy = tb_alloc_filled_f32(k_fill, max_t * d_out, 22) ?? e => { os.stdio.println(e); return }
+  let dx = tb_alloc_zero_bytes(max_t * d_in * 4) ?? e => { os.stdio.println(e); return }
+
+  let w_f32 = tb_alloc_filled_f32(k_fill, d_out * d_in, 33) ?? e => { os.stdio.println(e); return }
+  let w_bf16 = tb_alloc_filled_u16(k_fill_bf, d_out * d_in, 44) ?? e => { os.stdio.println(e); return }
+  let w_q4 = tb_alloc_zero_bytes(d_out * (d_in / 8) * 4) ?? e => { os.stdio.println(e); return }
+  let w_q5 = tb_alloc_zero_bytes(d_out * (d_in / 8) * 5) ?? e => { os.stdio.println(e); return }
+  let w_q8 = tb_alloc_zero_bytes(d_out * (d_in / 4) * 4) ?? e => { os.stdio.println(e); return }
+  let w_sc = tb_alloc_filled_u16(k_fill_bf, d_out * (d_in / 64), 55) ?? e => { os.stdio.println(e); return }
+  let w_bi = tb_alloc_filled_u16(k_fill_bf, d_out * (d_in / 64), 66) ?? e => { os.stdio.println(e); return }
+
+  // LoRA buffers
+  let la = tb_alloc_filled_f32(k_fill, rank * d_in, 77) ?? e => { os.stdio.println(e); return }
+  let lb = tb_alloc_filled_f32(k_fill, d_out * rank, 88) ?? e => { os.stdio.println(e); return }
+  let da = tb_alloc_zero_bytes(rank * d_in * 4) ?? e => { os.stdio.println(e); return }
+  let db = tb_alloc_zero_bytes(d_out * rank * 4) ?? e => { os.stdio.println(e); return }
+  let lh = tb_alloc_zero_bytes(max_t * rank * 4) ?? e => { os.stdio.println(e); return }
+  let ldh = tb_alloc_zero_bytes(max_t * rank * 4) ?? e => { os.stdio.println(e); return }
+
+  // MoE buffers (E=64, K=8, H=2048, I=512)
+  let eg_w = tb_alloc_zero_bytes(n_exp * moe_i * (d_in / 8) * 4) ?? e => { os.stdio.println(e); return }
+  let eg_s = tb_alloc_filled_u16(k_fill_bf, n_exp * moe_i * (d_in / 64), 91) ?? e => { os.stdio.println(e); return }
+  let eg_b = tb_alloc_filled_u16(k_fill_bf, n_exp * moe_i * (d_in / 64), 92) ?? e => { os.stdio.println(e); return }
+  let eu_w = tb_alloc_zero_bytes(n_exp * moe_i * (d_in / 8) * 4) ?? e => { os.stdio.println(e); return }
+  let eu_s = tb_alloc_filled_u16(k_fill_bf, n_exp * moe_i * (d_in / 64), 93) ?? e => { os.stdio.println(e); return }
+  let eu_b = tb_alloc_filled_u16(k_fill_bf, n_exp * moe_i * (d_in / 64), 94) ?? e => { os.stdio.println(e); return }
+  let ed_w = tb_alloc_zero_bytes(n_exp * d_in * (moe_i / 8) * 5) ?? e => { os.stdio.println(e); return }
+  let ed_s = tb_alloc_filled_u16(k_fill_bf, n_exp * d_in * (moe_i / 64), 95) ?? e => { os.stdio.println(e); return }
+  let ed_b = tb_alloc_filled_u16(k_fill_bf, n_exp * d_in * (moe_i / 64), 96) ?? e => { os.stdio.println(e); return }
+  let mg_buf = tb_alloc_zero_bytes(max_t * top_k * moe_i * 4) ?? e => { os.stdio.println(e); return }
+  let mu_buf = tb_alloc_zero_bytes(max_t * top_k * moe_i * 4) ?? e => { os.stdio.println(e); return }
+  let mm_buf = tb_alloc_zero_bytes(max_t * top_k * moe_i * 4) ?? e => { os.stdio.println(e); return }
+  let mpart = tb_alloc_zero_bytes(max_t * top_k * d_in * 4) ?? e => { os.stdio.println(e); return }
+  let mdg = tb_alloc_zero_bytes(max_t * top_k * moe_i * 4) ?? e => { os.stdio.println(e); return }
+  let mdu = tb_alloc_zero_bytes(max_t * top_k * moe_i * 4) ?? e => { os.stdio.println(e); return }
+  let dmoe = tb_alloc_filled_f32(k_fill, max_t * d_in, 97) ?? e => { os.stdio.println(e); return }
+  let sel_w = tb_alloc_filled_f32(k_fill, max_t * top_k, 98) ?? e => { os.stdio.println(e); return }
+
+  os.stdio.println("train-bench: median GPU us over ${rounds} runs | dense=[T, ${d_in}]<->[T, ${d_out}] | lora R=${rank} | moe E=${n_exp}, K=${top_k}, H=${d_in}, I=${moe_i}")
+  os.stdio.println("| T | kernel | us |")
+  os.stdio.println("|---|---|---|")
+
+  for t_len in [512, 2048] {
+    // Build balanced expert routing tables (uniformly distributed across E=64)
+    var sel_i_list: List[Int] = List.with_capacity(t_len * top_k)
+    for t in 0..t_len {
+      for k in 0..top_k {
+        sel_i_list.push((t * top_k + k) % n_exp)
+      }
+    }
+    let sel_i = gpu_alloc_u32(sel_i_list) ?? e => { os.stdio.println(e); return }
+    let x_off = tb_alloc_zero_bytes(n_exp * 4) ?? e => { os.stdio.println(e); return }
+    let x_cnt = tb_alloc_zero_bytes(n_exp * 4) ?? e => { os.stdio.println(e); return }
+    let x_slot = tb_alloc_zero_bytes(t_len * top_k * 4) ?? e => { os.stdio.println(e); return }
+    let _ = mg.xg_begin()
+    let _ = mg.xg_add(qks.moe_group, view_of([sel_i, x_off, x_cnt, x_slot]), 256, 1, 256, view_of([u(n_exp), u(t_len * top_k)]))
+    let _ = mg.xg_commit()
+
+    let t_fwd_f32 = tb_time_us(rounds, fn() uses ffi {
+      dispatch_base_linear_fwd(fks, x, BaseWeight.F32(w_f32), y, t_len, d_out, d_in, false)
+    })
+    let t_bwd_f32 = tb_time_us(rounds, fn() uses ffi {
+      dispatch_base_linear_bwd_dx(fks, bks, dy, BaseWeight.F32(w_f32), dx, t_len, d_out, d_in, false)
+    })
+    let t_fwd_bf16 = tb_time_us(rounds, fn() uses ffi {
+      dispatch_base_linear_fwd(fks, x, BaseWeight.BF16(w_bf16), y, t_len, d_out, d_in, false)
+    })
+    let t_bwd_bf16 = tb_time_us(rounds, fn() uses ffi {
+      dispatch_base_linear_bwd_dx(fks, bks, dy, BaseWeight.BF16(w_bf16), dx, t_len, d_out, d_in, false)
+    })
+    let t_fwd_q4 = tb_time_us(rounds, fn() uses ffi {
+      dispatch_base_linear_fwd(fks, x, BaseWeight.Q4(w: w_q4, scales: w_sc, biases: w_bi), y, t_len, d_out, d_in, false)
+    })
+    let t_bwd_q4 = tb_time_us(rounds, fn() uses ffi {
+      dispatch_bwd_q4_dx(bks, dy, w_q4, w_sc, w_bi, dx, t_len, d_out, d_in, false)
+    })
+    let t_fwd_q5 = tb_time_us(rounds, fn() uses ffi {
+      dispatch_fwd_q5(qks, x, w_q5, w_sc, w_bi, y, t_len, d_out, d_in, false)
+    })
+    let t_bwd_q5 = tb_time_us(rounds, fn() uses ffi {
+      dispatch_bwd_q5_dx(qks, dy, w_q5, w_sc, w_bi, dx, t_len, d_out, d_in, false)
+    })
+    let t_fwd_q8 = tb_time_us(rounds, fn() uses ffi {
+      dispatch_fwd_q8(qks, x, w_q8, w_sc, w_bi, y, t_len, d_out, d_in, false)
+    })
+    let t_bwd_q8 = tb_time_us(rounds, fn() uses ffi {
+      dispatch_bwd_q8_dx(qks, dy, w_q8, w_sc, w_bi, dx, t_len, d_out, d_in, false)
+    })
+    let lp = LoraParam{name: "bench", d_in: d_in, d_out: d_out, rank: rank, scale: 2.0, a: la, b: lb, da: da, db: db, ma: 0, va: 0, mb: 0, vb: 0}
+    let t_fwd_lora = tb_time_us(rounds, fn() uses ffi {
+      dispatch_fwd_lora_add(fks, bks, x, lp, lh, y, t_len)
+    })
+    let t_bwd_lora = tb_time_us(rounds, fn() uses ffi {
+      dispatch_bwd_lora(bks, x, dy, la, lb, lh, ldh, da, db, dx, t_len, d_in, d_out, rank, 2.0)
+    })
+    let t_moe_fgu = tb_time_us(rounds, fn() uses ffi {
+      let _ = mg.xg_add(qks.fwd_moe_gu_q4, view_of([x, eg_w, eg_s, eg_b, eu_w, eu_s, eu_b, x_off, x_cnt, x_slot, mg_buf, mu_buf, mm_buf]), ((moe_i + 63) / 64) * 128, n_exp, 128, view_of([u(t_len), u(d_in), u(moe_i), u(top_k)]))
+    })
+    let t_moe_fdn = tb_time_us(rounds, fn() uses ffi {
+      let _ = mg.xg_add(qks.fwd_moe_dn_q5, view_of([mm_buf, ed_w, ed_s, ed_b, x_off, x_cnt, x_slot, mpart]), ((d_in + 63) / 64) * 128, n_exp, 128, view_of([u(t_len), u(d_in), u(moe_i), u(top_k)]))
+    })
+    let t_moe_bdn = tb_time_us(rounds, fn() uses ffi {
+      let _ = mg.xg_add(qks.bwd_moe_dn_q5, view_of([dmoe, ed_w, ed_s, ed_b, x_off, x_cnt, x_slot, sel_w, mg_buf, mu_buf, mdg, mdu]), ((moe_i + 63) / 64) * 128, n_exp, 128, view_of([u(t_len), u(d_in), u(moe_i), u(top_k)]))
+    })
+    let t_moe_bgu = tb_time_us(rounds, fn() uses ffi {
+      let _ = mg.xg_add(qks.bwd_moe_gu_q4, view_of([mdg, mdu, eg_w, eg_s, eg_b, eu_w, eu_s, eu_b, x_off, x_cnt, x_slot, dx]), ((d_in + 63) / 64) * 128, n_exp, 128, view_of([u(t_len), u(d_in), u(moe_i), u(top_k)]))
+    })
+
+    os.stdio.println("| ${t_len} | fwd_linear_f32 | ${t_fwd_f32} |")
+    os.stdio.println("| ${t_len} | bwd_linear_f32_dx | ${t_bwd_f32} |")
+    os.stdio.println("| ${t_len} | fwd_linear_bf16 | ${t_fwd_bf16} |")
+    os.stdio.println("| ${t_len} | bwd_linear_bf16_dx | ${t_bwd_bf16} |")
+    os.stdio.println("| ${t_len} | fwd_linear_q4 | ${t_fwd_q4} |")
+    os.stdio.println("| ${t_len} | bwd_q4_dx | ${t_bwd_q4} |")
+    os.stdio.println("| ${t_len} | fwd_linear_q5 | ${t_fwd_q5} |")
+    os.stdio.println("| ${t_len} | bwd_q5_dx | ${t_bwd_q5} |")
+    os.stdio.println("| ${t_len} | fwd_linear_q8 | ${t_fwd_q8} |")
+    os.stdio.println("| ${t_len} | bwd_q8_dx | ${t_bwd_q8} |")
+    os.stdio.println("| ${t_len} | fwd_lora_add | ${t_fwd_lora} |")
+    os.stdio.println("| ${t_len} | bwd_lora | ${t_bwd_lora} |")
+    os.stdio.println("| ${t_len} | fwd_q4_moe_gu_q4 | ${t_moe_fgu} |")
+    os.stdio.println("| ${t_len} | fwd_q4_moe_down_q5 | ${t_moe_fdn} |")
+    os.stdio.println("| ${t_len} | bwd_q4_moe_down_q5 | ${t_moe_bdn} |")
+    os.stdio.println("| ${t_len} | bwd_q4_moe_gu_q4 | ${t_moe_bgu} |")
+
+    mg.xg_free(sel_i)
+    mg.xg_free(x_off)
+    mg.xg_free(x_cnt)
+    mg.xg_free(x_slot)
+  }
+}

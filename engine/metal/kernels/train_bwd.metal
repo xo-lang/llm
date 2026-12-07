@@ -2,10 +2,17 @@
 // Shared across all models in engine/metal/ (Qwen, Gemma, Llama, Inkling, GLM, DeepSeek).
 // Compiled standalone (no dependency on model-specific forward files).
 #include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
+using namespace mpp::tensor_ops;
 
 static inline float tb_bf(ushort h) {
   return as_type<float>(uint(h) << 16);
+}
+
+static inline float4 tb_nib4(uint v) {
+  return float4((uint4(v) >> uint4(0, 4, 8, 12)) & 15u);
 }
 
 static inline float tb_silu(float x) {
@@ -339,221 +346,148 @@ kernel void bwd_rope(
 //    Dispatch: gx = ((N + 31) / 32) * 128, gy = (M + 31) / 32, gw = 128
 // ============================================================================
 
-// High-occupancy SIMD-parallel h[t, r] = dot(x[t, :], A[r, :]).
-// 1 SIMD group (32 lanes) per (t, r) -> T*R SIMD groups saturating all GPU cores with coalesced loads!
-// Dispatch: grid = (T * R * 32, 1, 1), tg = (32, 1, 1). p = [T, D_in, R]
+// Apple M5 NAX `matmul2d` h[T, R] = x[T, D_in] @ A[R, D_in]^T.
+// Dispatch: run_tile(64, 32) -> M = T, N = R. p = [T, D_in, R]
 kernel void bwd_lora_h(
     device const float *x [[buffer(0)]],
     device const float *A [[buffer(1)]],
     device float       *h [[buffer(2)]],
     constant uint      *p [[buffer(30)]],
-    uint gid              [[threadgroup_position_in_grid]],
-    uint lane             [[thread_index_in_simdgroup]]) {
-  uint T = p[0], D_in = p[1], R = p[2];
-  if (gid >= T * R) return;
-  uint t = gid / R;
-  uint r = gid % R;
-  ulong xoff = ulong(t) * ulong(D_in);
-  ulong aoff = ulong(r) * ulong(D_in);
-  float acc = 0.0f;
-  for (uint k = lane; k < D_in; k += 32u) {
-    acc += x[xoff + k] * A[aoff + k];
-  }
-  acc = simd_sum(acc);
-  if (lane == 0u) h[gid] = acc;
+    uint2 tg              [[threadgroup_position_in_grid]]) {
+  uint M = p[0], K = p[1], N = p[2];
+  uint m0 = tg.y * 64u, n0 = tg.x * 32u;
+  if (m0 >= M || n0 >= N) return;
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> X((device float *)x, dextents<int32_t, 2>(K, M));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> W((device float *)A, dextents<int32_t, 2>(K, N));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> C(h, dextents<int32_t, 2>(N, M));
+  constexpr auto desc = matmul2d_descriptor(64, 32, static_cast<int>(dynamic_extent), false, true, false);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto mX = X.slice(0, m0);
+  auto mW = W.slice(0, n0);
+  auto mC = C.slice(n0, m0);
+  op.run(mX, mW, mC);
 }
 
-// High-occupancy coalesced dh[t, r] = scale * sum_o dy[t, o] * B[o, r].
-// 128-thread TG (4 o-stripes x 32 r-lanes) per (t, r_tile) -> 100% coalesced 128B reads of B[o, r..r+31]!
-// Dispatch: gx = ((R + 31) / 32) * 128, gy = T, gw = 128. p = [T, D_out, R, as_type<uint>(scale)]
+// Apple M5 NAX `matmul2d` dh[T, R] = scale * (dy[T, D_out] @ B[D_out, R]).
+// Dispatch: run_tile(64, 32) -> M = T, N = R. p = [T, D_out, R, as_type<uint>(scale)]
 kernel void bwd_lora_dh(
     device const float *dy [[buffer(0)]],
     device const float *B  [[buffer(1)]],
     device float       *dh [[buffer(2)]],
     constant uint      *p  [[buffer(30)]],
-    uint2 tg               [[threadgroup_position_in_grid]],
-    uint lid               [[thread_index_in_threadgroup]]) {
-  uint T = p[0], D_out = p[1], R = p[2];
+    uint2 tg               [[threadgroup_position_in_grid]]) {
+  uint M = p[0], K = p[1], N = p[2];
   float scale = as_type<float>(p[3]);
-  uint t = tg.y;
-  uint r = tg.x * 32u + (lid & 31u);
-  uint o_sub = lid >> 5; // 0..3
-  ulong dyoff = ulong(t) * ulong(D_out);
-  float acc = 0.0f;
-  if (t < T && r < R) {
-    for (uint o = o_sub; o < D_out; o += 4u) {
-      acc += dy[dyoff + o] * B[ulong(o) * ulong(R) + r];
-    }
-  }
-  threadgroup float red[4][32];
-  red[o_sub][lid & 31u] = acc;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (o_sub == 0u && t < T && r < R) {
-    float tot = red[0][lid & 31u] + red[1][lid & 31u] + red[2][lid & 31u] + red[3][lid & 31u];
-    dh[ulong(t) * ulong(R) + r] = tot * scale;
-  }
+  uint m0 = tg.y * 64u, n0 = tg.x * 32u;
+  if (m0 >= M || n0 >= N) return;
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> A((device float *)dy, dextents<int32_t, 2>(K, M));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> W((device float *)B, dextents<int32_t, 2>(N, K));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> C(dh, dextents<int32_t, 2>(N, M));
+  constexpr auto desc = matmul2d_descriptor(64, 32, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto mA = A.slice(0, m0);
+  auto mB = W.slice(n0, 0);
+  auto mC = C.slice(n0, m0);
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, metal::remove_addrspace_t<decltype(mB)>, float>();
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] = 0.0f; }
+  op.run(mA, mB, ct);
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] *= scale; }
+  ct.store(mC);
 }
 
 // dB[D_out, R] += scale * (dy[T, D_out]^T @ h[T, R]). p = [T, D_out, R, as_type<uint>(scale)]
+// Dispatch: run_tile(32, 32) -> M = D_out, N = R
 kernel void bwd_lora_db(
     device const float *dy [[buffer(0)]],
     device const float *h  [[buffer(1)]],
     device float       *dB [[buffer(2)]],
     constant uint      *p  [[buffer(30)]],
-    uint2 tg               [[threadgroup_position_in_grid]],
-    uint lid               [[thread_index_in_threadgroup]],
-    uint sg                [[simdgroup_index_in_threadgroup]]) {
+    uint2 tg               [[threadgroup_position_in_grid]]) {
   uint K = p[0], M = p[1], N = p[2];
   float scale = as_type<float>(p[3]);
   uint m0 = tg.y * 32u, n0 = tg.x * 32u;
-  uint sg_r = (sg >> 1) * 16u, sg_c = (sg & 1u) * 16u;
-  threadgroup float As[32][32];
-  threadgroup float Bs[32][32];
-  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-  for (uint k0 = 0u; k0 < K; k0 += 32u) {
-    for (uint e = lid; e < 1024u; e += 128u) {
-      uint r = e >> 5, c = e & 31u;
-      // As[m_loc][k_loc] = dy[k0 + k_loc, m0 + m_loc]
-      As[r][c] = (k0 + c < K && m0 + r < M) ? dy[ulong(k0 + c) * ulong(M) + (m0 + r)] : 0.0f;
-      Bs[r][c] = (k0 + r < K && n0 + c < N) ? h[ulong(k0 + r) * ulong(N) + (n0 + c)] : 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint kk = 0u; kk < 32u; kk += 8u) {
-      simdgroup_float8x8 a0, a1, b0, b1;
-      simdgroup_load(a0, &As[sg_r][kk], 32);
-      simdgroup_load(a1, &As[sg_r + 8u][kk], 32);
-      simdgroup_load(b0, &Bs[kk][sg_c], 32);
-      simdgroup_load(b1, &Bs[kk][sg_c + 8u], 32);
-      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
-      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
-      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
-      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (m0 >= M || n0 >= N) return;
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> A((device float *)dy, dextents<int32_t, 2>(M, K));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> B((device float *)h, dextents<int32_t, 2>(N, K));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> C(dB, dextents<int32_t, 2>(N, M));
+  constexpr auto desc = matmul2d_descriptor(32, 32, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto mA = A.slice(m0, 0);
+  auto mB = B.slice(n0, 0);
+  auto mC = C.slice(n0, m0);
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, metal::remove_addrspace_t<decltype(mB)>, float>();
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] = 0.0f; }
+  op.run(mA, mB, ct);
+  auto cy = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, metal::remove_addrspace_t<decltype(mB)>, float>();
+  cy.load(mC);
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+    if (ct.is_valid_element(i)) cy[i] += ct[i] * scale;
   }
-  simdgroup_store(acc00, &As[sg_r][sg_c], 32);
-  simdgroup_store(acc01, &As[sg_r][sg_c + 8u], 32);
-  simdgroup_store(acc10, &As[sg_r + 8u][sg_c], 32);
-  simdgroup_store(acc11, &As[sg_r + 8u][sg_c + 8u], 32);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint e = lid; e < 1024u; e += 128u) {
-    uint r = e >> 5, c = e & 31u;
-    if (m0 + r < M && n0 + c < N) dB[ulong(m0 + r) * ulong(N) + (n0 + c)] += As[r][c] * scale;
-  }
+  cy.store(mC);
 }
 
 // dA[R, D_in] += dh[T, R]^T @ x[T, D_in]. p = [T, D_in, R]
+// Dispatch: run_tile(32, 32) -> M = R, N = D_in
 kernel void bwd_lora_da(
     device const float *dh [[buffer(0)]],
     device const float *x  [[buffer(1)]],
     device float       *dA [[buffer(2)]],
     constant uint      *p  [[buffer(30)]],
-    uint2 tg               [[threadgroup_position_in_grid]],
-    uint lid               [[thread_index_in_threadgroup]],
-    uint sg                [[simdgroup_index_in_threadgroup]]) {
+    uint2 tg               [[threadgroup_position_in_grid]]) {
   uint K = p[0], N = p[1], M = p[2];
   uint m0 = tg.y * 32u, n0 = tg.x * 32u;
-  uint sg_r = (sg >> 1) * 16u, sg_c = (sg & 1u) * 16u;
-  threadgroup float As[32][32];
-  threadgroup float Bs[32][32];
-  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-  for (uint k0 = 0u; k0 < K; k0 += 32u) {
-    for (uint e = lid; e < 1024u; e += 128u) {
-      uint r = e >> 5, c = e & 31u;
-      As[r][c] = (k0 + c < K && m0 + r < M) ? dh[ulong(k0 + c) * ulong(M) + (m0 + r)] : 0.0f;
-      Bs[r][c] = (k0 + r < K && n0 + c < N) ? x[ulong(k0 + r) * ulong(N) + (n0 + c)] : 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint kk = 0u; kk < 32u; kk += 8u) {
-      simdgroup_float8x8 a0, a1, b0, b1;
-      simdgroup_load(a0, &As[sg_r][kk], 32);
-      simdgroup_load(a1, &As[sg_r + 8u][kk], 32);
-      simdgroup_load(b0, &Bs[kk][sg_c], 32);
-      simdgroup_load(b1, &Bs[kk][sg_c + 8u], 32);
-      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
-      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
-      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
-      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  simdgroup_store(acc00, &As[sg_r][sg_c], 32);
-  simdgroup_store(acc01, &As[sg_r][sg_c + 8u], 32);
-  simdgroup_store(acc10, &As[sg_r + 8u][sg_c], 32);
-  simdgroup_store(acc11, &As[sg_r + 8u][sg_c + 8u], 32);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint e = lid; e < 1024u; e += 128u) {
-    uint r = e >> 5, c = e & 31u;
-    if (m0 + r < M && n0 + c < N) dA[ulong(m0 + r) * ulong(N) + (n0 + c)] += As[r][c];
-  }
+  if (m0 >= M || n0 >= N) return;
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> A((device float *)dh, dextents<int32_t, 2>(M, K));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> B((device float *)x, dextents<int32_t, 2>(N, K));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> C(dA, dextents<int32_t, 2>(N, M));
+  constexpr auto desc = matmul2d_descriptor(32, 32, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto mA = A.slice(m0, 0);
+  auto mB = B.slice(n0, 0);
+  auto mC = C.slice(n0, m0);
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, metal::remove_addrspace_t<decltype(mB)>, float>();
+  ct.load(mC);
+  op.run(mA, mB, ct);
+  ct.store(mC);
 }
 
 // dx[T, D_in] += dh[T, R] @ A[R, D_in]. p = [T, D_in, R]
+// Dispatch: run_tile64 -> M = T, N = D_in
 kernel void bwd_lora_dx(
     device const float *dh [[buffer(0)]],
     device const float *A  [[buffer(1)]],
     device float       *dx [[buffer(2)]],
     constant uint      *p  [[buffer(30)]],
-    uint2 tg               [[threadgroup_position_in_grid]],
-    uint lid               [[thread_index_in_threadgroup]],
-    uint sg                [[simdgroup_index_in_threadgroup]]) {
+    uint2 tg               [[threadgroup_position_in_grid]]) {
   uint M = p[0], N = p[1], K = p[2];
-  uint m0 = tg.y * 32u, n0 = tg.x * 32u;
-  uint sg_r = (sg >> 1) * 16u, sg_c = (sg & 1u) * 16u;
-  threadgroup float As[32][32];
-  threadgroup float Bs[32][32];
-  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-  for (uint k0 = 0u; k0 < K; k0 += 32u) {
-    for (uint e = lid; e < 1024u; e += 128u) {
-      uint r = e >> 5, c = e & 31u;
-      As[r][c] = (m0 + r < M && k0 + c < K) ? dh[ulong(m0 + r) * ulong(K) + (k0 + c)] : 0.0f;
-      Bs[r][c] = (k0 + r < K && n0 + c < N) ? A[ulong(k0 + r) * ulong(N) + (n0 + c)] : 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint kk = 0u; kk < 32u; kk += 8u) {
-      simdgroup_float8x8 a0, a1, b0, b1;
-      simdgroup_load(a0, &As[sg_r][kk], 32);
-      simdgroup_load(a1, &As[sg_r + 8u][kk], 32);
-      simdgroup_load(b0, &Bs[kk][sg_c], 32);
-      simdgroup_load(b1, &Bs[kk][sg_c + 8u], 32);
-      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
-      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
-      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
-      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  simdgroup_store(acc00, &As[sg_r][sg_c], 32);
-  simdgroup_store(acc01, &As[sg_r][sg_c + 8u], 32);
-  simdgroup_store(acc10, &As[sg_r + 8u][sg_c], 32);
-  simdgroup_store(acc11, &As[sg_r + 8u][sg_c + 8u], 32);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint e = lid; e < 1024u; e += 128u) {
-    uint r = e >> 5, c = e & 31u;
-    if (m0 + r < M && n0 + c < N) dx[ulong(m0 + r) * ulong(N) + (n0 + c)] += As[r][c];
-  }
+  uint m0 = tg.y * 64u, n0 = tg.x * 64u;
+  if (m0 >= M || n0 >= N) return;
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> Ah((device float *)dh, dextents<int32_t, 2>(K, M));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> W((device float *)A, dextents<int32_t, 2>(N, K));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> C(dx, dextents<int32_t, 2>(N, M));
+  constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto mA = Ah.slice(0, m0);
+  auto mB = W.slice(n0, 0);
+  auto mC = C.slice(n0, m0);
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, metal::remove_addrspace_t<decltype(mB)>, float>();
+  ct.load(mC);
+  op.run(mA, mB, ct);
+  ct.store(mC);
 }
 
 // ============================================================================
-// 7. Frozen 4-bit MLX Affine Quantized Linear Backward: dx += dy @ W_q4
+// 7. Apple M5 NAX `matmul2d` 4-bit MLX Affine Quantized Linear Backward: dx += dy @ W_q4
 //    W_q4 layout (group_size = 64):
 //      w: [D_out, D_in / 8]  uint  (8 4-bit nibbles per uint)
 //      s: [D_out, D_in / 64] bf16  (per-group scale)
 //      b: [D_out, D_in / 64] bf16  (per-group bias)
 //    p = [T, D_out, D_in, accumulate_flag]
-//    Dispatch: grid = (T * D_in, 1, 1)
+//    Dispatch: run_tile64 (M = T, N = D_in)
 // ============================================================================
 kernel void bwd_q4_dx(
     device const float  *dy [[buffer(0)]],
@@ -562,32 +496,54 @@ kernel void bwd_q4_dx(
     device const ushort *b  [[buffer(3)]],
     device float        *dx [[buffer(4)]],
     constant uint       *p  [[buffer(30)]],
-    uint idx                [[thread_position_in_grid]]) {
-  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
-  if (idx >= T * D_in) return;
-  uint t = idx / D_in;
-  uint k = idx % D_in;
-
-  uint words = D_in >> 3;
-  uint grps  = D_in >> 6;
-  uint w_col = k >> 3;
-  uint shift = (k & 7u) << 2;
-  uint g_col = k >> 6;
-
-  ulong dy_row = ulong(t) * ulong(D_out);
-  float acc = 0.0f;
-  for (uint o = 0u; o < D_out; o++) {
-    uint packed = w[ulong(o) * ulong(words) + w_col];
-    float q = float((packed >> shift) & 15u);
-    float sc = tb_bf(s[ulong(o) * ulong(grps) + g_col]);
-    float bi = tb_bf(b[ulong(o) * ulong(grps) + g_col]);
-    acc += dy[dy_row + o] * (q * sc + bi);
-  }
+    uint2 tg                [[threadgroup_position_in_grid]],
+    uint lid                [[thread_index_in_threadgroup]]) {
+  uint M = p[0], K = p[1], N = p[2], accum = p[3]; // M=T, K=D_out, N=D_in
+  uint m0 = tg.y * 64u, n0 = tg.x * 64u;
+  if (m0 >= M || n0 >= N) return;
+  uint words = N >> 3;
+  uint grps  = N >> 6;
+  uint g_col = n0 >> 6; // all 64 columns in [n0, n0+64) share one quantization group!
+  threadgroup bfloat wt[64 * 64];
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> A((device float *)dy, dextents<int32_t, 2>(K, M));
+  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> B(wt, dextents<int32_t, 2>(64, 64));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> C(dx, dextents<int32_t, 2>(N, M));
+  constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto mC = C.slice(n0, m0);
+  auto a0 = A.slice(0, m0);
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a0)>, metal::remove_addrspace_t<decltype(B)>, float>();
   if (accum != 0u) {
-    dx[idx] += acc;
+    ct.load(mC);
   } else {
-    dx[idx] = acc;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] = 0.0f; }
   }
+  for (uint k0 = 0u; k0 < K; k0 += 64u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint q = 0u; q < 4u; q++) {
+      uint wi = lid * 4u + q;
+      uint r = wi >> 3;
+      uint wc = wi & 7u;
+      uint o = k0 + r;
+      threadgroup bfloat4 *dst = (threadgroup bfloat4 *)(wt + r * 64u + wc * 8u);
+      if (o < K && n0 + wc * 8u < N) {
+        uint v = w[ulong(o) * ulong(words) + (n0 >> 3) + wc];
+        ulong goff = ulong(o) * ulong(grps) + g_col;
+        float sc = tb_bf(s[goff]);
+        float bi = tb_bf(b[goff]);
+        dst[0] = bfloat4(tb_nib4(v) * sc + bi);
+        dst[1] = bfloat4(tb_nib4(v >> 16) * sc + bi);
+      } else {
+        dst[0] = bfloat4(bfloat(0.0f));
+        dst[1] = bfloat4(bfloat(0.0f));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto mA = A.slice(k0, m0);
+    op.run(mA, B, ct);
+  }
+  ct.store(mC);
 }
 
 // ============================================================================

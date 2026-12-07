@@ -1,10 +1,17 @@
 // Universal architecture-agnostic Metal forward & linear-backward kernels for native Xo LoRA/GRPO training.
 // Pairs with `train_bwd.metal` to form a complete pure-Xo GPU autograd engine (F32, BF16, and MLX Q4).
 #include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
+using namespace mpp::tensor_ops;
 
 static inline float tf_bf(ushort h) {
   return as_type<float>(uint(h) << 16);
+}
+
+static inline float4 tf_nib4(uint v) {
+  return float4((uint4(v) >> uint4(0, 4, 8, 12)) & 15u);
 }
 
 static inline float tf_silu(float x) {
@@ -126,10 +133,11 @@ kernel void fwd_rmsnorm(
 }
 
 // ============================================================================
-// 3. Universal Frozen Base Linear Forward (`y = x @ W^T`) & Backward (`dx += dy @ W`)
+// 3. Apple M5 NAX `matmul2d` Tiled Linear Forward (`y = x @ W^T`) & Backward (`dx += dy @ W`)
 //    Supports F32, BF16, and MLX 4-bit affine weights (group_size = 64).
 //    x: [T, D_in], W: [D_out, D_in], y: [T, D_out]
 //    p = [T, D_out, D_in, accumulate]
+//    Dispatch: run_tile64 (gx = ((N + 63) / 64) * 128, gy = (M + 63) / 64, gw = 128)
 // ============================================================================
 
 kernel void fwd_linear_f32(
@@ -137,18 +145,27 @@ kernel void fwd_linear_f32(
     device const float *W [[buffer(1)]],
     device float       *y [[buffer(2)]],
     constant uint      *p [[buffer(30)]],
-    uint idx              [[thread_position_in_grid]]) {
-  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
-  if (idx >= T * D_out) return;
-  uint t = idx / D_out;
-  uint o = idx % D_out;
-  ulong xoff = ulong(t) * ulong(D_in);
-  ulong woff = ulong(o) * ulong(D_in);
-  float acc = 0.0f;
-  for (uint k = 0u; k < D_in; k++) {
-    acc += x[xoff + k] * W[woff + k];
+    uint2 tg              [[threadgroup_position_in_grid]]) {
+  uint M = p[0], N = p[1], K = p[2], accum = p[3];
+  uint m0 = tg.y * 64u, n0 = tg.x * 64u;
+  if (m0 >= M || n0 >= N) return;
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> A((device float *)x, dextents<int32_t, 2>(K, M));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> B((device float *)W, dextents<int32_t, 2>(K, N));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(N, M));
+  constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto mA = A.slice(0, m0);
+  auto mB = B.slice(0, n0);
+  auto mC = C.slice(n0, m0);
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, metal::remove_addrspace_t<decltype(mB)>, float>();
+  if (accum != 0u) {
+    ct.load(mC);
+  } else {
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] = 0.0f; }
   }
-  y[idx] = accum ? (y[idx] + acc) : acc;
+  op.run(mA, mB, ct);
+  ct.store(mC);
 }
 
 kernel void fwd_linear_bf16(
@@ -156,18 +173,27 @@ kernel void fwd_linear_bf16(
     device const ushort *W [[buffer(1)]],
     device float        *y [[buffer(2)]],
     constant uint       *p [[buffer(30)]],
-    uint idx               [[thread_position_in_grid]]) {
-  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
-  if (idx >= T * D_out) return;
-  uint t = idx / D_out;
-  uint o = idx % D_out;
-  ulong xoff = ulong(t) * ulong(D_in);
-  ulong woff = ulong(o) * ulong(D_in);
-  float acc = 0.0f;
-  for (uint k = 0u; k < D_in; k++) {
-    acc += x[xoff + k] * tf_bf(W[woff + k]);
+    uint2 tg               [[threadgroup_position_in_grid]]) {
+  uint M = p[0], N = p[1], K = p[2], accum = p[3];
+  uint m0 = tg.y * 64u, n0 = tg.x * 64u;
+  if (m0 >= M || n0 >= N) return;
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> A((device float *)x, dextents<int32_t, 2>(K, M));
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> B((device bfloat *)W, dextents<int32_t, 2>(K, N));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(N, M));
+  constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto mA = A.slice(0, m0);
+  auto mB = B.slice(0, n0);
+  auto mC = C.slice(n0, m0);
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, metal::remove_addrspace_t<decltype(mB)>, float>();
+  if (accum != 0u) {
+    ct.load(mC);
+  } else {
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] = 0.0f; }
   }
-  y[idx] = accum ? (y[idx] + acc) : acc;
+  op.run(mA, mB, ct);
+  ct.store(mC);
 }
 
 kernel void fwd_linear_q4(
@@ -177,52 +203,84 @@ kernel void fwd_linear_q4(
     device const ushort *biases [[buffer(3)]],
     device float        *y      [[buffer(4)]],
     constant uint       *p      [[buffer(30)]],
-    uint idx                    [[thread_position_in_grid]]) {
-  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
-  if (idx >= T * D_out) return;
-  uint t = idx / D_out;
-  uint o = idx % D_out;
-  uint words_per_row = D_in >> 3;
-  uint groups_per_row = D_in >> 6;
-  ulong xoff = ulong(t) * ulong(D_in);
-  ulong wrow = ulong(o) * ulong(words_per_row);
-  ulong grow = ulong(o) * ulong(groups_per_row);
-  float acc = 0.0f;
-  for (uint g = 0u; g < groups_per_row; g++) {
-    float sc = tf_bf(scales[grow + g]);
-    float bi = tf_bf(biases[grow + g]);
-    uint base_k = g << 6;
-    uint base_w = g << 3;
-    for (uint w = 0u; w < 8u; w++) {
-      uint pack = w_q4[wrow + base_w + w];
-      uint k0 = base_k + (w << 3);
-      for (uint n = 0u; n < 8u; n++) {
-        float val = float((pack >> (n * 4u)) & 0xFu) * sc + bi;
-        acc += x[xoff + k0 + n] * val;
+    uint2 tg                    [[threadgroup_position_in_grid]],
+    uint lid                    [[thread_index_in_threadgroup]]) {
+  uint M = p[0], N = p[1], K = p[2], accum = p[3];
+  uint m0 = tg.y * 64u, n0 = tg.x * 64u;
+  if (m0 >= M || n0 >= N) return;
+  uint words_per_row = K >> 3;
+  uint groups_per_row = K >> 6;
+  threadgroup bfloat wt[64 * 64];
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> A((device float *)x, dextents<int32_t, 2>(K, M));
+  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> B(wt, dextents<int32_t, 2>(64, 64));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(N, M));
+  constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto mC = C.slice(n0, m0);
+  auto a0 = A.slice(0, m0);
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a0)>, metal::remove_addrspace_t<decltype(B)>, float>();
+  if (accum != 0u) {
+    ct.load(mC);
+  } else {
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] = 0.0f; }
+  }
+  for (uint kk = 0u; kk < K; kk += 64u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint q = 0u; q < 4u; q++) {
+      uint wi = lid * 4u + q;
+      uint r = wi >> 3;
+      uint wc = wi & 7u;
+      uint o = n0 + r;
+      threadgroup bfloat4 *dst = (threadgroup bfloat4 *)(wt + r * 64u + wc * 8u);
+      if (o < N && kk + wc * 8u < K) {
+        uint v = w_q4[ulong(o) * ulong(words_per_row) + (kk >> 3) + wc];
+        ulong goff = ulong(o) * ulong(groups_per_row) + (kk >> 6);
+        float sc = tf_bf(scales[goff]);
+        float bi = tf_bf(biases[goff]);
+        dst[0] = bfloat4(tf_nib4(v) * sc + bi);
+        dst[1] = bfloat4(tf_nib4(v >> 16) * sc + bi);
+      } else {
+        dst[0] = bfloat4(bfloat(0.0f));
+        dst[1] = bfloat4(bfloat(0.0f));
       }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto mA = A.slice(kk, m0);
+    op.run(mA, B, ct);
   }
-  y[idx] = accum ? (y[idx] + acc) : acc;
+  ct.store(mC);
 }
 
 // Backward dx = dy @ W for F32 & BF16 (Q4 version is `bwd_q4_dx` in train_bwd.metal)
 // p = [T, D_out, D_in, accumulate]
+// Dispatch: run_tile64 (M = T, N = D_in)
 kernel void bwd_linear_f32_dx(
     device const float *dy [[buffer(0)]],
     device const float *W  [[buffer(1)]],
     device float       *dx [[buffer(2)]],
     constant uint      *p  [[buffer(30)]],
-    uint idx               [[thread_position_in_grid]]) {
-  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
-  if (idx >= T * D_in) return;
-  uint t = idx / D_in;
-  uint k = idx % D_in;
-  ulong dyoff = ulong(t) * ulong(D_out);
-  float acc = 0.0f;
-  for (uint o = 0u; o < D_out; o++) {
-    acc += dy[dyoff + o] * W[ulong(o) * ulong(D_in) + k];
+    uint2 tg               [[threadgroup_position_in_grid]]) {
+  uint M = p[0], K = p[1], N = p[2], accum = p[3];
+  uint m0 = tg.y * 64u, n0 = tg.x * 64u;
+  if (m0 >= M || n0 >= N) return;
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> A((device float *)dy, dextents<int32_t, 2>(K, M));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> B((device float *)W, dextents<int32_t, 2>(N, K));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> C(dx, dextents<int32_t, 2>(N, M));
+  constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto mA = A.slice(0, m0);
+  auto mB = B.slice(n0, 0);
+  auto mC = C.slice(n0, m0);
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, metal::remove_addrspace_t<decltype(mB)>, float>();
+  if (accum != 0u) {
+    ct.load(mC);
+  } else {
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] = 0.0f; }
   }
-  dx[idx] = accum ? (dx[idx] + acc) : acc;
+  op.run(mA, mB, ct);
+  ct.store(mC);
 }
 
 kernel void bwd_linear_bf16_dx(
@@ -230,72 +288,63 @@ kernel void bwd_linear_bf16_dx(
     device const ushort *W  [[buffer(1)]],
     device float        *dx [[buffer(2)]],
     constant uint       *p  [[buffer(30)]],
-    uint idx                [[thread_position_in_grid]]) {
-  uint T = p[0], D_out = p[1], D_in = p[2], accum = p[3];
-  if (idx >= T * D_in) return;
-  uint t = idx / D_in;
-  uint k = idx % D_in;
-  ulong dyoff = ulong(t) * ulong(D_out);
-  float acc = 0.0f;
-  for (uint o = 0u; o < D_out; o++) {
-    acc += dy[dyoff + o] * tf_bf(W[ulong(o) * ulong(D_in) + k]);
+    uint2 tg                [[threadgroup_position_in_grid]]) {
+  uint M = p[0], K = p[1], N = p[2], accum = p[3];
+  uint m0 = tg.y * 64u, n0 = tg.x * 64u;
+  if (m0 >= M || n0 >= N) return;
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> A((device float *)dy, dextents<int32_t, 2>(K, M));
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> B((device bfloat *)W, dextents<int32_t, 2>(N, K));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> C(dx, dextents<int32_t, 2>(N, M));
+  constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto mA = A.slice(0, m0);
+  auto mB = B.slice(n0, 0);
+  auto mC = C.slice(n0, m0);
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, metal::remove_addrspace_t<decltype(mB)>, float>();
+  if (accum != 0u) {
+    ct.load(mC);
+  } else {
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] = 0.0f; }
   }
-  dx[idx] = accum ? (dx[idx] + acc) : acc;
+  op.run(mA, mB, ct);
+  ct.store(mC);
 }
 
 // ============================================================================
-// 4. Tiled `simdgroup_float8x8` LoRA Forward Residual Add: y[T, D_out] += scale * (h[T, R] @ B[D_out, R]^T)
+// 4. Apple M5 NAX `matmul2d` LoRA Forward Residual Add: y[T, D_out] += scale * (h[T, R] @ B[D_out, R]^T)
 //    p = [T, D_out, R, as_type<uint>(scale)]
-//    Dispatch: gx = ((D_out + 31) / 32) * 128, gy = (T + 31) / 32, gw = 128
+//    Dispatch: run_tile64 (M = T, N = D_out)
 // ============================================================================
 kernel void fwd_lora_add(
     device const float *h [[buffer(0)]],
     device const float *B [[buffer(1)]],
     device float       *y [[buffer(2)]],
     constant uint      *p [[buffer(30)]],
-    uint2 tg              [[threadgroup_position_in_grid]],
-    uint lid              [[thread_index_in_threadgroup]],
-    uint sg               [[simdgroup_index_in_threadgroup]]) {
+    uint2 tg              [[threadgroup_position_in_grid]]) {
   uint M = p[0], N = p[1], K = p[2];
   float scale = as_type<float>(p[3]);
-  uint m0 = tg.y * 32u, n0 = tg.x * 32u;
-  uint sg_r = (sg >> 1) * 16u, sg_c = (sg & 1u) * 16u;
-  threadgroup float As[32][32];
-  threadgroup float Bs[32][32];
-  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-  for (uint k0 = 0u; k0 < K; k0 += 32u) {
-    for (uint e = lid; e < 1024u; e += 128u) {
-      uint r = e >> 5, c = e & 31u;
-      As[r][c] = (m0 + r < M && k0 + c < K) ? h[ulong(m0 + r) * ulong(K) + (k0 + c)] : 0.0f;
-      Bs[r][c] = (n0 + c < N && k0 + r < K) ? B[ulong(n0 + c) * ulong(K) + (k0 + r)] : 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint kk = 0u; kk < 32u; kk += 8u) {
-      simdgroup_float8x8 a0, a1, b0, b1;
-      simdgroup_load(a0, &As[sg_r][kk], 32);
-      simdgroup_load(a1, &As[sg_r + 8u][kk], 32);
-      simdgroup_load(b0, &Bs[kk][sg_c], 32);
-      simdgroup_load(b1, &Bs[kk][sg_c + 8u], 32);
-      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
-      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
-      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
-      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint m0 = tg.y * 64u, n0 = tg.x * 64u;
+  if (m0 >= M || n0 >= N) return;
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> A((device float *)h, dextents<int32_t, 2>(K, M));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> W((device float *)B, dextents<int32_t, 2>(K, N));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(N, M));
+  constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto mA = A.slice(0, m0);
+  auto mB = W.slice(0, n0);
+  auto mC = C.slice(n0, m0);
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, metal::remove_addrspace_t<decltype(mB)>, float>();
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] = 0.0f; }
+  op.run(mA, mB, ct);
+  auto cy = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, metal::remove_addrspace_t<decltype(mB)>, float>();
+  cy.load(mC);
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+    if (ct.is_valid_element(i)) cy[i] += ct[i] * scale;
   }
-  simdgroup_store(acc00, &As[sg_r][sg_c], 32);
-  simdgroup_store(acc01, &As[sg_r][sg_c + 8u], 32);
-  simdgroup_store(acc10, &As[sg_r + 8u][sg_c], 32);
-  simdgroup_store(acc11, &As[sg_r + 8u][sg_c + 8u], 32);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint e = lid; e < 1024u; e += 128u) {
-    uint r = e >> 5, c = e & 31u;
-    if (m0 + r < M && n0 + c < N) y[ulong(m0 + r) * ulong(N) + (n0 + c)] += As[r][c] * scale;
-  }
+  cy.store(mC);
 }
 
 // ============================================================================

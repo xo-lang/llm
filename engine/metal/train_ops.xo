@@ -72,8 +72,7 @@ pub fn u16_to_bytes(xs: List[Int]) -> Bytes {
 }
 
 pub fn f32_to_bf16_u16(x: Float) -> Int {
-  let bits = Int(Float32(x).to_bits())
-  (bits >> 16) & 0xFFFF
+  Int(BFloat16(Float32(x)).to_bits())
 }
 
 pub fn gpu_alloc_f32(xs: List[Float]) -> Int ! Str uses ffi {
@@ -129,11 +128,21 @@ fn run_simd1d(k: Int, bufs: List[Int], groups: Int, ps: List[UInt32]) uses ffi {
   let _r = mg.xg_add(k, view_of(bufs), groups * 32, 1, 32, view_of(ps))
 }
 
+/// Dispatch a `bm x bn` tiled GEMM kernel (4 SIMD groups = 128 threads/TG).
+fn run_tile(k: Int, bufs: List[Int], m: Int, n: Int, bm: Int, bn: Int, ps: List[UInt32]) uses ffi {
+  let nx = (n + bn - 1) / bn
+  let ny = (m + bm - 1) / bm
+  let _r = mg.xg_add(k, view_of(bufs), nx * 128, ny, 128, view_of(ps))
+}
+
 /// Dispatch a 32x32 tiled `simdgroup_float8x8` GEMM kernel (4 SIMD groups = 128 threads/TG).
 fn run_tile32(k: Int, bufs: List[Int], m: Int, n: Int, ps: List[UInt32]) uses ffi {
-  let nx = (n + 31) / 32
-  let ny = (m + 31) / 32
-  let _r = mg.xg_add(k, view_of(bufs), nx * 128, ny, 128, view_of(ps))
+  run_tile(k, bufs, m, n, 32, 32, ps)
+}
+
+/// Dispatch a 64x64 tiled Apple M5 NAX `matmul2d` GEMM kernel (4 SIMD groups = 128 threads/TG).
+fn run_tile64(k: Int, bufs: List[Int], m: Int, n: Int, ps: List[UInt32]) uses ffi {
+  run_tile(k, bufs, m, n, 64, 64, ps)
 }
 
 /// Dispatch fused SFT masked cross-entropy forward + backward on GPU.
@@ -250,11 +259,11 @@ pub fn dispatch_bwd_lora(
   rank: Int,
   scale: Float,
 ) uses ffi {
-  run_simd1d(ks.lora_h,  [x, a_buf, h_buf],       t_len * rank,  [u(t_len), u(d_in),  u(rank)])
-  let _dh = mg.xg_add(ks.lora_dh, view_of([dy, b_buf, dh_buf]), ((rank + 31) / 32) * 128, t_len, 128, view_of([u(t_len), u(d_out), u(rank), fbits(scale)]))
+  run_tile(ks.lora_h,    [x, a_buf, h_buf],       t_len, rank,  64, 32, [u(t_len), u(d_in),  u(rank)])
+  run_tile(ks.lora_dh,   [dy, b_buf, dh_buf],     t_len, rank,  64, 32, [u(t_len), u(d_out), u(rank), fbits(scale)])
   run_tile32(ks.lora_db, [dy, h_buf, db_buf],     d_out, rank,  [u(t_len), u(d_out), u(rank), fbits(scale)])
   run_tile32(ks.lora_da, [dh_buf, x, da_buf],     rank,  d_in,  [u(t_len), u(d_in),  u(rank)])
-  run_tile32(ks.lora_dx, [dh_buf, a_buf, dx_buf], t_len, d_in,  [u(t_len), u(d_in),  u(rank)])
+  run_tile64(ks.lora_dx, [dh_buf, a_buf, dx_buf], t_len, d_in,  [u(t_len), u(d_in),  u(rank)])
 }
 
 /// Dispatch frozen 4-bit MLX affine quantized linear backward (`dx += dy @ W_q4`).
@@ -270,7 +279,7 @@ pub fn dispatch_bwd_q4_dx(
   d_in: Int,
   accumulate: Bool,
 ) uses ffi {
-  run_plain(ks.q4_dx, [dy, w_q4, scales, biases, dx], t_len * d_in, [u(t_len), u(d_out), u(d_in), u(if accumulate { 1 } else { 0 })])
+  run_tile64(ks.q4_dx, [dy, w_q4, scales, biases, dx], t_len, d_in, [u(t_len), u(d_out), u(d_in), u(if accumulate { 1 } else { 0 })])
 }
 
 /// Dispatch exact causal GQA attention backward (`dQ`, `dK`, `dV`).

@@ -213,7 +213,9 @@ pub struct Q4TrainModel {
   pub layers: List[Q4TrainLayer]
   // Optional Q4 engine handle for real CPU-mmap PLE n-gram lookups
   pub ple_host: Q4?
-  // Activation checkpoints: h_ckpt[l] is H [T, hc, D] entering layer l; h_final is H after layer L-1
+  // Activation checkpoints: h_ckpt[l] is H [T, hc, D] entering layer l (F32 or BF16 when bf16_ckpt=true); h_final is H after layer L-1
+  pub bf16_ckpt: Bool
+  pub s_h_cur: Int
   pub h_ckpt: List[Int]
   pub h_final: Int
   // Inputs & loss buffers (masked chunked lm_head saves 3+ GB GPU RAM at T>=2048)
@@ -355,10 +357,10 @@ pub struct Q4TrainModel {
 fn q4_lin_fwd(fks: TrainFwdKernels, qks: TrainQ4Kernels, x: Int, w: Q4Weight, y: Int, t_len: Int, d_out: Int, d_in: Int, accum: Bool) uses ffi {
   let ps = [u(t_len), u(d_out), u(d_in), u(if accum { 1 } else { 0 })]
   match w {
-    Q4Weight.F32(wb) => run_plain(fks.linear_f32, [x, wb, y], t_len * d_out, ps)
-    Q4Weight.BF16(wb) => run_plain(fks.linear_bf16, [x, wb, y], t_len * d_out, ps)
+    Q4Weight.F32(wb) => run_tile64(fks.linear_f32, [x, wb, y], t_len, d_out, ps)
+    Q4Weight.BF16(wb) => run_tile64(fks.linear_bf16, [x, wb, y], t_len, d_out, ps)
     Q4Weight.Q8(wb, sc, bi) => dispatch_fwd_q8(qks, x, wb, sc, bi, y, t_len, d_out, d_in, accum)
-    Q4Weight.Q4(wb, sc, bi) => run_plain(fks.linear_q4, [x, wb, sc, bi, y], t_len * d_out, ps)
+    Q4Weight.Q4(wb, sc, bi) => run_tile64(fks.linear_q4, [x, wb, sc, bi, y], t_len, d_out, ps)
     Q4Weight.Q5(wb, sc, bi) => dispatch_fwd_q5(qks, x, wb, sc, bi, y, t_len, d_out, d_in, accum)
     Q4Weight.Empty => {}
   }
@@ -367,8 +369,8 @@ fn q4_lin_fwd(fks: TrainFwdKernels, qks: TrainQ4Kernels, x: Int, w: Q4Weight, y:
 fn q4_lin_bwd_dx(fks: TrainFwdKernels, bks: TrainBwdKernels, qks: TrainQ4Kernels, dy: Int, w: Q4Weight, dx: Int, t_len: Int, d_out: Int, d_in: Int, accum: Bool) uses ffi {
   let ps = [u(t_len), u(d_out), u(d_in), u(if accum { 1 } else { 0 })]
   match w {
-    Q4Weight.F32(wb) => run_plain(fks.bwd_lin_f32, [dy, wb, dx], t_len * d_in, ps)
-    Q4Weight.BF16(wb) => run_plain(fks.bwd_lin_bf16, [dy, wb, dx], t_len * d_in, ps)
+    Q4Weight.F32(wb) => run_tile64(fks.bwd_lin_f32, [dy, wb, dx], t_len, d_in, ps)
+    Q4Weight.BF16(wb) => run_tile64(fks.bwd_lin_bf16, [dy, wb, dx], t_len, d_in, ps)
     Q4Weight.Q8(wb, sc, bi) => dispatch_bwd_q8_dx(qks, dy, wb, sc, bi, dx, t_len, d_out, d_in, accum)
     Q4Weight.Q4(wb, sc, bi) => dispatch_bwd_q4_dx(bks, dy, wb, sc, bi, dx, t_len, d_out, d_in, accum)
     Q4Weight.Q5(wb, sc, bi) => dispatch_bwd_q5_dx(qks, dy, wb, sc, bi, dx, t_len, d_out, d_in, accum)
@@ -405,6 +407,15 @@ fn q4_opt_lora_bwd(bks: TrainBwdKernels, x: Int, dy: Int, lp_opt: LoraParam?, h_
   }
 }
 
+fn gpu_alloc_zero_bf16(n: Int) -> Int ! Str uses ffi {
+  let b = mg.xg_alloc(n * 2)
+  if b == 0 {
+    return Err("xg_alloc bf16(${n * 2}) failed: ${mg.xg_last_error()}")
+  }
+  mg.xg_zero(b)
+  Ok(b)
+}
+
 pub fn build_q4_train_model_ext(
   cfg: Q4TrainConfig,
   max_t: Int,
@@ -416,6 +427,7 @@ pub fn build_q4_train_model_ext(
   ple_host: Q4?,
   lm_chunk_cap: Int,
   moe_rank: Int,
+  bf16_ckpt: Bool = false,
 ) -> Q4TrainModel ! Str uses ffi {
   let fks = load_train_fwd_kernels()?
   let bks = load_train_bwd_kernels()?
@@ -433,8 +445,13 @@ pub fn build_q4_train_model_ext(
 
   var h_ckpt: List[Int] = []
   for _ in 0..cfg.layers {
-    h_ckpt.push(gpu_alloc_zero_f32(max_t * hc_dim)?)
+    if bf16_ckpt {
+      h_ckpt.push(gpu_alloc_zero_bf16(max_t * hc_dim)?)
+    } else {
+      h_ckpt.push(gpu_alloc_zero_f32(max_t * hc_dim)?)
+    }
   }
+  let s_h_cur = if bf16_ckpt { gpu_alloc_zero_f32(max_t * hc_dim)? } else { 0 }
 
   let cap = if lm_chunk_cap > 0 { lm_chunk_cap } else { 512 }
   let lm_chunk = if max_t < cap { max_t } else { cap }
@@ -460,6 +477,8 @@ pub fn build_q4_train_model_ext(
     head: head,
     layers: layers,
     ple_host: ple_host,
+    bf16_ckpt: bf16_ckpt,
+    s_h_cur: s_h_cur,
     h_ckpt: h_ckpt,
     h_final: gpu_alloc_zero_f32(max_t * hc_dim)?,
     s_ids: gpu_alloc_zero_f32(max_t)?,
@@ -791,8 +810,8 @@ fn (m: Q4TrainModel) encode_layer_fwd(l: Int, h_in: Int, h_out: Int, t_len: Int)
     }
     Q4TrainMoE.Q45(eg, eu, ed) => {
       let _mg0 = mg.xg_add(m.qks.moe_group, view_of([m.s_seli, m.s_xoff, m.s_xcnt, m.s_xslot]), 256, 1, 256, view_of([u(c.experts), u(t_len * c.top_k)]))
-      let _mg1 = mg.xg_add(m.qks.fwd_moe_gu_q4, view_of([m.s_xm, eg.w, eg.s, eg.b, eu.w, eu.s, eu.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_mg, m.s_mu, m.s_mm]), ((c.inter + 31) / 32) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
-      let _mg2 = mg.xg_add(m.qks.fwd_moe_dn_q5, view_of([m.s_mm, ed.w, ed.s, ed.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_mpart]), ((h + 31) / 32) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
+      let _mg1 = mg.xg_add(m.qks.fwd_moe_gu_q4, view_of([m.s_xm, eg.w, eg.s, eg.b, eu.w, eu.s, eu.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_mg, m.s_mu, m.s_mm]), ((c.inter + 63) / 64) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
+      let _mg2 = mg.xg_add(m.qks.fwd_moe_dn_q5, view_of([m.s_mm, ed.w, ed.s, ed.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_mpart]), ((h + 63) / 64) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
     }
   }
   match ly.l_moe_dn {
@@ -825,19 +844,33 @@ fn (m: Q4TrainModel) encode_layer_fwd(l: Int, h_in: Int, h_out: Int, t_len: Int)
 
 fn (m: Q4TrainModel) encode_body_fwd(t_len: Int) uses ffi {
   let c = m.cfg
+  let hc_dim = c.hc * c.hidden
+  let h0_dst = if m.bf16_ckpt { m.s_h_cur } else { m.h_ckpt[0] }
   match m.ple_host {
     Some(q4) => {
-      // Real Qwen4 8-bit embedding tiles directly into h_ckpt[0] [T, hc, D]!
-      run_plain(q4.k_emb8b, [q4.emb.w, q4.emb.s, q4.emb.b, m.s_ids, m.h_ckpt[0]], t_len * c.hidden, [u(c.hidden), u(t_len), u(c.hc)])
+      // Real Qwen4 8-bit embedding tiles directly into h0_dst [T, hc, D]!
+      run_plain(q4.k_emb8b, [q4.emb.w, q4.emb.s, q4.emb.b, m.s_ids, h0_dst], t_len * c.hidden, [u(c.hidden), u(t_len), u(c.hc)])
     }
     None => {
       q4_emb_fwd(m.fks, m.qks, m.s_ids, m.emb, m.s_emb, t_len, c.hidden)
-      run_plain(m.qks.fwd_tile_hc, [m.s_emb, m.h_ckpt[0]], t_len * c.hc * c.hidden, [u(t_len), u(c.hidden), u(c.hc)])
+      run_plain(m.qks.fwd_tile_hc, [m.s_emb, h0_dst], t_len * hc_dim, [u(t_len), u(c.hidden), u(c.hc)])
     }
   }
+  if m.bf16_ckpt {
+    dispatch_f32_to_bf16(m.qks, h0_dst, m.h_ckpt[0], t_len * hc_dim)
+  }
   for l in 0..c.layers {
-    let h_out = if l + 1 < c.layers { m.h_ckpt[l + 1] } else { m.h_final }
-    m.encode_layer_fwd(l, m.h_ckpt[l], h_out, t_len)
+    if m.bf16_ckpt {
+      let h_in = if (l & 1) == 0 { m.s_h_cur } else { m.s_tmp_hc }
+      let h_out = if l + 1 == c.layers { m.h_final } else if (l & 1) == 0 { m.s_tmp_hc } else { m.s_h_cur }
+      m.encode_layer_fwd(l, h_in, h_out, t_len)
+      if l + 1 < c.layers {
+        dispatch_f32_to_bf16(m.qks, h_out, m.h_ckpt[l + 1], t_len * hc_dim)
+      }
+    } else {
+      let h_out = if l + 1 < c.layers { m.h_ckpt[l + 1] } else { m.h_final }
+      m.encode_layer_fwd(l, m.h_ckpt[l], h_out, t_len)
+    }
   }
   // Final hyper-connection -> s_x [t_len, H]
   m.encode_hc_fwd(m.fhc, m.h_final, m.s_hc_norm, m.s_hc_raw, m.s_hc_low, m.s_hc_inj, m.s_hc_up, m.s_x, t_len, false)
@@ -861,8 +894,14 @@ fn (m: Q4TrainModel) encode_body_bwd(t_len: Int) uses ffi {
   var l = c.layers - 1
   while l >= 0 {
     let ly = m.layers[l]
-    // Recompute layer `l` activations from h_ckpt[l] (discard output into s_tmp_hc)
-    m.encode_layer_fwd(l, m.h_ckpt[l], m.s_tmp_hc, t_len)
+    let h_layer_in = if m.bf16_ckpt {
+      dispatch_bf16_to_f32(m.qks, m.h_ckpt[l], m.s_h_cur, t_len * hc_dim)
+      m.s_h_cur
+    } else {
+      m.h_ckpt[l]
+    }
+    // Recompute layer `l` activations from h_layer_in (discard output into s_tmp_hc)
+    m.encode_layer_fwd(l, h_layer_in, m.s_tmp_hc, t_len)
 
     // --- MLP + MoE + Shared Expert backward ---
     dispatch_bwd_q4_inject(m.qks, m.s_dh, m.s_tot_mlp, m.s_mhc_inj, m.s_dtot, m.s_dinj, t_len, h, hc)
@@ -901,7 +940,7 @@ fn (m: Q4TrainModel) encode_body_bwd(t_len: Int) uses ffi {
         run_plain(m.qks.bwd_moe_gu_f32, [m.s_dmg, m.s_dmu, eg, eu, m.s_seli, m.s_dx], t_len * h, [u(t_len), u(h), u(c.inter), u(c.top_k)])
       }
       Q4TrainMoE.Q45(eg, eu, ed) => {
-        let _m1 = mg.xg_add(m.qks.bwd_moe_dn_q5, view_of([m.s_dtot, ed.w, ed.s, ed.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_selw, m.s_mg, m.s_mu, m.s_dmg, m.s_dmu]), ((c.inter + 31) / 32) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
+        let _m1 = mg.xg_add(m.qks.bwd_moe_dn_q5, view_of([m.s_dtot, ed.w, ed.s, ed.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_selw, m.s_mg, m.s_mu, m.s_dmg, m.s_dmu]), ((c.inter + 63) / 64) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
         match ly.l_moe_dn {
           Some(ml) => {
             let tk = t_len * c.top_k
@@ -913,7 +952,7 @@ fn (m: Q4TrainModel) encode_body_bwd(t_len: Int) uses ffi {
           }
           None => {}
         }
-        let _m2 = mg.xg_add(m.qks.bwd_moe_gu_q4, view_of([m.s_dmg, m.s_dmu, eg.w, eg.s, eg.b, eu.w, eu.s, eu.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_dx]), ((h + 31) / 32) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
+        let _m2 = mg.xg_add(m.qks.bwd_moe_gu_q4, view_of([m.s_dmg, m.s_dmu, eg.w, eg.s, eg.b, eu.w, eu.s, eu.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_dx]), ((h + 63) / 64) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
       }
     }
 
@@ -959,7 +998,7 @@ fn (m: Q4TrainModel) encode_body_bwd(t_len: Int) uses ffi {
       q4_opt_lora_bwd(m.bks, m.s_x, m.s_dvatt, ly.l_v, m.s_lora_h, m.s_lora_dh, m.s_dx, t_len)
     }
 
-    let h_pre_attn = if ly.has_ple { m.s_h_after_ple } else { m.h_ckpt[l] }
+    let h_pre_attn = if ly.has_ple { m.s_h_after_ple } else { h_layer_in }
     m.encode_hc_bwd(ly.ahc, h_pre_attn, m.s_hc_norm, m.s_hc_raw, m.s_hc_up, m.s_dx, m.s_dinj, m.s_dh, t_len, true, true)
 
     // --- Optional PLE backward ---
@@ -972,7 +1011,7 @@ fn (m: Q4TrainModel) encode_body_bwd(t_len: Int) uses ffi {
       dispatch_bwd_q4_grms(m.qks, m.s_ple_key, ly.ple_nk, m.s_dple_keyn, m.s_dple_key, t_len, h, hc, c.eps)
       q4_opt_lora_bwd(m.bks, m.s_ple_emb, m.s_dple_key, ly.l_pk, m.s_lora_h, m.s_lora_dh, m.s_tmp_h, t_len)
       q4_opt_lora_bwd(m.bks, m.s_ple_emb, m.s_dple_val, ly.l_pv, m.s_lora_h, m.s_lora_dh, m.s_tmp_h, t_len)
-      dispatch_bwd_q4_grms(m.qks, m.h_ckpt[l], ly.ple_nq, m.s_dple_qn, m.s_tmp_hc, t_len, h, hc, c.eps)
+      dispatch_bwd_q4_grms(m.qks, h_layer_in, ly.ple_nq, m.s_dple_qn, m.s_tmp_hc, t_len, h, hc, c.eps)
       dispatch_vec_add_ip(m.fks, m.s_dh, m.s_tmp_hc, t_len * hc_dim)
     }
 
@@ -1460,6 +1499,7 @@ pub fn wrap_q4_for_training_ext(
   lm_chunk_cap: Int,
   moe_rank: Int,
   moe_experts: List[List[Int]],
+  bf16_ckpt: Bool = false,
 ) -> Q4TrainModel ! Str uses ffi {
   let qks = load_train_q4_kernels()?
   let h = q4.hidden
@@ -1641,7 +1681,7 @@ pub fn wrap_q4_for_training_ext(
     tlayers.push(tly)
   }
 
-  build_q4_train_model_ext(cfg, max_t, rank, qp_to_q8(q4.emb), fhc, qp_to_q8(q4.head), tlayers, Some(q4), lm_chunk_cap, moe_rank)
+  build_q4_train_model_ext(cfg, max_t, rank, qp_to_q8(q4.emb), fhc, qp_to_q8(q4.head), tlayers, Some(q4), lm_chunk_cap, moe_rank, bf16_ckpt)
 }
 
 pub fn wrap_q4_for_training(q4: Q4, max_t: Int, rank: Int, alpha: Float) -> Q4TrainModel ! Str uses ffi {
@@ -1965,6 +2005,7 @@ pub fn cmd_train_q4_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   let lora_plus  = Float.parse(parse_flag(args, "--lora-plus", "1.0")) ?? 1.0
   let use_rslora = parse_flag(args, "--rslora", "0") == "1"
   let do_prof    = parse_flag(args, "--prof", "0") == "1"
+  let bf16_ckpt  = parse_flag(args, "--bf16-ckpt", "0") == "1"
 
   if model_dir.len() == 0 || data_path.len() == 0 {
     return Err("usage: metal train-q4-lora --model DIR --data JSONL --out DIR [--val-data JSONL --rank 32 --alpha 64 --moe-rank 0 --moe-sieve FILE --lm-chunk 512 --lr 3e-5 --lora-plus 8.0 --rslora 0 --steps 50 --grad-accum 4 --max-len 512]")
@@ -1980,7 +2021,7 @@ pub fn cmd_train_q4_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
     }
     moe_experts = load_moe_sieve_json(fs, moe_sieve, q4.layers.len(), q4.experts)?
   }
-  let m = wrap_q4_for_training_ext(q4, max_len, rank, eff_alpha, lm_chunk, moe_rank, moe_experts)?
+  let m = wrap_q4_for_training_ext(q4, max_len, rank, eff_alpha, lm_chunk, moe_rank, moe_experts, bf16_ckpt)?
   if init_ad.len() > 0 {
     let n = load_q4_lora_safetensors(fs, init_ad, m.all_loras(), m.all_moe_loras())?
     stdio.eprintln("[metal train-q4-lora] loaded ${n} adapter tensors from ${init_ad}")
@@ -2097,6 +2138,7 @@ pub fn cmd_train_q4_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   let kl_stop   = Float.parse(parse_flag(args, "--kl-stop", "0.0")) ?? 0.0
   let max_gnorm = Float.parse(parse_flag(args, "--max-grad-norm", "1.0")) ?? 1.0
   let seed      = Int.parse(parse_flag(args, "--seed", "42")) ?? 42
+  let bf16_ckpt = parse_flag(args, "--bf16-ckpt", "0") == "1"
 
   if model_dir.len() == 0 || data_path.len() == 0 {
     return Err("usage: metal train-q4-grpo --model DIR --data JSONL --out DIR [--init-adapter FILE --ref-adapter FILE --moe-rank 0 --moe-sieve FILE --lm-chunk 512 --rl-mode grpo|sapo --kl-beta 0.01 --len-norm seq|const]")
@@ -2112,7 +2154,7 @@ pub fn cmd_train_q4_grpo(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
     }
     moe_experts = load_moe_sieve_json(fs, moe_sieve, q4.layers.len(), q4.experts)?
   }
-  let m = wrap_q4_for_training_ext(q4, max_len, rank, eff_alpha, lm_chunk, moe_rank, moe_experts)?
+  let m = wrap_q4_for_training_ext(q4, max_len, rank, eff_alpha, lm_chunk, moe_rank, moe_experts, bf16_ckpt)?
   let raw_samples = load_training_jsonl(fs, model_dir, data_path, max_len, true)?
   if raw_samples.len() == 0 { return Err("no valid GRPO rows in ${data_path}") }
   let samples = shuffle_token_samples(raw_samples, seed)
