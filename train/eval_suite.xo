@@ -100,13 +100,17 @@ fn eval_chat_call(
   temp: Float,
   effort: Str,
 ) -> (Str, Float) ! Str uses (net.dial, clock) {
-  let payload = jobj([
+  var payload_fields: List[(Str, json.Value)] = [
     ("model", jstr(model)),
     ("messages", jlist(msgs)),
     ("temperature", jfloat(temp)),
     ("max_tokens", jint(max_tokens)),
     ("reasoning_effort", jstr(effort)),
-  ]).encode()
+  ]
+  if temp > 0.0 {
+    payload_fields.push(("top_p", jfloat(0.95)))
+  }
+  let payload = jobj(payload_fields).encode()
   let trimmed = if base_url.ends_with("/") { base_url[0..(base_url.len() - 1)] } else { base_url }
   let url = "${trimmed}/chat/completions"
   let req = http.new_request("POST", url, {"Content-Type": "application/json"}, payload.bytes())
@@ -183,6 +187,7 @@ pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, pro
   var max_tokens = 1536
   var temp = 0.0
   var repair = false
+  var semantic_hints = false
   var verify_refs = false
   var workers = 1
   var out_path = ""
@@ -206,6 +211,8 @@ pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, pro
       temp = Float.parse(flag_val(args, i)) ?? 0.0; i += 2
     } else if a == "--repair" {
       repair = true; i += 1
+    } else if a == "--semantic-hints" {
+      semantic_hints = true; i += 1
     } else if a == "--verify-refs" {
       verify_refs = true; i += 1
     } else if a == "--workers" {
@@ -302,7 +309,52 @@ pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, pro
 
           let phase = if !ev1.compile_pass { "xo check" } else { "xo test" }
           let err_txt = sanitize_compiler_err(ev1.error)
-          let fix_prompt = "`${phase}` failed on your code with:\n```\n${err_txt}\n```\nFix all errors and output ONLY the corrected Xo code inside a single ```xo ... ``` fenced block."
+          var extra_hints = ""
+          if semantic_hints && !ev1.compile_pass {
+            // Attach authoritative `xo explain` for first 2 unique diagnostic codes + `xo doc std/<mod>` for imported stdlib modules.
+            var seen_c: Map[Str, Bool] = {}
+            var exp_cnt = 0
+            for d in ev1.diags {
+              if d.starts_with("XO") && !(seen_c.get(d) ?? false) && exp_cnt < 2 {
+                seen_c.put(d, true)
+                exp_cnt += 1
+                match os.proc.cmd(xo_bin, ["explain", d]).merge_stderr().output() {
+                  Ok(eo) => {
+                    if eo.code == 0 {
+                      let el = eo.stdout.to_str_lossy().trim().split("\n")
+                      let elim = if el.len() > 14 { 14 } else { el.len() }
+                      extra_hints = extra_hints + "\n\n[xo explain ${d}]:\n" + el[0..elim].join("\n")
+                    }
+                  }
+                  Err(_) => {}
+                }
+              }
+            }
+            var seen_m: Map[Str, Bool] = {}
+            var doc_cnt = 0
+            for ln in code1.split("\n") {
+              let tl = ln.trim()
+              if tl.starts_with("use std/") && doc_cnt < 2 {
+                let parts = tl[4..tl.len()].trim().split(" ")
+                let mod_p = if parts.len() > 0 { parts[0].trim() } else { "" }
+                if mod_p.starts_with("std/") && !(seen_m.get(mod_p) ?? false) {
+                  seen_m.put(mod_p, true)
+                  doc_cnt += 1
+                  match os.proc.cmd(xo_bin, ["query", "api", "--text", mod_p]).merge_stderr().output() {
+                    Ok(do_out) => {
+                      if do_out.code == 0 {
+                        let dl = do_out.stdout.to_str_lossy().trim().split("\n")
+                        let dlim = if dl.len() > 45 { 45 } else { dl.len() }
+                        extra_hints = extra_hints + "\n\n[xo query api ${mod_p}]:\n" + dl[0..dlim].join("\n")
+                      }
+                    }
+                    Err(_) => {}
+                  }
+                }
+              }
+            }
+          }
+          let fix_prompt = "`${phase}` failed on your code with:\n```\n${err_txt}\n```${extra_hints}\n\nFix all errors and output ONLY the corrected Xo code inside a single ```xo ... ``` fenced block."
           let msgs2 = [
             jobj([("role", jstr("system")), ("content", jstr(t.system))]),
             jobj([("role", jstr("user")), ("content", jstr(t.prompt))]),

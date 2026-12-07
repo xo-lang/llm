@@ -63,6 +63,7 @@ pub struct RolloutResult {
   pub turns: Int
   pub think_chars: Int
   pub rows: List[json.Value]
+  pub truncated: Bool = false
 }
 
 /// Count successful Edit/Write tool results across all messages in the final trajectory row.
@@ -128,31 +129,30 @@ pub fn compute_pool_b_reward(
   reward
 }
 
-/// Compute normalized GRPO advantages for a group of rollout rewards.
-/// Returns `(keep_group, advantages)`. Skips uniform or low-signal groups (`std <= 0.05` or `max < 0.25`).
+/// Compute Dr. GRPO / RLOO group advantages (no per-group std division, eliminating
+/// difficulty distortion on small G=4 groups where [0,0,0,0.28] previously got +1.73).
+/// Returns `(keep_group, advantages)`. Skips uniform or low-signal groups (`max - min <= 0.05` or `max < 0.25`).
 pub fn compute_group_advantages(rewards: List[Float]) -> (Bool, List[Float]) {
-  if rewards.is_empty() {
+  if rewards.len() < 2 {
     return (false, [])
   }
   var sum = 0.0
   var max_r = rewards[0]
+  var min_r = rewards[0]
   for r in rewards {
     sum = sum + r
     if r > max_r { max_r = r }
+    if r < min_r { min_r = r }
   }
-  let mean_r = sum / Float(rewards.len())
-  var var_sum = 0.0
-  for r in rewards {
-    let d = r - mean_r
-    var_sum = var_sum + d * d
-  }
-  let std_r = (var_sum / Float(rewards.len())).sqrt()
-  if std_r <= 0.05 || max_r < 0.25 {
+  if (max_r - min_r) <= 0.05 || max_r < 0.25 {
     return (false, [])
   }
+  let g = Float(rewards.len())
+  let mean_r = sum / g
+  let rloo_scale = g / (g - 1.0)
   var advs: List[Float] = []
   for r in rewards {
-    var adv = (r - mean_r) / (std_r + 0.000001)
+    var adv = rloo_scale * (r - mean_r)
     if adv > 2.0 { adv = 2.0 }
     if adv < -2.0 { adv = -2.0 }
     advs.push(adv)
@@ -425,6 +425,7 @@ fn run_pool_b_native(os: Os, cfg: GrpoCollectConfig, task: json.Value, temp: Flo
   }
 
   let reward = compute_pool_b_reward(rows, comp_ok, test_ok, turns, cfg.max_turns_b, tool_calls, tests_passed, tests_total, err_txt)
+  let is_trunc = (!test_ok) && (turns >= cfg.max_turns_b || err_txt.contains("aborted after "))
   RolloutResult{
     reward: reward,
     compile_pass: comp_ok,
@@ -432,6 +433,7 @@ fn run_pool_b_native(os: Os, cfg: GrpoCollectConfig, task: json.Value, temp: Flo
     turns: turns,
     think_chars: think_chars,
     rows: rows,
+    truncated: is_trunc,
   }
 }
 
@@ -690,7 +692,9 @@ pub fn cmd_collect_grpo(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, cl
             for gi in 0..group.len() {
               let g = group[gi]
               let adv = advs[gi]
-              if g.rows.is_empty() || (adv > -0.05 && adv < 0.05) {
+              // DeepSWE Compact Filtering: keep truncated rollouts in the group baseline above,
+              // but mask them out of training updates so we don't apply noisy gradients on cut-off runs.
+              if g.truncated || g.rows.is_empty() || (adv > -0.05 && adv < 0.05) {
                 continue
               }
               let row_start = if cfg.max_rows_per_rollout > 0 && g.rows.len() > cfg.max_rows_per_rollout {
