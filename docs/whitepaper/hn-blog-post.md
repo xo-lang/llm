@@ -44,20 +44,21 @@ Over the last few months, we built [xo-lang/llm](https://github.com/xo-lang/llm)
 
 ### Closing the Loop: Teaching a 35B Model a Language It Never Saw
 
-Can a brand-new language bootstrap its own local coding models? Using **only** our zero-Python stack (`bin/metal` + `bin/train` + `bin/agent`), we took `Qwen4-35B-A3B` from almost unable to write Xo 0.58 to solving **60%** of real standard-library SWE-bench commits:
+Can a brand-new language bootstrap its own local coding models? Using **only** our zero-Python stack (`bin/metal` + `bin/train` + `bin/agent`), we took `Qwen4-35B-A3B` from almost unable to write Xo 0.58 to a **single unified MoE-Sieve checkpoint (`p4-moe-soup` / `p4-moe-sapo`)** setting records across every suite:
 
-- **Real `xo/std/` SWE-20 (`--tdd`):** `2/20` (`10%`) → **`12/20` (`60.0%` — 6× lift, `0` errors, `0` truncations!)** (`15/20` = `75%` distinct commits solved across rounds)
-- **Strictly unseen holdout repair (`eval_xo_holdout --repair --semantic-hints`):** **`14/16` (`87.5%`)** (`11/16` = `68.8%` single-shot Pass@1 on `R7b`)
-- **Compiler-repair (`eval_xo_repair`):** `15/28` → **`24/28` (`85.7%`)** on `R8` (`21/28` on `p3-moe-sapo` w/ semantic hints)
-- **Multi-turn agent (`eval_xo_agent`):** `4/6` → **`6/6` (`100%`, `34` tools)**
+- **Real `xo/std/` SWE-20 (`--tdd`):** `2/20` (`10%`) → **`12/20` (`60.0%` — 6× lift, `19/20` = `95%` compile, record-low `322` tools, `0` errors!)** (`16/20` = `80%` distinct commits solved across rounds)
+- **Strictly unseen holdout repair (`eval_xo_holdout --repair --semantic-hints`):** **`16/16` (`100.0%` PERFECT SCORE — `+3` lift from `xo explain` + `xo query api --text`!)**
+- **Compiler-repair (`eval_xo_repair` Pass@2):** `15/28` → **`26/28` (`92.9%`, `27/28` compile!)**
+- **Single-shot `eval_xo` Pass@1:** `9/28` → **`18/28` (`64.3%`, `18/18` comp→pass)**
+- **Multi-turn agent (`eval_xo_agent`):** `4/6` → **`6/6` (`100%`)**
 
 ### What Actually Makes a Language "AI-Optimized"
 
-It isn't quirky syntax—it's **compiler-as-oracle tooling** paired with **MoE-aware post-training**:
-- **Sub-second `xo check` + `xo test`** fast enough to run automatically inside every `Edit` tool call (saving 6–12 wasted turns per SWE task).
-- **`xo explain XO####` + `xo query api --text std/<mod>`** printing the exact rule, minimal fix, and compact stdlib signatures straight from the compiler on disk—zero staleness, lifting unseen holdout repair **`13/16 → 14/16` (`87.5%`)** on identical weights.
-- **MoE-Sieve Top-64 Routed-Expert LoRA (`bin/metal profile-moe` + 3D Q5 GPU fusion):** Profiling `171,962` Xo tokens showed **just 25% of routed experts (64 / 256 per layer) capture `72.3%` of all routing mass**. Adapting only those Top-64 `switch_mlp.down_proj` experts (`r=8`) delivered **`1.67×` CPT sample efficiency** (`val_loss = 0.8164` at 240 steps vs. `0.8256` at 300 steps for dense-spine-only CPT) in `28.5 GB` peak GPU RAM, and a 6.7-minute (`404s`) MoE-Sieve **SAPO RL** pass lifted `SWE-20` from `10/20` → **`12/20` (`60.0%`)** with zero inference latency overhead (`2,142 tok/s` prefill, `135.9 tok/s` decode).
-- **Exact FP32 Dual-Branch LoRA Souping (`bin/metal soup-lora`):** Merges complementary task + broad-replay cooldown branches (`α·ΔW₁ + (1−α)·ΔW₂`, zero cross-term error) in `1.5s` before a single 64-byte-aligned GPU Q8+Q5 fuse.
+It isn't quirky syntax—it's **compiler-as-oracle tooling**, **MoE-aware post-training**, and **co-designing the language with the ML stack**:
+- **Sub-second `xo check` + `xo test`** fast enough to run automatically inside every `Edit` tool call (saving 6–12 wasted turns per SWE task), plus OS-level `deny_net` sandboxing (`sandbox-exec` / `unshare`) on `exec_bash`.
+- **`xo explain XO####` + `xo query api --text std/<mod>`** printing the exact rule, minimal fix, and compact stdlib signatures straight from the compiler on disk—zero staleness, lifting unseen holdout repair **`13/16 → 16/16` (`100.0%`)** on identical weights.
+- **MoE-Sieve Top-64 Routed-Expert LoRA (`bin/metal profile-moe` + 3D Q5 GPU fusion):** Profiling `171,962` Xo tokens showed **just 25% of routed experts (64 / 256 per layer) capture `72.3%` of all routing mass**. Adapting only those Top-64 `switch_mlp.down_proj` experts (`r=8`) delivered **`1.67×` CPT sample efficiency** (`val_loss = 0.8164` at 240 steps vs. `0.8256` at 300 steps for dense-spine-only CPT) in `28.5 GB` peak GPU RAM, with zero inference overhead after single-GPU 2D Q8 + 3D Q5 fusion (`45.4s`, `2,156 tok/s` prefill, `133 tok/s` decode).
+- **Exact FP32 Dual-Branch LoRA Souping (`bin/metal soup-lora`) & New Xo Native Primitives:** Co-evolving Xo itself added `std/ndarray` + static `@shape` checking, `std/simd` + `Float16`/`BFloat16` arithmetic (**`19.6×`** faster `soup-lora`, **`8.4×`** faster BPE ASCII scan, **`3.3×`** faster Q4 PLE dequant, **`20.6×`** faster CPU `matmul_nt`), ADR 0770 compile-time GLSL/SPIR-V shader verification, and our first **compiler-derived GPU forward+backward kernel (`compiler/autodiff` `rmsnorm` → MSL & SPIR-V)**.
 
 ### Try It in 60 Seconds (macOS Apple Silicon)
 
