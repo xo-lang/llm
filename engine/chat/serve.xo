@@ -53,6 +53,11 @@ pub interface Engine {
   // run (at least the first; none at all on failure) and the caches
   // grown by as many positions as picks
   fn multi_ahead(self, toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) uses ffi
+  // one token for each of several conversations with optional per-slot
+  // sampling/masking (when has_opts[i] is true, draw using opts[i] from
+  // slot i's logits; otherwise keep the greedy pick). Returns empty picks
+  // on failure.
+  fn multi_sample(self, toks: List[Int], caches: List[Cache], has_opts: List[Bool], opts: List[SampleOpts]) -> (List[Int], List[Cache]) uses ffi
   // a token drawn from the logits the last read left, as opts says
   // (SampleOpts); -1 where the backend has none (the greedy pick then
   // stands). A backend that cannot do one of opts' cuts (min_p) ignores
@@ -225,6 +230,40 @@ struct StepReq {
   outs: List[Int]
   cache: Cache
   reply: Chan[StepReq]
+  has_opts: Bool = false
+  opts: SampleOpts = SampleOpts{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 0, step: 0}
+}
+
+// Default multi_sample fallback for backends that do not expose per-slot batched logits.
+pub fn default_multi_sample(m: Engine, toks: List[Int], caches: List[Cache], has_opts: List[Bool], opts: List[SampleOpts]) -> (List[Int], List[Cache]) uses ffi {
+  var any_opts = false
+  for h in has_opts {
+    if h {
+      any_opts = true
+      break
+    }
+  }
+  if !any_opts {
+    return m.multi(toks, caches)
+  }
+  var outs: List[Int] = []
+  var cs: List[Cache] = []
+  for i in 0..toks.len() {
+    let (t, c) = m.step([toks[i]], caches[i])
+    if t < 0 {
+      return ([], caches)
+    }
+    var pick = t
+    if has_opts[i] {
+      let d = m.sample_last(opts[i])
+      if d >= 0 {
+        pick = d
+      }
+    }
+    outs.push(pick)
+    cs.push(c)
+  }
+  (outs, cs)
 }
 
 // The steps waiting, and what the driver has done.
@@ -263,6 +302,8 @@ struct Shared {
   default_repeat_breaker: Bool = false
   default_xo_syntax_guard: Bool = false
   default_strict_tools: Bool = true
+  // True when `drive()` background batcher is running (real server & batch tests).
+  driver_active: Bool = false
 }
 
 // One token after cache, in a batch with whatever other generations
@@ -272,6 +313,21 @@ fn step_shared(sh: Shared, tok: Int, guess: List[Int], cache: Cache) -> (List[In
   let reply: Chan[StepReq] = Chan.new(1)
   sh.q.with(fn(var s) {
     s.pending.push(StepReq{tok: tok, guess: guess, outs: [], cache: cache, reply: reply})
+  })
+  let _sent = sh.work.try_send(1)
+  match reply.recv() {
+    Some(r) => (r.outs, r.cache)
+    None => ([], cache)
+  }
+}
+
+// One token after cache with per-slot sampling/masking options, queued through
+// the continuous-batching driver so sampled and LLGuidance-masked requests
+// batch concurrently alongside greedy requests.
+fn step_shared_opts(sh: Shared, tok: Int, opts: SampleOpts, cache: Cache) -> (List[Int], Cache) {
+  let reply: Chan[StepReq] = Chan.new(1)
+  sh.q.with(fn(var s) {
+    s.pending.push(StepReq{tok: tok, guess: [], outs: [], cache: cache, reply: reply, has_opts: true, opts: opts})
   })
   let _sent = sh.work.try_send(1)
   match reply.recv() {
@@ -316,31 +372,65 @@ fn drive(m: Engine, sh: Shared, clock: Clock) uses (ffi, clock) {
     if batch.is_empty() {
       continue
     }
-    var toks: List[List[Int]] = []
-    var caches: List[Cache] = []
+    var any_opts = false
     for b in batch {
-      var t = [b.tok]
-      for x in b.guess {
-        t.push(x)
+      if b.has_opts {
+        any_opts = true
+        break
       }
-      toks.push(t)
-      caches.push(b.cache)
     }
     sh.q.with(fn(var s) {
       s.waiting = 1
     })
-    let (outs, next) = sh.gpu.with(fn(var n) {
-      n = n + 1
-      m.multi_ahead(toks, caches)
-    })
-    sh.q.with(fn(var s) {
-      s.waiting = 0
-    })
-    for (i, b) in batch.indexed() {
-      if outs.is_empty() {
-        b.reply.send(StepReq{tok: -1, guess: [], outs: [], cache: b.cache, reply: b.reply})
-      } else {
-        b.reply.send(StepReq{tok: b.tok, guess: [], outs: outs[i], cache: next[i], reply: b.reply})
+    if any_opts {
+      var firsts: List[Int] = []
+      var caches: List[Cache] = []
+      var has_opts: List[Bool] = []
+      var opts: List[SampleOpts] = []
+      for b in batch {
+        firsts.push(b.tok)
+        caches.push(b.cache)
+        has_opts.push(b.has_opts)
+        opts.push(b.opts)
+      }
+      let (picks, next) = sh.gpu.with(fn(var n) {
+        n = n + 1
+        m.multi_sample(firsts, caches, has_opts, opts)
+      })
+      sh.q.with(fn(var s) {
+        s.waiting = 0
+      })
+      for (i, b) in batch.indexed() {
+        if picks.len() != batch.len() {
+          b.reply.send(StepReq{tok: -1, guess: [], outs: [], cache: b.cache, reply: b.reply})
+        } else {
+          b.reply.send(StepReq{tok: b.tok, guess: [], outs: [picks[i]], cache: next[i], reply: b.reply})
+        }
+      }
+    } else {
+      var toks: List[List[Int]] = []
+      var caches: List[Cache] = []
+      for b in batch {
+        var t = [b.tok]
+        for x in b.guess {
+          t.push(x)
+        }
+        toks.push(t)
+        caches.push(b.cache)
+      }
+      let (outs, next) = sh.gpu.with(fn(var n) {
+        n = n + 1
+        m.multi_ahead(toks, caches)
+      })
+      sh.q.with(fn(var s) {
+        s.waiting = 0
+      })
+      for (i, b) in batch.indexed() {
+        if outs.is_empty() {
+          b.reply.send(StepReq{tok: -1, guess: [], outs: [], cache: b.cache, reply: b.reply})
+        } else {
+          b.reply.send(StepReq{tok: b.tok, guess: [], outs: outs[i], cache: next[i], reply: b.reply})
+        }
       }
     }
   }
@@ -1295,20 +1385,32 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
       }
     }
     if !ban_next.is_empty() || !allow_next.is_empty() || mask_next.len() > 0 {
-      let one = [tok]
       let base_len = fed.len() - 1
       let dopts = opts_of_masked(pick, u0, ns, ban_next, allow_next, mask_next)
       ns = ns + 1
-      (tok, cache) = sh.gpu.with(fn(var n) {
-        n = n + 1
-        let c0 = m.truncate(cache, base_len)
-        let (t, c) = m.step(one, c0)
-        if t < 0 {
-          return (t, c)
+      if sh.driver_active {
+        if cache.len > base_len {
+          cache = sh.gpu.with(fn(var n) {
+            n = n + 1
+            m.truncate(cache, base_len)
+          })
         }
-        let d = m.sample_last(dopts)
-        (if d >= 0 { d } else { t }, c)
-      })
+        let (o1, c1) = step_shared_opts(sh, tok, dopts, cache)
+        tok = if o1.is_empty() { -1 } else { o1[0] }
+        cache = c1
+      } else {
+        let one = [tok]
+        (tok, cache) = sh.gpu.with(fn(var n) {
+          n = n + 1
+          let c0 = m.truncate(cache, base_len)
+          let (t, c) = m.step(one, c0)
+          if t < 0 {
+            return (t, c)
+          }
+          let d = m.sample_last(dopts)
+          (if d >= 0 { d } else { t }, c)
+        })
+      }
       continue
     }
     if !ready.is_empty() {
@@ -1330,20 +1432,26 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     // held in part, and none for 8 tokens after a miss.
     var did = false
     if drawn {
-      let one = [tok]
       let dopts = opts_of(pick, u0, ns)
       ns = ns + 1
-      // (step, not read: no prompt's state is kept at a reply's token; an engine with a step in flight takes the
-      // token it was fed)
-      (tok, cache) = sh.gpu.with(fn(var n) {
-        n = n + 1
-        let (t, c) = m.step(one, cache)
-        if t < 0 {
-          return (t, c)
-        }
-        let d = m.sample_last(dopts)
-        (if d >= 0 { d } else { t }, c)
-      })
+      if sh.driver_active {
+        let (o1, c1) = step_shared_opts(sh, tok, dopts, cache)
+        tok = if o1.is_empty() { -1 } else { o1[0] }
+        cache = c1
+      } else {
+        let one = [tok]
+        // (step, not read: no prompt's state is kept at a reply's token; an engine with a step in flight takes the
+        // token it was fed)
+        (tok, cache) = sh.gpu.with(fn(var n) {
+          n = n + 1
+          let (t, c) = m.step(one, cache)
+          if t < 0 {
+            return (t, c)
+          }
+          let d = m.sample_last(dopts)
+          (if d >= 0 { d } else { t }, c)
+        })
+      }
       continue
     }
     if sh.guess && cool == 0 {
@@ -1867,7 +1975,7 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
   let rb_env = (os.env.get("XO_REPEAT_BREAKER") ?? "") == "1"
   let sg_env = (os.env.get("XO_SYNTAX_GUARD") ?? "") == "1"
   let st_env = (os.env.get("XO_LLG_TOOLS") ?? "1") != "0"
-  let sh = Shared{guess: os.env.get("XO_CHAT_NO_GUESS").is_none(), times: os.env.get("XO_CHAT_TIMES").is_some(), piece: if piece > 0 { piece } else { 256 }, fs: os.fs, kvdir: kvdir, gate: gate, q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}), work: Chan.new(4096), gpu: Mutex.new(0), default_thinking_budget: if tb_env > 0 { tb_env } else { 0 }, default_repeat_breaker: rb_env, default_xo_syntax_guard: sg_env, default_strict_tools: st_env}
+  let sh = Shared{guess: os.env.get("XO_CHAT_NO_GUESS").is_none(), times: os.env.get("XO_CHAT_TIMES").is_some(), piece: if piece > 0 { piece } else { 256 }, fs: os.fs, kvdir: kvdir, gate: gate, q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}), work: Chan.new(4096), gpu: Mutex.new(0), default_thinking_budget: if tb_env > 0 { tb_env } else { 0 }, default_repeat_breaker: rb_env, default_xo_syntax_guard: sg_env, default_strict_tools: st_env, driver_active: true}
   let cap0 = Int.parse(os.env.get("XO_CHAT_MAX_REPLY") ?? "") ?? MAX_REPLY
   let reply_cap = if cap0 < 1 { MAX_REPLY } else { cap0 }
   let be = EngineBackend{m: m, tk: tk, sh: sh, clock: os.clock}

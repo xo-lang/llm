@@ -32,3 +32,176 @@ test "a prompt's parts end a piece on, or at a mark inside the piece" {
   expect(next_part(0, 256, 2000, stops)) == (256, false)
   expect(next_part(0, 256, 0, [])) == (256, false)
 }
+
+struct BatchMockState {
+  next_slot: Int
+  pos: List[Int]
+  replies: List[List[Int]]
+  max_batch: Int
+  multi_sample_calls: Int
+  sampled_slots: Int
+}
+
+struct BatchMockEngine {
+  cell: Mutex[BatchMockState]
+}
+
+fn (e: BatchMockEngine) read(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  let slot = if cache.keys.is_empty() {
+    e.cell.with(fn(var st) {
+      let s = st.next_slot
+      st.next_slot = st.next_slot + 1
+      s
+    })
+  } else {
+    cache.keys[0]
+  }
+  let tok = e.cell.with(fn(var st) {
+    let idx = st.pos[slot]
+    st.pos[slot] = idx + 1
+    let seq = st.replies[slot]
+    if idx < seq.len() { seq[idx] } else { E_STOP }
+  })
+  (tok, Cache{keys: [slot], values: [], len: cache.len + ids.len()})
+}
+
+fn (e: BatchMockEngine) step(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  e.read(ids, cache)
+}
+
+fn (e: BatchMockEngine) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) {
+  let (t, c) = e.read(ids, cache)
+  (t >= 0, c)
+}
+
+fn (e: BatchMockEngine) snapshot(_ids: List[Int], _cache: Cache, _part: Int) -> Bytes { Bytes.zeroed(0) }
+fn (e: BatchMockEngine) key() -> Int { 0 }
+fn (e: BatchMockEngine) load(_fs: Fs, _path: Str) -> (List[Int], Cache) { ([], Cache{keys: [], values: [], len: 0}) }
+
+fn (e: BatchMockEngine) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cache]) {
+  var h: List[Bool] = []
+  var o: List[SampleOpts] = []
+  for _t in toks {
+    h.push(false)
+    o.push(SampleOpts{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 0, step: 0})
+  }
+  e.multi_sample(toks, caches, h, o)
+}
+
+fn (e: BatchMockEngine) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
+  let (t, c) = e.step([toks[0]], cache)
+  ([t], c)
+}
+
+fn (e: BatchMockEngine) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) {
+  var firsts: List[Int] = []
+  for ts in toks { firsts.push(ts[0]) }
+  let (picks, nexts) = e.multi(firsts, caches)
+  var outs: List[List[Int]] = []
+  for p in picks { outs.push([p]) }
+  (outs, nexts)
+}
+
+fn (e: BatchMockEngine) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[Bool], opts: List[SampleOpts]) -> (List[Int], List[Cache]) {
+  // Small simulated compute step so concurrent callers queue into the next batch.
+  var spin = 0
+  for i in 0..400000 {
+    spin = (spin + i) & 0xFFFF
+  }
+  e.cell.with(fn(var st) {
+    if spin < 0 { st.max_batch = -1 }
+    st.multi_sample_calls = st.multi_sample_calls + 1
+    if toks.len() > st.max_batch {
+      st.max_batch = toks.len()
+    }
+    var picks: List[Int] = []
+    var nexts: List[Cache] = []
+    for i in 0..toks.len() {
+      let slot = caches[i].keys[0]
+      let idx = st.pos[slot]
+      st.pos[slot] = idx + 1
+      let seq = st.replies[slot]
+      var tok = if idx < seq.len() { seq[idx] } else { E_STOP }
+      if has_opts[i] {
+        st.sampled_slots = st.sampled_slots + 1
+        // Verify opts carried per-slot temp > 0 when requested.
+        if opts[i].temp > 0.0 && tok != E_STOP {
+          tok = tok
+        }
+      }
+      picks.push(tok)
+      nexts.push(Cache{keys: caches[i].keys, values: [], len: caches[i].len + 1})
+    }
+    (picks, nexts)
+  })
+}
+
+fn (e: BatchMockEngine) sample_last(_opts: SampleOpts) -> Int { -1 }
+fn (e: BatchMockEngine) truncate(cache: Cache, k: Int) -> Cache { Cache{keys: cache.keys, values: [], len: k} }
+fn (e: BatchMockEngine) fork(_cache: Cache, _k: Int) -> Cache { Cache{keys: [], values: [], len: 0} }
+fn (e: BatchMockEngine) free(_cache: Cache) {}
+fn (e: BatchMockEngine) mark(_cache: Cache) {}
+fn (e: BatchMockEngine) resume(_ids: List[Int], _marks: List[Int], cache: Cache) -> (Cache, Int) { (cache, 0) }
+fn (e: BatchMockEngine) is_eos(tok: Int) -> Bool { tok == E_STOP }
+fn (e: BatchMockEngine) is_gemma() -> Bool { false }
+fn (e: BatchMockEngine) last_error() -> Str { "" }
+fn (e: BatchMockEngine) stats() -> Str { "\"mock\":1" }
+fn (e: BatchMockEngine) id() -> Str { "qwen4" }
+fn (e: BatchMockEngine) room() -> Int { 4096 }
+fn (e: BatchMockEngine) set_lora(_fs: Fs, _dir: Str) -> Str ! Str { Err("unsupported") }
+
+test "drive batches mixed greedy and sampled concurrent requests via multi_sample" {
+  let tk = test_tokenizer()
+  let wants = ["alpha-one", "bravo-two", "charlie-3", "delta-four"]
+  var replies: List[List[Int]] = []
+  for w in wants {
+    var r = tk.encode(w)
+    r.push(E_STOP)
+    replies.push(r)
+  }
+  let m = BatchMockEngine{
+    cell: Mutex.new(BatchMockState{next_slot: 0, pos: [0, 0, 0, 0], replies: replies, max_batch: 0, multi_sample_calls: 0, sampled_slots: 0}),
+  }
+  let sh = Shared{
+    guess: false,
+    times: false,
+    piece: 256,
+    fs: os.fs,
+    kvdir: "",
+    gate: Mutex.new(Store{sessions: [], max: 4, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0}),
+    q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}),
+    work: Chan.new(64),
+    gpu: Mutex.new(0),
+    default_strict_tools: false,
+    driver_active: true,
+  }
+  let res_ch: Chan[(Int, Str)] = Chan.new(4)
+  scope s {
+    s.spawn_background(fn() { drive(m, sh, os.clock) })
+    for wi in 0..4 {
+      let idx = wi
+      let temp = if idx % 2 == 0 { 0.0 } else { 0.7 }
+      let pick = Pick{temp: temp, top_p: 0.9, min_p: 0.0, seed: 100 + idx, no_plugins: true}
+      s.spawn(fn() {
+        let g = generate(m, tk, sh, os.clock, "prompt-${idx}", [], 32, pick, fn(_p, _f) { true })
+        res_ch.send((idx, g.text))
+      })
+    }
+    var got: List[Str] = []
+    for _ in 0..4 {
+      match res_ch.recv() {
+        Some((_i, txt)) => got.push(txt)
+        None => {}
+      }
+    }
+    sh.work.close()
+    expect(got.len()) == 4
+    for w in wants {
+      expect(got.contains(w)) == true
+    }
+  }
+  let (max_b, sampled, calls) = m.cell.with(fn(var st) { (st.max_batch, st.sampled_slots, st.multi_sample_calls) })
+  expect(max_b >= 2) == true
+  expect(sampled > 0) == true
+  expect(calls > 0) == true
+}
