@@ -57,6 +57,7 @@ const SPV_FLASH_ATTN_F16: Bytes = embed("shaders/flash_attn_f16.spv")
 const SPV_ARGMAX: Bytes = embed("shaders/argmax.spv")
 const SPV_LORA_A: Bytes = embed("shaders/lora_a.spv")
 const SPV_LORA_B: Bytes = embed("shaders/lora_b.spv")
+const SPV_BWD_RMSNORM: Bytes = embed("shaders/bwd_rmsnorm.spv")
 
 // GGML tensor quantization type IDs
 const GGML_F32 = 0
@@ -135,12 +136,15 @@ struct CoreKernels {
   argmax: Int
   lora_a: Int
   lora_b: Int
+  bwd_rmsnorm: Int
 }
 
+/// @kernel_word: uint
 fn u32(n: Int) -> UInt32 {
   UInt32(n)
 }
 
+/// @kernel_word: float
 fn f32_bits(x: Float) -> UInt32 {
   Float32(x).to_bits()
 }
@@ -149,6 +153,7 @@ fn div_ceil(a: Int, b: Int) -> Int {
   (a + b - 1) / b
 }
 
+/// @kernel_new
 fn load_pipe(name: Str, spv: Bytes, num_bufs: Int, push_words: Int) -> Int ! Str uses ffi {
   let h = vk.xv_load_pipeline(spv, num_bufs, push_words * 4)
   if h == 0 {
@@ -157,94 +162,83 @@ fn load_pipe(name: Str, spv: Bytes, num_bufs: Int, push_words: Int) -> Int ! Str
   Ok(h)
 }
 
+/// @kernel_new
 fn load_pipe_opt(spv: Bytes, num_bufs: Int, push_words: Int) -> Int uses ffi {
   vk.xv_load_pipeline(spv, num_bufs, push_words * 4)
 }
 
+/// @kernel_new
+fn load_pipe_if(cond: Bool, spv: Bytes, num_bufs: Int, push_words: Int) -> Int uses ffi {
+  if !cond {
+    return 0
+  }
+  vk.xv_load_pipeline(spv, num_bufs, push_words * 4)
+}
+
+/// @kernel_new
 fn load_pipe_w32(spv: Bytes, num_bufs: Int, push_words: Int) -> Int uses ffi {
+  vk.xv_load_pipeline_w32(spv, num_bufs, push_words * 4)
+}
+
+/// @kernel_new
+fn load_pipe_w32_if(cond: Bool, spv: Bytes, num_bufs: Int, push_words: Int) -> Int uses ffi {
+  if !cond {
+    return 0
+  }
   vk.xv_load_pipeline_w32(spv, num_bufs, push_words * 4)
 }
 
 fn load_core_kernels() -> CoreKernels ! Str uses ffi {
   let has_f16 = vk.xv_has_fp16() != 0
+  let has_f16_sg = has_f16 && vk.xv_subgroup_size() >= 32
   let has_coop = vk.xv_has_coop_matrix() != 0
   let has_dp4a = vk.xv_has_int_dot() != 0 && vk.xv_subgroup_size() >= 32
-  let fp16_pipe = if has_f16 { load_pipe("matvec_f16", SPV_MATVEC_F16, 3, 5)? } else { 0 }
-  let m4_f16 = if has_f16 { load_pipe_opt(SPV_MATVEC_Q4_K_F16, 3, 5) } else { 0 }
-  let m5_f16 = if has_f16 { load_pipe_opt(SPV_MATVEC_Q5_K_F16, 3, 5) } else { 0 }
-  let m6_f16 = if has_f16 { load_pipe_opt(SPV_MATVEC_Q6_K_F16, 3, 5) } else { 0 }
-  let m8_f16 = if has_f16 { load_pipe_opt(SPV_MATVEC_Q8_0_F16, 3, 5) } else { 0 }
-  let ff4_f16 = if has_f16 { load_pipe_opt(SPV_FUSED_FFN_Q4_K_F16, 4, 5) } else { 0 }
-  let q81 = if has_dp4a { load_pipe_opt(SPV_QUANT_Q8_1, 2, 3) } else { 0 }
-  let rms_q81 = if q81 != 0 { load_pipe_opt(SPV_RMSNORM_Q8_1, 3, 3) } else { 0 }
-  let silu_q81 = if q81 != 0 { load_pipe_opt(SPV_SILU_MUL_Q8_1, 3, 3) } else { 0 }
-  let m4_dp = if q81 != 0 { load_pipe_w32(SPV_MATVEC_Q4_K_DP4A, 3, 5) } else { 0 }
-  let m5_dp = if q81 != 0 { load_pipe_w32(SPV_MATVEC_Q5_K_DP4A, 3, 5) } else { 0 }
-  let m6_dp = if q81 != 0 { load_pipe_w32(SPV_MATVEC_Q6_K_DP4A, 3, 5) } else { 0 }
-  let m8_dp = if q81 != 0 { load_pipe_w32(SPV_MATVEC_Q8_0_DP4A, 3, 5) } else { 0 }
-  let ff4_dp = if q81 != 0 { load_pipe_w32(SPV_FUSED_FFN_Q4_K_DP4A, 4, 5) } else { 0 }
-  let g4_dp = if q81 != 0 { load_pipe_w32(SPV_GEMM_Q4_K_DP4A, 3, 6) } else { 0 }
-  let g5_dp = if q81 != 0 { load_pipe_w32(SPV_GEMM_Q5_K_DP4A, 3, 6) } else { 0 }
-  let g6_dp = if q81 != 0 { load_pipe_opt(SPV_GEMM_Q6_K_DP4A, 3, 6) } else { 0 }
-  let g8_dp = if q81 != 0 { load_pipe_w32(SPV_GEMM_Q8_0_DP4A, 3, 6) } else { 0 }
-  let g8_dps = if q81 != 0 { load_pipe_opt(SPV_GEMM_Q8_0_DP4A_SMALL, 3, 6) } else { 0 }
-  let gff4_dp = if q81 != 0 { load_pipe_w32(SPV_GEMM_FUSED_FFN_Q4_K_DP4A, 4, 4) } else { 0 }
-  let qx_buf = if q81 != 0 { vk.xv_alloc(65536 * 48) } else { 0 }
-  let qx_buf2 = if q81 != 0 { vk.xv_alloc(65536 * 48) } else { 0 }
-  let g4_f16 = if has_f16 { load_pipe_opt(SPV_GEMM_Q4_K_F16, 3, 6) } else { 0 }
-  let g5_f16 = if has_f16 { load_pipe_opt(SPV_GEMM_Q5_K_F16, 3, 6) } else { 0 }
-  let g6_f16 = if has_f16 { load_pipe_opt(SPV_GEMM_Q6_K_F16, 3, 6) } else { 0 }
-  let g8_f16 = if has_f16 { load_pipe_opt(SPV_GEMM_Q8_0_F16, 3, 6) } else { 0 }
-  let g4_coop = if has_coop { load_pipe_opt(SPV_GEMM_Q4_K_COOP, 3, 6) } else { 0 }
-  let g5_coop = if has_coop { load_pipe_opt(SPV_GEMM_Q5_K_COOP, 3, 6) } else { 0 }
-  let g6_coop = if has_coop { load_pipe_opt(SPV_GEMM_Q6_K_COOP, 3, 6) } else { 0 }
-  let g8_coop = if has_coop { load_pipe_opt(SPV_GEMM_Q8_0_COOP, 3, 6) } else { 0 }
-  let att_f16 = if has_f16 { load_pipe_opt(SPV_ATTENTION_F16, 4, 8) } else { 0 }
-  let fa_f16 = if has_f16 && vk.xv_subgroup_size() >= 32 { load_pipe_opt(SPV_FLASH_ATTN_F16, 4, 8) } else { 0 }
-  Ok(CoreKernels{
+  let qx_buf = if has_dp4a { vk.xv_alloc(65536 * 48) } else { 0 }
+  let qx_buf2 = if has_dp4a { vk.xv_alloc(65536 * 48) } else { 0 }
+  var ck = CoreKernels{
     rmsnorm: load_pipe("rmsnorm", SPV_RMSNORM, 3, 3)?,
     rmsnorm_bf16: load_pipe("rmsnorm_bf16", SPV_RMSNORM_BF16, 3, 3)?,
     matvec_f32: load_pipe("matvec_f32", SPV_MATVEC_F32, 3, 5)?,
     matvec_bf16: load_pipe("matvec_bf16", SPV_MATVEC_BF16, 3, 5)?,
-    matvec_f16: fp16_pipe,
+    matvec_f16: load_pipe_if(has_f16, SPV_MATVEC_F16, 3, 5),
     matvec_q4_0: load_pipe("matvec_q4_0", SPV_MATVEC_Q4_0, 3, 5)?,
     matvec_q8_0: load_pipe("matvec_q8_0", SPV_MATVEC_Q8_0, 3, 5)?,
     matvec_q4_k: load_pipe("matvec_q4_k", SPV_MATVEC_Q4_K, 3, 5)?,
     matvec_q5_k: load_pipe("matvec_q5_k", SPV_MATVEC_Q5_K, 3, 5)?,
     matvec_q6_k: load_pipe("matvec_q6_k", SPV_MATVEC_Q6_K, 3, 5)?,
-    matvec_q4_k_f16: m4_f16,
-    matvec_q5_k_f16: m5_f16,
-    matvec_q6_k_f16: m6_f16,
-    matvec_q8_0_f16: m8_f16,
-    fused_ffn_q4_k_f16: ff4_f16,
-    quant_q8_1: q81,
-    rmsnorm_q8_1: rms_q81,
-    silu_mul_q8_1: silu_q81,
-    matvec_q4_k_dp4a: m4_dp,
-    matvec_q5_k_dp4a: m5_dp,
-    matvec_q6_k_dp4a: m6_dp,
-    matvec_q8_0_dp4a: m8_dp,
-    fused_ffn_q4_k_dp4a: ff4_dp,
+    matvec_q4_k_f16: load_pipe_if(has_f16, SPV_MATVEC_Q4_K_F16, 3, 5),
+    matvec_q5_k_f16: load_pipe_if(has_f16, SPV_MATVEC_Q5_K_F16, 3, 5),
+    matvec_q6_k_f16: load_pipe_if(has_f16, SPV_MATVEC_Q6_K_F16, 3, 5),
+    matvec_q8_0_f16: load_pipe_if(has_f16, SPV_MATVEC_Q8_0_F16, 3, 5),
+    fused_ffn_q4_k_f16: load_pipe_if(has_f16, SPV_FUSED_FFN_Q4_K_F16, 4, 5),
+    quant_q8_1: load_pipe_if(has_dp4a, SPV_QUANT_Q8_1, 2, 3),
+    rmsnorm_q8_1: load_pipe_if(has_dp4a, SPV_RMSNORM_Q8_1, 3, 3),
+    silu_mul_q8_1: load_pipe_if(has_dp4a, SPV_SILU_MUL_Q8_1, 3, 3),
+    matvec_q4_k_dp4a: load_pipe_w32_if(has_dp4a, SPV_MATVEC_Q4_K_DP4A, 3, 5),
+    matvec_q5_k_dp4a: load_pipe_w32_if(has_dp4a, SPV_MATVEC_Q5_K_DP4A, 3, 5),
+    matvec_q6_k_dp4a: load_pipe_w32_if(has_dp4a, SPV_MATVEC_Q6_K_DP4A, 3, 5),
+    matvec_q8_0_dp4a: load_pipe_w32_if(has_dp4a, SPV_MATVEC_Q8_0_DP4A, 3, 5),
+    fused_ffn_q4_k_dp4a: load_pipe_w32_if(has_dp4a, SPV_FUSED_FFN_Q4_K_DP4A, 4, 5),
     qx_buf: qx_buf,
     qx_buf2: qx_buf2,
     gemm_q4_k: load_pipe("gemm_q4_k", SPV_GEMM_Q4_K, 3, 6)?,
     gemm_q5_k: load_pipe("gemm_q5_k", SPV_GEMM_Q5_K, 3, 6)?,
     gemm_q6_k: load_pipe("gemm_q6_k", SPV_GEMM_Q6_K, 3, 6)?,
     gemm_q8_0: load_pipe("gemm_q8_0", SPV_GEMM_Q8_0, 3, 6)?,
-    gemm_q4_k_f16: g4_f16,
-    gemm_q5_k_f16: g5_f16,
-    gemm_q6_k_f16: g6_f16,
-    gemm_q8_0_f16: g8_f16,
-    gemm_q4_k_coop: g4_coop,
-    gemm_q5_k_coop: g5_coop,
-    gemm_q6_k_coop: g6_coop,
-    gemm_q8_0_coop: g8_coop,
-    gemm_q4_k_dp4a: g4_dp,
-    gemm_q5_k_dp4a: g5_dp,
-    gemm_q6_k_dp4a: g6_dp,
-    gemm_q8_0_dp4a: g8_dp,
-    gemm_q8_0_dp4a_small: g8_dps,
-    gemm_fused_ffn_q4_k_dp4a: gff4_dp,
+    gemm_q4_k_f16: load_pipe_if(has_f16, SPV_GEMM_Q4_K_F16, 3, 6),
+    gemm_q5_k_f16: load_pipe_if(has_f16, SPV_GEMM_Q5_K_F16, 3, 6),
+    gemm_q6_k_f16: load_pipe_if(has_f16, SPV_GEMM_Q6_K_F16, 3, 6),
+    gemm_q8_0_f16: load_pipe_if(has_f16, SPV_GEMM_Q8_0_F16, 3, 6),
+    gemm_q4_k_coop: load_pipe_if(has_coop, SPV_GEMM_Q4_K_COOP, 3, 6),
+    gemm_q5_k_coop: load_pipe_if(has_coop, SPV_GEMM_Q5_K_COOP, 3, 6),
+    gemm_q6_k_coop: load_pipe_if(has_coop, SPV_GEMM_Q6_K_COOP, 3, 6),
+    gemm_q8_0_coop: load_pipe_if(has_coop, SPV_GEMM_Q8_0_COOP, 3, 6),
+    gemm_q4_k_dp4a: load_pipe_w32_if(has_dp4a, SPV_GEMM_Q4_K_DP4A, 3, 6),
+    gemm_q5_k_dp4a: load_pipe_w32_if(has_dp4a, SPV_GEMM_Q5_K_DP4A, 3, 6),
+    gemm_q6_k_dp4a: load_pipe_if(has_dp4a, SPV_GEMM_Q6_K_DP4A, 3, 6),
+    gemm_q8_0_dp4a: load_pipe_w32_if(has_dp4a, SPV_GEMM_Q8_0_DP4A, 3, 6),
+    gemm_q8_0_dp4a_small: load_pipe_if(has_dp4a, SPV_GEMM_Q8_0_DP4A_SMALL, 3, 6),
+    gemm_fused_ffn_q4_k_dp4a: load_pipe_w32_if(has_dp4a, SPV_GEMM_FUSED_FFN_Q4_K_DP4A, 4, 4),
     prefill_mode: 0,
     rope: load_pipe("rope", SPV_ROPE, 1, 6)?,
     silu_mul: load_pipe("silu_mul", SPV_SILU_MUL, 3, 1)?,
@@ -256,12 +250,32 @@ fn load_core_kernels() -> CoreKernels ! Str uses ffi {
     embed_q8_0: load_pipe("embed_q8_0", SPV_EMBED_Q8_0, 3, 3)?,
     attention: load_pipe("attention", SPV_ATTENTION, 4, 7)?,
     flash_attn: load_pipe("flash_attn", SPV_FLASH_ATTN, 4, 7)?,
-    attention_f16: att_f16,
-    flash_attn_f16: fa_f16,
+    attention_f16: load_pipe_if(has_f16, SPV_ATTENTION_F16, 4, 8),
+    flash_attn_f16: load_pipe_if(has_f16_sg, SPV_FLASH_ATTN_F16, 4, 8),
     argmax: load_pipe("argmax", SPV_ARGMAX, 4, 2)?,
     lora_a: load_pipe("lora_a", SPV_LORA_A, 3, 3)?,
     lora_b: load_pipe("lora_b", SPV_LORA_B, 3, 5)?,
-  })
+    bwd_rmsnorm: load_pipe("bwd_rmsnorm", SPV_BWD_RMSNORM, 4, 4)?,
+  }
+  if has_f16 && ck.matvec_f16 == 0 {
+    return Err("pipeline matvec_f16: ${vk.xv_last_error()}")
+  }
+  if ck.quant_q8_1 == 0 {
+    ck.rmsnorm_q8_1 = 0
+    ck.silu_mul_q8_1 = 0
+    ck.matvec_q4_k_dp4a = 0
+    ck.matvec_q5_k_dp4a = 0
+    ck.matvec_q6_k_dp4a = 0
+    ck.matvec_q8_0_dp4a = 0
+    ck.fused_ffn_q4_k_dp4a = 0
+    ck.gemm_q4_k_dp4a = 0
+    ck.gemm_q5_k_dp4a = 0
+    ck.gemm_q6_k_dp4a = 0
+    ck.gemm_q8_0_dp4a = 0
+    ck.gemm_q8_0_dp4a_small = 0
+    ck.gemm_fused_ffn_q4_k_dp4a = 0
+  }
+  Ok(ck)
 }
 
 fn free_core_kernels(ks: CoreKernels) uses ffi {
@@ -325,6 +339,7 @@ fn free_core_kernels(ks: CoreKernels) uses ffi {
   vk.xv_free(ks.argmax)
   vk.xv_free(ks.lora_a)
   vk.xv_free(ks.lora_b)
+  vk.xv_free(ks.bwd_rmsnorm)
 }
 
 fn matvec_pipe(ks: CoreKernels, kind: Int) -> Int {
@@ -582,6 +597,21 @@ fn dispatch_lora(ks: CoreKernels, x: Int, x_off: Int, k: Int, la: Int, lb: Int, 
   dispatch(ks.lora_b, [tmp, lb, y], div_ceil(tot, 64), 1, 1, [u32(rows), u32(rank), f32_bits(scale), u32(out_off), u32(tot)])
 }
 
+/// Dispatch compiler-derived Vulkan RMSNorm backward shader (`bwd_rmsnorm.spv`).
+fn dispatch_bwd_rmsnorm(
+  ks: CoreKernels,
+  x: Int,
+  w: Int,
+  dy: Int,
+  dx: Int,
+  t_len: Int,
+  dim: Int,
+  eps: Float,
+  plus_one: Bool,
+) -> Int uses ffi {
+  dispatch(ks.bwd_rmsnorm, [x, w, dy, dx], t_len, 1, 1, [u32(t_len), u32(dim), f32_bits(eps), u32(if plus_one { 1 } else { 0 })])
+}
+
 fn dispatch_attention(ks: CoreKernels, q: Int, k: Int, v: Int, out: Int, heads: Int, kvh: Int, hd: Int, pos: Int, scale_bits: UInt32, n_toks: Int, window: Int) -> Int uses ffi {
   let ps = [u32(heads), u32(kvh), u32(hd), u32(pos), scale_bits, u32(n_toks), u32(window)]
   if n_toks >= 2 {
@@ -654,14 +684,17 @@ fn alloc_f16(n: Int) -> Int ! Str uses ffi {
   Ok(h)
 }
 
+/// @kernel_call: k bufs ps
 fn dispatch(k: Int, bufs: List[Int], gx: Int, gy: Int, gz: Int, ps: List[UInt32]) -> Int uses ffi {
   vk.xv_dispatch(k, view_of(bufs), gx, gy, gz, view_of(ps))
 }
 
+/// @kernel_call: k bufs ps
 fn dispatch_nb(k: Int, bufs: List[Int], gx: Int, gy: Int, gz: Int, ps: List[UInt32]) -> Int uses ffi {
   vk.xv_dispatch_nb(k, view_of(bufs), gx, gy, gz, view_of(ps))
 }
 
+/// @kernel_call: k bufs ps
 fn dispatch_opt(k: Int, bufs: List[Int], gx: Int, gy: Int, gz: Int, ps: List[UInt32], barrier: Bool) -> Int uses ffi {
   if barrier {
     vk.xv_dispatch(k, view_of(bufs), gx, gy, gz, view_of(ps))
@@ -670,6 +703,7 @@ fn dispatch_opt(k: Int, bufs: List[Int], gx: Int, gy: Int, gz: Int, ps: List[UIn
   }
 }
 
+/// @kernel_call: k bufs ps
 fn run_one(k: Int, bufs: List[Int], gx: Int, gy: Int, gz: Int, ps: List[UInt32]) -> Int uses ffi {
   vk.xv_run(k, view_of(bufs), gx, gy, gz, view_of(ps))
 }
