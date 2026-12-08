@@ -358,6 +358,9 @@ fn q4_resolve_mtp_path(fs: Fs, dir: Str, env_val: Str) -> Str {
 }
 
 fn load_q4_mtp(fs: Fs, m: Q4, path: Str) -> Q4MTP ! Str {
+  if m.kv_nvfp4 {
+    return Err("q4 mtp load ${path}: MTP requires FP16 KV cache (unsupported with kv_nvfp4=true)")
+  }
   let sf = safetensors.load(fs, path) ?? e => return Err("q4 mtp load ${path}: ${e}")
   var loader = XLoader{fs: fs, files: [sf], keep: [], bytes: 0}
 
@@ -390,10 +393,17 @@ fn load_q4_mtp(fs: Fs, m: Q4, path: Str) -> Q4MTP ! Str {
 
   let k16 = mg.xg_alloc(m.kvh * m.max_pos * m.hd * 2)
   let v16 = mg.xg_alloc(m.kvh * m.max_pos * m.hd * 2)
-  let idx_k = mg.xg_alloc(m.max_pos * m.idx_hd * 2)
-  let idx_bk = mg.xg_alloc(m.max_pos * m.idx_hd * 2)
-  if k16 == 0 || v16 == 0 || idx_k == 0 || idx_bk == 0 {
+  if k16 == 0 || v16 == 0 {
     return Err("q4 mtp kv alloc: ${mg.xg_last_error()}")
+  }
+  var idx_k = 0
+  var idx_bk = 0
+  if m.idx_budget < m.max_pos {
+    idx_k = mg.xg_alloc(m.max_pos * m.idx_hd * 2)
+    idx_bk = mg.xg_alloc(m.max_pos * m.idx_hd * 2)
+    if idx_k == 0 || idx_bk == 0 {
+      return Err("q4 mtp indexer alloc: ${mg.xg_last_error()}")
+    }
   }
 
   let ly = Q4Layer{
@@ -455,10 +465,17 @@ fn (var m: Q4) mtp_ensure_slots(want: Int) -> Bool {
   while mtp.slot_k16.len() < target {
     let k16 = mg.xg_alloc(kv_bytes)
     let v16 = mg.xg_alloc(kv_bytes)
-    let ik = mg.xg_alloc(idx_bytes)
-    let ibk = mg.xg_alloc(idx_bytes)
-    if k16 == 0 || v16 == 0 || ik == 0 || ibk == 0 {
+    if k16 == 0 || v16 == 0 {
       return false
+    }
+    var ik = 0
+    var ibk = 0
+    if m.idx_budget < m.max_pos {
+      ik = mg.xg_alloc(idx_bytes)
+      ibk = mg.xg_alloc(idx_bytes)
+      if ik == 0 || ibk == 0 {
+        return false
+      }
     }
     mtp.slot_k16.push(k16)
     mtp.slot_v16.push(v16)
@@ -499,12 +516,10 @@ fn (var m: Q4) mtp_copy_slot(src: Int, dst: Int, kv_len: Int) {
     mg.xg_copy_at(mtp.slot_k16[dst], off, mtp.slot_k16[src], off, row_bytes)
     mg.xg_copy_at(mtp.slot_v16[dst], off, mtp.slot_v16[src], off, row_bytes)
   }
-  if m.idx_budget < m.max_pos {
-    mg.xg_copy(mtp.slot_idx_k[dst], mtp.slot_idx_k[src], clamped * m.idx_hd * 2)
-    let nblks = (clamped + m.idx_cr - 1) / m.idx_cr
-    if nblks > 0 {
-      mg.xg_copy(mtp.slot_idx_bk[dst], mtp.slot_idx_bk[src], nblks * m.idx_hd * 2)
-    }
+  if m.idx_budget < m.max_pos && mtp.slot_idx_k[src] != 0 && mtp.slot_idx_k[dst] != 0 {
+    let idx_bytes = clamped * m.idx_hd * 2
+    mg.xg_copy(mtp.slot_idx_k[dst], mtp.slot_idx_k[src], idx_bytes)
+    mg.xg_copy(mtp.slot_idx_bk[dst], mtp.slot_idx_bk[src], idx_bytes)
   }
 }
 
@@ -1107,9 +1122,15 @@ fn (var m: Q4) prefill_with_mtp(ids: List[Int], p0: Int) -> Int {
       // Feed boundary pair `(chunk[0], prev_chunk_last_H)` at MTP pos `p0 + pos - 1`
       let _f0 = m.mtp_feed_true([chunk[0]], m.hbuf, p0 + pos - 1)
     }
-    if cn == 1 {
-      tok = m.step(chunk[0], p0 + pos)
-      if tok < 0 { return -1 }
+    if q4_prefill_uses_step(cn, m.lora_rank) {
+      // Exact per-token path (matches prefill_chunk's tiny-LoRA-tail diversion so MTP never reads stale m.b_h!)
+      for (j, cid) in chunk.indexed() {
+        if j > 0 {
+          let _fj = m.mtp_feed_true([cid], m.hbuf, p0 + pos + j - 1)
+        }
+        tok = m.step(cid, p0 + pos + j)
+        if tok < 0 { return -1 }
+      }
     } else {
       tok = m.prefill_chunk(chunk, p0 + pos)
       if tok < 0 { return -1 }

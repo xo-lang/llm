@@ -132,6 +132,8 @@ struct Q4LayerSlot {
 
 struct Q4Slot {
   layers: List[Q4LayerSlot]
+  hbuf: Int
+  shbuf: Int
   prev0: Int
   prev1: Int
   sprev0: Int
@@ -281,8 +283,9 @@ struct Q4 {
   k_qsa_bk_fp8: Int
   k_qsa_score_fp8: Int
   k_qsa_score_b_fp8: Int
-  // Single-token scratch buffers
+  // Single-token scratch buffers (hbuf/shbuf are per-slot handles swapped by bind())
   hbuf: Int
+  shbuf: Int
   normed: Int
   hc_low: Int
   inj: Int
@@ -1014,6 +1017,7 @@ fn load_q4_opts(fs: Fs, dir: Str, max_pos: Int, kv_nvfp4: Bool, dense_fa: Bool) 
     k_qsa_score_fp8: mk_kernel(src, "q4_qsa_score_fp8")?,
     k_qsa_score_b_fp8: mk_kernel(src, "q4_qsa_score_b_fp8")?,
     hbuf: scratch(hc_dim)?,
+    shbuf: scratch(hc_dim)?,
     normed: scratch(hc_dim)?,
     hc_low: scratch(lowrank + 16)?,
     inj: scratch(hc + 16)?,
@@ -1189,6 +1193,8 @@ fn (var m: Q4) reset() {
       mg.xg_zero(ly.ple_cst)
     }
   }
+  if m.hbuf != 0 { mg.xg_zero(m.hbuf) }
+  if m.shbuf != 0 { mg.xg_zero(m.shbuf) }
   m.ple_tabs.prev0 = m.ple_tabs.eos
   m.ple_tabs.prev1 = m.ple_tabs.eos
   m.mark = -1
@@ -1199,6 +1205,7 @@ fn (var m: Q4) save_mark(pos: Int) {
   let sb = m.hv * m.dv * m.dk * 4
   let cb = 3 * cdim * 4
   let pcb = 9 * m.hc * m.hidden * 4
+  let hb = m.hc * m.hidden * 4
   for ly in m.layers {
     if ly.linear {
       mg.xg_copy(ly.sstate, ly.state, sb)
@@ -1207,6 +1214,9 @@ fn (var m: Q4) save_mark(pos: Int) {
     if ly.has_ple {
       mg.xg_copy(ly.ple_scst, ly.ple_cst, pcb)
     }
+  }
+  if m.hbuf != 0 && m.shbuf != 0 {
+    mg.xg_copy(m.shbuf, m.hbuf, hb)
   }
   m.ple_tabs.sprev0 = m.ple_tabs.prev0
   m.ple_tabs.sprev1 = m.ple_tabs.prev1
@@ -1222,6 +1232,7 @@ fn (var m: Q4) restore_mark() {
   let sb = m.hv * m.dv * m.dk * 4
   let cb = 3 * cdim * 4
   let pcb = 9 * m.hc * m.hidden * 4
+  let hb = m.hc * m.hidden * 4
   for ly in m.layers {
     if ly.linear {
       mg.xg_copy(ly.state, ly.sstate, sb)
@@ -1230,6 +1241,9 @@ fn (var m: Q4) restore_mark() {
     if ly.has_ple {
       mg.xg_copy(ly.ple_cst, ly.ple_scst, pcb)
     }
+  }
+  if m.hbuf != 0 && m.shbuf != 0 {
+    mg.xg_copy(m.hbuf, m.shbuf, hb)
   }
   m.ple_tabs.prev0 = m.ple_tabs.sprev0
   m.ple_tabs.prev1 = m.ple_tabs.sprev1
@@ -1251,6 +1265,7 @@ fn (var m: Q4) ensure_slots(want: Int) -> Bool {
     }
     m.slots.push(Q4Slot{
       layers: ls0,
+      hbuf: m.hbuf, shbuf: m.shbuf,
       prev0: m.ple_tabs.prev0, prev1: m.ple_tabs.prev1,
       sprev0: m.ple_tabs.sprev0, sprev1: m.ple_tabs.sprev1,
       mark: m.mark,
@@ -1307,8 +1322,14 @@ fn (var m: Q4) ensure_slots(want: Int) -> Bool {
         k16: k16, v16: v16, idx_k: idx_k, idx_bk: idx_bk,
       })
     }
+    let sh_live = mg.xg_alloc(hc_dim * 4)
+    let sh_mark = mg.xg_alloc(hc_dim * 4)
+    if sh_live == 0 || sh_mark == 0 { return false }
+    mg.xg_zero(sh_live)
+    mg.xg_zero(sh_mark)
     m.slots.push(Q4Slot{
       layers: ls,
+      hbuf: sh_live, shbuf: sh_mark,
       prev0: m.ple_tabs.eos, prev1: m.ple_tabs.eos,
       sprev0: m.ple_tabs.eos, sprev1: m.ple_tabs.eos,
       mark: -1,
@@ -1347,6 +1368,8 @@ fn (var m: Q4) bind(slot: Int) {
     ly.idx_bk = ls.idx_bk
     m.layers[i] = ly
   }
+  m.hbuf = s.hbuf
+  m.shbuf = s.shbuf
   m.ple_tabs.prev0 = s.prev0
   m.ple_tabs.prev1 = s.prev1
   m.ple_tabs.sprev0 = s.sprev0
@@ -1415,6 +1438,13 @@ fn (var m: Q4) copy_slot(src: Int, dst: Int, from_mark: Bool, kv_len: Int) -> Bo
         mg.xg_copy(dl.idx_bk, sl.idx_bk, clamped_kv * idx_rb)
       }
     }
+  }
+  let src_h = if from_mark { ss_slot.shbuf } else { ss_slot.hbuf }
+  if src_h != 0 && ds_slot.hbuf != 0 {
+    mg.xg_copy(ds_slot.hbuf, src_h, m.hc * m.hidden * 4)
+  }
+  if src_h != 0 && ds_slot.shbuf != 0 {
+    mg.xg_copy(ds_slot.shbuf, src_h, m.hc * m.hidden * 4)
   }
   let p0 = if from_mark { ss_slot.sprev0 } else { ss_slot.prev0 }
   let p1 = if from_mark { ss_slot.sprev1 } else { ss_slot.prev1 }
@@ -1704,12 +1734,16 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
   Int(mg.xg_read_at(m.arg_pick, 0, 4).view[UInt32]()[0])
 }
 
+fn q4_prefill_uses_step(n: Int, lora_rank: Int) -> Bool {
+  n == 1 || (n < 16 && lora_rank > 0)
+}
+
 // Batched prompt prefill chunk (`n` tokens starting at `p0`, `n >= 2`).
 // Uses Metal 4 TensorOps FP16 GEMM (`qwdeq8h` + `qwmmhh`) for all dense 8-bit projections!
 fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
   let n = ids.len()
   if n == 0 { return 0 }
-  if n == 1 || (n < 16 && m.lora_rank > 0) {
+  if q4_prefill_uses_step(n, m.lora_rank) {
     // Exact per-token path when n==1 or tiny LoRA tail
     var tok = 0
     for (i, id) in ids.indexed() {
@@ -1885,6 +1919,11 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
   if wall < 0 { return -1 }
   m.b_gpu_us += mg.xg_last_gpu_us()
 
+  // Keep active slot's per-slot `hbuf` synced to last pre-final-mixer 4-stream state
+  if m.hbuf != 0 {
+    mg.xg_copy_at(m.hbuf, 0, m.b_h, (n - 1) * hc_dim * 4, hc_dim * 4)
+  }
+
   // Copy last token's mixed hidden state -> m.x, run lm_head + argmax!
   let last_x = mg.xg_read_at(m.b_x, (n - 1) * h * 4, h * 4)
   mg.xg_write_at(m.x, 0, last_x)
@@ -1907,6 +1946,9 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
     var out: List[Int] = []
     for i in 0..n {
       m.bind(slots[i])
+      if !m.mtp.is_empty() && poss[i] > 0 {
+        let _fm = m.mtp_feed_true([ids[i]], m.hbuf, poss[i] - 1)
+      }
       let t = m.step(ids[i], poss[i])
       if t < 0 { return [] }
       out.push(t)
@@ -1959,6 +2001,18 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
   let fls_ps: List[UInt32] = [u(hpg), u(hd), u(m.kvh), u(fls_stride), u(max_segs), u(m.heads), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7], sg8[0], sg8[1], sg8[2], sg8[3], sg8[4], sg8[5], sg8[6], sg8[7], segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
   let flm_ps: List[UInt32] = [u(m.heads), u(hd), u(hpg), u(max_segs), u(n), segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
   let ple_ps: List[UInt32] = [u(hc_dim), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7]]
+
+  // If MTP is active, keep every slot's MTP KV cache synced with its prior pre-final-mixer hbuf before advancing
+  if !m.mtp.is_empty() {
+    let prev_active = m.active_slot
+    for i in 0..n {
+      if poss[i] > 0 {
+        m.bind(slots[i])
+        let _fm = m.mtp_feed_true([ids[i]], m.hbuf, poss[i] - 1)
+      }
+    }
+    m.bind(prev_active)
+  }
 
   var idb = BytesBuilder.with_capacity(n * 4)
   for id in ids { idb.write_le(id, 4) }
@@ -2128,6 +2182,14 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
   }
   m.b_gpu_us += mg.xg_last_gpu_us()
   m.runs += n
+  // Sync each slot's per-slot pre-final-mixer 4-stream state `hbuf` from `m.b_h[i]`
+  let h_bytes = hc_dim * 4
+  for i in 0..n {
+    let sh = m.slots[slots[i]].hbuf
+    if sh != 0 {
+      mg.xg_copy_at(sh, 0, m.b_h, i * h_bytes, h_bytes)
+    }
+  }
   let pv = mg.xg_read_at(m.b_picks, 0, n * 4).view[UInt32]()
   var picks: List[Int] = []
   for i in 0..n {

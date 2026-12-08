@@ -17,6 +17,54 @@ struct Q4Run {
   pend_out: List[List[Int]]
 }
 
+fn q4_opts_gpu_ok(o: SampleOpts) -> Bool {
+  o.temp > 0.0 && o.min_p <= 0.0 && o.banned.is_empty() && o.allowed.is_empty() && o.allow_mask.len() == 0
+}
+
+fn (var r: Q4Run) clear_pend(slot: Int) {
+  if slot >= 0 && slot < r.pend_pos.len() {
+    r.pend_pos[slot] = 0
+    r.pend_in[slot] = []
+    r.pend_out[slot] = []
+  }
+}
+
+// Reconcile a slot's GPU + held token state back to `want_len` (dropping any unconsumed MTP
+// speculative lookahead tokens when a turn ends on EOS/stop/max_tokens or switches paths).
+fn (var r: Q4Run) reconcile_slot(slot: Int, want_len: Int, chunk: Int) -> Bool {
+  if slot < 0 || slot >= r.held.len() || want_len < 0 || want_len > r.held[slot].len() {
+    return false
+  }
+  r.m.bind(slot)
+  r.clear_pend(slot)
+  if want_len == r.held[slot].len() {
+    return true
+  }
+  let from = if r.m.mark >= 0 && want_len >= r.m.mark {
+    r.m.restore_mark()
+    r.m.mark
+  } else {
+    r.m.reset()
+    0
+  }
+  let keep = r.held[slot][0..want_len]
+  var ok = true
+  if want_len > from {
+    if !r.m.mtp.is_empty() {
+      if from > 0 {
+        let _fb = r.m.mtp_feed_true([keep[from]], r.m.hbuf, from - 1)
+      }
+      ok = r.m.prefill_with_mtp(keep[from..want_len], from) >= 0
+    } else {
+      ok = r.m.run_many(keep[from..want_len], from, chunk) >= 0
+    }
+  }
+  if ok {
+    r.held[slot] = keep
+  }
+  ok
+}
+
 struct Q4Lm {
   cell: Mutex[Q4Run]
   open: Mutex[List[Int]]
@@ -131,18 +179,13 @@ fn (n: Q4Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
     r.m.bind(slot)
     if is_new {
       r.held[slot] = []
-      r.pend_pos[slot] = 0
-      r.pend_in[slot] = []
-      r.pend_out[slot] = []
+      r.clear_pend(slot)
       r.m.reset()
       r.m.mark = -1
-    }
-    if !reply {
-      r.pend_pos[slot] = 0
-      r.pend_in[slot] = []
-      r.pend_out[slot] = []
-    }
-    if start != r.held[slot].len() {
+      if start != 0 {
+        return -1
+      }
+    } else if !r.reconcile_slot(slot, start, n.chunk) {
       return -1
     }
     var t = -1
@@ -244,8 +287,7 @@ fn (n: Q4Lm) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cac
   }
   let picks = n.cell.with(fn(var r) {
     for i in 0..toks.len() {
-      let s = slots[i]
-      if s < 0 || s >= r.held.len() || r.held[s].len() != poss[i] {
+      if !r.reconcile_slot(slots[i], poss[i], n.chunk) {
         return []
       }
     }
@@ -280,14 +322,15 @@ fn (n: Q4Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
     r.m.bind(slot)
     let idx = start - r.pend_pos[slot]
     if idx >= 0 && idx < r.pend_out[slot].len() && r.pend_in[slot][idx] == toks[0] {
-      return r.pend_out[slot][idx]
+      let p = r.pend_out[slot][idx]
+      if idx + 1 == r.pend_out[slot].len() {
+        r.clear_pend(slot)
+      }
+      return p
     }
-    if start != r.held[slot].len() {
+    if !r.reconcile_slot(slot, start, n.chunk) {
       return -1
     }
-    r.pend_pos[slot] = 0
-    r.pend_in[slot] = []
-    r.pend_out[slot] = []
     let mtp_on = !r.m.mtp.is_empty() && n.mtp_k > 0
     let rem = r.m.max_pos - start
     if !mtp_on || rem < 2 || start <= 0 {
@@ -381,8 +424,7 @@ fn (n: Q4Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[B
   }
   let picks = n.cell.with(fn(var r) {
     for i in 0..k {
-      let s = slots[i]
-      if s < 0 || s >= r.held.len() || r.held[s].len() != poss[i] {
+      if !r.reconcile_slot(slots[i], poss[i], n.chunk) {
         return []
       }
     }
@@ -391,7 +433,7 @@ fn (n: Q4Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[B
       if out.len() != k {
         return []
       }
-      // Fast batched GPU sampling when all active sampled rows share unmasked temp/top_p
+      // Fast batched GPU sampling when all active sampled rows share unmasked temp/top_p and min_p <= 0
       var all_gpu_ok = true
       var same_t = 0.0
       var same_p = 0.0
@@ -400,7 +442,7 @@ fn (n: Q4Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[B
       for i in 0..k {
         if has_opts[i] {
           let o = opts[i]
-          if o.temp <= 0.0 || !o.banned.is_empty() || !o.allowed.is_empty() || o.allow_mask.len() > 0 {
+          if !q4_opts_gpu_ok(o) {
             all_gpu_ok = false
             break
           }
@@ -426,7 +468,7 @@ fn (n: Q4Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[B
               out[i] = gp[i]
             } else {
               let o = opts[i]
-              let d = sample_buf_at(r.m.b_logits, i * r.m.vocab, r.m.vocab, 0.0, o.temp, o.top_p, Float(o.seed) / 2147483648.0, o.banned, o.allowed, o.allow_mask)
+              let d = sample_buf_at(r.m.b_logits, i * r.m.vocab, r.m.vocab, 0.0, o.temp, o.top_p, Float(o.seed) / 2147483648.0, o.banned, o.allowed, o.allow_mask, o.min_p)
               if d >= 0 { out[i] = d }
             }
           }
@@ -437,7 +479,7 @@ fn (n: Q4Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[B
         r.held[slots[i]].push(toks[i])
         if has_opts[i] {
           let o = opts[i]
-          let d = sample_buf_at(r.m.b_logits, i * r.m.vocab, r.m.vocab, 0.0, o.temp, o.top_p, Float(o.seed) / 2147483648.0, o.banned, o.allowed, o.allow_mask)
+          let d = sample_buf_at(r.m.b_logits, i * r.m.vocab, r.m.vocab, 0.0, o.temp, o.top_p, Float(o.seed) / 2147483648.0, o.banned, o.allowed, o.allow_mask, o.min_p)
           if d >= 0 {
             out[i] = d
           }
@@ -448,6 +490,9 @@ fn (n: Q4Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[B
     var out: List[Int] = []
     for i in 0..k {
       r.m.bind(slots[i])
+      if !r.m.mtp.is_empty() && poss[i] > 0 {
+        let _fm = r.m.mtp_feed_true([toks[i]], r.m.hbuf, poss[i] - 1)
+      }
       let t = r.m.step(toks[i], poss[i])
       if t < 0 {
         return []
@@ -456,7 +501,7 @@ fn (n: Q4Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[B
       var pick = t
       if has_opts[i] {
         let o = opts[i]
-        let d = sample_buf(r.m.logits, r.m.vocab, 0.0, o.temp, o.top_p, Float(o.seed) / 2147483648.0, o.banned, o.allowed, o.allow_mask)
+        let d = sample_buf(r.m.logits, r.m.vocab, 0.0, o.temp, o.top_p, Float(o.seed) / 2147483648.0, o.banned, o.allowed, o.allow_mask, o.min_p)
         if d >= 0 {
           pick = d
         }
@@ -476,7 +521,7 @@ fn (n: Q4Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[B
 }
 
 fn (n: Q4Lm) sample_last(opts: SampleOpts) -> Int {
-  let unmasked = opts.temp > 0.0 && opts.banned.is_empty() && opts.allowed.is_empty() && opts.allow_mask.len() == 0
+  let unmasked = q4_opts_gpu_ok(opts)
   let (gpu_pick, buf, vocab) = n.cell.with(fn(var r) {
     if unmasked && r.m.vocab <= 262144 {
       let gp = r.sampler.sample_batch(r.m.logits, 1, r.m.vocab, 0.0, opts.temp, 0, opts.top_p, [Float(opts.seed) / 2147483648.0])
@@ -489,38 +534,20 @@ fn (n: Q4Lm) sample_last(opts: SampleOpts) -> Int {
   if gpu_pick >= 0 {
     return gpu_pick
   }
-  sample_buf(buf, vocab, 0.0, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0, opts.banned, opts.allowed, opts.allow_mask)
+  sample_buf(buf, vocab, 0.0, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0, opts.banned, opts.allowed, opts.allow_mask, opts.min_p)
 }
 
 fn (n: Q4Lm) truncate(cache: Cache, k: Int) -> Cache {
   if cache.keys.is_empty() { return cache }
   let slot = cache.keys[0]
   let ok = n.cell.with(fn(var r) {
-    r.m.bind(slot)
-    r.pend_pos[slot] = 0
-    r.pend_in[slot] = []
-    r.pend_out[slot] = []
-    if k >= r.held[slot].len() { return true }
-    let from = if r.m.mark >= 0 && k >= r.m.mark {
-      r.m.restore_mark()
-      r.m.mark
-    } else {
-      r.m.reset()
-      0
+    if slot < 0 || slot >= r.held.len() { return false }
+    if k >= r.held[slot].len() {
+      r.m.bind(slot)
+      r.clear_pend(slot)
+      return true
     }
-    let keep = r.held[slot][0..k]
-    var ok = true
-    if k > from {
-      ok = if !r.m.mtp.is_empty() {
-        r.m.prefill_with_mtp(keep[from..k], from) >= 0
-      } else {
-        r.m.run_many(keep[from..k], from, n.chunk) >= 0
-      }
-    }
-    if ok {
-      r.held[slot] = keep
-    }
-    ok
+    r.reconcile_slot(slot, k, n.chunk)
   })
   if !ok { return cache }
   Cache{keys: cache.keys, values: [], len: k}
@@ -536,7 +563,8 @@ fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache {
     return Cache{keys: [], values: [], len: 0}
   }
   let ok = n.cell.with(fn(var r) {
-    if k > r.held[src].len() { return false }
+    if src < 0 || src >= r.held.len() || k > r.held[src].len() { return false }
+    r.clear_pend(dst)
     let keep = r.held[src][0..k]
     r.m.bind(src)
     let src_mark = r.m.mark
@@ -555,7 +583,15 @@ fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache {
       }
       r.m.bind(dst)
       if k > src_mark {
-        if r.m.run_many(keep[src_mark..k], src_mark, n.chunk) < 0 {
+        let t = if !r.m.mtp.is_empty() {
+          if src_mark > 0 {
+            let _fb = r.m.mtp_feed_true([keep[src_mark]], r.m.hbuf, src_mark - 1)
+          }
+          r.m.prefill_with_mtp(keep[src_mark..k], src_mark)
+        } else {
+          r.m.run_many(keep[src_mark..k], src_mark, n.chunk)
+        }
+        if t < 0 {
           return false
         }
         r.m.save_mark(k)
@@ -565,7 +601,11 @@ fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache {
     }
     r.m.bind(dst)
     r.m.reset()
-    let t = r.m.run_many(keep, 0, n.chunk)
+    let t = if !r.m.mtp.is_empty() {
+      r.m.prefill_with_mtp(keep, 0)
+    } else {
+      r.m.run_many(keep, 0, n.chunk)
+    }
     if t < 0 { return false }
     r.m.save_mark(k)
     r.held[dst] = keep
@@ -582,7 +622,7 @@ fn (n: Q4Lm) mark(cache: Cache) {
   if cache.keys.is_empty() { return }
   let slot = cache.keys[0]
   n.cell.with(fn(var r) {
-    if slot >= 0 && slot < r.held.len() && cache.len == r.held[slot].len() {
+    if r.reconcile_slot(slot, cache.len, n.chunk) {
       r.m.bind(slot)
       r.m.save_mark(cache.len)
     }
@@ -640,6 +680,7 @@ fn (n: Q4Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str {
       r.m.reset()
       r.m.mark = -1
       r.held[s] = []
+      r.clear_pend(s)
     }
     match res {
       Err(e) => (false, e)

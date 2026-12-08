@@ -80,3 +80,75 @@ test "GpuSampler tie-breaking, soft-cap, and pure top_p fallback sentinel" {
   mg.xg_free(buf)
   s.free()
 }
+
+test "GpuSampler does not clamp top_k > 64 and falls back cleanly to exact CPU sampling" {
+  let vocab = 512
+  let s = new_gpu_sampler(2)?
+  // Construct logits where tokens 0..99 have equal top score 10.0 and tokens 100..511 have -20.0.
+  // With top_k=100, u=0.80 selects token ~80 (rank > 64!). Clamping top_k to 64 would wrongly pick <= 63!
+  var logits: List[Float32] = List.with_capacity(vocab)
+  for i in 0..vocab {
+    logits.push(Float32(if i < 100 { 10.0 } else { -20.0 }))
+  }
+  let buf = mg.xg_buffer(view_of(logits).as_bytes())
+  expect(buf > 0) == true
+
+  // GPU must refuse top_k > 64 (returning empty list) rather than silently clamping to 64
+  let gp = s.sample_batch(buf, 1, vocab, 0.0, 1.0, 100, 1.0, [0.80])
+  expect(gp.len()) == 0
+  let (dids, dps, dms) = s.dist_batch(buf, 1, vocab, 0.0, 1.0, 100, 1.0)
+  expect(dids.len()) == 0
+  expect(dps.len()) == 0
+  expect(dms.len()) == 0
+
+  // Exact CPU fallback handles top_k=100 accurately (picks rank >= 64 at u=0.80)
+  let cp = cpu_sample_topk_topp(buf, 0, vocab, 0.0, 1.0, 100, 1.0, 0.80)
+  expect(cp >= 75 && cp < 85) == true
+
+  // Boundary top_k == 64 still runs on GPU and matches CPU 100%
+  let gp64 = s.sample_batch(buf, 1, vocab, 0.0, 1.0, 64, 1.0, [0.80])
+  let cp64 = cpu_sample_topk_topp(buf, 0, vocab, 0.0, 1.0, 64, 1.0, 0.80)
+  expect(gp64.len()) == 1
+  expect(gp64[0]) == cp64
+
+  mg.xg_free(buf)
+  s.free()
+}
+
+test "Q4Lm GPU sampling guard bypasses GPU when min_p > 0 and CPU sample_buf_at enforces min_p" {
+  // 1. Verify q4_opts_gpu_ok rejects min_p > 0 while accepting standard unmasked temp/top_p
+  let ok_opts = SampleOpts{temp: 0.8, top_p: 0.95, min_p: 0.0, seed: 123, step: 0}
+  let mp_opts = SampleOpts{temp: 0.8, top_p: 0.95, min_p: 0.05, seed: 123, step: 0}
+  let g_opts = SampleOpts{temp: 0.0, top_p: 0.95, min_p: 0.0, seed: 123, step: 0}
+  expect(q4_opts_gpu_ok(ok_opts)) == true
+  expect(q4_opts_gpu_ok(mp_opts)) == false
+  expect(q4_opts_gpu_ok(g_opts)) == false
+
+  // 2. Verify sample_buf_at actually enforces min_p on CPU fallback (both full-vocab and allowed paths)
+  let vocab = 256
+  var logits: List[Float32] = List.with_capacity(vocab)
+  for i in 0..vocab {
+    let v = if i == 10 { 10.0 } else if i == 20 { 7.0 } else if i == 30 { 5.0 } else { -30.0 }
+    logits.push(Float32(v))
+  }
+  let buf = mg.xg_buffer(view_of(logits).as_bytes())
+  expect(buf > 0) == true
+
+  // Without min_p: at u=0.999, token 30 (p_rel ~ 0.0067) or 20 (p_rel ~ 0.0498) is sampled
+  let pick_no_mp = sample_buf_at(buf, 0, vocab, 0.0, 1.0, 1.0, 0.999)
+  expect(pick_no_mp == 20 || pick_no_mp == 30) == true
+
+  // With min_p = 0.1: both token 20 (0.0498 < 0.1) and token 30 (0.0067 < 0.1) are pruned -> must pick 10!
+  let pick_mp = sample_buf_at(buf, 0, vocab, 0.0, 1.0, 1.0, 0.999, [], [], "".bytes(), 0.1)
+  expect(pick_mp) == 10
+
+  // With allowed list + min_p = 0.1 -> also prunes tokens 20 and 30 -> must pick 10!
+  let pick_allow_mp = sample_buf_at(buf, 0, vocab, 0.0, 1.0, 1.0, 0.999, [], [10, 20, 30], "".bytes(), 0.1)
+  expect(pick_allow_mp) == 10
+
+  // Out-of-range min_p > 1.0 clamps safely and preserves top token 10 without crashing
+  let pick_hi_mp = sample_buf_at(buf, 0, vocab, 0.0, 1.0, 1.0, 0.999, [], [], "".bytes(), 1.5)
+  expect(pick_hi_mp) == 10
+
+  mg.xg_free(buf)
+}
