@@ -11,6 +11,9 @@ const Q4_BACK = 8
 struct Q4Run {
   m: Q4
   held: List[List[Int]]
+  pend_pos: List[Int]
+  pend_in: List[List[Int]]
+  pend_out: List[List[Int]]
 }
 
 struct Q4Lm {
@@ -21,6 +24,7 @@ struct Q4Lm {
   cap: Int
   chunk: Int
   name: Str
+  mtp_k: Int
 }
 
 fn load_q4lm(os: Os, dir: Str, req_slots: Int) -> Q4Lm ! Str {
@@ -33,6 +37,24 @@ fn load_q4lm(os: Os, dir: Str, req_slots: Int) -> Q4Lm ! Str {
   if (os.env.get("XO_Q4_QSA") ?? "") != "1" && m.max_pos <= 65536 {
     // Use hardware Metal 4 FlashAttention (q35flash / q35flseg) across the full <=64K window
     m.idx_budget = m.max_pos
+  }
+  let mtp_env = os.env.get("XO_Q4_MTP") ?? ""
+  let mtp_path = if mtp_env == "0" || mtp_env == "off" || mtp_env == "none" {
+    ""
+  } else if !mtp_env.is_empty() {
+    q4_resolve_mtp_path(os.fs, dir, mtp_env)
+  } else if os.fs.exists("${dir}/mtp.safetensors").ok() ?? false {
+    "${dir}/mtp.safetensors"
+  } else if os.fs.exists("${dir}/qwen4_mtp.safetensors").ok() ?? false {
+    "${dir}/qwen4_mtp.safetensors"
+  } else {
+    ""
+  }
+  let mtp_k = Int.parse(os.env.get("XO_Q4_MTP_K") ?? "") ?? 2
+  if !mtp_path.is_empty() && mtp_k > 0 {
+    let mtp = load_q4_mtp(os.fs, m, mtp_path)?
+    m.mtp.push(mtp)
+    os.stdio.eprintln("q4: loaded native MTP from ${mtp_path} (${mtp.bytes / 1048576} MB, K=${mtp_k})")
   }
   let lora_dir = os.env.get("XO_Q4_LORA") ?? (os.env.get("XO_Q35_LORA") ?? "")
   if !lora_dir.is_empty() {
@@ -51,19 +73,26 @@ fn load_q4lm(os: Os, dir: Str, req_slots: Int) -> Q4Lm ! Str {
   }
   var all: List[Int] = []
   var held: List[List[Int]] = []
+  var pend_pos: List[Int] = []
+  var pend_in: List[List[Int]] = []
+  var pend_out: List[List[Int]] = []
   for i in 0..slots {
     all.push(slots - 1 - i)
     held.push([])
+    pend_pos.push(0)
+    pend_in.push([])
+    pend_out.push([])
   }
   let cap = m.max_pos
   Ok(Q4Lm{
-    cell: Mutex.new(Q4Run{m: m, held: held}),
+    cell: Mutex.new(Q4Run{m: m, held: held, pend_pos: pend_pos, pend_in: pend_in, pend_out: pend_out}),
     open: Mutex.new(all),
     slots: slots,
     eos: [248046, 248044],
     cap: cap,
     chunk: chunk,
     name: "qwen4",
+    mtp_k: mtp_k,
   })
 }
 
@@ -97,28 +126,50 @@ fn (n: Q4Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
     r.m.bind(slot)
     if is_new {
       r.held[slot] = []
+      r.pend_pos[slot] = 0
+      r.pend_in[slot] = []
+      r.pend_out[slot] = []
       r.m.reset()
       r.m.mark = -1
+    }
+    if !reply {
+      r.pend_pos[slot] = 0
+      r.pend_in[slot] = []
+      r.pend_out[slot] = []
     }
     if start != r.held[slot].len() {
       return -1
     }
     var t = -1
+    let mtp_on = !r.m.mtp.is_empty() && n.mtp_k > 0
     if !reply {
       let back = if ids.len() > Q4_BACK { Q4_BACK } else { 0 }
       let first = if ids.len() == 1 { 0 } else { ids.len() - back }
-      t = if first > 0 { r.m.run_many(ids[0..first], start, n.chunk) } else { 0 }
+      if first > 0 {
+        if mtp_on && start > 0 {
+          let _fb = r.m.mtp_feed_true([ids[0]], r.m.hbuf, start - 1)
+        }
+        t = if mtp_on { r.m.prefill_with_mtp(ids[0..first], start) } else { r.m.run_many(ids[0..first], start, n.chunk) }
+      } else {
+        t = 0
+      }
       if t >= 0 {
         if ids.len() > 1 {
           r.m.save_mark(start + first)
         }
         for i in first..ids.len() {
+          if mtp_on && start + i > 0 {
+            let _f0 = r.m.mtp_feed_true([ids[i]], r.m.hbuf, start + i - 1)
+          }
           t = r.m.step(ids[i], start + i)
           if t < 0 { break }
         }
       }
     } else {
       for (i, id) in ids.indexed() {
+        if mtp_on && start + i > 0 {
+          let _f0 = r.m.mtp_feed_true([id], r.m.hbuf, start + i - 1)
+        }
         t = r.m.step(id, start + i)
         if t < 0 { break }
       }
@@ -213,9 +264,68 @@ fn (n: Q4Lm) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cac
 
 fn (n: Q4Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
   if toks.is_empty() { return ([], cache) }
-  let (t, c) = n.step([toks[0]], cache)
-  if t < 0 { return ([], cache) }
-  ([t], c)
+  if cache.keys.is_empty() {
+    let (t, c) = n.step([toks[0]], cache)
+    if t < 0 { return ([], cache) }
+    return ([t], c)
+  }
+  let slot = cache.keys[0]
+  let start = cache.len
+  let tok = n.cell.with(fn(var r) {
+    r.m.bind(slot)
+    let idx = start - r.pend_pos[slot]
+    if idx >= 0 && idx < r.pend_out[slot].len() && r.pend_in[slot][idx] == toks[0] {
+      return r.pend_out[slot][idx]
+    }
+    if start != r.held[slot].len() {
+      return -1
+    }
+    r.pend_pos[slot] = 0
+    r.pend_in[slot] = []
+    r.pend_out[slot] = []
+    let mtp_on = !r.m.mtp.is_empty() && n.mtp_k > 0
+    let rem = r.m.max_pos - start
+    if !mtp_on || rem < 2 || start <= 0 {
+      if mtp_on && start > 0 {
+        let _f0 = r.m.mtp_feed_true([toks[0]], r.m.hbuf, start - 1)
+      }
+      let t = r.m.step(toks[0], start)
+      if t < 0 { return -1 }
+      r.held[slot].push(toks[0])
+      return t
+    }
+    let mk = if rem - 1 < n.mtp_k { rem - 1 } else { n.mtp_k }
+    let draft = r.m.mtp_draft_k(toks[0], r.m.hbuf, 0, start - 1, mk)
+    if draft.is_empty() {
+      let t = r.m.step(toks[0], start)
+      if t < 0 { return -1 }
+      r.held[slot].push(toks[0])
+      return t
+    }
+    var batch: List[Int] = [toks[0]]
+    for dt in draft { batch.push(dt) }
+    let acc = r.m.step_verify(batch, start)
+    if acc.is_empty() {
+      return -1
+    }
+    let kept = acc.len()
+    if kept > 1 {
+      let _f1 = r.m.mtp_feed_true(acc[0..(kept - 1)], r.m.b_h, start)
+    }
+    for j in 0..kept {
+      r.held[slot].push(batch[j])
+    }
+    if kept > 1 {
+      r.pend_pos[slot] = start + 1
+      for j in 1..kept {
+        r.pend_in[slot].push(batch[j])
+        r.pend_out[slot].push(acc[j])
+      }
+    }
+    acc[0]
+  })
+  if tok < 0 { return ([], cache) }
+  ([tok], Cache{keys: cache.keys, values: [], len: start + 1})
 }
 
 fn (n: Q4Lm) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) {
@@ -328,6 +438,9 @@ fn (n: Q4Lm) truncate(cache: Cache, k: Int) -> Cache {
   let slot = cache.keys[0]
   let ok = n.cell.with(fn(var r) {
     r.m.bind(slot)
+    r.pend_pos[slot] = 0
+    r.pend_in[slot] = []
+    r.pend_out[slot] = []
     if k >= r.held[slot].len() { return true }
     let from = if r.m.mark >= 0 && k >= r.m.mark {
       r.m.restore_mark()
@@ -339,7 +452,11 @@ fn (n: Q4Lm) truncate(cache: Cache, k: Int) -> Cache {
     let keep = r.held[slot][0..k]
     var ok = true
     if k > from {
-      ok = r.m.run_many(keep[from..k], from, n.chunk) >= 0
+      ok = if !r.m.mtp.is_empty() {
+        r.m.prefill_with_mtp(keep[from..k], from) >= 0
+      } else {
+        r.m.run_many(keep[from..k], from, n.chunk) >= 0
+      }
     }
     if ok {
       r.held[slot] = keep
@@ -422,6 +539,9 @@ fn (n: Q4Lm) free(cache: Cache) {
   n.cell.with(fn(var r) {
     if slot >= 0 && slot < r.held.len() {
       r.held[slot] = []
+      r.pend_pos[slot] = 0
+      r.pend_in[slot] = []
+      r.pend_out[slot] = []
     }
     0
   })
@@ -435,8 +555,10 @@ fn (n: Q4Lm) is_gemma() -> Bool { false }
 fn (n: Q4Lm) last_error() -> Str { mg.xg_last_error() }
 
 fn (n: Q4Lm) stats() -> Str {
-  let (lr, ldir) = n.cell.with(fn(var r) { (r.m.lora_rank, r.m.lora_dir) })
-  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"slots\":${n.slots},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)}"
+  let (lr, ldir, mtp_on, rnds, dr, ac) = n.cell.with(fn(var r) {
+    (r.m.lora_rank, r.m.lora_dir, !r.m.mtp.is_empty(), r.m.spec_rounds, r.m.spec_drafted, r.m.spec_accepted)
+  })
+  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"slots\":${n.slots},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)},\"mtp\":${mtp_on},\"mtp_k\":${n.mtp_k},\"spec_rounds\":${rnds},\"spec_drafted\":${dr},\"spec_accepted\":${ac}"
 }
 
 fn (n: Q4Lm) id() -> Str { n.name }

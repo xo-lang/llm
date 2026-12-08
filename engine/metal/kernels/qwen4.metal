@@ -2696,3 +2696,296 @@ kernel void q4_flmerge_batch(device const float *po_all [[buffer(0)]], device co
   }
   *(device packed_float4 *)(out + ulong(b_idx) * heads * hd + ulong(r) * hd + d) = packed_float4(num / den);
 }
+
+// ---- Qwen4 Native MTP (Multi-Token Prediction) & Speculative Verification Kernels ----
+
+static inline ushort q4_f32_to_bf16(float f) {
+  uint u = as_type<uint>(f);
+  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort((u >> 16) | 0x0040u);
+  uint lsb = (u >> 16) & 1u;
+  return ushort((u + 0x7FFFu + lsb) >> 16);
+}
+
+// GPU BF16 -> MLX affine Q4/Q5/Q8 quantizer (group_size = 64, BF16 scales/biases, U32 weights).
+// One 32-lane SIMD threadgroup per (row o, group g).
+// Grid: (total_groups * 32, 1, 1), TG: (32, 1, 1). p = [rows, D_in, bits, gs]
+kernel void q4_quant_bf16_affine(device const ushort *src [[buffer(0)]],
+                                 device uchar *w_packed [[buffer(1)]],
+                                 device ushort *scales [[buffer(2)]],
+                                 device ushort *biases [[buffer(3)]],
+                                 constant uint *p [[buffer(30)]],
+                                 uint gid [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  uint rows = p[0], D_in = p[1], bits = p[2], gs = p[3];
+  uint n_groups = D_in / gs;
+  if (gid >= rows * n_groups) return;
+  uint o = gid / n_groups;
+  uint g = gid % n_groups;
+  uint k0 = g * gs;
+  const device ushort *srow = src + ulong(o) * ulong(D_in) + ulong(k0);
+  uint row_bytes = (bits == 8u) ? D_in : (bits == 4u) ? (D_in >> 1) : ((D_in >> 3) * 5u);
+  device uchar *wrow = w_packed + ulong(o) * ulong(row_bytes);
+  ulong goff = ulong(o) * ulong(n_groups) + ulong(g);
+
+  float vals[8];
+  uint n_it = (gs + 31u) >> 5;
+  float lmin = INFINITY, lmax = -INFINITY;
+  for (uint it = 0u; it < n_it; it++) {
+    uint j = it * 32u + lane;
+    if (j < gs) {
+      float v = bf(srow[j]);
+      vals[it] = v;
+      lmin = min(lmin, v);
+      lmax = max(lmax, v);
+    }
+  }
+  float gmin = simd_min(lmin);
+  float gmax = simd_max(lmax);
+  float qmax = float((1u << bits) - 1u);
+  ushort sb = q4_f32_to_bf16((gmax - gmin) / qmax);
+  ushort bb = q4_f32_to_bf16(gmin);
+  float sc = bf(sb);
+  float bi = bf(bb);
+  float inv_s = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  if (lane == 0u) {
+    scales[goff] = sb;
+    biases[goff] = bb;
+  }
+
+  threadgroup uchar qbuf[256];
+  for (uint it = 0u; it < n_it; it++) {
+    uint j = it * 32u + lane;
+    if (j < gs) {
+      float qf = clamp(rint((vals[it] - bi) * inv_s), 0.0f, qmax);
+      qbuf[j] = uchar(uint(qf));
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (bits == 8u) {
+    for (uint it = 0u; it < n_it; it++) {
+      uint j = it * 32u + lane;
+      if (j < gs) wrow[k0 + j] = qbuf[j];
+    }
+  } else if (bits == 4u) {
+    uint n_bytes = gs >> 1;
+    for (uint b = lane; b < n_bytes; b += 32u) {
+      uchar lo = qbuf[b * 2u] & 0xFu;
+      uchar hi = qbuf[b * 2u + 1u] & 0xFu;
+      wrow[(k0 >> 1) + b] = lo | uchar(hi << 4);
+    }
+  } else {
+    uint n_chunks = gs >> 3;
+    for (uint c = lane; c < n_chunks; c += 32u) {
+      uint base = c * 8u;
+      uint q0 = qbuf[base + 0u], q1 = qbuf[base + 1u], q2 = qbuf[base + 2u], q3 = qbuf[base + 3u];
+      uint q4 = qbuf[base + 4u], q5 = qbuf[base + 5u], q6 = qbuf[base + 6u], q7 = qbuf[base + 7u];
+      uint lo = q0 | (q1 << 5) | (q2 << 10) | (q3 << 15) | (q4 << 20) | (q5 << 25) | ((q6 & 3u) << 30);
+      uint hi = (q6 >> 2) | (q7 << 3);
+      device uchar *dst = wrow + ulong((k0 >> 3) + c) * 5ul;
+      dst[0] = uchar(lo & 0xFFu);
+      dst[1] = uchar((lo >> 8) & 0xFFu);
+      dst[2] = uchar((lo >> 16) & 0xFFu);
+      dst[3] = uchar((lo >> 24) & 0xFFu);
+      dst[4] = uchar(hi & 0xFFu);
+    }
+  }
+}
+
+// Full-width RMSNorm over D elements (used for pre_fc_norm_embedding [2048] and pre_fc_norm_hidden [8192]).
+// Weights have +1.0 pre-baked (GemmaRMSNorm).
+// Grid: gx = 32, gy = n, gw = 32. p = [D, eps]
+kernel void q4_rms_full(device const float *x [[buffer(0)]], device const ushort *w [[buffer(1)]],
+                        device float *out [[buffer(2)]], constant uint *p [[buffer(30)]],
+                        uint2 t [[thread_position_in_grid]]) {
+  uint D = p[0], row = t.y;
+  const device float *xr = x + ulong(row) * D;
+  device float *orow = out + ulong(row) * D;
+  float ss = 0.0f;
+  for (uint i = t.x * 4u; i < D; i += 128u) {
+    float4 v = ld4(xr + i);
+    ss += dot(v, v);
+  }
+  ss = simd_sum(ss);
+  float r = rsqrt(ss / float(D) + as_type<float>(p[1]));
+  for (uint i = t.x * 4u; i < D; i += 128u) {
+    *(device packed_float4 *)(orow + i) = packed_float4(ld4(xr + i) * r * qwbf4(w + i));
+  }
+}
+
+// Single-token 8-bit embedding lookup reading token id from GPU buffer `ids[idx]` (zero CPU sync between draft steps!).
+// Grid: gx = H. p = [H, idx]
+kernel void q4_emb8_from_buf(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                             device const ushort *b [[buffer(2)]], device const uint *ids [[buffer(3)]],
+                             device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
+                             uint i [[thread_position_in_grid]]) {
+  uint H = p[0], id = ids[p[1]];
+  uint words = H >> 2, grp_per = H >> 6;
+  uint wi = i >> 2, sub = (i & 3u) << 3;
+  uint grp = i >> 6;
+  uint v = (w[ulong(id) * words + wi] >> sub) & 255u;
+  out[i] = float(v) * bf(s[ulong(id) * grp_per + grp]) + bf(b[ulong(id) * grp_per + grp]);
+}
+
+// Fused shared fc_hidden across all hc=4 streams + unit-weight residual broadcast of fc_emb_out:
+// Reads fc_hidden [H, H] ONCE for all 4 streams!
+// out[c * H + row] = dot(W_fch[row], h_norm[c * H .. (c+1)*H]) + fc_e[row]
+// Grid: gx = 128, gy = (H + 3) / 4, gw = 128. p = [H, hc]
+kernel void q4_mtp_fch_add(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                           device const ushort *b [[buffer(2)]], device const float *h_norm [[buffer(3)]],
+                           device const float *fc_e [[buffer(4)]], device float *out [[buffer(5)]],
+                           constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  uint H = p[0], hc = p[1];
+  uint row = gt.y * 4u + sg;
+  if (row >= H) return;
+  uint words = H >> 2, grp_per = H >> 6, quads = words >> 2;
+  const device uint4 *w4 = (const device uint4 *)(w + ulong(row) * words);
+  const device ushort *sr = s + ulong(row) * grp_per;
+  const device ushort *br = b + ulong(row) * grp_per;
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  for (uint q = lane; q < quads; q += 32u) {
+    uint grp = q >> 2;
+    float sc = bf(sr[grp]), bi = bf(br[grp]);
+    uint4 v = w4[q];
+    uint base = q << 4;
+    float4 f0 = float4(float(v.x & 255u), float((v.x >> 8) & 255u), float((v.x >> 16) & 255u), float(v.x >> 24));
+    float4 f1 = float4(float(v.y & 255u), float((v.y >> 8) & 255u), float((v.y >> 16) & 255u), float(v.y >> 24));
+    float4 f2 = float4(float(v.z & 255u), float((v.z >> 8) & 255u), float((v.z >> 16) & 255u), float(v.z >> 24));
+    float4 f3 = float4(float(v.w & 255u), float((v.w >> 8) & 255u), float((v.w >> 16) & 255u), float(v.w >> 24));
+    // Stream 0
+    {
+      const device float *x = h_norm + base;
+      float4 x0 = ld4(x), x1 = ld4(x + 4u), x2 = ld4(x + 8u), x3 = ld4(x + 12u);
+      float4 sx4 = x0 + x1 + x2 + x3;
+      acc0 += (dot(f0, x0) + dot(f1, x1) + dot(f2, x2) + dot(f3, x3)) * sc + (sx4.x + sx4.y + sx4.z + sx4.w) * bi;
+    }
+    if (hc > 1u) {
+      const device float *x = h_norm + H + base;
+      float4 x0 = ld4(x), x1 = ld4(x + 4u), x2 = ld4(x + 8u), x3 = ld4(x + 12u);
+      float4 sx4 = x0 + x1 + x2 + x3;
+      acc1 += (dot(f0, x0) + dot(f1, x1) + dot(f2, x2) + dot(f3, x3)) * sc + (sx4.x + sx4.y + sx4.z + sx4.w) * bi;
+    }
+    if (hc > 2u) {
+      const device float *x = h_norm + 2u * H + base;
+      float4 x0 = ld4(x), x1 = ld4(x + 4u), x2 = ld4(x + 8u), x3 = ld4(x + 12u);
+      float4 sx4 = x0 + x1 + x2 + x3;
+      acc2 += (dot(f0, x0) + dot(f1, x1) + dot(f2, x2) + dot(f3, x3)) * sc + (sx4.x + sx4.y + sx4.z + sx4.w) * bi;
+    }
+    if (hc > 3u) {
+      const device float *x = h_norm + 3u * H + base;
+      float4 x0 = ld4(x), x1 = ld4(x + 4u), x2 = ld4(x + 8u), x3 = ld4(x + 12u);
+      float4 sx4 = x0 + x1 + x2 + x3;
+      acc3 += (dot(f0, x0) + dot(f1, x1) + dot(f2, x2) + dot(f3, x3)) * sc + (sx4.x + sx4.y + sx4.z + sx4.w) * bi;
+    }
+  }
+  acc0 = simd_sum(acc0);
+  acc1 = simd_sum(acc1);
+  acc2 = simd_sum(acc2);
+  acc3 = simd_sum(acc3);
+  if (lane == 0u) {
+    float fe = fc_e[row];
+    out[row] = acc0 + fe;
+    if (hc > 1u) out[H + row] = acc1 + fe;
+    if (hc > 2u) out[2u * H + row] = acc2 + fe;
+    if (hc > 3u) out[3u * H + row] = acc3 + fe;
+  }
+}
+
+// GPU argmax reduce writing directly to picks[dst_idx] (for single-commit K-step MTP drafting!).
+// Grid: gx = 32, gy = 1, gw = 32. p = [chunks, dst_idx]
+kernel void q4_argr_at(device const uint *part [[buffer(0)]], device uint *picks [[buffer(1)]],
+                       constant uint *p [[buffer(30)]], uint li [[thread_index_in_simdgroup]]) {
+  uint chunks = p[0], dst_idx = p[1];
+  float best = -INFINITY;
+  uint bi = 0xFFFFFFFFu;
+  for (uint c = li; c < chunks; c += 32u) {
+    float v = as_type<float>(part[c * 2u]);
+    uint idx = part[c * 2u + 1u];
+    if (v > best || (v == best && idx < bi)) { best = v; bi = idx; }
+  }
+  float mv = simd_max(best);
+  uint mi = simd_min(best == mv ? bi : 0xFFFFFFFFu);
+  if (li == 0u) picks[dst_idx] = mi;
+}
+
+// Non-destructive PLE dilated conv1d for speculative verify: reads st_in (const), writes updated
+// state after n tokens to st_out, and updates H[0..n-1, c] += gated + silu(conv).
+// Grid: gx = C. p = [C, p0, n]
+kernel void q4_ple_conv_v(device const float *gated [[buffer(0)]], device const float *normed [[buffer(1)]],
+                          device const float *st_in [[buffer(2)]], device float *st_out [[buffer(3)]],
+                          device const ushort *cw [[buffer(4)]], device float *H [[buffer(5)]],
+                          constant uint *p [[buffer(30)]], uint c [[thread_position_in_grid]]) {
+  uint C = p[0], p0 = p[1], n = p[2];
+  float ring[9];
+  for (uint k = 0u; k < 9u; k++) ring[k] = st_in[ulong(k) * C + c];
+  float w0 = bf(cw[c * 4u]), w1 = bf(cw[c * 4u + 1u]), w2 = bf(cw[c * 4u + 2u]), w3 = bf(cw[c * 4u + 3u]);
+  for (uint pp = 0u; pp < n; pp++) {
+    uint pos = p0 + pp;
+    uint s0 = pos % 9u, s1 = (pos + 3u) % 9u, s2 = (pos + 6u) % 9u;
+    float x0 = pos >= 9u ? ring[s0] : 0.0f;
+    float x1 = pos >= 6u ? ring[s1] : 0.0f;
+    float x2 = pos >= 3u ? ring[s2] : 0.0f;
+    uint idx = ulong(pp) * C + c;
+    float x3 = normed[idx];
+    float v = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
+    ring[s0] = x3;
+    H[idx] += gated[idx] + v / (1.0f + exp(-v));
+  }
+  for (uint k = 0u; k < 9u; k++) st_out[ulong(k) * C + c] = ring[k];
+}
+
+// Lightweight PLE conv1d state-only replay for partial acceptance (kept < nb): updates st in-place.
+// Grid: gx = C. p = [C, p0, kept]
+kernel void q4_ple_conv_replay(device const float *normed [[buffer(0)]], device float *st [[buffer(1)]],
+                               constant uint *p [[buffer(30)]], uint c [[thread_position_in_grid]]) {
+  uint C = p[0], p0 = p[1], kept = p[2];
+  for (uint pp = 0u; pp < kept; pp++) {
+    uint pos = p0 + pp;
+    st[ulong(pos % 9u) * C + c] = normed[ulong(pp) * C + c];
+  }
+}
+
+// QSA sparse attention with shared top-k blocks from MTP step 0 (`index_share_for_mtp_iteration`):
+// Attends to step 0's K selected blocks plus the open-group tail from `((sel_pos+1)/cr)*cr .. pos`.
+// Grid: gx = 32, gy = heads, gw = 32. p = [hd, heads, kvh, max_pos, K, cr, pos, sel_pos]
+kernel void q4_qsa_attend_shared(device const float *q [[buffer(0)]], device const half *k16 [[buffer(1)]],
+                                 device const half *v16 [[buffer(2)]], device const uint *sel_blk [[buffer(3)]],
+                                 device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
+                                 uint2 t [[thread_position_in_grid]]) {
+  uint hd = p[0], heads = p[1], kvh = p[2], max_pos = p[3], K = p[4], cr = p[5], pos = p[6], sel_pos = p[7];
+  uint h = t.y, kh = h / (heads / kvh);
+  const device float *qh = q + ulong(h) * hd;
+  const device half *kbase = k16 + ulong(kh) * max_pos * hd;
+  const device half *vbase = v16 + ulong(kh) * max_pos * hd;
+  float acc[8];
+  for (uint j = 0u; j < 8u; j++) acc[j] = 0.0f;
+  float m = -1e30f, l = 0.0f;
+  uint n_complete = (sel_pos + 1u) / cr;
+  uint tail_start = n_complete * cr;
+  uint n_tail = (pos + 1u > tail_start) ? (pos + 1u - tail_start) : 0u;
+  uint total = K * cr + n_tail;
+  for (uint idx = 0u; idx < total; idx++) {
+    uint kp = idx < K * cr ? sel_blk[idx / cr] * cr + (idx % cr) : tail_start + (idx - K * cr);
+    const device half *kr = kbase + ulong(kp) * hd;
+    float sc = 0.0f;
+    for (uint j = 0u; j < 8u; j++) {
+      uint i = j * 32u + t.x;
+      sc += qh[i] * float(kr[i]);
+    }
+    sc = simd_sum(sc);
+    float m_new = max(m, sc);
+    float alpha = exp(m - m_new);
+    float beta = exp(sc - m_new);
+    l = l * alpha + beta;
+    m = m_new;
+    const device half *vr = vbase + ulong(kp) * hd;
+    for (uint j = 0u; j < 8u; j++) {
+      uint i = j * 32u + t.x;
+      acc[j] = acc[j] * alpha + beta * float(vr[i]);
+    }
+  }
+  float inv = 1.0f / l;
+  device float *oh = out + ulong(h) * hd;
+  for (uint j = 0u; j < 8u; j++) oh[j * 32u + t.x] = acc[j] * inv;
+}

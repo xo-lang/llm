@@ -1,0 +1,251 @@
+// Unit & GPU kernel parity tests for Qwen4 Native MTP (q4_mtp.xo & qwen4.metal).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/quant
+use std/safetensors
+
+test "q4_bf16_add1_stats bakes +1.0 accurately for GemmaRMSNorm" {
+  var nb: NumBuf[BFloat16] = NumBuf.zeroed(4)
+  nb.set(0, BFloat16(Float32(-0.5)))
+  nb.set(1, BFloat16(Float32(0.0)))
+  nb.set(2, BFloat16(Float32(0.25)))
+  nb.set(3, BFloat16(Float32(1.5)))
+  let (out_b, mn, mx, mean) = q4_bf16_add1_stats(nb.freeze().as_bytes())
+  expect((mn - (-0.5)).abs() < 0.01)
+  expect((mx - 1.5).abs() < 0.01)
+  expect((mean - 0.3125).abs() < 0.01)
+  let ov = out_b.view[BFloat16]()
+  expect((Float(ov[0]) - 0.5).abs() < 0.01)
+  expect((Float(ov[1]) - 1.0).abs() < 0.01)
+  expect((Float(ov[2]) - 1.25).abs() < 0.01)
+  expect((Float(ov[3]) - 2.5).abs() < 0.01)
+}
+
+test "q4_write_aligned_safetensors enforces 64-byte alignment and round-trips" {
+  let path = "/tmp/xo_test_q4_mtp_align.safetensors"
+  let _ = os.fs.remove(path).ignore_err("clean old test file")
+  let t0 = Bytes.zeroed(6)
+  let t1 = Bytes.zeroed(130)
+  let tensors = [
+    Q4PackTensor{name: "a.weight", dtype: "BF16", shape: [3], data: t0},
+    Q4PackTensor{name: "b.weight", dtype: "BF16", shape: [65], data: t1},
+  ]
+  let total = q4_write_aligned_safetensors(os.fs, path, tensors, 64)?
+  expect(total > 136)
+  let sf = safetensors.load(os.fs, path)?
+  let ta = sf.get("a.weight") ?? fault("missing a.weight")
+  let tb = sf.get("b.weight") ?? fault("missing b.weight")
+  expect(ta.offset % 64 == 0)
+  expect(tb.offset % 64 == 0)
+  expect(ta.size == 6)
+  expect(tb.size == 130)
+  let _ = os.fs.remove(path).ignore_err("clean test file")
+}
+
+test "q4_resolve_mtp_path handles off, explicit path, and sidecar discovery" {
+  let d = "/tmp/xo_test_q4_mtp_resolve"
+  let _ = os.fs.remove_all(d).ignore_err("clean dir")
+  os.fs.create_dir_all(d)?
+  expect(q4_resolve_mtp_path(os.fs, d, "0") == "")
+  expect(q4_resolve_mtp_path(os.fs, d, "off") == "")
+  expect(q4_resolve_mtp_path(os.fs, d, "/custom/mtp.safetensors") == "/custom/mtp.safetensors")
+  expect(q4_resolve_mtp_path(os.fs, d, "1") == "")
+  os.fs.write("${d}/mtp.safetensors", Bytes.zeroed(8))?
+  expect(q4_resolve_mtp_path(os.fs, d, "1") == "${d}/mtp.safetensors")
+  let _ = os.fs.remove_all(d).ignore_err("clean dir")
+}
+
+test "q4_quant_bf16_affine GPU quantizer matches affine dequant for Q8, Q5, and Q4" {
+  let src = "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
+  let k_quant = mk_kernel(src, "q4_quant_bf16_affine")?
+  let rows = 4
+  let d_in = 128
+  let gs = 64
+  var nb: NumBuf[BFloat16] = NumBuf.zeroed(rows * d_in)
+  var ref_f: List[Float] = []
+  for r in 0..rows {
+    for c in 0..d_in {
+      let val = Float(((r * 37 + c * 13) % 101) - 50) * 0.04
+      let bf = BFloat16(Float32(val))
+      nb.set(r * d_in + c, bf)
+      ref_f.push(Float(bf))
+    }
+  }
+  let raw_bf16 = nb.freeze().as_bytes()
+  for (bits, tol) in [(8, 0.04), (5, 0.18), (4, 0.35)] {
+    let (wb, sb, bb) = q4_gpu_quant_bf16(k_quant, raw_bf16, rows, d_in, bits, gs)?
+    let deq = quant.dequantize_affine_f64(wb, sb, bb, rows, d_in, bits, gs) ?? e => fault("${e}")
+    var worst = 0.0
+    for idx in 0..ref_f.len() {
+      let err = (deq[idx] - ref_f[idx]).abs()
+      if err > worst { worst = err }
+    }
+    expect(worst < tol)
+  }
+  mg.xg_free(k_quant)
+}
+
+test "q4_mtp_fch_add and q4_rms_full GPU parity against exact CPU reference" {
+  let src = "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
+  let k_quant = mk_kernel(src, "q4_quant_bf16_affine")?
+  let k_rms = mk_kernel(src, "q4_rms_full")?
+  let k_fch = mk_kernel(src, "q4_mtp_fch_add")?
+
+  let h = 64
+  let hc = 4
+  let hc_dim = hc * h
+
+  // 1. Test q4_rms_full on hc_dim=256
+  var x_in: List[Float32] = []
+  var w_nb: NumBuf[BFloat16] = NumBuf.zeroed(hc_dim)
+  var w_f: List[Float] = []
+  var ss = 0.0
+  for i in 0..hc_dim {
+    let xv = Float(((i * 19) % 41) - 20) * 0.1
+    let wv = BFloat16(Float32(0.8 + Float(i % 7) * 0.05))
+    x_in.push(Float32(xv))
+    w_nb.set(i, wv)
+    w_f.push(Float(wv))
+    ss += xv * xv
+  }
+  let r_inv = 1.0 / (ss / Float(hc_dim) + 0.000001).sqrt()
+  let bx = mg.xg_buffer(view_of(x_in).as_bytes())
+  let bw_rms = mg.xg_buffer(w_nb.freeze().as_bytes())
+  let bo_rms = scratch(hc_dim)?
+  mg.xg_begin()
+  let _r1 = kadd(k_rms, [bx, bw_rms, bo_rms], 32, 1, 32, [u(hc_dim), fbits(0.000001)])
+  expect(mg.xg_commit() >= 0)
+  let got_rms = mg.xg_read(bo_rms).view[Float32]()
+  for i in 0..hc_dim {
+    let want = Float(x_in[i]) * r_inv * w_f[i]
+    expect((Float(got_rms[i]) - want).abs() < 0.001)
+  }
+
+  // 2. Test q4_mtp_fch_add across 4 streams + fc_e broadcast
+  var w_mat_nb: NumBuf[BFloat16] = NumBuf.zeroed(h * h)
+  for r in 0..h {
+    for c in 0..h {
+      w_mat_nb.set(r * h + c, BFloat16(Float32(Float(((r * 11 + c * 7) % 29) - 14) * 0.03)))
+    }
+  }
+  let (qw, qs, qb) = q4_gpu_quant_bf16(k_quant, w_mat_nb.freeze().as_bytes(), h, h, 8, 64)?
+  let w_deq = quant.dequantize_affine_f64(qw, qs, qb, h, h, 8, 64) ?? e => fault("${e}")
+  var fc_e: List[Float32] = []
+  for r in 0..h { fc_e.push(Float32(Float(r) * 0.02 - 0.5)) }
+
+  let bqw = mg.xg_buffer(qw)
+  let bqs = mg.xg_buffer(qs)
+  let bqb = mg.xg_buffer(qb)
+  let bfce = mg.xg_buffer(view_of(fc_e).as_bytes())
+  let bout = scratch(hc_dim)?
+  mg.xg_begin()
+  let _r2 = kadd(k_fch, [bqw, bqs, bqb, bo_rms, bfce, bout], 128, (h + 3) / 4, 128, [u(h), u(hc)])
+  expect(mg.xg_commit() >= 0)
+  let got_out = mg.xg_read(bout).view[Float32]()
+  for c in 0..hc {
+    for r in 0..h {
+      var dot = 0.0
+      for k in 0..h {
+        dot += w_deq[r * h + k] * Float(got_rms[c * h + k])
+      }
+      let want = dot + Float(fc_e[r])
+      expect((Float(got_out[c * h + r]) - want).abs() < 0.002)
+    }
+  }
+
+  for handle in [bx, bw_rms, bo_rms, bqw, bqs, bqb, bfce, bout, k_quant, k_rms, k_fch] {
+    mg.xg_free(handle)
+  }
+}
+
+test "q4_ple_conv_v and q4_ple_conv_replay match sequential q4_ple_conv exactly" {
+  let src = "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
+  let k_seq = mk_kernel(src, "q4_ple_conv")?
+  let k_ver = mk_kernel(src, "q4_ple_conv_v")?
+  let k_rep = mk_kernel(src, "q4_ple_conv_replay")?
+
+  let c_dim = 32
+  let nb = 4
+  let kept = 2
+  let p0 = 5
+
+  var cw_nb: NumBuf[BFloat16] = NumBuf.zeroed(c_dim * 4)
+  for i in 0..(c_dim * 4) { cw_nb.set(i, BFloat16(Float32(Float((i % 9) - 4) * 0.1))) }
+  var st0_f: List[Float32] = []
+  for i in 0..(9 * c_dim) { st0_f.push(Float32(Float((i % 13) - 6) * 0.05)) }
+  var gated_f: List[Float32] = []
+  var norm_f: List[Float32] = []
+  var h0_f: List[Float32] = []
+  for i in 0..(nb * c_dim) {
+    gated_f.push(Float32(Float((i % 11) - 5) * 0.07))
+    norm_f.push(Float32(Float((i % 17) - 8) * 0.06))
+    h0_f.push(Float32(Float((i % 7) - 3) * 0.12))
+  }
+
+  let bcw = mg.xg_buffer(cw_nb.freeze().as_bytes())
+  let bgated = mg.xg_buffer(view_of(gated_f).as_bytes())
+  let bnorm = mg.xg_buffer(view_of(norm_f).as_bytes())
+
+  // 1. Run non-destructive verify for nb=4
+  let bst_in = mg.xg_buffer(view_of(st0_f).as_bytes())
+  let bst_out = scratch(9 * c_dim)?
+  let bh_ver = mg.xg_buffer(view_of(h0_f).as_bytes())
+  mg.xg_begin()
+  run_plain(k_ver, [bgated, bnorm, bst_in, bst_out, bcw, bh_ver], c_dim, [u(c_dim), u(p0), u(nb)])
+  expect(mg.xg_commit() >= 0)
+
+  // Verify st_in was untouched!
+  let st_after = mg.xg_read(bst_in).view[Float32]()
+  for i in 0..(9 * c_dim) {
+    expect((Float(st_after[i]) - Float(st0_f[i])).abs() < 0.000001)
+  }
+
+  // 2. Compare full nb=4 state and H against sequential q4_ple_conv
+  let bst_seq = mg.xg_buffer(view_of(st0_f).as_bytes())
+  let bh_seq = mg.xg_buffer(view_of(h0_f).as_bytes())
+  let g_alias = mg.xg_alias()
+  let n_alias = mg.xg_alias()
+  let h_alias = mg.xg_alias()
+  for pp in 0..nb {
+    mg.xg_point_at(g_alias, bgated, pp * c_dim * 4)
+    mg.xg_point_at(n_alias, bnorm, pp * c_dim * 4)
+    mg.xg_point_at(h_alias, bh_seq, pp * c_dim * 4)
+    mg.xg_begin()
+    run_plain(k_seq, [g_alias, n_alias, bst_seq, bcw, h_alias], c_dim, [u(c_dim), u(p0 + pp)])
+    expect(mg.xg_commit() >= 0)
+  }
+  let hv_v = mg.xg_read(bh_ver).view[Float32]()
+  let hs_v = mg.xg_read(bh_seq).view[Float32]()
+  for i in 0..(nb * c_dim) {
+    expect((Float(hv_v[i]) - Float(hs_v[i])).abs() < 0.00001)
+  }
+  let sv_v = mg.xg_read(bst_out).view[Float32]()
+  let ss_v = mg.xg_read(bst_seq).view[Float32]()
+  for i in 0..(9 * c_dim) {
+    expect((Float(sv_v[i]) - Float(ss_v[i])).abs() < 0.00001)
+  }
+
+  // 3. Compare partial-accept replay (kept=2) against 2 sequential steps
+  mg.xg_begin()
+  run_plain(k_rep, [bnorm, bst_in], c_dim, [u(c_dim), u(p0), u(kept)])
+  expect(mg.xg_commit() >= 0)
+  let bst_seq2 = mg.xg_buffer(view_of(st0_f).as_bytes())
+  let bh_seq2 = mg.xg_buffer(view_of(h0_f).as_bytes())
+  for pp in 0..kept {
+    mg.xg_point_at(g_alias, bgated, pp * c_dim * 4)
+    mg.xg_point_at(n_alias, bnorm, pp * c_dim * 4)
+    mg.xg_point_at(h_alias, bh_seq2, pp * c_dim * 4)
+    mg.xg_begin()
+    run_plain(k_seq, [g_alias, n_alias, bst_seq2, bcw, h_alias], c_dim, [u(c_dim), u(p0 + pp)])
+    expect(mg.xg_commit() >= 0)
+  }
+  let srep_v = mg.xg_read(bst_in).view[Float32]()
+  let sseq2_v = mg.xg_read(bst_seq2).view[Float32]()
+  for i in 0..(9 * c_dim) {
+    expect((Float(srep_v[i]) - Float(sseq2_v[i])).abs() < 0.00001)
+  }
+
+  for handle in [bcw, bgated, bnorm, bst_in, bst_out, bh_ver, bst_seq, bh_seq, bst_seq2, bh_seq2, k_seq, k_ver, k_rep] {
+    mg.xg_free(handle)
+  }
+}

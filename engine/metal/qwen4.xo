@@ -396,6 +396,16 @@ struct Q4 {
   gpu_us: Int = 0
   b_gpu_us: Int = 0
   runs: Int = 0
+  // Native MTP (Multi-Token Prediction) & speculative verification state
+  mtp: List[Q4MTP] = []
+  vt: List[Q4Verify] = []
+  spec_rounds: Int = 0
+  spec_drafted: Int = 0
+  spec_accepted: Int = 0
+  mtp_draft_us: Int = 0
+  mtp_verify_us: Int = 0
+  mtp_feed_us: Int = 0
+  mtp_pos_shift: Int = 0
 }
 
 fn q4_jint(v: json.Value, key: Str, def: Int) -> Int {
@@ -1199,7 +1209,7 @@ fn (var m: Q4) ensure_slots(want: Int) -> Bool {
       mark: -1,
     })
   }
-  true
+  m.mtp_ensure_slots(target)
 }
 
 // Switch active conversation slot via O(layers) handle swap (0 bytes copied).
@@ -1238,6 +1248,7 @@ fn (var m: Q4) bind(slot: Int) {
   m.ple_tabs.sprev1 = s.sprev1
   m.mark = s.mark
   m.active_slot = slot
+  m.mtp_bind(slot)
 }
 
 // Whether `step_many` will execute the true batched GPU path (writing `b_logits[0..n-1, 0..vocab-1]`).
@@ -1309,6 +1320,7 @@ fn (var m: Q4) copy_slot(src: Int, dst: Int, from_mark: Bool, kv_len: Int) -> Bo
   ds_slot.sprev1 = p1
   ds_slot.mark = clamped_kv
   m.slots[dst] = ds_slot
+  m.mtp_copy_slot(src, dst, clamped_kv)
   if m.active_slot == dst {
     m.ple_tabs.prev0 = p0
     m.ple_tabs.prev1 = p1
@@ -2120,6 +2132,16 @@ fn q4_ids(os: Os, dir: Str, list: Str, max_tokens: Int) -> () ! Str {
     let np = m.load_lora(os.fs, lora_dir)?
     os.stdio.println("q4: loaded LoRA ${lora_dir} (r=${m.lora_rank}, pairs=${np})")
   }
+  let mtp_env = os.env.get("XO_Q4_MTP") ?? ""
+  let mtp_k = Int.parse(os.env.get("XO_Q4_MTP_K") ?? "") ?? 2
+  if !mtp_env.is_empty() && mtp_env != "0" {
+    let mtp_path = q4_resolve_mtp_path(os.fs, dir, mtp_env)
+    if mtp_path != "" {
+      let mtp = load_q4_mtp(os.fs, m, mtp_path)?
+      m.mtp.push(mtp)
+      os.stdio.println("q4: loaded MTP ${mtp_path} (${mtp.bytes / 1048576} MB, K=${mtp_k})")
+    }
+  }
   // Warm up 1 token
   let _w = m.step(0, 0)
   m.reset()
@@ -2127,23 +2149,39 @@ fn q4_ids(os: Os, dir: Str, list: Str, max_tokens: Int) -> () ! Str {
   m.b_gpu_us = 0
 
   let t0 = os.clock.now()
-  var tok = if ids.len() > 1 { m.run_many(ids, 0, 512) } else { m.step(ids[0], 0) }
+  var tok = if !m.mtp.is_empty() {
+    m.prefill_with_mtp(ids, 0)
+  } else if ids.len() > 1 {
+    m.run_many(ids, 0, 512)
+  } else {
+    m.step(ids[0], 0)
+  }
   let pp_us = os.clock.since(t0).micros()
   if tok < 0 { return Err("prefill failed: ${mg.xg_last_error()}") }
 
   var out: List[Int] = [tok]
   let t1 = os.clock.now()
-  for i in 1..max_tokens {
-    tok = m.step(tok, ids.len() + i - 1)
-    if tok < 0 { return Err("step ${i} failed: ${mg.xg_last_error()}") }
-    out.push(tok)
+  if !m.mtp.is_empty() && mtp_k > 0 {
+    out = m.gen_mtp_greedy(tok, ids.len(), max_tokens, mtp_k)
+  } else {
+    for i in 1..max_tokens {
+      tok = m.step(tok, ids.len() + i - 1)
+      if tok < 0 { return Err("step ${i} failed: ${mg.xg_last_error()}") }
+      out.push(tok)
+    }
   }
   let tg_us = os.clock.since(t1).micros()
   let pp_tps = Float(ids.len()) * 1000000.0 / Float(if pp_us > 0 { pp_us } else { 1 })
   let tg_n = if max_tokens > 1 { max_tokens - 1 } else { 1 }
   let tg_tps = Float(tg_n) * 1000000.0 / Float(if tg_us > 0 { tg_us } else { 1 })
   os.stdio.println("OUT ${out}")
-  os.stdio.println("pp=${ids.len()} (${pp_us / 1000}ms, ${pp_tps} tok/s) | tg=${tg_n} (${tg_us / 1000}ms, ${tg_tps} tok/s) | peak=${mg.xg_peak_footprint() / 1048576}MB")
+  if !m.mtp.is_empty() && m.spec_rounds > 0 {
+    let acc_pct = Float(m.spec_accepted) * 100.0 / Float(if m.spec_drafted > 0 { m.spec_drafted } else { 1 })
+    let avg_emit = Float(m.spec_accepted + m.spec_rounds) / Float(m.spec_rounds)
+    os.stdio.println("pp=${ids.len()} (${pp_us / 1000}ms, ${pp_tps} tok/s) | tg=${tg_n} (${tg_us / 1000}ms, ${tg_tps} tok/s) | mtp acc=${acc_pct}% (${avg_emit} tok/rnd) | peak=${mg.xg_peak_footprint() / 1048576}MB")
+  } else {
+    os.stdio.println("pp=${ids.len()} (${pp_us / 1000}ms, ${pp_tps} tok/s) | tg=${tg_n} (${tg_us / 1000}ms, ${tg_tps} tok/s) | peak=${mg.xg_peak_footprint() / 1048576}MB")
+  }
   Ok(())
 }
 
