@@ -1,0 +1,133 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// xo:kernel bwd_attn_dkv
+
+// Causal GQA attention backward (Step B: dK and dV):
+// Dispatch: gx = Hkv, gy = T, gz = 1 (1 workgroup per (s, hkv)).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { float k[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { float v[]; };
+layout(set = 0, binding = 3) readonly buffer BufDO { float d_o[]; };
+layout(set = 0, binding = 4) readonly buffer BufDVec { float d_vec[]; };
+layout(set = 0, binding = 5) readonly buffer BufLse { float lse_v[]; };
+layout(set = 0, binding = 6) buffer BufDK { float dk[]; };
+layout(set = 0, binding = 7) buffer BufDV { float dv[]; };
+
+layout(push_constant) uniform Params {
+  uint T;
+  uint Hq;
+  uint Hkv;
+  uint D;
+  uint scale_bits;
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float val) {
+  float s = subgroupAdd(val);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  float res = s_red[0];
+  barrier();
+  return res;
+}
+
+void main() {
+  uint hkv = gl_WorkGroupID.x;
+  uint s = gl_WorkGroupID.y;
+  if (hkv >= p.Hkv || s >= p.T) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint D = p.D;
+  uint chunks = (D + 63u) >> 6u;
+  uint g_ratio = p.Hq / p.Hkv;
+  uint kv_off = (s * p.Hkv + hkv) * D;
+  float scale = uintBitsToFloat(p.scale_bits);
+
+  if (D <= 512u) {
+    float kr[8];
+    float vr[8];
+    float dkr[8];
+    float dvr[8];
+    for (uint c = 0u; c < chunks; c++) {
+      uint d = c * 64u + tid;
+      kr[c] = (d < D) ? k[kv_off + d] : 0.0;
+      vr[c] = (d < D) ? v[kv_off + d] : 0.0;
+      dkr[c] = 0.0;
+      dvr[c] = 0.0;
+    }
+    for (uint g = 0u; g < g_ratio; g++) {
+      uint hq = hkv * g_ratio + g;
+      for (uint t = s; t < p.T; t++) {
+        uint q_id = t * p.Hq + hq;
+        uint q_off = q_id * D;
+        float lse = lse_v[q_id];
+        float di = d_vec[q_id];
+        float dot_qk = 0.0;
+        float dot_dov = 0.0;
+        for (uint c = 0u; c < chunks; c++) {
+          uint d = c * 64u + tid;
+          if (d < D) {
+            dot_qk += q[q_off + d] * kr[c];
+            dot_dov += d_o[q_off + d] * vr[c];
+          }
+        }
+        float prob = exp(wg_sum(dot_qk) * scale - lse);
+        float dp = wg_sum(dot_dov);
+        float ds = prob * (dp - di) * scale;
+        for (uint c = 0u; c < chunks; c++) {
+          uint d = c * 64u + tid;
+          if (d < D) {
+            dvr[c] += prob * d_o[q_off + d];
+            dkr[c] += ds * q[q_off + d];
+          }
+        }
+      }
+    }
+    for (uint c = 0u; c < chunks; c++) {
+      uint d = c * 64u + tid;
+      if (d < D) {
+        dk[kv_off + d] = dkr[c];
+        dv[kv_off + d] = dvr[c];
+      }
+    }
+    return;
+  }
+
+  // Fallback for D > 512
+  for (uint d = tid; d < D; d += 64u) {
+    dk[kv_off + d] = 0.0;
+    dv[kv_off + d] = 0.0;
+  }
+  for (uint g = 0u; g < g_ratio; g++) {
+    uint hq = hkv * g_ratio + g;
+    for (uint t = s; t < p.T; t++) {
+      uint q_id = t * p.Hq + hq;
+      uint q_off = q_id * D;
+      float lse = lse_v[q_id];
+      float di = d_vec[q_id];
+      float dot_qk = 0.0;
+      float dot_dov = 0.0;
+      for (uint d = tid; d < D; d += 64u) {
+        dot_qk += q[q_off + d] * k[kv_off + d];
+        dot_dov += d_o[q_off + d] * v[kv_off + d];
+      }
+      float prob = exp(wg_sum(dot_qk) * scale - lse);
+      float dp = wg_sum(dot_dov);
+      float ds = prob * (dp - di) * scale;
+      for (uint d = tid; d < D; d += 64u) {
+        dv[kv_off + d] += prob * d_o[q_off + d];
+        dk[kv_off + d] += ds * q[q_off + d];
+      }
+    }
+  }
+}

@@ -1,0 +1,1255 @@
+// Dense transformer LoRA SFT training engine and CLI for Vulkan SPIR-V compute shaders.
+// Supports safetensors HF checkpoints (single-file or sharded, BF16 / F32 / F16),
+// pre-tokenized or chat/text JSONL datasets via engine/chat, activation checkpointing,
+// chunked LM-head loss, global L2 norm clipping, AdamW / LoRA+, validation eval, and
+// MLX/PEFT-compatible `adapters.safetensors` + `adapter_config.json` export.
+use c "xovulkan.h" link "libxovulkan.a" as vk
+use std/json
+use std/safetensors
+use github.com/xo-lang/llm/engine/chat
+
+const VK_LM_CHUNK = 256
+
+struct VkDenseTrainConfig {
+  hidden: Int
+  layers: Int
+  heads: Int
+  kv_heads: Int
+  head_dim: Int
+  inter: Int
+  vocab: Int
+  max_len: Int
+  rank: Int
+  eps: Float
+  theta: Float
+  scale: Float
+  tie_emb: Bool
+}
+
+struct VkNamedLora {
+  name: Str
+  p: VkLoraParam
+}
+
+struct VkDenseTrainLayer {
+  q: VkBaseWeight
+  k: VkBaseWeight
+  v: VkBaseWeight
+  o: VkBaseWeight
+  gate: VkBaseWeight
+  up: VkBaseWeight
+  down: VkBaseWeight
+  norm1: Int
+  norm2: Int
+  lq: VkNamedLora
+  lk: VkNamedLora
+  lv: VkNamedLora
+  lo: VkNamedLora
+  lgate: VkNamedLora
+  lup: VkNamedLora
+  ldown: VkNamedLora
+}
+
+struct VkDenseTrainModel {
+  cfg: VkDenseTrainConfig
+  tk: VkTrainKernels
+  emb: VkBaseWeight
+  lm_head: VkBaseWeight
+  final_norm: Int
+  layers: List[VkDenseTrainLayer]
+  layer_x_in: List[Int]
+  last_x_in: Int
+  // Batch input/loss buffers
+  ids_buf: Int
+  targets_buf: Int
+  mask_buf: Int
+  losses_buf: Int
+  // Forward / recompute scratch
+  s_n1: Int
+  s_q: Int
+  s_k: Int
+  s_v: Int
+  s_att: Int
+  s_o: Int
+  s_h: Int
+  s_n2: Int
+  s_g: Int
+  s_u: Int
+  s_m: Int
+  s_final_norm: Int
+  s_logits: Int
+  // Backward scratch
+  b_dx: Int
+  b_dh: Int
+  b_dn: Int
+  b_dq: Int
+  b_dq_rot: Int
+  b_dk: Int
+  b_dk_rot: Int
+  b_dv: Int
+  b_datt: Int
+  b_dg: Int
+  b_du: Int
+  b_dm: Int
+  b_dvec: Int
+  b_lse: Int
+  b_dlogits: Int
+  b_sq_norms: Int
+  // Aliases for chunked lm_head + cross-entropy
+  al_norm: Int
+  al_bn: Int
+  al_tgt: Int
+  al_mask: Int
+  al_loss: Int
+}
+
+struct VkTokenSample {
+  ids: List[Int]
+  targets: List[Int]
+  mask: List[Float]
+}
+
+fn j_num_opt(v: json.Value, key: Str) -> Float? {
+  match v.get(key) {
+    Some(json.Value.Int(n)) => Some(Float(n))
+    Some(json.Value.Num(n)) => Some(n)
+    _ => None
+  }
+}
+
+fn j_num_req(v: json.Value, key: Str) -> Float ! Str {
+  match j_num_opt(v, key) {
+    Some(x) => Ok(x)
+    None => Err("config.json: missing number ${key}")
+  }
+}
+
+fn j_str_or(v: json.Value, key: Str, def: Str) -> Str {
+  match v.get(key) {
+    Some(json.Value.Str(s)) => s
+    _ => def
+  }
+}
+
+fn parse_vk_train_config(c: json.Value, max_len: Int, rank: Int, alpha: Float) -> VkDenseTrainConfig ! Str {
+  let mt = j_str_or(c, "model_type", "llama")
+  if mt != "llama" && mt != "mistral" {
+    return Err("vulkan train-lora currently supports llama/mistral safetensors checkpoints (got model_type=${mt})")
+  }
+  let hidden = Int(j_num_req(c, "hidden_size")?)
+  let layers = Int(j_num_req(c, "num_hidden_layers")?)
+  let heads = Int(j_num_req(c, "num_attention_heads")?)
+  let kv_heads = match j_num_opt(c, "num_key_value_heads") {
+    Some(x) => Int(x)
+    None => heads
+  }
+  let head_dim = match j_num_opt(c, "head_dim") {
+    Some(x) => Int(x)
+    None => hidden / heads
+  }
+  let inter = Int(j_num_req(c, "intermediate_size")?)
+  let vocab = Int(j_num_req(c, "vocab_size")?)
+  let eps = j_num_opt(c, "rms_norm_eps") ?? 0.00001
+  let theta = j_num_opt(c, "rope_theta") ?? 10000.0
+  let tie_emb = match c.get("tie_word_embeddings") {
+    Some(json.Value.Bool(b)) => b
+    _ => false
+  }
+  if rank < 1 || max_len < 2 || hidden < 1 || layers < 1 || heads < 1 || kv_heads < 1 || head_dim < 2 {
+    return Err("invalid model or training dimensions")
+  }
+  Ok(VkDenseTrainConfig{
+    hidden: hidden,
+    layers: layers,
+    heads: heads,
+    kv_heads: kv_heads,
+    head_dim: head_dim,
+    inter: inter,
+    vocab: vocab,
+    max_len: max_len,
+    rank: rank,
+    eps: eps,
+    theta: theta,
+    scale: alpha / Float(rank),
+    tie_emb: tie_emb,
+  })
+}
+
+fn open_vk_safetensors_shards(fs: Fs, dir: Str) -> (List[safetensors.File], Map[Str, Int]) ! Str uses fs.read {
+  let single = "${dir}/model.safetensors"
+  let has_single = match fs.exists(single) {
+    Ok(b) => b
+    Err(_) => false
+  }
+  if has_single {
+    let f = safetensors.load(fs, single) ?? e => return Err("load ${single}: ${e.display()}")
+    var wmap: Map[Str, Int] = {}
+    for t in f.tensors {
+      wmap.put(t.name, 0)
+    }
+    return Ok(([f], wmap))
+  }
+  let idx_path = "${dir}/model.safetensors.index.json"
+  let idx_txt = fs.read_text(idx_path) ?? e => return Err("open ${single} or ${idx_path}: ${e}")
+  let idx_json = json.parse_value(idx_txt) ?? e => return Err("parse ${idx_path}: ${e}")
+  let wm = match idx_json.get("weight_map") {
+    Some(json.Value.Object(m)) => m
+    _ => return Err("${idx_path}: missing weight_map object")
+  }
+  var shard_ids: Map[Str, Int] = {}
+  var files: List[safetensors.File] = []
+  var wmap: Map[Str, Int] = {}
+  for (tname, shard_val) in wm {
+    let shard_rel = match shard_val {
+      json.Value.Str(s) => s
+      _ => continue
+    }
+    let sid = match shard_ids.get(shard_rel) {
+      Some(i) => i
+      None => {
+        let spath = "${dir}/${shard_rel}"
+        let sf = safetensors.load(fs, spath) ?? e => return Err("load ${spath}: ${e.display()}")
+        let ni = files.len()
+        files.push(sf)
+        shard_ids.put(shard_rel, ni)
+        ni
+      }
+    }
+    wmap.put(tname, sid)
+  }
+  Ok((files, wmap))
+}
+
+fn find_vk_tensor(files: List[safetensors.File], wmap: Map[Str, Int], name: Str) -> (safetensors.File, safetensors.Tensor)? {
+  let sid = wmap.get(name)?
+  let sf = files[sid]
+  let t = sf.get(name)?
+  Some((sf, t))
+}
+
+fn upload_vk_base_weight(
+  fs: Fs,
+  files: List[safetensors.File],
+  wmap: Map[Str, Int],
+  name: Str,
+) -> VkBaseWeight ! Str uses (fs.read, ffi) {
+  let (sf, t) = find_vk_tensor(files, wmap, name) ?? return Err("missing tensor ${name}")
+  if t.dtype == "BF16" {
+    let raw = sf.mapped(fs, t) ?? e => return Err("map ${name}: ${e.display()}")
+    let h = vk.xv_buffer(raw)
+    if h == 0 {
+      return Err("xv_buffer(${name}): ${vk.xv_last_error()}")
+    }
+    return Ok(VkBaseWeight{handle: h, is_bf16: true})
+  }
+  if t.dtype == "F32" {
+    let raw = sf.mapped(fs, t) ?? e => return Err("map ${name}: ${e.display()}")
+    let h = vk.xv_buffer(raw)
+    if h == 0 {
+      return Err("xv_buffer(${name}): ${vk.xv_last_error()}")
+    }
+    return Ok(VkBaseWeight{handle: h, is_bf16: false})
+  }
+  if t.dtype == "F16" {
+    let vals = sf.floats(t) ?? e => return Err("decode ${name}: ${e.display()}")
+    let h = upload_f32(vals)?
+    return Ok(VkBaseWeight{handle: h, is_bf16: false})
+  }
+  Err("${name}: unsupported dtype ${t.dtype} (expected BF16, F32, or F16)")
+}
+
+fn upload_vk_norm_f32(
+  files: List[safetensors.File],
+  wmap: Map[Str, Int],
+  name: Str,
+) -> Int ! Str uses ffi {
+  let (sf, t) = find_vk_tensor(files, wmap, name) ?? return Err("missing tensor ${name}")
+  let vals = sf.floats(t) ?? e => return Err("decode ${name}: ${e.display()}")
+  upload_f32(vals)
+}
+
+fn init_vk_lora_weights(d_in: Int, d_out: Int, rank: Int, seed: Int) -> (List[Float32], List[Float32]) {
+  let bound = 1.0 / Float(d_in).sqrt()
+  var st = if seed == 0 { 1337 } else { seed % 2147483648 }
+  if st < 0 {
+    st = -st
+  }
+  var a_vals: List[Float32] = List.with_capacity(d_in * rank)
+  for _ in 0..(d_in * rank) {
+    st = (st * 1103515245 + 12345) % 2147483648
+    let u = Float(st) / 2147483648.0 * 2.0 - 1.0
+    a_vals.push(Float32(u * bound))
+  }
+  var b_vals: List[Float32] = List.with_capacity(rank * d_out)
+  for _ in 0..(rank * d_out) {
+    b_vals.push(Float32(0.0))
+  }
+  (a_vals, b_vals)
+}
+
+fn new_vk_named_lora(
+  name: Str,
+  d_in: Int,
+  d_out: Int,
+  rank: Int,
+  scale: Float,
+  max_len: Int,
+  seed: Int,
+) -> VkNamedLora ! Str uses ffi {
+  let (ia, ib) = init_vk_lora_weights(d_in, d_out, rank, seed)
+  let p = vk_lora_param_new(d_in, d_out, rank, scale, max_len, ia, ib)?
+  Ok(VkNamedLora{name: name, p: p})
+}
+
+fn load_vk_dense_checkpoint(
+  fs: Fs,
+  model_dir: Str,
+  max_len: Int,
+  rank: Int,
+  alpha: Float,
+  seed: Int,
+) -> VkDenseTrainModel ! Str uses (fs.read, ffi) {
+  let cfg_text = fs.read_text("${model_dir}/config.json") ?? e => return Err("read config.json: ${e}")
+  let cfg_json = json.parse_value(cfg_text) ?? e => return Err("parse config.json: ${e}")
+  var cfg = parse_vk_train_config(cfg_json, max_len, rank, alpha)?
+  let (files, wmap) = open_vk_safetensors_shards(fs, model_dir)?
+
+  let emb = upload_vk_base_weight(fs, files, wmap, "model.embed_tokens.weight")?
+  let has_head = find_vk_tensor(files, wmap, "lm_head.weight").is_some()
+  let lm_head = if has_head {
+    cfg.tie_emb = false
+    upload_vk_base_weight(fs, files, wmap, "lm_head.weight")?
+  } else {
+    cfg.tie_emb = true
+    emb
+  }
+  let final_norm = upload_vk_norm_f32(files, wmap, "model.norm.weight")?
+  let tk = load_vk_train_kernels()?
+
+  let h = cfg.hidden
+  let q_dim = cfg.heads * cfg.head_dim
+  let kv_dim = cfg.kv_heads * cfg.head_dim
+  let inter = cfg.inter
+
+  var layers: List[VkDenseTrainLayer] = []
+  var layer_x_in: List[Int] = []
+  var cur_seed = seed * 997 + 17
+  for i in 0..cfg.layers {
+    let pfx = "model.layers.${i}."
+    if find_vk_tensor(files, wmap, pfx + "self_attn.q_proj.bias").is_some() {
+      return Err("${pfx}self_attn.q_proj.bias is present; vulkan train-lora supports bias-free Llama/Mistral attention layers")
+    }
+    cur_seed += 31
+    let ly = VkDenseTrainLayer{
+      q: upload_vk_base_weight(fs, files, wmap, pfx + "self_attn.q_proj.weight")?,
+      k: upload_vk_base_weight(fs, files, wmap, pfx + "self_attn.k_proj.weight")?,
+      v: upload_vk_base_weight(fs, files, wmap, pfx + "self_attn.v_proj.weight")?,
+      o: upload_vk_base_weight(fs, files, wmap, pfx + "self_attn.o_proj.weight")?,
+      gate: upload_vk_base_weight(fs, files, wmap, pfx + "mlp.gate_proj.weight")?,
+      up: upload_vk_base_weight(fs, files, wmap, pfx + "mlp.up_proj.weight")?,
+      down: upload_vk_base_weight(fs, files, wmap, pfx + "mlp.down_proj.weight")?,
+      norm1: upload_vk_norm_f32(files, wmap, pfx + "input_layernorm.weight")?,
+      norm2: upload_vk_norm_f32(files, wmap, pfx + "post_attention_layernorm.weight")?,
+      lq: new_vk_named_lora(pfx + "self_attn.q_proj", h, q_dim, rank, cfg.scale, max_len, cur_seed + 1)?,
+      lk: new_vk_named_lora(pfx + "self_attn.k_proj", h, kv_dim, rank, cfg.scale, max_len, cur_seed + 2)?,
+      lv: new_vk_named_lora(pfx + "self_attn.v_proj", h, kv_dim, rank, cfg.scale, max_len, cur_seed + 3)?,
+      lo: new_vk_named_lora(pfx + "self_attn.o_proj", q_dim, h, rank, cfg.scale, max_len, cur_seed + 4)?,
+      lgate: new_vk_named_lora(pfx + "mlp.gate_proj", h, inter, rank, cfg.scale, max_len, cur_seed + 5)?,
+      lup: new_vk_named_lora(pfx + "mlp.up_proj", h, inter, rank, cfg.scale, max_len, cur_seed + 6)?,
+      ldown: new_vk_named_lora(pfx + "mlp.down_proj", inter, h, rank, cfg.scale, max_len, cur_seed + 7)?,
+    }
+    layers.push(ly)
+    layer_x_in.push(alloc_f32(max_len * h)?)
+  }
+
+  let lm_chunk = if max_len < VK_LM_CHUNK { max_len } else { VK_LM_CHUNK }
+  let n_lora_tensors = cfg.layers * 7 * 2
+
+  let al_norm = vk.xv_alias()
+  let al_bn = vk.xv_alias()
+  let al_tgt = vk.xv_alias()
+  let al_mask = vk.xv_alias()
+  let al_loss = vk.xv_alias()
+  if al_norm == 0 || al_bn == 0 || al_tgt == 0 || al_mask == 0 || al_loss == 0 {
+    return Err("xv_alias failed: ${vk.xv_last_error()}")
+  }
+
+  Ok(VkDenseTrainModel{
+    cfg: cfg,
+    tk: tk,
+    emb: emb,
+    lm_head: lm_head,
+    final_norm: final_norm,
+    layers: layers,
+    layer_x_in: layer_x_in,
+    last_x_in: alloc_f32(max_len * h)?,
+    ids_buf: alloc_f32(max_len)?,
+    targets_buf: alloc_f32(max_len)?,
+    mask_buf: alloc_f32(max_len)?,
+    losses_buf: alloc_f32(max_len)?,
+    s_n1: alloc_f32(max_len * h)?,
+    s_q: alloc_f32(max_len * q_dim)?,
+    s_k: alloc_f32(max_len * kv_dim)?,
+    s_v: alloc_f32(max_len * kv_dim)?,
+    s_att: alloc_f32(max_len * q_dim)?,
+    s_o: alloc_f32(max_len * h)?,
+    s_h: alloc_f32(max_len * h)?,
+    s_n2: alloc_f32(max_len * h)?,
+    s_g: alloc_f32(max_len * inter)?,
+    s_u: alloc_f32(max_len * inter)?,
+    s_m: alloc_f32(max_len * inter)?,
+    s_final_norm: alloc_f32(max_len * h)?,
+    s_logits: alloc_f32(lm_chunk * cfg.vocab)?,
+    b_dx: alloc_f32(max_len * h)?,
+    b_dh: alloc_f32(max_len * h)?,
+    b_dn: alloc_f32(max_len * h)?,
+    b_dq: alloc_f32(max_len * q_dim)?,
+    b_dq_rot: alloc_f32(max_len * q_dim)?,
+    b_dk: alloc_f32(max_len * kv_dim)?,
+    b_dk_rot: alloc_f32(max_len * kv_dim)?,
+    b_dv: alloc_f32(max_len * kv_dim)?,
+    b_datt: alloc_f32(max_len * q_dim)?,
+    b_dg: alloc_f32(max_len * inter)?,
+    b_du: alloc_f32(max_len * inter)?,
+    b_dm: alloc_f32(max_len * inter)?,
+    b_dvec: alloc_f32(max_len * cfg.heads)?,
+    b_lse: alloc_f32(max_len * cfg.heads)?,
+    b_dlogits: alloc_f32(lm_chunk * cfg.vocab)?,
+    b_sq_norms: alloc_f32(if n_lora_tensors > 0 { n_lora_tensors } else { 1 })?,
+    al_norm: al_norm,
+    al_bn: al_bn,
+    al_tgt: al_tgt,
+    al_mask: al_mask,
+    al_loss: al_loss,
+  })
+}
+
+fn (m: VkDenseTrainModel) all_named_loras() -> List[VkNamedLora] {
+  var out: List[VkNamedLora] = []
+  for ly in m.layers {
+    out.push(ly.lq)
+    out.push(ly.lk)
+    out.push(ly.lv)
+    out.push(ly.lo)
+    out.push(ly.lgate)
+    out.push(ly.lup)
+    out.push(ly.ldown)
+  }
+  out
+}
+
+fn vk_dense_free(m: VkDenseTrainModel) uses ffi {
+  vk.xv_free(m.emb.handle)
+  if !m.cfg.tie_emb {
+    vk.xv_free(m.lm_head.handle)
+  }
+  vk.xv_free(m.final_norm)
+  for ly in m.layers {
+    vk.xv_free(ly.q.handle)
+    vk.xv_free(ly.k.handle)
+    vk.xv_free(ly.v.handle)
+    vk.xv_free(ly.o.handle)
+    vk.xv_free(ly.gate.handle)
+    vk.xv_free(ly.up.handle)
+    vk.xv_free(ly.down.handle)
+    vk.xv_free(ly.norm1)
+    vk.xv_free(ly.norm2)
+    vk_lora_param_free(ly.lq.p)
+    vk_lora_param_free(ly.lk.p)
+    vk_lora_param_free(ly.lv.p)
+    vk_lora_param_free(ly.lo.p)
+    vk_lora_param_free(ly.lgate.p)
+    vk_lora_param_free(ly.lup.p)
+    vk_lora_param_free(ly.ldown.p)
+  }
+  for xb in m.layer_x_in {
+    vk.xv_free(xb)
+  }
+  vk.xv_free(m.last_x_in)
+  vk.xv_free(m.ids_buf)
+  vk.xv_free(m.targets_buf)
+  vk.xv_free(m.mask_buf)
+  vk.xv_free(m.losses_buf)
+  vk.xv_free(m.s_n1)
+  vk.xv_free(m.s_q)
+  vk.xv_free(m.s_k)
+  vk.xv_free(m.s_v)
+  vk.xv_free(m.s_att)
+  vk.xv_free(m.s_o)
+  vk.xv_free(m.s_h)
+  vk.xv_free(m.s_n2)
+  vk.xv_free(m.s_g)
+  vk.xv_free(m.s_u)
+  vk.xv_free(m.s_m)
+  vk.xv_free(m.s_final_norm)
+  vk.xv_free(m.s_logits)
+  vk.xv_free(m.b_dx)
+  vk.xv_free(m.b_dh)
+  vk.xv_free(m.b_dn)
+  vk.xv_free(m.b_dq)
+  vk.xv_free(m.b_dq_rot)
+  vk.xv_free(m.b_dk)
+  vk.xv_free(m.b_dk_rot)
+  vk.xv_free(m.b_dv)
+  vk.xv_free(m.b_datt)
+  vk.xv_free(m.b_dg)
+  vk.xv_free(m.b_du)
+  vk.xv_free(m.b_dm)
+  vk.xv_free(m.b_dvec)
+  vk.xv_free(m.b_lse)
+  vk.xv_free(m.b_dlogits)
+  vk.xv_free(m.b_sq_norms)
+  vk.xv_free(m.al_norm)
+  vk.xv_free(m.al_bn)
+  vk.xv_free(m.al_tgt)
+  vk.xv_free(m.al_mask)
+  vk.xv_free(m.al_loss)
+  free_vk_train_kernels(m.tk)
+}
+
+fn dispatch_vk_linear_plus_lora(
+  tk: VkTrainKernels,
+  w: VkBaseWeight,
+  lp: VkLoraParam,
+  x: Int,
+  y: Int,
+  t_len: Int,
+) -> Int uses ffi {
+  let r1 = dispatch_vk_linear_fwd(tk, w, x, y, lp.d_out, lp.d_in, t_len, false)
+  if r1 < 0 {
+    return r1
+  }
+  dispatch_vk_lora_fwd(tk, x, lp.a, lp.b, lp.h, y, t_len, lp.d_in, lp.d_out, lp.rank, lp.scale)
+}
+
+fn vk_run_layer_fwd(
+  m: VkDenseTrainModel,
+  ly: VkDenseTrainLayer,
+  x_in: Int,
+  x_out: Int,
+  t_len: Int,
+  write_out: Bool,
+) -> Int uses ffi {
+  let c = m.cfg
+  let tk = m.tk
+  let h = c.hidden
+  let attn_scale = 1.0 / Float(c.head_dim).sqrt()
+
+  if dispatch_vk_rmsnorm(tk, x_in, ly.norm1, m.s_n1, t_len, h, c.eps) < 0 { return -1 }
+  if dispatch_vk_linear_plus_lora(tk, ly.q, ly.lq.p, m.s_n1, m.s_q, t_len) < 0 { return -1 }
+  if dispatch_vk_linear_plus_lora(tk, ly.k, ly.lk.p, m.s_n1, m.s_k, t_len) < 0 { return -1 }
+  if dispatch_vk_linear_plus_lora(tk, ly.v, ly.lv.p, m.s_n1, m.s_v, t_len) < 0 { return -1 }
+  if dispatch_vk_rope_fwd(tk, m.s_q, t_len, c.heads, c.head_dim, c.theta, 0) < 0 { return -1 }
+  if dispatch_vk_rope_fwd(tk, m.s_k, t_len, c.kv_heads, c.head_dim, c.theta, 0) < 0 { return -1 }
+  if dispatch_vk_attn_fwd(tk, m.s_q, m.s_k, m.s_v, m.s_att, t_len, c.heads, c.kv_heads, c.head_dim, attn_scale) < 0 { return -1 }
+  if dispatch_vk_linear_plus_lora(tk, ly.o, ly.lo.p, m.s_att, m.s_o, t_len) < 0 { return -1 }
+  if dispatch_vk_vec_add(tk, x_in, m.s_o, m.s_h, t_len * h) < 0 { return -1 }
+
+  if dispatch_vk_rmsnorm(tk, m.s_h, ly.norm2, m.s_n2, t_len, h, c.eps) < 0 { return -1 }
+  if dispatch_vk_linear_plus_lora(tk, ly.gate, ly.lgate.p, m.s_n2, m.s_g, t_len) < 0 { return -1 }
+  if dispatch_vk_linear_plus_lora(tk, ly.up, ly.lup.p, m.s_n2, m.s_u, t_len) < 0 { return -1 }
+  if dispatch_vk_silu_mul(tk, m.s_g, m.s_u, m.s_m, t_len * c.inter) < 0 { return -1 }
+  if !write_out {
+    return 0
+  }
+  if dispatch_vk_linear_plus_lora(tk, ly.down, ly.ldown.p, m.s_m, m.s_o, t_len) < 0 { return -1 }
+  dispatch_vk_vec_add(tk, m.s_h, m.s_o, x_out, t_len * h)
+}
+
+fn dispatch_vk_proj_bwd(
+  tk: VkTrainKernels,
+  w: VkBaseWeight,
+  lp: VkLoraParam,
+  x: Int,
+  dy: Int,
+  dx: Int,
+  t_len: Int,
+  accum_dx: Bool,
+) -> Int uses ffi {
+  let r1 = dispatch_vk_linear_bwd_dx(tk, w, dy, dx, t_len, lp.d_out, lp.d_in, accum_dx)
+  if r1 < 0 {
+    return r1
+  }
+  dispatch_vk_lora_bwd(tk, x, lp.a, lp.b, lp.h, dy, lp.dh, lp.da, lp.db, dx, t_len, lp.d_in, lp.d_out, lp.rank, lp.scale, true, true)
+}
+
+fn vk_run_layer_bwd(m: VkDenseTrainModel, ly: VkDenseTrainLayer, x_in: Int, t_len: Int) -> Int uses ffi {
+  let c = m.cfg
+  let tk = m.tk
+  let h = c.hidden
+  let attn_scale = 1.0 / Float(c.head_dim).sqrt()
+
+  // Recompute layer activations into scratch from saved x_in.
+  if vk_run_layer_fwd(m, ly, x_in, x_in, t_len, false) < 0 { return -1 }
+
+  // MLP backward: down_proj -> SwiGLU -> gate/up -> norm2 residual
+  if dispatch_vk_proj_bwd(tk, ly.down, ly.ldown.p, m.s_m, m.b_dx, m.b_dm, t_len, false) < 0 { return -1 }
+  if dispatch_vk_bwd_swiglu(tk, m.s_g, m.s_u, m.b_dm, m.b_dg, m.b_du, t_len * c.inter) < 0 { return -1 }
+  if dispatch_vk_proj_bwd(tk, ly.gate, ly.lgate.p, m.s_n2, m.b_dg, m.b_dn, t_len, false) < 0 { return -1 }
+  if dispatch_vk_proj_bwd(tk, ly.up, ly.lup.p, m.s_n2, m.b_du, m.b_dn, t_len, true) < 0 { return -1 }
+  if dispatch_vk_bwd_rmsnorm(tk, m.s_h, ly.norm2, m.b_dn, m.b_dh, t_len, h, c.eps, false) < 0 { return -1 }
+  if dispatch_vk_add(tk, m.b_dx, m.b_dh, t_len * h) < 0 { return -1 }
+
+  // Attention backward: o_proj -> causal GQA -> RoPE -> q/k/v -> norm1 residual
+  if dispatch_vk_proj_bwd(tk, ly.o, ly.lo.p, m.s_att, m.b_dx, m.b_datt, t_len, false) < 0 { return -1 }
+  if dispatch_vk_bwd_attn(tk, m.s_q, m.s_k, m.s_v, m.s_att, m.b_datt, m.b_dq_rot, m.b_dk_rot, m.b_dv, m.b_dvec, m.b_lse, t_len, c.heads, c.kv_heads, c.head_dim, attn_scale) < 0 {
+    return -1
+  }
+  if dispatch_vk_bwd_rope(tk, m.b_dq_rot, m.b_dq, t_len, c.heads, c.head_dim, c.head_dim, c.theta, 0) < 0 { return -1 }
+  if dispatch_vk_bwd_rope(tk, m.b_dk_rot, m.b_dk, t_len, c.kv_heads, c.head_dim, c.head_dim, c.theta, 0) < 0 { return -1 }
+  if dispatch_vk_proj_bwd(tk, ly.q, ly.lq.p, m.s_n1, m.b_dq, m.b_dn, t_len, false) < 0 { return -1 }
+  if dispatch_vk_proj_bwd(tk, ly.k, ly.lk.p, m.s_n1, m.b_dk, m.b_dn, t_len, true) < 0 { return -1 }
+  if dispatch_vk_proj_bwd(tk, ly.v, ly.lv.p, m.s_n1, m.b_dv, m.b_dn, t_len, true) < 0 { return -1 }
+  if dispatch_vk_bwd_rmsnorm(tk, x_in, ly.norm1, m.b_dn, m.b_dh, t_len, h, c.eps, false) < 0 { return -1 }
+  dispatch_vk_add(tk, m.b_dx, m.b_dh, t_len * h)
+}
+
+fn upload_vk_batch_inputs(
+  m: VkDenseTrainModel,
+  ids: List[Int],
+  targets: List[Int],
+  mask: List[Float],
+) -> Float ! Str uses ffi {
+  let t_len = ids.len()
+  if t_len < 1 || t_len > m.cfg.max_len || targets.len() != t_len || mask.len() != t_len {
+    return Err("invalid sequence lengths: ids=${t_len}, max_len=${m.cfg.max_len}")
+  }
+  var id_u32: List[UInt32] = List.with_capacity(t_len)
+  var tgt_u32: List[UInt32] = List.with_capacity(t_len)
+  var m_f32: List[Float32] = List.with_capacity(t_len)
+  var sup = 0.0
+  for i in 0..t_len {
+    id_u32.push(u32(ids[i]))
+    tgt_u32.push(u32(targets[i]))
+    let mv = mask[i]
+    m_f32.push(Float32(mv))
+    sup += mv
+  }
+  vk.xv_write_at(m.ids_buf, 0, view_of(id_u32).as_bytes())
+  vk.xv_write_at(m.targets_buf, 0, view_of(tgt_u32).as_bytes())
+  vk.xv_write_at(m.mask_buf, 0, view_of(m_f32).as_bytes())
+  Ok(sup)
+}
+
+fn vk_run_forward_and_loss(
+  m: VkDenseTrainModel,
+  ids: List[Int],
+  targets: List[Int],
+  mask: List[Float],
+  inv_sup: Float,
+  with_bwd_head: Bool,
+) -> Float ! Str uses ffi {
+  let t_len = ids.len()
+  let sup = upload_vk_batch_inputs(m, ids, targets, mask)?
+  if sup <= 0.0 {
+    return Ok(0.0)
+  }
+  let c = m.cfg
+  let tk = m.tk
+  let n_ly = m.layers.len()
+
+  if vk.xv_begin() < 0 {
+    return Err("xv_begin: ${vk.xv_last_error()}")
+  }
+  if dispatch_vk_embed(tk, m.emb, m.ids_buf, m.layer_x_in[0], t_len, c.hidden) < 0 {
+    return Err("embed: ${vk.xv_last_error()}")
+  }
+  for i in 0..n_ly {
+    let x_out = if i + 1 < n_ly { m.layer_x_in[i + 1] } else { m.last_x_in }
+    if vk_run_layer_fwd(m, m.layers[i], m.layer_x_in[i], x_out, t_len, true) < 0 {
+      return Err("forward layer ${i}: ${vk.xv_last_error()}")
+    }
+  }
+  if dispatch_vk_rmsnorm(tk, m.last_x_in, m.final_norm, m.s_final_norm, t_len, c.hidden, c.eps) < 0 {
+    return Err("final norm: ${vk.xv_last_error()}")
+  }
+
+  var start = 0
+  while start < t_len {
+    let rem = t_len - start
+    let clen = if rem < VK_LM_CHUNK { rem } else { VK_LM_CHUNK }
+    vk.xv_point_at(m.al_norm, m.s_final_norm, start * c.hidden * 4)
+    vk.xv_point_at(m.al_bn, m.b_dn, start * c.hidden * 4)
+    vk.xv_point_at(m.al_tgt, m.targets_buf, start * 4)
+    vk.xv_point_at(m.al_mask, m.mask_buf, start * 4)
+    vk.xv_point_at(m.al_loss, m.losses_buf, start * 4)
+    if dispatch_vk_linear_fwd(tk, m.lm_head, m.al_norm, m.s_logits, c.vocab, c.hidden, clen, false) < 0 {
+      return Err("lm_head fwd: ${vk.xv_last_error()}")
+    }
+    if dispatch_vk_bwd_ce_loss(tk, m.s_logits, m.al_tgt, m.al_mask, m.b_dlogits, m.al_loss, clen, c.vocab, inv_sup) < 0 {
+      return Err("bwd_ce_loss: ${vk.xv_last_error()}")
+    }
+    if with_bwd_head {
+      if dispatch_vk_linear_bwd_dx(tk, m.lm_head, m.b_dlogits, m.al_bn, clen, c.vocab, c.hidden, false) < 0 {
+        return Err("lm_head bwd: ${vk.xv_last_error()}")
+      }
+    }
+    start += clen
+  }
+
+  if with_bwd_head {
+    if dispatch_vk_bwd_rmsnorm(tk, m.last_x_in, m.final_norm, m.b_dn, m.b_dx, t_len, c.hidden, c.eps, false) < 0 {
+      return Err("bwd final norm: ${vk.xv_last_error()}")
+    }
+  }
+  if vk.xv_commit() < 0 {
+    return Err("xv_commit fwd: ${vk.xv_last_error()}")
+  }
+
+  let raw_losses = vk.xv_read_at(m.losses_buf, 0, t_len * 4).view[Float32]()
+  var loss_sum = 0.0
+  for i in 0..t_len {
+    loss_sum += Float(raw_losses[i])
+  }
+  Ok(loss_sum / sup)
+}
+
+fn vk_dense_eval_sft_loss(
+  m: VkDenseTrainModel,
+  ids: List[Int],
+  targets: List[Int],
+  mask: List[Float],
+) -> Float ! Str uses ffi {
+  vk_run_forward_and_loss(m, ids, targets, mask, 0.0, false)
+}
+
+fn vk_dense_backward_sft(
+  m: VkDenseTrainModel,
+  ids: List[Int],
+  targets: List[Int],
+  mask: List[Float],
+  loss_scale: Float,
+) -> Float ! Str uses ffi {
+  var sup = 0.0
+  for mv in mask {
+    sup += mv
+  }
+  if sup <= 0.0 {
+    return Ok(0.0)
+  }
+  let inv_sup = loss_scale / sup
+  let loss = vk_run_forward_and_loss(m, ids, targets, mask, inv_sup, true)?
+  if loss.is_nan() || loss.is_inf() {
+    return Ok(loss)
+  }
+  let t_len = ids.len()
+  var l = m.layers.len() - 1
+  while l >= 0 {
+    if vk.xv_begin() < 0 {
+      return Err("xv_begin bwd layer ${l}: ${vk.xv_last_error()}")
+    }
+    if vk_run_layer_bwd(m, m.layers[l], m.layer_x_in[l], t_len) < 0 {
+      return Err("backward layer ${l}: ${vk.xv_last_error()}")
+    }
+    if vk.xv_commit() < 0 {
+      return Err("xv_commit bwd layer ${l}: ${vk.xv_last_error()}")
+    }
+    l -= 1
+  }
+  Ok(loss)
+}
+
+fn vk_dense_zero_grads(m: VkDenseTrainModel) uses ffi {
+  for nl in m.all_named_loras() {
+    vk_lora_param_zero_grad(nl.p)
+  }
+}
+
+fn vk_dense_optimizer_step(
+  m: VkDenseTrainModel,
+  lr: Float,
+  wd: Float,
+  max_grad_norm: Float,
+  step: Int,
+  lora_plus: Float,
+) -> Float ! Str uses ffi {
+  let loras = m.all_named_loras()
+  if loras.is_empty() {
+    return Ok(0.0)
+  }
+  let n_tensors = loras.len() * 2
+  if vk.xv_begin() < 0 {
+    return Err("xv_begin gnorm: ${vk.xv_last_error()}")
+  }
+  for (i, nl) in loras.indexed() {
+    let p = nl.p
+    if dispatch_vk_vec_sq_sum(m.tk, p.da, m.b_sq_norms, p.d_in * p.rank, i * 2) < 0 {
+      return Err("vec_sq_sum da: ${vk.xv_last_error()}")
+    }
+    if dispatch_vk_vec_sq_sum(m.tk, p.db, m.b_sq_norms, p.rank * p.d_out, i * 2 + 1) < 0 {
+      return Err("vec_sq_sum db: ${vk.xv_last_error()}")
+    }
+  }
+  if vk.xv_commit() < 0 {
+    return Err("xv_commit gnorm: ${vk.xv_last_error()}")
+  }
+
+  let sqs = vk.xv_read_at(m.b_sq_norms, 0, n_tensors * 4).view[Float32]()
+  var sq_sum = 0.0
+  for i in 0..n_tensors {
+    sq_sum += Float(sqs[i])
+  }
+  let gnorm = sq_sum.sqrt()
+  if gnorm.is_nan() || gnorm.is_inf() {
+    vk_dense_zero_grads(m)
+    return Ok(gnorm)
+  }
+  let grad_scale = if max_grad_norm > 0.0 && gnorm > max_grad_norm { max_grad_norm / (gnorm + 0.000001) } else { 1.0 }
+  let lr_b = if lora_plus > 0.0 { lr * lora_plus } else { lr }
+  let cfg = VkAdamWConfig{lr: lr, beta1: 0.9, beta2: 0.999, eps: 0.00000001, wd: wd}
+
+  if vk.xv_begin() < 0 {
+    return Err("xv_begin adamw: ${vk.xv_last_error()}")
+  }
+  for nl in loras {
+    if vk_lora_param_step_zero(m.tk, nl.p, cfg, lr_b, step, grad_scale) < 0 {
+      return Err("adamw ${nl.name}: ${vk.xv_last_error()}")
+    }
+  }
+  if vk.xv_commit() < 0 {
+    return Err("xv_commit adamw: ${vk.xv_last_error()}")
+  }
+  Ok(gnorm)
+}
+
+fn vk_cosine_lr(step_idx: Int, total_steps: Int, warmup: Int, lr_max: Float, lr_min: Float) -> Float {
+  if total_steps <= 1 {
+    return lr_max
+  }
+  if warmup > 0 && step_idx < warmup {
+    return lr_max * Float(step_idx + 1) / Float(warmup)
+  }
+  let decay_steps = total_steps - warmup
+  if decay_steps <= 0 {
+    return lr_max
+  }
+  let t = Float(step_idx - warmup) / Float(decay_steps)
+  let c = 0.5 * (1.0 + (3.141592653589793 * t).cos())
+  lr_min + (lr_max - lr_min) * c
+}
+
+struct VkLoraExportItem {
+  name: Str
+  d_in: Int
+  rank: Int
+  d_out: Int
+  a_bytes: Bytes
+  b_bytes: Bytes
+}
+
+/// Write raw LoRA adapter tensors in MLX/PEFT layout (`A[d_in, rank]`, `B[rank, d_out]`)
+/// alongside `adapter_config.json`.
+fn write_vk_lora_safetensors_raw(
+  fs: Fs,
+  out_dir: Str,
+  items: List[VkLoraExportItem],
+  rank: Int,
+  alpha: Float,
+) -> Int ! Str uses fs.write {
+  let _ = fs.create_dir_all(out_dir).ignore_err("ensure adapter output dir")
+  var header_entries: List[Str] = []
+  var payload = BytesBuilder.new()
+  var offset = 0
+
+  for it in items {
+    let a_end = offset + it.a_bytes.len()
+    header_entries.push("\"${it.name}.lora_a\":{\"dtype\":\"F32\",\"shape\":[${it.d_in},${it.rank}],\"data_offsets\":[${offset},${a_end}]}")
+    payload.write(it.a_bytes)
+    offset = a_end
+
+    let b_end = offset + it.b_bytes.len()
+    header_entries.push("\"${it.name}.lora_b\":{\"dtype\":\"F32\",\"shape\":[${it.rank},${it.d_out}],\"data_offsets\":[${offset},${b_end}]}")
+    payload.write(it.b_bytes)
+    offset = b_end
+  }
+
+  let header_str = "{${header_entries.join(",")}}"
+  let header_bytes = header_str.bytes()
+  var out = BytesBuilder.with_capacity(8 + header_bytes.len() + offset)
+  out.write_le(header_bytes.len(), 8)
+  out.write(header_bytes)
+  out.write(payload.freeze())
+
+  match fs.write("${out_dir}/adapters.safetensors", out.freeze()) {
+    Ok(_) => {}
+    Err(e) => return Err("write adapters.safetensors: ${e}")
+  }
+  let scale = alpha / Float(rank)
+  let cfg_json = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":${rank},\"alpha\":${alpha},\"scale\":${scale},\"dropout\":0.0}}\n"
+  match fs.write("${out_dir}/adapter_config.json", cfg_json.bytes()) {
+    Ok(_) => {}
+    Err(e) => return Err("write adapter_config.json: ${e}")
+  }
+  Ok(items.len() * 2)
+}
+
+/// Save trained LoRA adapters in MLX/PEFT layout (`A[d_in, rank]`, `B[rank, d_out]`),
+/// directly compatible with both `bin/metal` and `engine/vulkan/lora.xo`.
+fn vk_save_lora_safetensors(
+  fs: Fs,
+  out_dir: Str,
+  loras: List[VkNamedLora],
+  rank: Int,
+  alpha: Float,
+) -> Int ! Str uses (fs.write, ffi) {
+  var items: List[VkLoraExportItem] = []
+  for nl in loras {
+    let lp = nl.p
+    items.push(VkLoraExportItem{
+      name: nl.name,
+      d_in: lp.d_in,
+      rank: lp.rank,
+      d_out: lp.d_out,
+      a_bytes: vk.xv_read(lp.a),
+      b_bytes: vk.xv_read(lp.b),
+    })
+  }
+  write_vk_lora_safetensors_raw(fs, out_dir, items, rank, alpha)
+}
+
+fn vk_load_lora_safetensors(fs: Fs, adapter_path: Str, loras: List[VkNamedLora]) -> Int ! Str uses (fs.read, ffi) {
+  let sf = safetensors.load(fs, adapter_path) ?? e => return Err("load ${adapter_path}: ${e.display()}")
+  var loaded = 0
+  for nl in loras {
+    let lp = nl.p
+    match sf.get("${nl.name}.lora_a") {
+      Some(ta) => {
+        let vals = sf.floats(ta) ?? e => return Err("read ${nl.name}.lora_a: ${e.display()}")
+        if vals.len() != lp.d_in * lp.rank {
+          return Err("${nl.name}.lora_a count ${vals.len()} != ${lp.d_in * lp.rank}")
+        }
+        vk.xv_write_at(lp.a, 0, view_of(vals).as_bytes())
+        loaded += 1
+      }
+      None => {}
+    }
+    match sf.get("${nl.name}.lora_b") {
+      Some(tb) => {
+        let vals = sf.floats(tb) ?? e => return Err("read ${nl.name}.lora_b: ${e.display()}")
+        if vals.len() != lp.rank * lp.d_out {
+          return Err("${nl.name}.lora_b count ${vals.len()} != ${lp.rank * lp.d_out}")
+        }
+        vk.xv_write_at(lp.b, 0, view_of(vals).as_bytes())
+        loaded += 1
+      }
+      None => {}
+    }
+  }
+  Ok(loaded)
+}
+
+fn shuffle_vk_samples(samples: List[VkTokenSample], seed: Int) -> List[VkTokenSample] {
+  var out = samples
+  let n = out.len()
+  var st = (seed + 1337) % 2147483648
+  if st < 0 {
+    st = -st
+  }
+  var i = n - 1
+  while i > 0 {
+    st = (st * 1103515245 + 12345) % 2147483648
+    let j = st % (i + 1)
+    let tmp = out[i]
+    out[i] = out[j]
+    out[j] = tmp
+    i -= 1
+  }
+  out
+}
+
+fn load_vk_training_jsonl(
+  fs: Fs,
+  model_dir: Str,
+  path: Str,
+  max_len: Int,
+  last_turn_only: Bool,
+) -> List[VkTokenSample] ! Str uses fs.read {
+  let raw = fs.read_text(path) ?? e => return Err("read ${path}: ${e}")
+  var out: List[VkTokenSample] = []
+  var tok_opt: chat.Tokenizer? = None
+
+  for line in raw.split("\n") {
+    let trimmed = line.trim()
+    if trimmed.len() == 0 {
+      continue
+    }
+    let obj = json.parse_value(trimmed) ?? e => return Err("parse JSONL row: ${e}")
+    var toks: List[Int] = []
+    var raw_mask: List[Float] = []
+
+    let tok_field = match obj.get("tokens") {
+      Some(v) => Some(v)
+      None => obj.get("input_ids")
+    }
+    match tok_field {
+      Some(json.Value.List(xs)) => {
+        for x in xs {
+          match x {
+            json.Value.Int(n) => toks.push(n)
+            json.Value.Num(f) => toks.push(Int(f))
+            _ => {}
+          }
+        }
+        let mask_field = match obj.get("mask") {
+          Some(v) => Some(v)
+          None => obj.get("loss_mask")
+        }
+        match mask_field {
+          Some(json.Value.List(ms)) => {
+            for x in ms {
+              match x {
+                json.Value.Num(f) => raw_mask.push(f)
+                json.Value.Int(n) => raw_mask.push(Float(n))
+                _ => raw_mask.push(0.0)
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+      _ => {
+        match obj.get("messages") {
+          Some(json.Value.List(msgs)) => {
+            let tok = match tok_opt {
+              Some(t) => t
+              None => {
+                let loaded = chat.load_tokenizer(fs, model_dir) ?? e => return Err("load_tokenizer(${model_dir}): ${e}")
+                tok_opt = Some(loaded)
+                loaded
+              }
+            }
+            let tools = match obj.get("tools") {
+              Some(json.Value.List(ts)) => ts
+              _ => []
+            }
+            let effort = j_str_or(obj, "effort", "high")
+            let spans = chat.qwen4_train_spans(msgs, tools, effort, last_turn_only)
+            for sp in spans {
+              let piece_ids = tok.encode(sp.0)
+              let mval = if sp.1 { 1.0 } else { 0.0 }
+              for id in piece_ids {
+                toks.push(id)
+                raw_mask.push(mval)
+                if !last_turn_only && toks.len() >= max_len + 1 {
+                  break
+                }
+              }
+              if !last_turn_only && toks.len() >= max_len + 1 {
+                break
+              }
+            }
+          }
+          _ => {
+            match obj.get("text") {
+              Some(json.Value.Str(raw_txt)) => {
+                if raw_txt.len() > 0 {
+                  let tok = match tok_opt {
+                    Some(t) => t
+                    None => {
+                      let loaded = chat.load_tokenizer(fs, model_dir) ?? e => return Err("load_tokenizer(${model_dir}): ${e}")
+                      tok_opt = Some(loaded)
+                      loaded
+                    }
+                  }
+                  let piece_ids = tok.encode(raw_txt)
+                  for id in piece_ids {
+                    toks.push(id)
+                    raw_mask.push(1.0)
+                    if toks.len() >= max_len + 1 {
+                      break
+                    }
+                  }
+                }
+              }
+              _ => {}
+            }
+          }
+        }
+      }
+    }
+
+    if toks.len() < 2 {
+      continue
+    }
+    if raw_mask.len() == toks.len() - 1 {
+      var aligned: List[Float] = [0.0]
+      for mv in raw_mask {
+        aligned.push(mv)
+      }
+      raw_mask = aligned
+    }
+
+    let need = max_len + 1
+    var win_toks: List[Int] = []
+    var win_mask: List[Float] = []
+    if last_turn_only && toks.len() > need {
+      let h_cap = need / 3
+      let head_len = if h_cap < 512 { h_cap } else { 512 }
+      let tail_len = need - head_len
+      let tail_start = toks.len() - tail_len
+      for i in 0..head_len {
+        win_toks.push(toks[i])
+        win_mask.push(0.0)
+      }
+      for i in tail_start..toks.len() {
+        win_toks.push(toks[i])
+        let mv = if i == tail_start { 0.0 } else if i < raw_mask.len() { raw_mask[i] } else { 0.0 }
+        win_mask.push(mv)
+      }
+    } else {
+      let lim = if toks.len() > need { need } else { toks.len() }
+      for i in 0..lim {
+        win_toks.push(toks[i])
+        win_mask.push(if i < raw_mask.len() { raw_mask[i] } else { 1.0 })
+      }
+    }
+
+    var ids: List[Int] = []
+    var targets: List[Int] = []
+    var mask: List[Float] = []
+    var sup = 0.0
+    for i in 0..(win_toks.len() - 1) {
+      ids.push(win_toks[i])
+      targets.push(win_toks[i + 1])
+      let mval = win_mask[i + 1]
+      mask.push(mval)
+      sup += mval
+    }
+    if sup <= 0.0 {
+      continue
+    }
+    out.push(VkTokenSample{ids: ids, targets: targets, mask: mask})
+  }
+  Ok(out)
+}
+
+fn vk_parse_flag(args: List[Str], key: Str, def: Str) -> Str {
+  var i = 0
+  while i + 1 < args.len() {
+    if args[i] == key {
+      return args[i + 1]
+    }
+    i += 1
+  }
+  def
+}
+
+/// CLI entrypoint: `bin/vulkan train-lora --model DIR --data JSONL --out DIR [options]`.
+pub fn cmd_vk_train_lora(
+  fs: Fs,
+  stdio: Stdio,
+  clock: Clock,
+  args: List[Str],
+) -> () ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
+  let model_dir = vk_parse_flag(args, "--model", "")
+  let data_path = vk_parse_flag(args, "--data", "")
+  let val_path = vk_parse_flag(args, "--val-data", "")
+  let out_dir = vk_parse_flag(args, "--out", "lora-out")
+  let init_ad = vk_parse_flag(args, "--init-adapter", "")
+  let rank = Int.parse(vk_parse_flag(args, "--rank", "16")) ?? 16
+  let alpha = Float.parse(vk_parse_flag(args, "--alpha", "32.0")) ?? 32.0
+  let lr_max = Float.parse(vk_parse_flag(args, "--lr", "0.0001")) ?? 0.0001
+  let lr_min = Float.parse(vk_parse_flag(args, "--min-lr", "0.00001")) ?? 0.00001
+  let warmup = Int.parse(vk_parse_flag(args, "--warmup", "5")) ?? 5
+  let steps = Int.parse(vk_parse_flag(args, "--steps", "50")) ?? 50
+  let accum = Int.parse(vk_parse_flag(args, "--grad-accum", "4")) ?? 4
+  let max_len = Int.parse(vk_parse_flag(args, "--max-len", "1024")) ?? 1024
+  let lora_plus = Float.parse(vk_parse_flag(args, "--lora-plus", "1.0")) ?? 1.0
+  let wd = Float.parse(vk_parse_flag(args, "--wd", "0.01")) ?? 0.01
+  let max_gnorm = Float.parse(vk_parse_flag(args, "--max-grad-norm", "1.0")) ?? 1.0
+  let seed = Int.parse(vk_parse_flag(args, "--seed", "42")) ?? 42
+  let eval_every = Int.parse(vk_parse_flag(args, "--eval-every", "0")) ?? 0
+  let save_every = Int.parse(vk_parse_flag(args, "--save-every", "0")) ?? 0
+  let last_turn_s = vk_parse_flag(args, "--last-turn-only", "false")
+  let last_turn_only = last_turn_s == "1" || last_turn_s == "true"
+
+  if model_dir.len() == 0 || data_path.len() == 0 {
+    return Err("usage: vulkan train-lora --model DIR --data JSONL --out DIR [--val-data JSONL --rank 16 --alpha 32 --lr 1e-4 --min-lr 1e-5 --warmup 5 --steps 50 --grad-accum 4 --max-len 1024 --lora-plus 1.0 --wd 0.01 --max-grad-norm 1.0 --seed 42]")
+  }
+
+  stdio.println("[vulkan train-lora] device=${vk.xv_device()} | loading ${model_dir} (rank=${rank}, alpha=${alpha}, max_len=${max_len})...")
+  let m = load_vk_dense_checkpoint(fs, model_dir, max_len, rank, alpha, seed)?
+  let loras = m.all_named_loras()
+  if init_ad.len() > 0 {
+    let n = vk_load_lora_safetensors(fs, init_ad, loras)?
+    stdio.println("[vulkan train-lora] loaded ${n} adapter tensors from ${init_ad}")
+  }
+
+  let raw_samples = load_vk_training_jsonl(fs, model_dir, data_path, max_len, last_turn_only)?
+  if raw_samples.len() == 0 {
+    vk_dense_free(m)
+    return Err("no valid token rows found in ${data_path}")
+  }
+  var samples = shuffle_vk_samples(raw_samples, seed)
+  var val_samples: List[VkTokenSample] = []
+  if val_path.len() > 0 {
+    val_samples = load_vk_training_jsonl(fs, model_dir, val_path, max_len, last_turn_only)?
+  }
+  let eff_eval_every = if val_samples.len() > 0 && eval_every == 0 { 10 } else { eval_every }
+
+  stdio.println("[vulkan train-lora] ${samples.len()} train | ${val_samples.len()} val | ${m.cfg.layers} layers | ${loras.len()} LoRA adapters | ${steps} steps (accum=${accum}, lora_plus=${lora_plus.to_fixed(1)}x)")
+
+  var cursor = 0
+  var epoch_idx = 0
+  var opt_step = 0
+  var best_val = 999999.0
+  let t0 = clock.now()
+  vk_dense_zero_grads(m)
+
+  for step in 1..(steps + 1) {
+    let st0 = clock.now()
+    var loss_sum = 0.0
+    var valid_micro = 0
+    for _ in 0..accum {
+      if cursor >= samples.len() {
+        epoch_idx += 1
+        samples = shuffle_vk_samples(raw_samples, seed + epoch_idx * 997)
+        cursor = 0
+      }
+      let sp = samples[cursor]
+      cursor += 1
+      let lv = vk_dense_backward_sft(m, sp.ids, sp.targets, sp.mask, 1.0 / Float(accum))?
+      if !lv.is_nan() && !lv.is_inf() {
+        loss_sum += lv
+        valid_micro += 1
+      }
+    }
+    let lr = vk_cosine_lr(step - 1, steps, warmup, lr_max, lr_min)
+    let loss_avg = if valid_micro > 0 { loss_sum / Float(valid_micro) } else { 0.0 / 0.0 }
+    if valid_micro < accum || loss_avg.is_nan() || loss_avg.is_inf() {
+      vk_dense_zero_grads(m)
+      stdio.println("[VK-SFT ${step}/${steps}] WARN non-finite loss — skipped update")
+    } else {
+      let gnorm = vk_dense_optimizer_step(m, lr, wd, max_gnorm, opt_step + 1, lora_plus)?
+      let dt_ms = clock.since(st0).millis()
+      if gnorm.is_nan() || gnorm.is_inf() {
+        stdio.println("[VK-SFT ${step}/${steps}] WARN non-finite gnorm — skipped update")
+      } else {
+        opt_step += 1
+        stdio.println("[VK-SFT ${step}/${steps}] loss=${loss_avg.to_fixed(4)} gnorm=${gnorm.to_fixed(3)} lr=${lr.to_exp(2)} dt=${dt_ms}ms")
+      }
+    }
+
+    if eff_eval_every > 0 && val_samples.len() > 0 && (step % eff_eval_every == 0 || step == steps) {
+      var vs = 0.0
+      for vsp in val_samples {
+        vs += vk_dense_eval_sft_loss(m, vsp.ids, vsp.targets, vsp.mask)?
+      }
+      let vmean = vs / Float(val_samples.len())
+      stdio.println("[VK-VAL step=${step}] val_loss=${vmean.to_fixed(4)} (best=${best_val.to_fixed(4)})")
+      if vmean < best_val {
+        best_val = vmean
+        let _ = vk_save_lora_safetensors(fs, "${out_dir}/best", loras, rank, alpha)?
+      }
+    }
+    if save_every > 0 && step % save_every == 0 && step < steps {
+      let _ = vk_save_lora_safetensors(fs, "${out_dir}/step_${step}", loras, rank, alpha)?
+    }
+  }
+
+  let saved = vk_save_lora_safetensors(fs, out_dir, loras, rank, alpha)?
+  vk_dense_free(m)
+  let tot_s = Float(clock.since(t0).millis()) / 1000.0
+  stdio.println("[vulkan train-lora] saved ${saved} tensors to ${out_dir}/adapters.safetensors in ${tot_s.to_fixed(1)}s")
+  Ok(())
+}

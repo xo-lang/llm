@@ -350,6 +350,101 @@ fn step_shared_opts(sh: Shared, tok: Int, opts: SampleOpts, cache: Cache) -> (Li
 // model's turn to collect an answer: when they did, the first one back
 // took the turn before the rest had theirs, and batches averaged 1.7
 // of 8.
+fn pop_batch_locked(var s: Queue) -> List[StepReq] {
+  let b = s.pending
+  s.pending = []
+  if !b.is_empty() {
+    s.batches = s.batches + 1
+    s.steps = s.steps + b.len()
+    s.waiting = 1
+  } else {
+    s.waiting = 0
+  }
+  b
+}
+
+fn take_coalesced_batch(sh: Shared, clock: Clock) -> List[StepReq] uses clock {
+  let t0 = clock.now()
+  while true {
+    let force = clock.since(t0).micros() >= 1500
+    let taken = sh.q.with(fn(var s) {
+      if force || s.pending.len() >= s.active {
+        Some(pop_batch_locked(s))
+      } else {
+        None
+      }
+    })
+    match taken {
+      Some(b) => return b
+      None => clock.sleep(Duration.from_nanos(50000))
+    }
+  }
+  []
+}
+
+fn clear_queue_waiting(sh: Shared) {
+  sh.q.with(fn(var s) {
+    s.waiting = 0
+  })
+}
+
+fn run_driver_batch(m: Engine, sh: Shared, batch: List[StepReq]) uses ffi {
+  var any_opts = false
+  for b in batch {
+    if b.has_opts {
+      any_opts = true
+      break
+    }
+  }
+  if any_opts {
+    var firsts: List[Int] = []
+    var caches: List[Cache] = []
+    var has_opts: List[Bool] = []
+    var opts: List[SampleOpts] = []
+    for b in batch {
+      firsts.push(b.tok)
+      caches.push(b.cache)
+      has_opts.push(b.has_opts)
+      opts.push(b.opts)
+    }
+    let (picks, next) = sh.gpu.with(fn(var n) {
+      n = n + 1
+      m.multi_sample(firsts, caches, has_opts, opts)
+    })
+    clear_queue_waiting(sh)
+    for (i, b) in batch.indexed() {
+      if picks.len() != batch.len() {
+        b.reply.send(StepReq{tok: -1, guess: [], outs: [], cache: b.cache, reply: b.reply})
+      } else {
+        b.reply.send(StepReq{tok: b.tok, guess: [], outs: [picks[i]], cache: next[i], reply: b.reply})
+      }
+    }
+    return
+  }
+  var toks: List[List[Int]] = []
+  var caches: List[Cache] = []
+  for b in batch {
+    var t = [b.tok]
+    for x in b.guess {
+      t.push(x)
+    }
+    toks.push(t)
+    caches.push(b.cache)
+  }
+  let (outs, next) = sh.gpu.with(fn(var n) {
+    n = n + 1
+    m.multi_ahead(toks, caches)
+  })
+  clear_queue_waiting(sh)
+  for (i, b) in batch.indexed() {
+    if outs.is_empty() {
+      b.reply.send(StepReq{tok: -1, guess: [], outs: [], cache: b.cache, reply: b.reply})
+    } else {
+      b.reply.send(StepReq{tok: b.tok, guess: [], outs: outs[i], cache: next[i], reply: b.reply})
+    }
+  }
+}
+
 fn drive(m: Engine, sh: Shared, clock: Clock) uses (ffi, clock) {
   while true {
     match sh.work.recv() {
@@ -363,89 +458,11 @@ fn drive(m: Engine, sh: Shared, clock: Clock) uses (ffi, clock) {
         s.waiting = 1
       }
     })
-    let t0 = clock.now()
-    while clock.since(t0).micros() < 1500 {
-      let all = sh.q.with(fn(var s) {
-        s.pending.len() >= s.active
-      })
-      if all {
-        break
-      }
-      clock.sleep(Duration.from_nanos(50000))
-    }
-    let batch = sh.q.with(fn(var s) {
-      let b = s.pending
-      s.pending = []
-      if !b.is_empty() {
-        s.batches = s.batches + 1
-        s.steps = s.steps + b.len()
-        s.waiting = 1
-      } else {
-        s.waiting = 0
-      }
-      b
-    })
+    let batch = take_coalesced_batch(sh, clock)
     if batch.is_empty() {
       continue
     }
-    var any_opts = false
-    for b in batch {
-      if b.has_opts {
-        any_opts = true
-        break
-      }
-    }
-    if any_opts {
-      var firsts: List[Int] = []
-      var caches: List[Cache] = []
-      var has_opts: List[Bool] = []
-      var opts: List[SampleOpts] = []
-      for b in batch {
-        firsts.push(b.tok)
-        caches.push(b.cache)
-        has_opts.push(b.has_opts)
-        opts.push(b.opts)
-      }
-      let (picks, next) = sh.gpu.with(fn(var n) {
-        n = n + 1
-        m.multi_sample(firsts, caches, has_opts, opts)
-      })
-      sh.q.with(fn(var s) {
-        s.waiting = 0
-      })
-      for (i, b) in batch.indexed() {
-        if picks.len() != batch.len() {
-          b.reply.send(StepReq{tok: -1, guess: [], outs: [], cache: b.cache, reply: b.reply})
-        } else {
-          b.reply.send(StepReq{tok: b.tok, guess: [], outs: [picks[i]], cache: next[i], reply: b.reply})
-        }
-      }
-    } else {
-      var toks: List[List[Int]] = []
-      var caches: List[Cache] = []
-      for b in batch {
-        var t = [b.tok]
-        for x in b.guess {
-          t.push(x)
-        }
-        toks.push(t)
-        caches.push(b.cache)
-      }
-      let (outs, next) = sh.gpu.with(fn(var n) {
-        n = n + 1
-        m.multi_ahead(toks, caches)
-      })
-      sh.q.with(fn(var s) {
-        s.waiting = 0
-      })
-      for (i, b) in batch.indexed() {
-        if outs.is_empty() {
-          b.reply.send(StepReq{tok: -1, guess: [], outs: [], cache: b.cache, reply: b.reply})
-        } else {
-          b.reply.send(StepReq{tok: b.tok, guess: [], outs: outs[i], cache: next[i], reply: b.reply})
-        }
-      }
-    }
+    run_driver_batch(m, sh, batch)
   }
 }
 
@@ -991,6 +1008,120 @@ pub fn has_token_loop(out: List[Int]) -> Bool {
   false
 }
 
+fn gpu_drop_oldest(m: Engine, sh: Shared) -> Bool uses ffi {
+  sh.gpu.with(fn(var n) {
+    n = n + 1
+    sh.gate.with(fn(var store) {
+      drop_oldest(m, store)
+    })
+  })
+}
+
+fn gpu_read_tokens(m: Engine, sh: Shared, more: List[Int], cache: Cache) -> (Int, Cache) uses ffi {
+  sh.gpu.with(fn(var n) {
+    n = n + 1
+    m.read(more, cache)
+  })
+}
+
+fn gpu_truncate_cache(m: Engine, sh: Shared, cache: Cache, base_len: Int) -> Cache uses ffi {
+  sh.gpu.with(fn(var n) {
+    n = n + 1
+    m.truncate(cache, base_len)
+  })
+}
+
+fn gpu_step_sampled(
+  m: Engine,
+  sh: Shared,
+  step_ids: List[Int],
+  cache: Cache,
+  base_len: Int,
+  do_sample: Bool,
+  dopts: SampleOpts,
+) -> (Int, Cache) uses ffi {
+  sh.gpu.with(fn(var n) {
+    n = n + 1
+    let c0 = if base_len >= 0 { m.truncate(cache, base_len) } else { cache }
+    let (t, c) = m.step(step_ids, c0)
+    if do_sample && t >= 0 {
+      let d = m.sample_last(dopts)
+      if d >= 0 {
+        return (d, c)
+      }
+    }
+    (t, c)
+  })
+}
+
+fn save_kv_snapshot(m: Engine, sh: Shared, clock: Clock, ids: List[Int], cache: Cache) -> Str uses (clock, ffi, fs.write) {
+  let ts = clock.now()
+  var bb = BytesBuilder.with_capacity(0)
+  var part = 0
+  var total = 0
+  var longest = 0
+  while true {
+    let t1 = clock.now()
+    let piece = sh.gpu.with(fn(var n) {
+      n = n + 1
+      m.snapshot(ids, cache, part)
+    })
+    let took = clock.since(t1).micros()
+    if took > longest {
+      longest = took
+    }
+    if piece.len() == 0 {
+      break
+    }
+    bb.write(piece)
+    total = total + piece.len()
+    part = part + 1
+    while sh.q.with(fn(var s) {
+      s.waiting > 0
+    }) {
+    }
+  }
+  let copied = clock.since(ts).micros()
+  if total > 0 {
+    let idx = sh.gate.with(fn(var store) {
+      store.saves = store.saves + 1
+      if store.max > 0 { (store.saves - 1) % store.max } else { 0 }
+    })
+    if sh.fs.write("${sh.kvdir}/kv${idx}.bin", bb.freeze()).is_ok() {
+      return ", saved: ${copied / 1000} ms copying in ${part} turns (longest ${longest} us), ${(clock.since(ts).micros() - copied) / 1000} ms writing"
+    }
+  }
+  ""
+}
+
+fn finish_kv_session(
+  m: Engine,
+  sh: Shared,
+  cache: Cache,
+  tok: Int,
+  fed: List[Int],
+  nprompt: Int,
+  p: Int,
+  prefill: Int,
+  nout: Int,
+) uses ffi {
+  sh.gpu.with(fn(var n) {
+    n = n + 1
+    sh.gate.with(fn(var store) {
+      if tok < 0 {
+        m.free(cache)
+      } else {
+        put_session(m, store, fed, cache)
+      }
+      store.requests = store.requests + 1
+      store.prompt_tokens = store.prompt_tokens + nprompt
+      store.cached_tokens = store.cached_tokens + p
+      store.prefill_us = store.prefill_us + prefill
+      store.output_tokens = store.output_tokens + nout
+    })
+  })
+}
+
 fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, prompt: Str, marks: List[Int], max_tokens: Int, pick: Pick, emit: fn(Str, Bool) -> Bool uses fx) -> Gen uses (fx, ffi, clock, fs.read, fs.write) {
   // (with a temperature every token is a read and a draw in one turn
   // of the model: no step in flight, no guesses, no shared batch)
@@ -1177,12 +1308,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     if tok >= 0 || !cache.keys.is_empty() || gave >= 64 {
       break
     }
-    let freed = sh.gpu.with(fn(var n) {
-      n = n + 1
-      sh.gate.with(fn(var store) {
-        drop_oldest(m, store)
-      })
-    })
+    let freed = gpu_drop_oldest(m, sh)
     if !freed {
       // every place is a conversation being answered now (a backend
       // with one place has it at any second request): this one waits
@@ -1215,10 +1341,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     // still empty (after a write the model has nothing to add) is
     // answered "Done." below, which saves the agent's round too.
     let more = tk.encode("<|turn>model\n")
-    let (t2, c2) = sh.gpu.with(fn(var n) {
-      n = n + 1
-      m.read(more, cache)
-    })
+    let (t2, c2) = gpu_read_tokens(m, sh, more, cache)
     tok = t2
     cache = c2
     for id in more {
@@ -1385,19 +1508,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
           if drawn || fmasked {
             ns = ns + 1
           }
-          (tok, cache) = sh.gpu.with(fn(var n) {
-            n = n + 1
-            let c0 = m.truncate(cache, base_len)
-            let (t, c) = m.step(step_ids, c0)
-            var t2 = t
-            if (drawn || fmasked) && t >= 0 {
-              let d = m.sample_last(dopts)
-              if d >= 0 {
-                t2 = d
-              }
-            }
-            (t2, c)
-          })
+          (tok, cache) = gpu_step_sampled(m, sh, step_ids, cache, base_len, drawn || fmasked, dopts)
           continue
         }
         SamplerAction.Ban(bids) => {
@@ -1422,26 +1533,14 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
       ns = ns + 1
       if sh.driver_active {
         if cache.len > base_len {
-          cache = sh.gpu.with(fn(var n) {
-            n = n + 1
-            m.truncate(cache, base_len)
-          })
+          cache = gpu_truncate_cache(m, sh, cache, base_len)
         }
         let (o1, c1) = step_shared_opts(sh, tok, dopts, cache)
         tok = if o1.is_empty() { -1 } else { o1[0] }
         cache = c1
       } else {
         let one = [tok]
-        (tok, cache) = sh.gpu.with(fn(var n) {
-          n = n + 1
-          let c0 = m.truncate(cache, base_len)
-          let (t, c) = m.step(one, c0)
-          if t < 0 {
-            return (t, c)
-          }
-          let d = m.sample_last(dopts)
-          (if d >= 0 { d } else { t }, c)
-        })
+        (tok, cache) = gpu_step_sampled(m, sh, one, cache, base_len, true, dopts)
       }
       continue
     }
@@ -1474,15 +1573,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
         let one = [tok]
         // (step, not read: no prompt's state is kept at a reply's token; an engine with a step in flight takes the
         // token it was fed)
-        (tok, cache) = sh.gpu.with(fn(var n) {
-          n = n + 1
-          let (t, c) = m.step(one, cache)
-          if t < 0 {
-            return (t, c)
-          }
-          let d = m.sample_last(dopts)
-          (if d >= 0 { d } else { t }, c)
-        })
+        (tok, cache) = gpu_step_sampled(m, sh, one, cache, -1, true, dopts)
       }
       continue
     }
@@ -1589,58 +1680,9 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     // copied a part (a layer) a turn of the model, a waiting batch
     // going first between parts (the conversation is still this
     // request's), and written with no lock held.
-    let ts = clock.now()
-    var bb = BytesBuilder.with_capacity(0)
-    var part = 0
-    var total = 0
-    var longest = 0
-    while true {
-      let t1 = clock.now()
-      let piece = sh.gpu.with(fn(var n) {
-        n = n + 1
-        m.snapshot(ids, cache, part)
-      })
-      let took = clock.since(t1).micros()
-      if took > longest {
-        longest = took
-      }
-      if piece.len() == 0 {
-        break
-      }
-      bb.write(piece)
-      total = total + piece.len()
-      part = part + 1
-      while sh.q.with(fn(var s) {
-        s.waiting > 0
-      }) {
-      }
-    }
-    let copied = clock.since(ts).micros()
-    if total > 0 {
-      let idx = sh.gate.with(fn(var store) {
-        store.saves = store.saves + 1
-        if store.max > 0 { (store.saves - 1) % store.max } else { 0 }
-      })
-      if sh.fs.write("${sh.kvdir}/kv${idx}.bin", bb.freeze()).is_ok() {
-        how = "${how}, saved: ${copied / 1000} ms copying in ${part} turns (longest ${longest} us), ${(clock.since(ts).micros() - copied) / 1000} ms writing"
-      }
-    }
+    how = how + save_kv_snapshot(m, sh, clock, ids, cache)
   }
-  sh.gpu.with(fn(var n) {
-    n = n + 1
-    sh.gate.with(fn(var store) {
-      if tok < 0 {
-        m.free(cache)
-      } else {
-        put_session(m, store, fed, cache)
-      }
-      store.requests = store.requests + 1
-      store.prompt_tokens = store.prompt_tokens + nprompt
-      store.cached_tokens = store.cached_tokens + p
-      store.prefill_us = store.prefill_us + prefill
-      store.output_tokens = store.output_tokens + nout
-    })
-  })
+  finish_kv_session(m, sh, cache, tok, fed, nprompt, p, prefill, nout)
   if sh.times {
     // XO_CHAT_TIMES: where a request's time went, microseconds
     how = "${how}; tokenizing ${t_tok}, taking the conversation ${t_take}, prompt and reply to ${t_gen}, all ${clock.since(tg0).micros()}"

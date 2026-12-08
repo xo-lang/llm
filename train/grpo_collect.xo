@@ -36,6 +36,16 @@ pub struct GrpoCollectConfig {
   pub out_path: Str = ""
 }
 
+struct GrpoJob {
+  ti: Int
+  gi: Int
+}
+
+struct GrpoSlotPool {
+  slots: List[List[RolloutResult?]]
+  done_counts: List[Int]
+}
+
 struct GrpoCollectState {
   groups_kept: Int = 0
   kept_b: Int = 0
@@ -44,6 +54,7 @@ struct GrpoCollectState {
   pass_rollouts: Int = 0
   total_rollouts: Int = 0
   done_tasks: Int = 0
+  target_announced: Bool = false
   out_lines: List[Str] = []
 }
 
@@ -603,19 +614,189 @@ pub fn cmd_collect_grpo(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, cl
 
   let all_temps = [0.55, 0.70, 0.85, 1.00]
   let g_sz = if cfg.group_size > 4 { 4 } else if cfg.group_size < 1 { 1 } else { cfg.group_size }
+  var tids: List[Str] = []
+  var pool_c_opt: List[PoolCTask?] = []
+  for ti in 0..plan_pool.len() {
+    let p = plan_pool[ti]
+    let pidx = plan_idx[ti]
+    if p == "B" {
+      tids.push(get_str(pool_b[pidx], "id"))
+      pool_c_opt.push(None)
+    } else {
+      let tk = pool_c[pidx]
+      tids.push(tk.id)
+      pool_c_opt.push(Some(tk))
+    }
+  }
+  let t0 = os.clock.now()
   let n_tasks = plan_pool.len()
   let req_w = if cfg.workers < 1 { 1 } else { cfg.workers }
-  let n_workers = if n_tasks == 0 { 0 } else if req_w > n_tasks { n_tasks } else { req_w }
-  let t0 = os.clock.now()
+  let total_jobs = n_tasks * g_sz
+  let eff_w = if total_jobs == 0 { 0 } else if req_w > total_jobs { total_jobs } else { req_w }
+  os.stdio.println("[xo-train GRPO R${cfg.round}] ${n_tasks} tasks (B=${pool_b.len()} avail, C=${pool_c.len()} avail), G=${g_sz}, workers=${eff_w} (flat pool=${total_jobs}), cap=${cfg.max_minutes}m")
 
-  os.stdio.println("[xo-train GRPO R${cfg.round}] ${n_tasks} tasks (B=${pool_b.len()} avail, C=${pool_c.len()} avail), G=${g_sz}, workers=${n_workers}, cap=${cfg.max_minutes}m")
+  let final_st = run_flat_grpo_pool(
+    os.stdio,
+    os.fs,
+    os.clock,
+    cfg,
+    plan_pool,
+    tids,
+    pool_c_opt,
+    g_sz,
+    all_temps,
+    t0,
+    fn(ti: Int, _gi: Int, temp: Float, sd: Int) -> RolloutResult {
+      let pool = plan_pool[ti]
+      let pidx = plan_idx[ti]
+      if pool == "B" {
+        run_pool_b_native(os, cfg, pool_b[pidx], temp, sd)
+      } else {
+        run_pool_c_think(os, cfg, pool_c[pidx], temp, sd)
+      }
+    },
+  )
 
-  let jobs = Chan[Int].new(if n_tasks > 0 { n_tasks } else { 1 })
+  let total_m = Float(os.clock.since(t0).millis()) / 60000.0
+  os.stdio.println("DONE xo-train GRPO R${cfg.round} in ${total_m}m: pass_rate=${final_st.pass_rollouts}/${final_st.total_rollouts} | groups_kept=${final_st.groups_kept} (B=${final_st.kept_b}, C=${final_st.kept_c}) | turns_saved=${final_st.total_turns_saved} -> ${cfg.out_path}")
+  0
+}
+
+/// Build flat `(ti, gi)` rollout queue in task-major order so rollouts `0..g_sz-1` of the same
+/// task launch back-to-back across workers for maximal Turn-0 KV cache prefix sharing.
+pub fn build_flat_grpo_jobs(n_tasks: Int, g_sz: Int) -> List[GrpoJob] {
+  var out: List[GrpoJob] = []
   for ti in 0..n_tasks {
-    jobs.send(ti)
+    for gi in 0..g_sz {
+      out.push(GrpoJob{ti: ti, gi: gi})
+    }
+  }
+  out
+}
+
+/// Apply Pool C reference injection on 0/G failure groups, RLOO group advantage scoring,
+/// DeepSWE compact filtering, and JSONL trajectory row formatting for a finished task group.
+pub fn finalize_grpo_group(
+  cfg: GrpoCollectConfig,
+  pool: Str,
+  tid: Str,
+  pool_c_task: PoolCTask?,
+  group0: List[RolloutResult],
+) -> (Bool, Int, List[Str]) {
+  var group = group0
+  var rewards: List[Float] = []
+  var n_pass = 0
+  for r in group {
+    rewards.push(r.reward)
+    if r.test_pass {
+      n_pass += 1
+    }
+  }
+
+  // Reference-anchored GRPO for 0/G groups on Pool C: replace 1 failed rollout with
+  // the verified reference so deep bad habits get negative advantage while the verified
+  // idiom gets positive advantage.
+  if pool == "C" && cfg.inject_ref && n_pass == 0 && group.len() > 1 {
+    if let Some(tk) = pool_c_task {
+      if tk.ref_code != "" {
+        let eff_out = if cfg.effort_c == "none" { "off" } else { cfg.effort_c }
+        var ap: List[(Str, json.Value)] = [
+          ("role", jstr("assistant")),
+          ("content", jstr("```xo\n${tk.ref_code}\n```")),
+        ]
+        if eff_out != "off" && tk.ref_think != "" {
+          ap.push(("reasoning_content", jstr(tk.ref_think)))
+        }
+        let ref_msgs = jlist([
+          jobj([("role", jstr("system")), ("content", jstr(tk.system))]),
+          jobj([("role", jstr("user")), ("content", jstr(tk.prompt))]),
+          jobj(ap),
+        ])
+        let ref_row = jobj([("effort", jstr(eff_out)), ("tools", jlist([])), ("messages", ref_msgs)])
+        let last_i = group.len() - 1
+        group[last_i] = RolloutResult{reward: 1.0, compile_pass: true, test_pass: true, turns: 1, think_chars: tk.ref_think.len(), rows: [ref_row]}
+        rewards[last_i] = 1.0
+      }
+    }
+  }
+
+  let (keep, advs) = compute_group_advantages(rewards)
+  var new_lines: List[Str] = []
+  if keep {
+    for gi in 0..group.len() {
+      let g = group[gi]
+      let adv = advs[gi]
+      // DeepSWE Compact Filtering: keep truncated rollouts in the group baseline above,
+      // but mask them out of training updates so we don't apply noisy gradients on cut-off runs.
+      if g.truncated || g.rows.is_empty() || (adv > -0.05 && adv < 0.05) {
+        continue
+      }
+      let row_start = if cfg.max_rows_per_rollout > 0 && g.rows.len() > cfg.max_rows_per_rollout {
+        g.rows.len() - cfg.max_rows_per_rollout
+      } else {
+        0
+      }
+      for ri in row_start..g.rows.len() {
+        let r = g.rows[ri]
+        let row_eff = get_str(r, "effort")
+        let row = jobj([
+          ("group_id", jstr("xo_think_r${cfg.round}_${pool}_${tid}")),
+          ("rollout_idx", jint(gi)),
+          ("pool", jstr(pool)),
+          ("reward", jfloat(round4(g.reward))),
+          ("advantage", jfloat(round4(adv))),
+          ("test_pass", jbool(g.test_pass)),
+          ("effort", jstr(if row_eff != "" { row_eff } else { "high" })),
+          ("tools", jlist(get_list(r, "tools"))),
+          ("messages", jlist(get_list(r, "messages"))),
+        ])
+        new_lines.push(row.encode())
+      }
+    }
+  }
+  (keep, n_pass, new_lines)
+}
+
+/// Dispatch a flat `(task_idx, rollout_idx)` pool across `workers` threads so slow stragglers
+/// never head-of-line block faster tasks/rollouts, finalizing each group immediately when all
+/// `g_sz` rollouts of that task complete.
+pub fn run_flat_grpo_pool[fx: Effects](
+  stdio: Stdio,
+  fs: Fs,
+  clock: Clock,
+  cfg: GrpoCollectConfig,
+  pool_names: List[Str],
+  tids: List[Str],
+  pool_c_opt: List[PoolCTask?],
+  g_sz: Int,
+  all_temps: List[Float],
+  t0: Time,
+  run_one: fn(Int, Int, Float, Int) -> RolloutResult uses fx,
+) -> GrpoCollectState uses (fx, stdio, fs.write, clock) {
+  let n_tasks = pool_names.len()
+  let req_w = if cfg.workers < 1 { 1 } else { cfg.workers }
+  let job_list = build_flat_grpo_jobs(n_tasks, g_sz)
+  let total_jobs = job_list.len()
+  let n_workers = if total_jobs == 0 { 0 } else if req_w > total_jobs { total_jobs } else { req_w }
+
+  var slots: List[List[RolloutResult?]] = []
+  var done_counts: List[Int] = []
+  for _ in 0..n_tasks {
+    var row: List[RolloutResult?] = []
+    for _ in 0..g_sz {
+      row.push(None)
+    }
+    slots.push(row)
+    done_counts.push(0)
+  }
+
+  let jobs: Chan[GrpoJob] = Chan.new(if total_jobs > 0 { total_jobs } else { 1 })
+  for j in job_list {
+    jobs.send(j)
   }
   jobs.close()
 
+  let slot_mu = Mutex.new(GrpoSlotPool{slots: slots, done_counts: done_counts})
   let st_mu = Mutex.new(GrpoCollectState{})
   let stop_flag = Atomic.new(false)
   let file_sem = Chan[Int].new(1)
@@ -628,105 +809,57 @@ pub fn cmd_collect_grpo(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, cl
           if stop_flag.get() {
             break
           }
-          let elapsed_m = Float(os.clock.since(t0).millis()) / 60000.0
+          let elapsed_m = Float(clock.since(t0).millis()) / 60000.0
           if elapsed_m >= cfg.max_minutes {
             if !stop_flag.get() {
               stop_flag.set(true)
-              os.stdio.println("Reached time cap (${elapsed_m}m >= ${cfg.max_minutes}m); stopping cleanly.")
+              stdio.println("Reached time cap (${elapsed_m}m >= ${cfg.max_minutes}m); stopping cleanly.")
             }
             break
           }
-          let ti = match jobs.recv() {
-            Some(idx) => idx
+          let job = match jobs.recv() {
+            Some(j) => j
             None => break
           }
-          let pool = plan_pool[ti]
-          let pidx = plan_idx[ti]
-          let tid = if pool == "B" { get_str(pool_b[pidx], "id") } else { pool_c[pidx].id }
+          let ti = job.ti
+          let gi = job.gi
+          let temp = all_temps[gi]
+          let sd = cfg.seed * 100 + cfg.round * 5000 + (ti + 1) * 53 + gi * 11
+          let res = run_one(ti, gi, temp, sd)
 
-          var group: List[RolloutResult] = []
-          var rewards: List[Float] = []
-          var n_pass = 0
-          for gi in 0..g_sz {
-            let temp = all_temps[gi]
-            let sd = cfg.seed * 100 + cfg.round * 5000 + (ti + 1) * 53 + gi * 11
-            let res = if pool == "B" {
-              run_pool_b_native(os, cfg, pool_b[pidx], temp, sd)
-            } else {
-              run_pool_c_think(os, cfg, pool_c[pidx], temp, sd)
+          let completed = slot_mu.with(fn(var sp: GrpoSlotPool) -> List[RolloutResult]? {
+            sp.slots[ti][gi] = Some(res)
+            sp.done_counts[ti] += 1
+            if sp.done_counts[ti] < g_sz {
+              return None
             }
-            group.push(res)
-            rewards.push(res.reward)
-            if res.test_pass {
-              n_pass += 1
-            }
-          }
-
-          // Reference-anchored GRPO for 0/G groups on Pool C: replace 1 failed rollout with
-          // the verified reference so deep bad habits get negative advantage while the verified
-          // idiom gets positive advantage.
-          if pool == "C" && cfg.inject_ref && n_pass == 0 && group.len() > 1 && pool_c[pidx].ref_code != "" {
-            let tk = pool_c[pidx]
-            let eff_out = if cfg.effort_c == "none" { "off" } else { cfg.effort_c }
-            var ap: List[(Str, json.Value)] = [
-              ("role", jstr("assistant")),
-              ("content", jstr("```xo\n${tk.ref_code}\n```")),
-            ]
-            if eff_out != "off" && tk.ref_think != "" {
-              ap.push(("reasoning_content", jstr(tk.ref_think)))
-            }
-            let ref_msgs = jlist([
-              jobj([("role", jstr("system")), ("content", jstr(tk.system))]),
-              jobj([("role", jstr("user")), ("content", jstr(tk.prompt))]),
-              jobj(ap),
-            ])
-            let ref_row = jobj([("effort", jstr(eff_out)), ("tools", jlist([])), ("messages", ref_msgs)])
-            let last_i = group.len() - 1
-            group[last_i] = RolloutResult{reward: 1.0, compile_pass: true, test_pass: true, turns: 1, think_chars: tk.ref_think.len(), rows: [ref_row]}
-            rewards[last_i] = 1.0
-          }
-
-          let (keep, advs) = compute_group_advantages(rewards)
-          var new_lines: List[Str] = []
-          if keep {
-            for gi in 0..group.len() {
-              let g = group[gi]
-              let adv = advs[gi]
-              // DeepSWE Compact Filtering: keep truncated rollouts in the group baseline above,
-              // but mask them out of training updates so we don't apply noisy gradients on cut-off runs.
-              if g.truncated || g.rows.is_empty() || (adv > -0.05 && adv < 0.05) {
-                continue
-              }
-              let row_start = if cfg.max_rows_per_rollout > 0 && g.rows.len() > cfg.max_rows_per_rollout {
-                g.rows.len() - cfg.max_rows_per_rollout
-              } else {
-                0
-              }
-              for ri in row_start..g.rows.len() {
-                let r = g.rows[ri]
-                let row_eff = get_str(r, "effort")
-                let row = jobj([
-                  ("group_id", jstr("xo_think_r${cfg.round}_${pool}_${tid}")),
-                  ("rollout_idx", jint(gi)),
-                  ("pool", jstr(pool)),
-                  ("reward", jfloat(round4(g.reward))),
-                  ("advantage", jfloat(round4(adv))),
-                  ("test_pass", jbool(g.test_pass)),
-                  ("effort", jstr(if row_eff != "" { row_eff } else { "high" })),
-                  ("tools", jlist(get_list(r, "tools"))),
-                  ("messages", jlist(get_list(r, "messages"))),
-                ])
-                new_lines.push(row.encode())
+            var grp: List[RolloutResult] = []
+            for slot_res in sp.slots[ti] {
+              match slot_res {
+                Some(r) => grp.push(r)
+                None => {}
               }
             }
+            sp.slots[ti] = []
+            Some(grp)
+          })
+          let grp = match completed {
+            Some(g) => g
+            None => continue
           }
+
+          let pool = pool_names[ti]
+          let tid = tids[ti]
+          let (keep, n_pass, new_lines) = finalize_grpo_group(cfg, pool, tid, pool_c_opt[ti], grp)
 
           if keep {
             let _ = file_sem.recv()
-            let (snap, log_msg, hit_target) = st_mu.with(fn(var st: GrpoCollectState) -> (Str, Str, Bool) {
-              st.done_tasks += 1
-              st.total_rollouts += g_sz
-              st.pass_rollouts += n_pass
+          }
+          let (snap, log_msg, announce_target) = st_mu.with(fn(var st: GrpoCollectState) -> (Str, Str, Bool) {
+            st.done_tasks += 1
+            st.total_rollouts += g_sz
+            st.pass_rollouts += n_pass
+            if keep {
               st.groups_kept += 1
               if pool == "B" { st.kept_b += 1 } else { st.kept_c += 1 }
               let saved_here = new_lines.len()
@@ -734,33 +867,32 @@ pub fn cmd_collect_grpo(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, cl
               for ln in new_lines {
                 st.out_lines.push(ln)
               }
-              let hit = cfg.target_groups > 0 && st.groups_kept >= cfg.target_groups
+              let hit = cfg.target_groups > 0 && st.groups_kept >= cfg.target_groups && !st.target_announced
+              if hit {
+                st.target_announced = true
+              }
               let msg = "[${st.done_tasks}/${n_tasks}] KEEP (${pool}:${tid}) pass=${n_pass}/${g_sz} +${saved_here}t | kept=${st.groups_kept} (B=${st.kept_b}, C=${st.kept_c}) total_t=${st.total_turns_saved}"
-              (st.out_lines.join("\n") + "\n", msg, hit)
-            })
-            let _ = os.fs.write(cfg.out_path, snap.bytes()).ignore_err("flush grpo jsonl")
-            os.stdio.println(log_msg)
-            if hit_target && !stop_flag.get() {
+              return (st.out_lines.join("\n") + "\n", msg, hit)
+            }
+            ("", "[${st.done_tasks}/${n_tasks}] skip (${pool}:${tid}) pass=${n_pass}/${g_sz}", false)
+          })
+          if keep {
+            if cfg.out_path != "" {
+              let _ = fs.write(cfg.out_path, snap.bytes()).ignore_err("flush grpo jsonl")
+            }
+            if announce_target {
               stop_flag.set(true)
-              os.stdio.println("Reached target groups (>= ${cfg.target_groups}); stopping cleanly.")
             }
             file_sem.send(1)
-          } else {
-            let done_n = st_mu.with(fn(var st: GrpoCollectState) -> Int {
-              st.done_tasks += 1
-              st.total_rollouts += g_sz
-              st.pass_rollouts += n_pass
-              st.done_tasks
-            })
-            os.stdio.println("[${done_n}/${n_tasks}] skip (${pool}:${tid}) pass=${n_pass}/${g_sz}")
+          }
+          stdio.println(log_msg)
+          if announce_target {
+            stdio.println("Reached target groups (>= ${cfg.target_groups}); stopping cleanly.")
           }
         }
       })
     }
   }
 
-  let final_st = st_mu.with(fn(st: GrpoCollectState) -> GrpoCollectState { st })
-  let total_m = Float(os.clock.since(t0).millis()) / 60000.0
-  os.stdio.println("DONE xo-train GRPO R${cfg.round} in ${total_m}m: pass_rate=${final_st.pass_rollouts}/${final_st.total_rollouts} | groups_kept=${final_st.groups_kept} (B=${final_st.kept_b}, C=${final_st.kept_c}) | turns_saved=${final_st.total_turns_saved} -> ${cfg.out_path}")
-  0
+  st_mu.with(fn(st: GrpoCollectState) -> GrpoCollectState { st })
 }

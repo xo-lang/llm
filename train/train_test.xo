@@ -234,3 +234,166 @@ test "smallmodel scoring helpers handle QA, lenient units, tool JSON, and snapco
 
   expect(snapcompose_extract_answer("Reasoning...\nANSWER: 4821<|im_end|>")) == "4821"
 }
+
+fn make_test_rollout(reward: Float, pass: Bool, truncated: Bool, tag: Str) -> RolloutResult {
+  let msgs = jlist([
+    jobj([("role", jstr("user")), ("content", jstr("u_${tag}"))]),
+    jobj([("role", jstr("assistant")), ("content", jstr("a_${tag}"))]),
+  ])
+  let row = jobj([("effort", jstr("high")), ("tools", jlist([])), ("messages", msgs)])
+  RolloutResult{
+    reward: reward,
+    compile_pass: true,
+    test_pass: pass,
+    turns: 1,
+    think_chars: 12,
+    rows: [row, row],
+    truncated: truncated,
+  }
+}
+
+test "flat GRPO job ordering preserves task-major KV prefix adjacency" {
+  let jobs = build_flat_grpo_jobs(3, 4)
+  expect(jobs.len()) == 12
+  expect(jobs[0].ti) == 0
+  expect(jobs[0].gi) == 0
+  expect(jobs[3].ti) == 0
+  expect(jobs[3].gi) == 3
+  expect(jobs[4].ti) == 1
+  expect(jobs[4].gi) == 0
+  expect(jobs[11].ti) == 2
+  expect(jobs[11].gi) == 3
+}
+
+test "finalize_grpo_group applies Pool C inject_ref and DeepSWE compact filtering" {
+  var cfg = GrpoCollectConfig{round: 2, inject_ref: true, effort_c: "off", max_rows_per_rollout: 1}
+  let ptask = PoolCTask{
+    id: "c_drill_1",
+    system: "sys",
+    prompt: "write fn",
+    test_code: "expect(1) == 1",
+    ref_code: "pub fn ok() -> Int { 1 }",
+    ref_think: "simple",
+  }
+  let fail_grp = [
+    make_test_rollout(0.0, false, false, "r0"),
+    make_test_rollout(0.0, false, true, "r1_trunc"),
+    make_test_rollout(0.0, false, false, "r2"),
+    make_test_rollout(0.0, false, false, "r3"),
+  ]
+  let (keep_c, pass_c, lines_c) = finalize_grpo_group(cfg, "C", "c_drill_1", Some(ptask), fail_grp)
+  expect(keep_c) == true
+  expect(pass_c) == 0
+  // Truncated rollout r1_trunc is filtered out of JSONL, while non-truncated fail + injected ref remain (3 lines, 1 row/rollout)
+  expect(lines_c.len()) == 3
+
+  // When all non-truncated rollouts have identical rewards without inject_ref, group is skipped
+  cfg.inject_ref = false
+  let (keep_skip, _, lines_skip) = finalize_grpo_group(cfg, "B", "b_task", None, fail_grp)
+  expect(keep_skip) == false
+  expect(lines_skip.len()) == 0
+}
+
+struct PoolStats {
+  active: Int = 0
+  peak: Int = 0
+}
+
+test "run_flat_grpo_pool runs workers across rollouts, prevents straggler blocking, and flushes JSONL" {
+  let out_path = "/tmp/xo_flat_grpo_pool_test.jsonl"
+  let _ = os.fs.write(out_path, "".bytes()).ignore_err("clear flat pool test out")
+  let cfg = GrpoCollectConfig{
+    workers: 8,
+    group_size: 4,
+    round: 1,
+    seed: 11,
+    max_minutes: 5.0,
+    max_rows_per_rollout: 1,
+    out_path: out_path,
+  }
+  let stats = Mutex.new(PoolStats{})
+  let finish_order = Mutex.new("")
+
+  let st = run_flat_grpo_pool(
+    os.stdio,
+    os.fs,
+    os.clock,
+    cfg,
+    ["B", "C"],
+    ["b_slow", "c_fast"],
+    [None, None],
+    4,
+    [0.55, 0.70, 0.85, 1.00],
+    os.clock.now(),
+    fn(ti: Int, gi: Int, _temp: Float, _sd: Int) -> RolloutResult {
+      stats.with(fn(var s: PoolStats) {
+        s.active += 1
+        if s.active > s.peak { s.peak = s.active }
+      })
+      if ti == 0 {
+        os.clock.sleep(Duration.from_millis(30))
+      } else {
+        os.clock.sleep(Duration.from_millis(2))
+      }
+      stats.with(fn(var s: PoolStats) {
+        s.active -= 1
+      })
+      finish_order.with(fn(var s: Str) {
+        s = "${s}${ti},"
+      })
+      let pass = gi % 2 == 0
+      make_test_rollout(if pass { 1.0 } else { 0.0 }, pass, false, "t${ti}_${gi}")
+    },
+  )
+
+  expect(st.done_tasks) == 2
+  expect(st.total_rollouts) == 8
+  expect(st.pass_rollouts) == 4
+  expect(st.groups_kept) == 2
+  expect(st.kept_b) == 1
+  expect(st.kept_c) == 1
+  expect(st.total_turns_saved) == 8
+  // With n_tasks=2, g_sz=4, workers=8, concurrent in-flight workers must exceed n_tasks (2)!
+  let peak = stats.with(fn(s: PoolStats) -> Int { s.peak })
+  expect(peak > 2) == true
+
+  let raw = os.fs.read_text(out_path) ?? _ => ""
+  let lines = raw.trim().split("\n")
+  expect(lines.len()) == 8
+  // Fast task 1 completes before slow task 0 without head-of-line blocking
+  expect(lines[0].contains("c_fast")) == true
+  let _ = os.fs.remove_all(out_path).ignore_err("cleanup flat pool test out")
+}
+
+test "run_flat_grpo_pool stops cleanly on --target-groups" {
+  let out_path = "/tmp/xo_flat_grpo_target_test.jsonl"
+  let _ = os.fs.write(out_path, "".bytes()).ignore_err("clear target test out")
+  let cfg = GrpoCollectConfig{
+    workers: 2,
+    group_size: 2,
+    round: 1,
+    seed: 19,
+    max_minutes: 5.0,
+    target_groups: 1,
+    out_path: out_path,
+  }
+  let st = run_flat_grpo_pool(
+    os.stdio,
+    os.fs,
+    os.clock,
+    cfg,
+    ["B", "C", "B", "C"],
+    ["t0", "t1", "t2", "t3"],
+    [None, None, None, None],
+    2,
+    [0.55, 0.70, 0.85, 1.00],
+    os.clock.now(),
+    fn(ti: Int, gi: Int, _temp: Float, _sd: Int) -> RolloutResult {
+      os.clock.sleep(Duration.from_millis(5))
+      make_test_rollout(if gi == 0 { 1.0 } else { 0.0 }, gi == 0, false, "${ti}_${gi}")
+    },
+  )
+  expect(st.groups_kept >= 1) == true
+  expect(st.done_tasks < 4) == true
+  let _ = os.fs.remove_all(out_path).ignore_err("cleanup target test out")
+}
