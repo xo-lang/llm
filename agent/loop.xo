@@ -158,6 +158,8 @@ pub fn run_session_turn(
     strict_tools: base_cfg.strict_tools,
   }
   let pol = load_policy(os.fs, s.workspace, st.state_dir)
+  let sb_deny_net = cfg.sandbox_bash && !pol.allow_net
+  let sb_confine_w = cfg.sandbox_bash && !pol.allow_external_writes
   let skills = discover_skills(os.fs, s.workspace, st.state_dir, base_cfg.skills_dir)
   let mcp_schemas = mcp.anthropic_mcp_tools()
 
@@ -270,36 +272,9 @@ pub fn run_session_turn(
       escalated_next = false
     }
     let call_cfg = if turn_effort != cfg.effort {
-      AgentConfig{
-        llm_url: cfg.llm_url,
-        api_format: cfg.api_format,
-        model: cfg.model,
-        effort: turn_effort,
-        xo_bin: cfg.xo_bin,
-        max_turns: cfg.max_turns,
-        max_tokens: cfg.max_tokens,
-        temp: cfg.temp,
-        seed: cfg.seed,
-        state_dir: cfg.state_dir,
-        skills_dir: cfg.skills_dir,
-        tool_profile: cfg.tool_profile,
-        verify_xo: cfg.verify_xo,
-        require_edit: cfg.require_edit,
-        require_test_edit: cfg.require_test_edit,
-        inject_symbol_map: cfg.inject_symbol_map,
-        escalate_thinking: cfg.escalate_thinking,
-        compact_budget_chars: cfg.compact_budget_chars,
-        roll_max_msgs: cfg.roll_max_msgs,
-        read_max_lines: cfg.read_max_lines,
-        read_max_bytes: cfg.read_max_bytes,
-        grep_max_bytes: cfg.grep_max_bytes,
-        bash_max_bytes: cfg.bash_max_bytes,
-        thinking_budget: cfg.thinking_budget,
-        repeat_breaker: cfg.repeat_breaker,
-        xo_syntax_guard: cfg.xo_syntax_guard,
-        verbatim_edit: cfg.verbatim_edit,
-        strict_tools: cfg.strict_tools,
-      }
+      var next_c = cfg.clone_config()
+      next_c.effort = turn_effort
+      next_c
     } else {
       cfg
     }
@@ -355,7 +330,7 @@ pub fn run_session_turn(
       // workspace, verify `xo check . && xo test .` (and that an edit was made if required).
       if !s.read_only && cfg.verify_xo && turn_i < cfg.max_turns && verify_bounces < 3 {
         if edits_made > 0 || cfg.require_edit {
-          let (v_ok, v_msg) = verify_xo_workspace(os, s.workspace, xo_bin)
+          let (v_ok, v_msg) = verify_xo_workspace(os, s.workspace, xo_bin, sb_deny_net, sb_confine_w)
           last_verify_ok = v_ok
           if !v_ok {
             verify_bounces = verify_bounces + 1
@@ -391,7 +366,7 @@ pub fn run_session_turn(
           // Stage 3 Red->Green Test Verification: prove the added regression test actually
           // FAILS against the original pre-edit implementation before passing with the fix!
           if cfg.require_test_edit && impl_edits_made > 0 && test_edits_made > 0 && !orig_impl_files.is_empty() && red_green_bounces < 1 && (cfg.max_turns - turn_i) >= 2 {
-            let (rg_ok, rg_msg) = verify_red_green_tests(os, s.workspace, xo_bin, orig_impl_files)
+            let (rg_ok, rg_msg) = verify_red_green_tests(os, s.workspace, xo_bin, orig_impl_files, sb_deny_net, sb_confine_w)
             if !rg_ok {
               red_green_bounces = red_green_bounces + 1
               escalated_next = true
@@ -585,20 +560,13 @@ pub fn run_session_turn(
           }
         }
 
-        // Optional post_edit_cmd hook from policy.json (e.g. `xo fmt .` or custom linter).
+        // Optional post_edit_cmd hook from trusted policy.json (always bounded & sandboxed).
         if (c.name == "Edit" || c.name == "Write") && pol.post_edit_cmd != "" {
-          let hcmd = match target.os {
-            Windows => os.proc.cmd("cmd.exe", ["/C", pol.post_edit_cmd])
-            _ => os.proc.cmd("/bin/sh", ["-c", pol.post_edit_cmd])
-          }
-          match hcmd.dir(s.workspace).merge_stderr().output() {
-            Ok(ho) => {
-              let htxt = (ho.stdout.to_str_lossy()).trim()
-              if htxt != "" {
-                out_txt = out_txt + "\n[post_edit_cmd exit=${ho.code}]: ${truncate_str(htxt, 400)}"
-              }
-            }
-            Err(_) => {}
+          let hroot = canonicalize_path_with_ancestors(os.fs, s.workspace)
+          let hxo = resolve_xo_bin(os.fs, xo_bin)
+          let (hcode, htxt) = run_bounded_shell(os, hroot, pol.post_edit_cmd, 25, 4194304, hxo, sb_deny_net, sb_confine_w)
+          if htxt != "" || hcode != 0 {
+            out_txt = out_txt + "\n[post_edit_cmd exit=${hcode}]: ${truncate_str(htxt, 400)}"
           }
         }
       }

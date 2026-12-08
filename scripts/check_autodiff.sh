@@ -87,13 +87,29 @@ compute_manifest() {
   done
 }
 
+resolve_xo_abs() {
+  cand="${1:-}"
+  [ -n "$cand" ] || return 1
+  case "$cand" in
+    */*) [ -x "$cand" ] || return 1 ;;
+    *)
+      cand=$(command -v "$cand" 2>/dev/null || true)
+      [ -n "$cand" ] && [ -x "$cand" ] || return 1
+      ;;
+  esac
+  cand_dir=$(cd "$(dirname "$cand")" && pwd)
+  printf '%s/%s\n' "$cand_dir" "$(basename "$cand")"
+}
+
+XO_ABS=$(resolve_xo_abs "$XO" || true)
+
 find_autodiff_repo() {
   if [ -n "${XO_AUTODIFF_DIR:-}" ] && [ -f "$XO_AUTODIFF_DIR/cmd/main.xo" ]; then
     dirname "$(dirname "$XO_AUTODIFF_DIR")"
     return 0
   fi
-  if [ -n "$XO" ] && [ -x "$XO" ]; then
-    xo_dir=$(cd "$(dirname "$XO")" && pwd)
+  if [ -n "$XO_ABS" ] && [ -x "$XO_ABS" ]; then
+    xo_dir=$(cd "$(dirname "$XO_ABS")" && pwd)
     if [ -f "$xo_dir/../compiler/autodiff/cmd/main.xo" ]; then
       (cd "$xo_dir/.." && pwd)
       return 0
@@ -137,7 +153,7 @@ if ! diff -u "$MANIFEST" "$tmp_cur"; then
 fi
 
 if xo_repo=$(find_autodiff_repo); then
-  xo_bin="${XO:-$xo_repo/bin/xo}"
+  xo_bin="${XO_ABS:-$xo_repo/bin/xo}"
   if [ -x "$xo_bin" ]; then
     tmp_gen=$(mktemp -d "${TMPDIR:-/tmp}/autodiff_gen.XXXXXX")
     (cd "$xo_repo" && "$xo_bin" run ./compiler/autodiff/cmd "$tmp_gen" >/dev/null)

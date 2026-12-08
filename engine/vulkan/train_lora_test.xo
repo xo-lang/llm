@@ -1237,3 +1237,175 @@ test "Vulkan train-lora CLI end-to-end with val-data, lora-plus, sharded ckpt, a
   let _ = os.fs.remove_all(out_dir).ignore_err("cleanup out_dir")
   let _ = os.fs.remove_all(out_dir2).ignore_err("cleanup out_dir2")
 }
+
+fn write_custom_chat_test_tokenizer(fs: Fs, dir: Str, specials: List[Str]) -> () ! Str uses fs.write {
+  var v_parts: List[Str] = []
+  var next_id = 0
+  for ch in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "R", ".", ":", ",", "=", "-", "_", "/", "(", ")", "{", "}", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+    v_parts.push("\"${ch}\":${next_id}")
+    next_id += 1
+  }
+  v_parts.push("\"\\u0120\":${next_id}")
+  next_id += 1
+  v_parts.push("\"\\u010a\":${next_id}")
+  next_id += 1
+  var at_parts: List[Str] = []
+  for sp in specials {
+    at_parts.push("{\"id\":${next_id},\"content\":\"${sp}\",\"special\":true}")
+    next_id += 1
+  }
+  let tok_json = "{\"version\":\"1.0\",\"added_tokens\":[${at_parts.join(",")}],\"model\":{\"type\":\"BPE\",\"vocab\":{${v_parts.join(",")}},\"merges\":[]}}\n"
+  match fs.write("${dir}/tokenizer.json", tok_json.bytes()) {
+    Ok(_) => Ok(())
+    Err(e) => Err("write tokenizer.json: ${e}")
+  }
+}
+
+fn contains_int(xs: List[Int], target: Int) -> Bool {
+  for x in xs {
+    if x == target {
+      return true
+    }
+  }
+  false
+}
+
+test "Vulkan JSONL loader respects model_type chat format (llama3/mistral/chatml) and rejects unknown auto format" {
+  let base = "/tmp/xo_vk_chat_fmt_test"
+  let _ = os.fs.remove_all(base).ignore_err("preclean chat fmt test")
+  let llama_dir = "${base}/llama"
+  let mistral_dir = "${base}/mistral"
+  let unk_dir = "${base}/unk"
+  let _ = os.fs.create_dir_all(llama_dir).ignore_err("mkdir llama")
+  let _ = os.fs.create_dir_all(mistral_dir).ignore_err("mkdir mistral")
+  let _ = os.fs.create_dir_all(unk_dir).ignore_err("mkdir unk")
+
+  let _ = os.fs.write("${llama_dir}/config.json", "{\"model_type\":\"llama\"}\n".bytes())?
+  write_custom_chat_test_tokenizer(os.fs, llama_dir, [
+    "<|begin_of_text|>",
+    "<|start_header_id|>",
+    "<|end_header_id|>",
+    "<|eot_id|>",
+    "<|im_start|>",
+    "<|im_end|>",
+  ])?
+  let data_path = "${base}/chat.jsonl"
+  let row = "{\"messages\":[{\"role\":\"system\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"ab\"},{\"role\":\"assistant\",\"content\":\"cd\"}]}\n"
+  let _ = os.fs.write(data_path, row.bytes())?
+
+  expect(detect_vk_chat_format(os.fs, llama_dir, "auto")?) == "llama3"
+  let llama_samples = load_vk_training_jsonl(os.fs, llama_dir, data_path, 64, true, "auto")?
+  expect(llama_samples.len()) == 1
+  // 50=<|begin_of_text|>, 51=<|start_header_id|>, 52=<|end_header_id|>, 53=<|eot_id|>, 54=<|im_start|>, 55=<|im_end|>
+  expect(contains_int(llama_samples[0].ids, 50)) == true
+  expect(contains_int(llama_samples[0].ids, 51)) == true
+  expect(contains_int(llama_samples[0].targets, 53)) == true
+  expect(contains_int(llama_samples[0].ids, 54)) == false
+
+  // Explicit --chat-format chatml overrides model_type=llama
+  let chatml_samples = load_vk_training_jsonl(os.fs, llama_dir, data_path, 64, true, "chatml")?
+  expect(chatml_samples.len()) == 1
+  expect(contains_int(chatml_samples[0].ids, 54)) == true
+  expect(contains_int(chatml_samples[0].targets, 55)) == true
+  expect(contains_int(chatml_samples[0].ids, 51)) == false
+
+  // Mistral uses [INST] ... [/INST] and </s> rather than Qwen4 <|im_start|>
+  let _ = os.fs.write("${mistral_dir}/config.json", "{\"model_type\":\"mistral\"}\n".bytes())?
+  write_custom_chat_test_tokenizer(os.fs, mistral_dir, ["<s>", "</s>", "[INST]", "[/INST]"])?
+  expect(detect_vk_chat_format(os.fs, mistral_dir, "auto")?) == "mistral"
+  let mistral_samples = load_vk_training_jsonl(os.fs, mistral_dir, data_path, 64, true, "auto")?
+  expect(mistral_samples.len()) == 1
+  // 51=</s>, 52=[INST], 53=[/INST]
+  expect(contains_int(mistral_samples[0].ids, 52)) == true
+  expect(contains_int(mistral_samples[0].ids, 53)) == true
+  expect(contains_int(mistral_samples[0].targets, 51)) == true
+
+  // Unknown architecture fails closed instead of silently using Qwen4
+  let _ = os.fs.write("${unk_dir}/config.json", "{\"model_type\":\"unknown_arch\"}\n".bytes())?
+  write_custom_chat_test_tokenizer(os.fs, unk_dir, ["<s>", "</s>"])?
+  let unk_res = load_vk_training_jsonl(os.fs, unk_dir, data_path, 64, false, "auto")
+  expect(unk_res.is_err()) == true
+
+  let _ = os.fs.remove_all(base).ignore_err("cleanup chat fmt test")
+}
+
+test "Vulkan CPU parse_vk_train_config and sliding_window bounds validation" {
+  let raw = "{\"model_type\":\"mistral\",\"hidden_size\":16,\"num_hidden_layers\":2,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":4,\"intermediate_size\":24,\"vocab_size\":12,\"rms_norm_eps\":1e-5,\"rope_theta\":10000.0,\"tie_word_embeddings\":true,\"sliding_window\":4}"
+  let cfg_v = json.parse_value(raw)?
+  let cfg = parse_vk_train_config(cfg_v, 8, 2, 4.0)?
+  expect(cfg.model_type) == "mistral"
+  expect(cfg.sliding_window) == 4
+  expect(validate_vk_batch_len(cfg, 4, 4, 4).is_ok()) == true
+  let bad = validate_vk_batch_len(cfg, 6, 6, 6)
+  expect(bad.is_err()) == true
+  match bad {
+    Ok(_) => fault("expected sliding_window error")
+    Err(e) => expect(e.contains("sliding_window")) == true
+  }
+  let samp_bad = validate_vk_samples_sliding_window(cfg, [VkTokenSample{ids: [1, 2, 3, 4, 5], targets: [2, 3, 4, 5, 6], mask: [1.0, 1.0, 1.0, 1.0, 1.0]}], "train")
+  expect(samp_bad.is_err()) == true
+  match samp_bad {
+    Ok(_) => fault("expected sliding_window error on sample")
+    Err(e) => expect(e.contains("sliding_window")) == true
+  }
+}
+
+test "Vulkan dense trainer rejects sequence lengths exceeding config sliding_window" {
+  let live0 = vk.xv_live()
+  let ckpt = "/tmp/xo_vk_sliding_win_ckpt"
+  let _ = os.fs.remove_all(ckpt).ignore_err("preclean sliding win ckpt")
+  write_vk_test_ckpt(os.fs, ckpt, 1, false, false, true)?
+  write_minimal_test_tokenizer(os.fs, ckpt)?
+  let cfg_sw = "{\"model_type\":\"llama\",\"hidden_size\":16,\"num_hidden_layers\":1,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":4,\"intermediate_size\":24,\"vocab_size\":12,\"rms_norm_eps\":1e-5,\"rope_theta\":10000.0,\"tie_word_embeddings\":true,\"sliding_window\":4}\n"
+  let _ = os.fs.write("${ckpt}/config.json", cfg_sw.bytes())?
+
+  let m = load_vk_dense_checkpoint(os.fs, ckpt, 8, 2, 4.0, 42)?
+  expect(m.cfg.sliding_window) == 4
+  let ok_loss = vk_dense_eval_sft_loss(m, [1, 2, 3, 4], [2, 3, 4, 5], [1.0, 1.0, 1.0, 1.0])?
+  expect(ok_loss.is_nan()) == false
+
+  let bad_eval = vk_dense_eval_sft_loss(m, [1, 2, 3, 4, 5, 6], [2, 3, 4, 5, 6, 7], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+  expect(bad_eval.is_err()) == true
+  match bad_eval {
+    Ok(_) => fault("expected sliding_window error on eval")
+    Err(e) => expect(e.contains("sliding_window")) == true
+  }
+
+  let bad_bwd = vk_dense_backward_sft(m, [1, 2, 3, 4, 5, 6], [2, 3, 4, 5, 6, 7], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], 1.0)
+  expect(bad_bwd.is_err()) == true
+  match bad_bwd {
+    Ok(_) => fault("expected sliding_window error on backward")
+    Err(e) => expect(e.contains("sliding_window")) == true
+  }
+  vk_dense_free(m)
+
+  // CLI entrypoint also validates sample lengths against sliding_window and frees model cleanly
+  let long_jsonl = "${ckpt}/long.jsonl"
+  let _ = os.fs.write(long_jsonl, "{\"tokens\":[1,2,3,4,5,6,7],\"mask\":[0,1,1,1,1,1,1]}\n".bytes())?
+  let cli_res = cmd_vk_train_lora(
+    os.fs,
+    os.stdio,
+    os.clock,
+    [
+      "train-lora",
+      "--model",
+      ckpt,
+      "--data",
+      long_jsonl,
+      "--out",
+      "${ckpt}/out",
+      "--max-len",
+      "8",
+      "--steps",
+      "1",
+    ],
+  )
+  expect(cli_res.is_err()) == true
+  match cli_res {
+    Ok(_) => fault("expected sliding_window error in cmd_vk_train_lora")
+    Err(e) => expect(e.contains("sliding_window")) == true
+  }
+
+  expect(vk.xv_live()) == live0
+  let _ = os.fs.remove_all(ckpt).ignore_err("cleanup sliding win ckpt")
+}

@@ -283,9 +283,43 @@ pub fn openai_tools() -> json.Value {
   openai_tools_for_profile("full")
 }
 
-/// Resolve `raw` strictly inside `workspace` (handling macOS `/var` symlinks).
+/// Canonicalize `target_path` by resolving symlinks through the deepest existing
+/// ancestor directory so non-existent write targets cannot traverse symlinked parents.
+fn canonicalize_path_with_ancestors(fs: Fs, target_path: Str) -> Str uses fs.read {
+  let abs_p = path.clean(path.abs(fs, target_path) ?? _ => path.clean(target_path))
+  match path.eval_symlinks(fs, abs_p) {
+    Ok(real_p) => return path.clean(real_p)
+    Err(_) => {}
+  }
+  var cur = abs_p
+  var suffix: List[Str] = []
+  while cur != "" && cur != "/" && cur != "." {
+    let parent = path.dir(cur)
+    if parent == cur {
+      break
+    }
+    suffix.push(path.base(cur))
+    cur = parent
+    match path.eval_symlinks(fs, cur) {
+      Ok(real_anc) => {
+        var rebuilt = path.clean(real_anc)
+        var i = suffix.len() - 1
+        while i >= 0 {
+          rebuilt = path.join(rebuilt, suffix[i])
+          i = i - 1
+        }
+        return path.clean(rebuilt)
+      }
+      Err(_) => {}
+    }
+  }
+  abs_p
+}
+
+/// Resolve `raw` strictly inside `workspace` (handling macOS `/var` symlinks and
+/// symlinked parent directories for not-yet-created files).
 pub fn resolve_workspace_path(fs: Fs, workspace: Str, raw: Str) -> Str ! Str uses fs.read {
-  let root = path.clean(path.eval_symlinks(fs, workspace) ?? _ => workspace)
+  let root = canonicalize_path_with_ancestors(fs, workspace)
   let trimmed = raw.trim()
   if trimmed == "" || trimmed == "." {
     return Ok(root)
@@ -295,16 +329,10 @@ pub fn resolve_workspace_path(fs: Fs, workspace: Str, raw: Str) -> Str ! Str use
   } else {
     path.clean(path.join(root, trimmed))
   }
-  // If path exists, canonicalize symlinks to prevent escape.
-  let cand = path.clean(path.eval_symlinks(fs, joined) ?? _ => joined)
+  let cand = canonicalize_path_with_ancestors(fs, joined)
   let root_slash = if root.ends_with("/") { root } else { root + "/" }
   if cand == root || cand.starts_with(root_slash) {
     return Ok(cand)
-  }
-  // Fall back to basename inside root if an absolute path outside root was passed.
-  let fallback = path.clean(path.join(root, path.base(trimmed)))
-  if fallback.starts_with(root_slash) {
-    return Ok(fallback)
   }
   Err("path escapes workspace: ${raw}")
 }
@@ -403,13 +431,50 @@ pub fn extract_xo_error_codes(err_txt: Str) -> List[Str] {
   out
 }
 
+/// Quote a shell word safely using POSIX single quotes.
+fn shell_sq(s: Str) -> Str {
+  "'" + s.replace("'", "'\"'\"'") + "'"
+}
+
+fn format_shell_cmd(argv: List[Str]) -> Str {
+  var parts: List[Str] = []
+  for a in argv {
+    parts.push(shell_sq(a))
+  }
+  parts.join(" ")
+}
+
 /// Run the Xo compiler's built-in semantic query tools (`doc`, `explain`, `def`, `refs`,
-/// `callers`, `effects`, `type`, `api`, `symbols`) safely without a shell.
-pub fn exec_xo_lookup(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str uses (fs.read, proc) {
+/// `callers`, `effects`, `type`, `api`, `symbols`) safely inside the configured sandbox.
+pub fn exec_xo_lookup(
+  os: Os,
+  workspace: Str,
+  xo_bin: Str,
+  inp: json.Value,
+  deny_net: Bool = true,
+  confine_writes: Bool = true,
+) -> Str uses (fs.read, proc) {
   let action = get_str(inp, "action").trim().to_lower()
-  let target = get_str(inp, "target").trim()
+  var target = get_str(inp, "target").trim()
+  let root = canonicalize_path_with_ancestors(os.fs, workspace)
   if action == "" {
     return "error: XoLookup requires action ('doc' | 'explain' | 'def' | 'refs' | 'callers' | 'effects' | 'type' | 'api' | 'symbols')"
+  }
+  if (action == "api" || action == "symbols") && target != "" && target != "." && !target.starts_with("std/") {
+    let resolved_t = resolve_workspace_path(os.fs, root, target) ?? e => return "error: ${e}"
+    target = rel_display(root, resolved_t)
+  } else if action == "type" && target != "" {
+    match target.find(":") {
+      Some(idx) => {
+        let fpart = target[0..idx].trim()
+        if fpart == "" {
+          return "error: XoLookup action='type' requires target 'file.xo:line:col'"
+        }
+        let resolved_f = resolve_workspace_path(os.fs, root, fpart) ?? e => return "error: ${e}"
+        target = rel_display(root, resolved_f) + target[idx..target.len()]
+      }
+      None => {}
+    }
   }
   var argv: List[Str] = []
   if action == "doc" {
@@ -446,71 +511,73 @@ pub fn exec_xo_lookup(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> S
   } else {
     return "error: unsupported XoLookup action '${action}' (valid: doc, explain, def, refs, callers, effects, type, api, symbols)"
   }
-  let root = path.clean(path.eval_symlinks(os.fs, workspace) ?? _ => workspace)
-  match os.proc.cmd(xo_bin, argv).dir(root).merge_stderr().output() {
-    Ok(out) => {
-      let body = out.stdout.to_str_lossy().trim()
-      let lines = body.split("\n")
-      let lim = if lines.len() > 100 { 100 } else { lines.len() }
-      let clipped = truncate_str(lines[0..lim].join("\n"), 5500)
-      if out.code == 0 {
-        if clipped == "" { "(no results)" } else { clipped }
-      } else {
-        "xo ${action} failed (exit ${out.code}):\n${clipped}"
-      }
-    }
-    Err(e) => "error running xo ${action}: ${e}"
+  let resolved_xo = resolve_xo_bin(os.fs, xo_bin)
+  let exe = if resolved_xo != "" { resolved_xo } else { xo_bin }
+  var full_argv: List[Str] = [exe]
+  for a in argv {
+    full_argv.push(a)
+  }
+  let (code, body0) = run_bounded_shell(os, root, format_shell_cmd(full_argv), 15, 4194304, resolved_xo, deny_net, confine_writes)
+  let body = body0.trim()
+  let lines = body.split("\n")
+  let lim = if lines.len() > 100 { 100 } else { lines.len() }
+  let clipped = truncate_str(lines[0..lim].join("\n"), 5500)
+  if code == 0 {
+    if clipped == "" { "(no results)" } else { clipped }
+  } else {
+    "xo ${action} failed (exit ${code}):\n${clipped}"
   }
 }
 
-pub fn quick_xo_check(os: Os, workspace: Str, xo_bin: Str) -> Str uses proc {
-  let res = os.proc.cmd(xo_bin, ["check", "."]).dir(workspace).merge_stderr().output()
-  match res {
-    Ok(out) => {
-      if out.code == 0 {
-        return "xo check: OK (0 errors)"
-      }
-      let txt = (out.stdout.to_str_lossy()).trim()
-      let lines = txt.split("\n")
-      let lim = if lines.len() > 16 { 16 } else { lines.len() }
-      var msg = "xo check FAILED:\n" + lines[0..lim].join("\n")
-      // Auto-attach concise `xo explain` guidance for the first 1-2 unique XO#### diagnostic codes.
-      let codes = extract_xo_error_codes(txt)
-      for code in codes {
-        match os.proc.cmd(xo_bin, ["explain", code]).dir(workspace).merge_stderr().output() {
-          Ok(e_out) => {
-            if e_out.code == 0 {
-              let e_lines = (e_out.stdout.to_str_lossy()).trim().split("\n")
-              let e_lim = if e_lines.len() > 12 { 12 } else { e_lines.len() }
-              msg = msg + "\n\n[auto xo explain ${code}]:\n" + truncate_str(e_lines[0..e_lim].join("\n"), 700)
-            }
-          }
-          Err(_) => {}
-        }
-      }
-      // Auto-attach concise API signatures for referenced stdlib modules on error.
-      let targets = extract_doc_hint_targets(txt)
-      for tgt in targets {
-        let d_argv = if tgt.starts_with("std/") && !tgt.contains(".") {
-          ["query", "api", "--text", tgt]
-        } else {
-          ["doc", tgt]
-        }
-        match os.proc.cmd(xo_bin, d_argv).dir(workspace).merge_stderr().output() {
-          Ok(d_out) => {
-            if d_out.code == 0 {
-              let d_lines = (d_out.stdout.to_str_lossy()).trim().split("\n")
-              let d_lim = if d_lines.len() > 24 { 24 } else { d_lines.len() }
-              msg = msg + "\n\n[auto xo api ${tgt}]:\n" + truncate_str(d_lines[0..d_lim].join("\n"), 1200)
-            }
-          }
-          Err(_) => {}
-        }
-      }
-      msg
-    }
-    Err(e) => "xo check error: ${e}"
+pub fn quick_xo_check(
+  os: Os,
+  workspace: Str,
+  xo_bin: Str,
+  deny_net: Bool = true,
+  confine_writes: Bool = true,
+) -> Str uses (fs.read, proc) {
+  let root = canonicalize_path_with_ancestors(os.fs, workspace)
+  let resolved_xo = resolve_xo_bin(os.fs, xo_bin)
+  let exe = if resolved_xo != "" { resolved_xo } else { xo_bin }
+  let (code, raw_txt) = run_bounded_shell(os, root, format_shell_cmd([exe, "check", "."]), 20, 4194304, resolved_xo, deny_net, confine_writes)
+  if code == 0 {
+    return "xo check: OK (0 errors)"
   }
+  let txt = raw_txt.trim()
+  let lines = txt.split("\n")
+  let lim = if lines.len() > 16 { 16 } else { lines.len() }
+  var msg = "xo check FAILED:\n" + lines[0..lim].join("\n")
+  // Auto-attach concise `xo explain` guidance for the first 1-2 unique XO#### diagnostic codes.
+  let codes = extract_xo_error_codes(txt)
+  for err_code in codes {
+    let (ecode, ebody) = run_bounded_shell(os, root, format_shell_cmd([exe, "explain", err_code]), 10, 4194304, resolved_xo, deny_net, confine_writes)
+    if ecode == 0 {
+      let e_lines = ebody.trim().split("\n")
+      let e_lim = if e_lines.len() > 12 { 12 } else { e_lines.len() }
+      msg = msg + "\n\n[auto xo explain ${err_code}]:\n" + truncate_str(e_lines[0..e_lim].join("\n"), 700)
+    }
+  }
+  // Auto-attach concise API signatures for referenced stdlib modules on error.
+  let targets = extract_doc_hint_targets(txt)
+  for tgt in targets {
+    var d_argv: List[Str] = [exe]
+    if tgt.starts_with("std/") && !tgt.contains(".") {
+      d_argv.push("query")
+      d_argv.push("api")
+      d_argv.push("--text")
+      d_argv.push(tgt)
+    } else {
+      d_argv.push("doc")
+      d_argv.push(tgt)
+    }
+    let (dcode, dbody) = run_bounded_shell(os, root, format_shell_cmd(d_argv), 10, 4194304, resolved_xo, deny_net, confine_writes)
+    if dcode == 0 {
+      let d_lines = dbody.trim().split("\n")
+      let d_lim = if d_lines.len() > 24 { 24 } else { d_lines.len() }
+      msg = msg + "\n\n[auto xo api ${tgt}]:\n" + truncate_str(d_lines[0..d_lim].join("\n"), 1200)
+    }
+  }
+  msg
 }
 
 /// Run `xo check .` and (if check passes) `xo test .` in `workspace`.
@@ -566,8 +633,8 @@ pub fn darwin_sandbox_profile(
 /// When `xo_bin` is non-empty, its directory is prepended to `PATH` so every `xo` invocation
 /// (including chained `xo check . && xo test .` and subshells) uses the configured toolchain.
 /// When `deny_net` or `confine_writes` is true, wraps execution in OS-level sandboxing
-/// (`sandbox-exec` on macOS denying network and external filesystem writes; `unshare --net`
-/// on Linux).
+/// (`sandbox-exec` on macOS denying network and external filesystem writes; `unshare -r --net`
+/// on Linux for network isolation; note that Linux external-write confinement is not enforced).
 pub fn run_bounded_shell(
   os: Os,
   root: Str,
@@ -600,6 +667,11 @@ pub fn run_bounded_shell(
     }
     _ => if (deny_net || confine_writes) && target.os == Darwin {
       let profile = darwin_sandbox_profile(root, "/private/var/folders", deny_net, confine_writes)
+      let sbx_cmd = if confine_writes {
+        "case \"$TMPDIR\" in /var/folders/*|/private/var/folders/*) [ -z \"$XO_CACHE_HOME\" ] && export XO_CACHE_HOME=\"$TMPDIR/xo-cache\"; [ -z \"$GOCACHE\" ] && export GOCACHE=\"$TMPDIR/go-cache\"; [ -z \"$GOTMPDIR\" ] && export GOTMPDIR=\"$TMPDIR/go-tmp\"; mkdir -p \"$XO_CACHE_HOME\" \"$GOCACHE\" \"$GOTMPDIR\" 2>/dev/null || true ;; esac\n" + cmd_str
+      } else {
+        cmd_str
+      }
       os.proc.cmd("/usr/bin/sandbox-exec", [
         "-p",
         profile,
@@ -607,7 +679,7 @@ pub fn run_bounded_shell(
         "-c",
         BOUNDED_SH_WRAPPER,
         "_",
-        cmd_str,
+        sbx_cmd,
         "${timeout_s}",
         "${max_rss_kb}",
         xo_bin,
@@ -616,7 +688,8 @@ pub fn run_bounded_shell(
         .merge_stderr()
         .output()
     } else if deny_net && target.os == Linux {
-      os.proc.cmd("unshare", [
+      let linux_res = os.proc.cmd("unshare", [
+        "-r",
         "--net",
         "/bin/sh",
         "-c",
@@ -630,6 +703,18 @@ pub fn run_bounded_shell(
         .dir(root)
         .merge_stderr()
         .output()
+      match linux_res {
+        Ok(out) => if out.code != 0 {
+          let body = out.stdout.to_str_lossy().trim()
+          if body.contains("unshare failed") || body.contains("Operation not permitted") {
+            return (out.code, "sandbox error: Linux unshare -r --net failed (${body}); cannot disable network isolation")
+          }
+          Ok(out)
+        } else {
+          Ok(out)
+        }
+        Err(e) => return (1, "sandbox error: Linux unshare -r --net unavailable (${e}); cannot disable network isolation")
+      }
     } else {
       os.proc.cmd("/bin/sh", ["-c", BOUNDED_SH_WRAPPER, "_", cmd_str, "${timeout_s}", "${max_rss_kb}", xo_bin])
         .dir(root)
@@ -643,24 +728,25 @@ pub fn run_bounded_shell(
   }
 }
 
-pub fn verify_xo_workspace(os: Os, workspace: Str, xo_bin: Str) -> (Bool, Str) uses (fs.read, proc) {
-  let root = path.clean(path.eval_symlinks(os.fs, workspace) ?? _ => workspace)
+pub fn verify_xo_workspace(
+  os: Os,
+  workspace: Str,
+  xo_bin: Str,
+  deny_net: Bool = true,
+  confine_writes: Bool = true,
+) -> (Bool, Str) uses (fs.read, proc) {
+  let root = canonicalize_path_with_ancestors(os.fs, workspace)
   // Only run Xo verification when workspace has xo.mod.
   if os.fs.read_text(path.join(root, "xo.mod")).is_err() {
     return (true, "")
   }
-  let chk = os.proc.cmd(xo_bin, ["check", "."]).dir(root).merge_stderr().output()
-  match chk {
-    Ok(out) => {
-      if out.code != 0 {
-        let body = truncate_str((out.stdout.to_str_lossy()).trim(), 1600)
-        return (false, "xo check FAILED:\n${body}")
-      }
-    }
-    Err(e) => return (false, "xo check error: ${e}")
-  }
   let resolved_xo = resolve_xo_bin(os.fs, xo_bin)
-  let (tcode, tbody) = run_bounded_shell(os, root, "\"${xo_bin}\" test --count=1 --timeout=12s .", 20, 4194304, resolved_xo)
+  let exe = if resolved_xo != "" { resolved_xo } else { xo_bin }
+  let (ccode, cbody) = run_bounded_shell(os, root, format_shell_cmd([exe, "check", "."]), 20, 4194304, resolved_xo, deny_net, confine_writes)
+  if ccode != 0 {
+    return (false, "xo check FAILED:\n${truncate_str(cbody, 1600)}")
+  }
+  let (tcode, tbody) = run_bounded_shell(os, root, format_shell_cmd([exe, "test", "--count=1", "--timeout=12s", "."]), 20, 4194304, resolved_xo, deny_net, confine_writes)
   if tcode != 0 {
     return (false, "xo test FAILED:\n${truncate_str(tbody, 1600)}")
   }
@@ -894,13 +980,20 @@ pub fn apply_resilient_edit(txt: Str, old_s: Str, new_s: Str) -> (Str, Str) ! St
 /// Run `quick_xo_check`, and if it passes in a workspace with `*_test.xo` files,
 /// immediately run bounded `xo test --count=1 --timeout=8s .` so the agent gets
 /// test pass/fail feedback in the same tool turn without spending a separate Bash turn.
-pub fn quick_xo_check_and_test(os: Os, workspace: Str, xo_bin: Str) -> Str uses (fs.read, proc) {
-  let chk = quick_xo_check(os, workspace, xo_bin)
+pub fn quick_xo_check_and_test(
+  os: Os,
+  workspace: Str,
+  xo_bin: Str,
+  deny_net: Bool = true,
+  confine_writes: Bool = true,
+) -> Str uses (fs.read, proc) {
+  let root = canonicalize_path_with_ancestors(os.fs, workspace)
+  let chk = quick_xo_check(os, root, xo_bin, deny_net, confine_writes)
   if chk != "xo check: OK (0 errors)" {
     return chk
   }
   var has_tests = false
-  match os.fs.read_dir(workspace) {
+  match os.fs.read_dir(root) {
     Ok(ents) => {
       for e in ents {
         if !e.is_dir && e.name.ends_with("_test.xo") {
@@ -915,7 +1008,8 @@ pub fn quick_xo_check_and_test(os: Os, workspace: Str, xo_bin: Str) -> Str uses 
     return chk
   }
   let resolved_xo = resolve_xo_bin(os.fs, xo_bin)
-  let (tcode, tbody) = run_bounded_shell(os, workspace, "\"${xo_bin}\" test --count=1 --timeout=8s .", 12, 4194304, resolved_xo)
+  let exe = if resolved_xo != "" { resolved_xo } else { xo_bin }
+  let (tcode, tbody) = run_bounded_shell(os, root, format_shell_cmd([exe, "test", "--count=1", "--timeout=8s", "."]), 12, 4194304, resolved_xo, deny_net, confine_writes)
   let trimmed = tbody.trim()
   if tcode == 0 {
     var summary = "PASS (exit 0)"
@@ -933,7 +1027,14 @@ pub fn quick_xo_check_and_test(os: Os, workspace: Str, xo_bin: Str) -> Str uses 
   "${chk}\nxo test FAILED (exit ${tcode}):\n${snippet}"
 }
 
-pub fn exec_edit(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str uses (fs.read, fs.write, proc) {
+pub fn exec_edit(
+  os: Os,
+  workspace: Str,
+  xo_bin: Str,
+  inp: json.Value,
+  deny_net: Bool = true,
+  confine_writes: Bool = true,
+) -> Str uses (fs.read, fs.write, proc) {
   let raw_p = get_str(inp, "file_path")
   let old_s = get_str(inp, "old_string")
   let new_s = get_str(inp, "new_string")
@@ -944,16 +1045,23 @@ pub fn exec_edit(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str us
   let txt = os.fs.read_text(fp) ?? e => return "error reading ${raw_p}: ${e}"
   let (updated, match_note) = apply_resilient_edit(txt, old_s, new_s) ?? e => return "error in ${raw_p}: ${e}"
   os.fs.write(fp, updated.bytes()) ?? e => return "error writing ${raw_p}: ${e}"
-  let root = path.clean(path.eval_symlinks(os.fs, workspace) ?? _ => workspace)
+  let root = canonicalize_path_with_ancestors(os.fs, workspace)
   let rel = rel_display(root, fp)
   if rel.ends_with(".xo") {
-    let chk = quick_xo_check_and_test(os, root, xo_bin)
+    let chk = quick_xo_check_and_test(os, root, xo_bin, deny_net, confine_writes)
     return "Edited ${rel}${match_note}\n${chk}"
   }
   "Edited ${rel}${match_note}"
 }
 
-pub fn exec_write(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str uses (fs.read, fs.write, proc) {
+pub fn exec_write(
+  os: Os,
+  workspace: Str,
+  xo_bin: Str,
+  inp: json.Value,
+  deny_net: Bool = true,
+  confine_writes: Bool = true,
+) -> Str uses (fs.read, fs.write, proc) {
   let raw_p = get_str(inp, "file_path")
   let content = get_str(inp, "content")
   if raw_p == "" {
@@ -965,10 +1073,10 @@ pub fn exec_write(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str u
     let _ = os.fs.create_dir_all(parent).ignore_err("parent directory may already exist")
   }
   os.fs.write(fp, content.bytes()) ?? e => return "error writing ${raw_p}: ${e}"
-  let root = path.clean(path.eval_symlinks(os.fs, workspace) ?? _ => workspace)
+  let root = canonicalize_path_with_ancestors(os.fs, workspace)
   let rel = rel_display(root, fp)
   if rel.ends_with(".xo") {
-    let chk = quick_xo_check_and_test(os, root, xo_bin)
+    let chk = quick_xo_check_and_test(os, root, xo_bin, deny_net, confine_writes)
     return "Wrote ${rel}\n${chk}"
   }
   "Wrote ${rel}"
@@ -1029,10 +1137,10 @@ pub fn run_tool_ext(
     "Read" => exec_read(os.fs, workspace, inp, read_max_lines, read_max_bytes)
     "Grep" => exec_grep(os.fs, workspace, inp, grep_max_bytes)
     "Glob" => exec_glob(os.fs, workspace, inp)
-    "Edit" => exec_edit(os, workspace, xo_bin, inp)
-    "Write" => exec_write(os, workspace, xo_bin, inp)
+    "Edit" => exec_edit(os, workspace, xo_bin, inp, deny_net, confine_writes)
+    "Write" => exec_write(os, workspace, xo_bin, inp, deny_net, confine_writes)
     "Bash" => exec_bash(os, workspace, xo_bin, inp, bash_max_bytes, deny_net, confine_writes)
-    "XoLookup" => exec_xo_lookup(os, workspace, xo_bin, inp)
+    "XoLookup" => exec_xo_lookup(os, workspace, xo_bin, inp, deny_net, confine_writes)
     "Scratchpad" => {
       sp = apply_scratchpad_update(sp, inp)
       "Scratchpad updated:\n${format_scratchpad(sp)}"
@@ -1124,11 +1232,13 @@ pub fn verify_red_green_tests(
   workspace: Str,
   xo_bin: Str,
   orig_impl_files: Map[Str, (Bool, Str)],
+  deny_net: Bool = true,
+  confine_writes: Bool = true,
 ) -> (Bool, Str) uses (fs.read, fs.write, proc) {
   if orig_impl_files.is_empty() {
     return (true, "")
   }
-  let root = path.clean(path.eval_symlinks(os.fs, workspace) ?? _ => workspace)
+  let root = canonicalize_path_with_ancestors(os.fs, workspace)
   if os.fs.read_text(path.join(root, "xo.mod")).is_err() {
     return (true, "")
   }
@@ -1154,9 +1264,10 @@ pub fn verify_red_green_tests(
     }
   }
 
-  // 3. Run bounded `xo test` against unpatched impl + new tests.
+  // 3. Run bounded `xo test` against unpatched impl + new tests inside sandbox.
   let resolved_xo = resolve_xo_bin(os.fs, xo_bin)
-  let (code, out_txt) = run_bounded_shell(os, root, "\"${xo_bin}\" test --count=1 --timeout=8s .", 12, 4194304, resolved_xo)
+  let exe = if resolved_xo != "" { resolved_xo } else { xo_bin }
+  let (code, out_txt) = run_bounded_shell(os, root, format_shell_cmd([exe, "test", "--count=1", "--timeout=8s", "."]), 12, 4194304, resolved_xo, deny_net, confine_writes)
 
   // 4. ALWAYS restore the patched implementation files verbatim!
   for item in patched {

@@ -78,7 +78,69 @@ pub fn extract_code_for_lang(raw: Str, lang: Str) -> Str {
   raw.trim()
 }
 
-/// Compile and test a generated Go solution against `test_code` in an isolated temp workspace.
+fn escape_eval_seatbelt(s: Str) -> Str {
+  s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+/// Build a macOS Seatbelt profile isolating untrusted code evaluation strictly inside `real_td`.
+pub fn eval_sandbox_profile(real_td: Str) -> Str {
+  let esc_td = escape_eval_seatbelt(real_td)
+  "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath \"${esc_td}\") (subpath \"/dev\"))"
+}
+
+/// Run a child command in `real_td` with OS network and external-write isolation
+/// (`sandbox-exec` on macOS, `unshare -r --net` when available on Linux).
+fn run_sandboxed_eval_cmd(
+  os: Os,
+  real_td: Str,
+  bin: Str,
+  argv: List[Str],
+  envs: List[(Str, Str)],
+) -> ProcOutput ! ProcErr uses proc {
+  let mut_cmd = match target.os {
+    Darwin => {
+      let prof = eval_sandbox_profile(real_td)
+      var sb_args: List[Str] = ["-p", prof, bin]
+      for a in argv {
+        sb_args.push(a)
+      }
+      os.proc.cmd("/usr/bin/sandbox-exec", sb_args).dir(real_td).merge_stderr()
+    }
+    Linux => {
+      var u_args: List[Str] = ["-r", "--net", bin]
+      for a in argv {
+        u_args.push(a)
+      }
+      var uc = os.proc.cmd("unshare", u_args).dir(real_td).merge_stderr()
+      for kv in envs {
+        uc = uc.set_env(kv.0, kv.1)
+      }
+      match uc.output() {
+        Ok(out) => {
+          let txt = out.stdout.to_str_lossy()
+          if out.code != 0 && (txt.contains("unshare:") || txt.contains("Operation not permitted")) {
+            let mut_fb = os.proc.cmd(bin, argv).dir(real_td).merge_stderr()
+            var fb = mut_fb
+            for kv in envs {
+              fb = fb.set_env(kv.0, kv.1)
+            }
+            return fb.output()
+          }
+          return Ok(out)
+        }
+        Err(_) => os.proc.cmd(bin, argv).dir(real_td).merge_stderr()
+      }
+    }
+    _ => os.proc.cmd(bin, argv).dir(real_td).merge_stderr()
+  }
+  var c = mut_cmd
+  for kv in envs {
+    c = c.set_env(kv.0, kv.1)
+  }
+  c.output()
+}
+
+/// Compile and test a generated Go solution against `test_code` in an isolated sandboxed temp workspace.
 pub fn run_go_code_eval(os: Os, go_bin: Str, code: Str, test_code: Str, salt: Int) -> EvalOutcome uses (fs, env, clock, proc) {
   if code.trim() == "" {
     return EvalOutcome{compile_pass: false, test_pass: false, diags: [], error: "empty solution"}
@@ -87,13 +149,19 @@ pub fn run_go_code_eval(os: Os, go_bin: Str, code: Str, test_code: Str, salt: In
   defer {
     let _ = os.fs.remove_all(td).ignore_err("cleanup go eval temp dir")
   }
-  let _ = os.fs.write(path.join(td, "go.mod"), "module example.com/eval_task\n\ngo 1.22\n".bytes()).ignore_err("write go.mod")
-  let _ = os.fs.write(path.join(td, "solution.go"), (code.trim() + "\n").bytes()).ignore_err("write solution.go")
+  let real_td = path.clean(path.eval_symlinks(os.fs, td) ?? _ => td)
+  let go_cache = path.join(real_td, ".gocache")
+  let go_tmp = path.join(real_td, ".gotmp")
+  let _ = os.fs.create_dir_all(go_cache).ignore_err("create sandboxed gocache")
+  let _ = os.fs.create_dir_all(go_tmp).ignore_err("create sandboxed gotmp")
+  let _ = os.fs.write(path.join(real_td, "go.mod"), "module example.com/eval_task\n\ngo 1.22\n".bytes()).ignore_err("write go.mod")
+  let _ = os.fs.write(path.join(real_td, "solution.go"), (code.trim() + "\n").bytes()).ignore_err("write solution.go")
   if test_code.trim() != "" {
-    let _ = os.fs.write(path.join(td, "solution_test.go"), (test_code.trim() + "\n").bytes()).ignore_err("write solution_test.go")
+    let _ = os.fs.write(path.join(real_td, "solution_test.go"), (test_code.trim() + "\n").bytes()).ignore_err("write solution_test.go")
   }
+  let envs = [("GOCACHE", go_cache), ("GOTMPDIR", go_tmp), ("TMPDIR", go_tmp)]
 
-  let chk = os.proc.cmd(go_bin, ["test", "-c", "-o", "/dev/null", "."]).dir(td).merge_stderr().output()
+  let chk = run_sandboxed_eval_cmd(os, real_td, go_bin, ["test", "-c", "-o", "/dev/null", "."], envs)
   match chk {
     Ok(o) => {
       if o.code != 0 {
@@ -104,7 +172,7 @@ pub fn run_go_code_eval(os: Os, go_bin: Str, code: Str, test_code: Str, salt: In
     Err(e) => return EvalOutcome{compile_pass: false, test_pass: false, diags: [], error: "go test -c error: ${e}"}
   }
 
-  let tst = os.proc.cmd(go_bin, ["test", "-count=1", "-timeout=15s", "."]).dir(td).merge_stderr().output()
+  let tst = run_sandboxed_eval_cmd(os, real_td, go_bin, ["test", "-count=1", "-timeout=15s", "."], envs)
   match tst {
     Ok(o) => {
       if o.code == 0 {
@@ -124,7 +192,7 @@ fn run_lang_code_eval(os: Os, lang: Str, xo_bin: Str, go_bin: Str, code: Str, te
   run_xo_code_eval(os, xo_bin, code, test_code, salt)
 }
 
-/// Compile and test a generated Xo solution against `test_code` in an isolated temp workspace.
+/// Compile and test a generated Xo solution against `test_code` in an isolated sandboxed temp workspace.
 pub fn run_xo_code_eval(os: Os, xo_bin: Str, code: Str, test_code: Str, salt: Int) -> EvalOutcome uses (fs, env, clock, proc) {
   if code.trim() == "" {
     return EvalOutcome{compile_pass: false, test_pass: false, diags: [], error: "empty solution"}
@@ -133,13 +201,19 @@ pub fn run_xo_code_eval(os: Os, xo_bin: Str, code: Str, test_code: Str, salt: In
   defer {
     let _ = os.fs.remove_all(td).ignore_err("cleanup eval temp dir")
   }
-  let _ = os.fs.write(path.join(td, "xo.mod"), "module example.com/eval_task\n".bytes()).ignore_err("write xo.mod")
-  let _ = os.fs.write(path.join(td, "solution.xo"), (code.trim() + "\n").bytes()).ignore_err("write solution.xo")
+  let real_td = path.clean(path.eval_symlinks(os.fs, td) ?? _ => td)
+  let xo_tmp = path.join(real_td, ".tmp")
+  let xo_cache = path.join(real_td, ".xo_cache")
+  let _ = os.fs.create_dir_all(xo_tmp).ignore_err("create sandboxed xo tmp")
+  let _ = os.fs.create_dir_all(xo_cache).ignore_err("create sandboxed xo cache")
+  let _ = os.fs.write(path.join(real_td, "xo.mod"), "module example.com/eval_task\n".bytes()).ignore_err("write xo.mod")
+  let _ = os.fs.write(path.join(real_td, "solution.xo"), (code.trim() + "\n").bytes()).ignore_err("write solution.xo")
   if test_code.trim() != "" {
-    let _ = os.fs.write(path.join(td, "eval_test.xo"), (test_code.trim() + "\n").bytes()).ignore_err("write eval_test.xo")
+    let _ = os.fs.write(path.join(real_td, "eval_test.xo"), (test_code.trim() + "\n").bytes()).ignore_err("write eval_test.xo")
   }
+  let envs = [("XO_TEST_CACHE", "off"), ("XO_TEST_JOBS", "2"), ("XO_MAX_MEM", "1536M"), ("TMPDIR", xo_tmp), ("XO_CACHE_HOME", xo_cache)]
 
-  let chk = os.proc.cmd(xo_bin, ["check", "."]).dir(td).merge_stderr().output()
+  let chk = run_sandboxed_eval_cmd(os, real_td, xo_bin, ["check", "."], envs)
   match chk {
     Ok(o) => {
       if o.code != 0 {
@@ -150,7 +224,7 @@ pub fn run_xo_code_eval(os: Os, xo_bin: Str, code: Str, test_code: Str, salt: In
     Err(e) => return EvalOutcome{compile_pass: false, test_pass: false, diags: [], error: "xo check error: ${e}"}
   }
 
-  let tst = os.proc.cmd(xo_bin, ["test", "--timeout=15s", "."]).dir(td).merge_stderr().output()
+  let tst = run_sandboxed_eval_cmd(os, real_td, xo_bin, ["test", "--timeout=15s", "."], envs)
   match tst {
     Ok(o) => {
       if o.code == 0 {

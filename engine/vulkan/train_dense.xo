@@ -11,6 +11,7 @@ use github.com/xo-lang/llm/engine/chat
 const VK_LM_CHUNK = 256
 
 struct VkDenseTrainConfig {
+  model_type: Str
   hidden: Int
   layers: Int
   heads: Int
@@ -19,6 +20,7 @@ struct VkDenseTrainConfig {
   inter: Int
   vocab: Int
   max_len: Int
+  sliding_window: Int
   rank: Int
   eps: Float
   theta: Float
@@ -155,10 +157,15 @@ fn parse_vk_train_config(c: json.Value, max_len: Int, rank: Int, alpha: Float) -
     Some(json.Value.Bool(b)) => b
     _ => false
   }
-  if rank < 1 || max_len < 2 || hidden < 1 || layers < 1 || heads < 1 || kv_heads < 1 || head_dim < 2 {
+  let sliding_window = match j_num_opt(c, "sliding_window") {
+    Some(x) => Int(x)
+    None => 0
+  }
+  if sliding_window < 0 || rank < 1 || max_len < 2 || hidden < 1 || layers < 1 || heads < 1 || kv_heads < 1 || head_dim < 2 {
     return Err("invalid model or training dimensions")
   }
   Ok(VkDenseTrainConfig{
+    model_type: mt,
     hidden: hidden,
     layers: layers,
     heads: heads,
@@ -167,6 +174,7 @@ fn parse_vk_train_config(c: json.Value, max_len: Int, rank: Int, alpha: Float) -
     inter: inter,
     vocab: vocab,
     max_len: max_len,
+    sliding_window: sliding_window,
     rank: rank,
     eps: eps,
     theta: theta,
@@ -604,6 +612,28 @@ fn vk_run_layer_bwd(m: VkDenseTrainModel, ly: VkDenseTrainLayer, x_in: Int, t_le
   dispatch_vk_add(tk, m.b_dx, m.b_dh, t_len * h)
 }
 
+fn validate_vk_batch_len(cfg: VkDenseTrainConfig, t_len: Int, targets_len: Int, mask_len: Int) -> () ! Str {
+  if t_len < 1 || t_len > cfg.max_len || targets_len != t_len || mask_len != t_len {
+    return Err("invalid sequence lengths: ids=${t_len}, max_len=${cfg.max_len}")
+  }
+  if cfg.sliding_window > 0 && t_len > cfg.sliding_window {
+    return Err("sequence length T=${t_len} exceeds checkpoint sliding_window=${cfg.sliding_window}; Vulkan causal LoRA trainer does not mask outside sliding_window")
+  }
+  Ok(())
+}
+
+fn validate_vk_samples_sliding_window(cfg: VkDenseTrainConfig, samples: List[VkTokenSample], split: Str) -> () ! Str {
+  if cfg.sliding_window <= 0 {
+    return Ok(())
+  }
+  for s in samples {
+    if s.ids.len() > cfg.sliding_window {
+      return Err("${split} sample length ${s.ids.len()} exceeds model sliding_window ${cfg.sliding_window}; pass --max-len ${cfg.sliding_window} or smaller")
+    }
+  }
+  Ok(())
+}
+
 fn upload_vk_batch_inputs(
   m: VkDenseTrainModel,
   ids: List[Int],
@@ -611,9 +641,7 @@ fn upload_vk_batch_inputs(
   mask: List[Float],
 ) -> Float ! Str uses ffi {
   let t_len = ids.len()
-  if t_len < 1 || t_len > m.cfg.max_len || targets.len() != t_len || mask.len() != t_len {
-    return Err("invalid sequence lengths: ids=${t_len}, max_len=${m.cfg.max_len}")
-  }
+  validate_vk_batch_len(m.cfg, t_len, targets.len(), mask.len())?
   var id_u32: List[UInt32] = List.with_capacity(t_len)
   var tgt_u32: List[UInt32] = List.with_capacity(t_len)
   var m_f32: List[Float32] = List.with_capacity(t_len)
@@ -957,16 +985,209 @@ fn shuffle_vk_samples(samples: List[VkTokenSample], seed: Int) -> List[VkTokenSa
   out
 }
 
+fn vk_msg_content_text(m: json.Value) -> Str {
+  match m.get("content") {
+    Some(json.Value.Str(s)) => s
+    Some(json.Value.List(items)) => {
+      var parts: List[Str] = []
+      for it in items {
+        if j_str_or(it, "type", "") == "text" {
+          parts.push(j_str_or(it, "text", ""))
+        }
+      }
+      parts.join("\n")
+    }
+    _ => ""
+  }
+}
+
+/// Detect the chat template format (`llama3` | `mistral` | `chatml` | `qwen4`) from
+/// explicit override or checkpoint metadata (`tokenizer_config.json`, `config.json`, `tokenizer.json`).
+fn detect_vk_chat_format(fs: Fs, model_dir: Str, explicit: Str) -> Str ! Str uses fs.read {
+  let req = explicit.trim().to_lower()
+  if req != "" && req != "auto" {
+    if req == "llama3" || req == "llama" {
+      return Ok("llama3")
+    }
+    if req == "mistral" || req == "chatml" || req == "qwen4" {
+      return Ok(req)
+    }
+    return Err("unsupported --chat-format '${explicit}' (expected auto, llama3, mistral, chatml, or qwen4)")
+  }
+  match fs.read_text("${model_dir}/tokenizer_config.json") {
+    Ok(tcfg_raw) => {
+      match json.parse_value(tcfg_raw) {
+        Ok(tv) => {
+          let tmpl = j_str_or(tv, "chat_template", "")
+          if tmpl.contains("<|start_header_id|>") {
+            return Ok("llama3")
+          }
+          if tmpl.contains("[INST]") {
+            return Ok("mistral")
+          }
+          if tmpl.contains("<|im_start|>") {
+            if tmpl.contains("Reasoning effort") || tmpl.contains("<think>") {
+              return Ok("qwen4")
+            }
+            return Ok("chatml")
+          }
+        }
+        Err(_) => {}
+      }
+    }
+    Err(_) => {}
+  }
+  let tok_txt = fs.read_text("${model_dir}/tokenizer.json") ?? _ => ""
+  match fs.read_text("${model_dir}/config.json") {
+    Ok(cfg_raw) => {
+      match json.parse_value(cfg_raw) {
+        Ok(cv) => {
+          let mt = j_str_or(cv, "model_type", "").trim().to_lower()
+          if mt == "mistral" {
+            if tok_txt.contains("<|im_start|>") {
+              return Ok("chatml")
+            }
+            return Ok("mistral")
+          }
+          if mt == "qwen4" {
+            return Ok("qwen4")
+          }
+          if mt.starts_with("qwen") || mt == "smollm" {
+            return Ok(if tok_txt.contains("<think>") { "qwen4" } else { "chatml" })
+          }
+          if mt == "llama" {
+            if tok_txt.contains("<|start_header_id|>") {
+              return Ok("llama3")
+            }
+            if tok_txt.contains("[INST]") {
+              return Ok("mistral")
+            }
+            if tok_txt.contains("<|im_start|>") {
+              return Ok(if tok_txt.contains("<think>") { "qwen4" } else { "chatml" })
+            }
+            return Ok("llama3")
+          }
+          if mt != "" {
+            return Err("cannot infer chat template for model_type=${mt}; pass --chat-format llama3|mistral|chatml|qwen4 or pre-tokenized tokens")
+          }
+        }
+        Err(_) => {}
+      }
+    }
+    Err(_) => {}
+  }
+  if tok_txt.contains("<|start_header_id|>") {
+    return Ok("llama3")
+  }
+  if tok_txt.contains("[INST]") {
+    return Ok("mistral")
+  }
+  if tok_txt.contains("<|im_start|>") {
+    if tok_txt.contains("<think>") {
+      return Ok("qwen4")
+    }
+    return Ok("chatml")
+  }
+  Err("cannot infer chat template for \"messages\" rows in ${model_dir}; pass --chat-format llama3|mistral|chatml|qwen4 or pre-tokenized tokens")
+}
+
+/// Render `(chunk_text, supervised)` spans for Llama-3, Mistral, ChatML, or Qwen4.
+fn vk_format_messages_spans(
+  fmt: Str,
+  msgs: List[json.Value],
+  tools: List[json.Value],
+  effort: Str,
+  last_turn_only: Bool,
+) -> List[(Str, Bool)] ! Str {
+  if fmt == "qwen4" {
+    return Ok(chat.qwen4_train_spans(msgs, tools, effort, last_turn_only))
+  }
+  var last_asst = -1
+  for (idx, m) in msgs.indexed() {
+    if j_str_or(m, "role", "") == "assistant" {
+      last_asst = idx
+    }
+  }
+  var spans: List[(Str, Bool)] = []
+  var unsup = StrBuilder.new()
+  if fmt == "llama3" {
+    unsup.write("<|begin_of_text|>")
+    for (idx, m) in msgs.indexed() {
+      let role = j_str_or(m, "role", "user")
+      let text = vk_msg_content_text(m)
+      unsup.write("<|start_header_id|>${role}<|end_header_id|>\n\n")
+      if role == "assistant" && (!last_turn_only || idx == last_asst) {
+        let u = unsup.freeze()
+        if u != "" { spans.push((u, false)) }
+        unsup = StrBuilder.new()
+        spans.push(("${text}<|eot_id|>", true))
+      } else {
+        unsup.write("${text}<|eot_id|>")
+      }
+    }
+  } else if fmt == "mistral" {
+    var pending_sys = ""
+    for (idx, m) in msgs.indexed() {
+      let role = j_str_or(m, "role", "user")
+      let text = vk_msg_content_text(m)
+      if role == "system" || role == "developer" {
+        pending_sys = if pending_sys == "" { text } else { "${pending_sys}\n\n${text}" }
+      } else if role == "user" || role == "tool" {
+        let body = if pending_sys != "" {
+          let merged = "${pending_sys}\n\n${text}"
+          pending_sys = ""
+          merged
+        } else {
+          text
+        }
+        unsup.write("[INST] ${body} [/INST]")
+      } else if role == "assistant" {
+        if !last_turn_only || idx == last_asst {
+          let u = unsup.freeze()
+          if u != "" { spans.push((u, false)) }
+          unsup = StrBuilder.new()
+          spans.push((" ${text}</s>", true))
+        } else {
+          unsup.write(" ${text}</s>")
+        }
+      }
+    }
+  } else if fmt == "chatml" {
+    for (idx, m) in msgs.indexed() {
+      let role = j_str_or(m, "role", "user")
+      let text = vk_msg_content_text(m)
+      unsup.write("<|im_start|>${role}\n")
+      if role == "assistant" && (!last_turn_only || idx == last_asst) {
+        let u = unsup.freeze()
+        if u != "" { spans.push((u, false)) }
+        unsup = StrBuilder.new()
+        spans.push(("${text}<|im_end|>\n", true))
+      } else {
+        unsup.write("${text}<|im_end|>\n")
+      }
+    }
+  } else {
+    return Err("unsupported chat format '${fmt}'")
+  }
+  let tail = unsup.freeze()
+  if tail != "" {
+    spans.push((tail, false))
+  }
+  Ok(spans)
+}
+
 fn load_vk_training_jsonl(
   fs: Fs,
   model_dir: Str,
   path: Str,
   max_len: Int,
   last_turn_only: Bool,
+  chat_format: Str = "auto",
 ) -> List[VkTokenSample] ! Str uses fs.read {
   let raw = fs.read_text(path) ?? e => return Err("read ${path}: ${e}")
   var out: List[VkTokenSample] = []
   var tok_opt: chat.Tokenizer? = None
+  var resolved_fmt = ""
 
   for line in raw.split("\n") {
     let trimmed = line.trim()
@@ -1018,12 +1239,15 @@ fn load_vk_training_jsonl(
                 loaded
               }
             }
+            if resolved_fmt == "" {
+              resolved_fmt = detect_vk_chat_format(fs, model_dir, chat_format)?
+            }
             let tools = match obj.get("tools") {
               Some(json.Value.List(ts)) => ts
               _ => []
             }
             let effort = j_str_or(obj, "effort", "high")
-            let spans = chat.qwen4_train_spans(msgs, tools, effort, last_turn_only)
+            let spans = vk_format_messages_spans(resolved_fmt, msgs, tools, effort, last_turn_only)?
             for sp in spans {
               let piece_ids = tok.encode(sp.0)
               let mval = if sp.1 { 1.0 } else { 0.0 }
@@ -1162,9 +1386,10 @@ pub fn cmd_vk_train_lora(
   let save_every = Int.parse(vk_parse_flag(args, "--save-every", "0")) ?? 0
   let last_turn_s = vk_parse_flag(args, "--last-turn-only", "false")
   let last_turn_only = last_turn_s == "1" || last_turn_s == "true"
+  let chat_format = vk_parse_flag(args, "--chat-format", "auto")
 
   if model_dir.len() == 0 || data_path.len() == 0 {
-    return Err("usage: vulkan train-lora --model DIR --data JSONL --out DIR [--val-data JSONL --rank 16 --alpha 32 --lr 1e-4 --min-lr 1e-5 --warmup 5 --steps 50 --grad-accum 4 --max-len 1024 --lora-plus 1.0 --wd 0.01 --max-grad-norm 1.0 --seed 42]")
+    return Err("usage: vulkan train-lora --model DIR --data JSONL --out DIR [--val-data JSONL --chat-format auto --rank 16 --alpha 32 --lr 1e-4 --min-lr 1e-5 --warmup 5 --steps 50 --grad-accum 4 --max-len 1024 --lora-plus 1.0 --wd 0.01 --max-grad-norm 1.0 --seed 42]")
   }
 
   stdio.println("[vulkan train-lora] device=${vk.xv_device()} | loading ${model_dir} (rank=${rank}, alpha=${alpha}, max_len=${max_len})...")
@@ -1175,15 +1400,41 @@ pub fn cmd_vk_train_lora(
     stdio.println("[vulkan train-lora] loaded ${n} adapter tensors from ${init_ad}")
   }
 
-  let raw_samples = load_vk_training_jsonl(fs, model_dir, data_path, max_len, last_turn_only)?
+  let raw_samples = match load_vk_training_jsonl(fs, model_dir, data_path, max_len, last_turn_only, chat_format) {
+    Ok(v) => v
+    Err(e) => {
+      vk_dense_free(m)
+      return Err(e)
+    }
+  }
   if raw_samples.len() == 0 {
     vk_dense_free(m)
     return Err("no valid token rows found in ${data_path}")
   }
+  match validate_vk_samples_sliding_window(m.cfg, raw_samples, "train") {
+    Ok(_) => {}
+    Err(e) => {
+      vk_dense_free(m)
+      return Err(e)
+    }
+  }
   var samples = shuffle_vk_samples(raw_samples, seed)
   var val_samples: List[VkTokenSample] = []
   if val_path.len() > 0 {
-    val_samples = load_vk_training_jsonl(fs, model_dir, val_path, max_len, last_turn_only)?
+    val_samples = match load_vk_training_jsonl(fs, model_dir, val_path, max_len, last_turn_only, chat_format) {
+      Ok(v) => v
+      Err(e) => {
+        vk_dense_free(m)
+        return Err(e)
+      }
+    }
+    match validate_vk_samples_sliding_window(m.cfg, val_samples, "val") {
+      Ok(_) => {}
+      Err(e) => {
+        vk_dense_free(m)
+        return Err(e)
+      }
+    }
   }
   let eff_eval_every = if val_samples.len() > 0 && eval_every == 0 { 10 } else { eval_every }
 

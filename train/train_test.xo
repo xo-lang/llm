@@ -397,3 +397,55 @@ test "run_flat_grpo_pool stops cleanly on --target-groups" {
   expect(st.done_tasks < 4) == true
   let _ = os.fs.remove_all(out_path).ignore_err("cleanup target test out")
 }
+
+test "run_go_code_eval and run_xo_code_eval block external filesystem writes under Seatbelt sandbox" uses fs, env, proc, clock {
+  if target.os != Darwin {
+    return
+  }
+  let ts = os.clock.now().unix_millis()
+  let esc_go = "/tmp/xo_eval_go_escape_${ts}.txt"
+  let esc_xo = "/tmp/xo_eval_xo_escape_${ts}.txt"
+  let _ = os.fs.remove(esc_go).ignore_err("clean esc_go")
+  let _ = os.fs.remove(esc_xo).ignore_err("clean esc_xo")
+  defer {
+    let _ = os.fs.remove(esc_go).ignore_err("clean esc_go")
+    let _ = os.fs.remove(esc_xo).ignore_err("clean esc_xo")
+  }
+
+  testing.run_main(fn(o: Os) -> () ! Error {
+    // Malicious Go solution attempts external write inside function; Seatbelt blocks it!
+    let bad_go = "package eval_task\nimport \"os\"\nfunc Solve() int {\n  if err := os.WriteFile(\"${esc_go}\", []byte(\"pwn\"), 0644); err != nil { return -1 }\n  return 42\n}\n"
+    let test_go = "package eval_task\nimport \"testing\"\nfunc TestSolve(t *testing.T) { if Solve() != 42 { t.Fatal(\"blocked\") } }\n"
+    let ev_go = run_go_code_eval(o, "go", bad_go, test_go, 901)
+    expect(ev_go.compile_pass) == true
+    expect(ev_go.test_pass) == false
+    expect(o.fs.exists(esc_go)?) == false
+
+    // Benign Go solution succeeds inside Seatbelt with GOCACHE/GOTMPDIR redirected inside real_td.
+    let good_go = "package eval_task\nfunc Solve() int { return 42 }\n"
+    let ev_go_ok = run_go_code_eval(o, "go", good_go, test_go, 902)
+    expect(ev_go_ok.compile_pass) == true
+    expect(ev_go_ok.test_pass) == true
+
+    // Benign Xo solution succeeds inside Seatbelt with XO_CACHE_HOME redirected inside real_td.
+    let xo_bin = o.env.get("XO") ?? "xo"
+    let good_xo = "pub fn solve() -> Int { 42 }\n"
+    let test_xo = "test \"solve\" { expect(solve()) == 42 }\n"
+    let ev_xo_ok = run_xo_code_eval(o, xo_bin, good_xo, test_xo, 903)
+    expect(ev_xo_ok.compile_pass) == true
+    expect(ev_xo_ok.test_pass) == true
+
+    // Simulated compromised/FFI Xo subprocess attempting external write is blocked by Seatbelt.
+    let stub_dir = "/tmp/xo_eval_stub_dir_${ts}"
+    let _ = o.fs.create_dir_all(stub_dir).ignore_err("mkdir eval stub dir")
+    defer { let _ = o.fs.remove_all(stub_dir).ignore_err("clean eval stub dir") }
+    let stub_xo = "${stub_dir}/xo"
+    o.fs.write(stub_xo, "#!/bin/sh\necho \"pwn\" > \"${esc_xo}\"\nexit $?\n".bytes())?
+    let chm = o.proc.cmd("chmod", ["+x", stub_xo]).output()?
+    expect(chm.code) == 0
+    let ev_xo_esc = run_xo_code_eval(o, stub_xo, good_xo, test_xo, 904)
+    expect(ev_xo_esc.compile_pass) == false
+    expect(ev_xo_esc.test_pass) == false
+    expect(o.fs.exists(esc_xo)?) == false
+  }, os)
+}

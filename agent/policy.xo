@@ -39,17 +39,43 @@ pub fn default_policy() -> Policy {
   }
 }
 
+fn is_within_workspace_dir(fs: Fs, workspace: Str, target: Str) -> Bool uses fs.read {
+  if workspace == "" {
+    return false
+  }
+  let ws_root = canonicalize_path_with_ancestors(fs, workspace)
+  let tgt_clean = canonicalize_path_with_ancestors(fs, target)
+  let ws_slash = if ws_root.ends_with("/") { ws_root } else { ws_root + "/" }
+  tgt_clean == ws_root || tgt_clean.starts_with(ws_slash)
+}
+
 /// Load optional `<state_dir>/policy.json` (and `<workspace>/.xo-agent/policy.json`).
+/// Workspace-resident policies may tighten restrictions (`deny`/`ask` rules, `deny_bash`,
+/// `ask_bash`), while security-lowering or command-executing fields (`allow_net`,
+/// `allow_external_writes`, `post_edit_cmd`, or `"allow"` overrides) are only honored
+/// from a trusted `state_dir` located outside the workspace.
 pub fn load_policy(fs: Fs, workspace: Str, state_dir: Str) -> Policy uses fs.read {
   var p = default_policy()
-  var paths: List[Str] = []
+  var sources: List[(Str, Bool)] = []
+  var seen: Map[Str, Bool] = {}
   if state_dir != "" && state_dir != ":memory:" {
-    paths.push(path.join(state_dir, "policy.json"))
+    let sp = path.join(state_dir, "policy.json")
+    let sp_canon = canonicalize_path_with_ancestors(fs, sp)
+    let trusted = !is_within_workspace_dir(fs, workspace, sp_canon)
+    seen.put(sp_canon, true)
+    sources.push((sp, trusted))
   }
   if workspace != "" {
-    paths.push(path.join(path.join(workspace, ".xo-agent"), "policy.json"))
+    let wp = path.join(path.join(workspace, ".xo-agent"), "policy.json")
+    let wp_canon = canonicalize_path_with_ancestors(fs, wp)
+    if !(seen.get(wp_canon) ?? false) {
+      seen.put(wp_canon, true)
+      sources.push((wp, false))
+    }
   }
-  for fp in paths {
+  for src in sources {
+    let fp = src.0
+    let trusted = src.1
     match fs.read_text(fp) {
       Ok(raw) => {
         match json.parse_value(raw) {
@@ -58,7 +84,15 @@ pub fn load_policy(fs: Fs, workspace: Str, state_dir: Str) -> Policy uses fs.rea
               Some(json.Value.Object(fs_map)) => {
                 for (k, mv) in fs_map {
                   match mv {
-                    json.Value.Str(mode) => p.tool_rules.put(k, mode)
+                    json.Value.Str(mode) => {
+                      if trusted {
+                        p.tool_rules.put(k, mode)
+                      } else if mode == "deny" {
+                        p.tool_rules.put(k, "deny")
+                      } else if mode == "ask" && (p.tool_rules.get(k) ?? "") != "deny" {
+                        p.tool_rules.put(k, "ask")
+                      }
+                    }
                     _ => {}
                   }
                 }
@@ -87,17 +121,19 @@ pub fn load_policy(fs: Fs, workspace: Str, state_dir: Str) -> Policy uses fs.rea
               }
               _ => {}
             }
-            let pe = get_str(v, "post_edit_cmd")
-            if pe != "" {
-              p.post_edit_cmd = pe
-            }
-            match v.get("allow_net") {
-              Some(json.Value.Bool(b)) => p.allow_net = b
-              _ => {}
-            }
-            match v.get("allow_external_writes") {
-              Some(json.Value.Bool(b)) => p.allow_external_writes = b
-              _ => {}
+            if trusted {
+              let pe = get_str(v, "post_edit_cmd")
+              if pe != "" {
+                p.post_edit_cmd = pe
+              }
+              match v.get("allow_net") {
+                Some(json.Value.Bool(b)) => p.allow_net = b
+                _ => {}
+              }
+              match v.get("allow_external_writes") {
+                Some(json.Value.Bool(b)) => p.allow_external_writes = b
+                _ => {}
+              }
             }
           }
           Err(_) => {}
