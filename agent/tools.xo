@@ -530,12 +530,44 @@ pub fn resolve_xo_bin(fs: Fs, xo_bin: Str) -> Str uses fs.read {
   trimmed
 }
 
+fn escape_seatbelt_str(s: Str) -> Str {
+  s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+/// Build a macOS Seatbelt (`sandbox-exec -p`) profile that denies outbound/inbound
+/// network access and confines filesystem writes strictly to `workspace_root`,
+/// optional per-command scratch `tmp_dir`, and `/dev`.
+pub fn darwin_sandbox_profile(
+  workspace_root: Str,
+  tmp_dir: Str,
+  deny_net: Bool,
+  confine_writes: Bool,
+) -> Str {
+  var parts: List[Str] = ["(version 1)", "(allow default)"]
+  if deny_net {
+    parts.push("(deny network*)")
+  }
+  if confine_writes {
+    let esc_ws = escape_seatbelt_str(workspace_root)
+    var allow_w = "(allow file-write* (subpath \"${esc_ws}\") (subpath \"/dev\")"
+    if tmp_dir != "" {
+      let esc_tmp = escape_seatbelt_str(tmp_dir)
+      allow_w = allow_w + " (subpath \"${esc_tmp}\")"
+    }
+    allow_w = allow_w + ")"
+    parts.push("(deny file-write*)")
+    parts.push(allow_w)
+  }
+  parts.join("")
+}
+
 /// Run a shell command in `root` with strict wall-clock timeout and child-tree RSS cap
 /// so buggy generated code (e.g. infinite allocation loops in `xo test`) is killed safely.
 /// When `xo_bin` is non-empty, its directory is prepended to `PATH` so every `xo` invocation
 /// (including chained `xo check . && xo test .` and subshells) uses the configured toolchain.
-/// When `deny_net` is true, wraps execution in OS-level network sandboxing (`sandbox-exec` on macOS,
-/// `unshare --net` on Linux).
+/// When `deny_net` or `confine_writes` is true, wraps execution in OS-level sandboxing
+/// (`sandbox-exec` on macOS denying network and external filesystem writes; `unshare --net`
+/// on Linux).
 pub fn run_bounded_shell(
   os: Os,
   root: Str,
@@ -544,6 +576,7 @@ pub fn run_bounded_shell(
   max_rss_kb: Int,
   xo_bin: Str = "",
   deny_net: Bool = false,
+  confine_writes: Bool = false,
 ) -> (Int, Str) uses proc {
   let res = match target.os {
     Windows => {
@@ -565,10 +598,11 @@ pub fn run_bounded_shell(
         .merge_stderr()
         .output()
     }
-    _ => if deny_net && target.os == Darwin {
+    _ => if (deny_net || confine_writes) && target.os == Darwin {
+      let profile = darwin_sandbox_profile(root, "/private/var/folders", deny_net, confine_writes)
       os.proc.cmd("/usr/bin/sandbox-exec", [
         "-p",
-        "(version 1)(allow default)(deny network*)",
+        profile,
         "/bin/sh",
         "-c",
         BOUNDED_SH_WRAPPER,
@@ -940,7 +974,15 @@ pub fn exec_write(os: Os, workspace: Str, xo_bin: Str, inp: json.Value) -> Str u
   "Wrote ${rel}"
 }
 
-pub fn exec_bash(os: Os, workspace: Str, xo_bin: Str, inp: json.Value, max_bytes: Int = 12000, deny_net: Bool = false) -> Str uses (fs.read, proc) {
+pub fn exec_bash(
+  os: Os,
+  workspace: Str,
+  xo_bin: Str,
+  inp: json.Value,
+  max_bytes: Int = 12000,
+  deny_net: Bool = true,
+  confine_writes: Bool = true,
+) -> Str uses (fs.read, proc) {
   let raw_cmd = get_str(inp, "command").trim()
   if raw_cmd == "" {
     return "error: Bash requires command"
@@ -949,7 +991,7 @@ pub fn exec_bash(os: Os, workspace: Str, xo_bin: Str, inp: json.Value, max_bytes
   // Pin configured xo_bin on PATH (and shell function if non-`xo` basename) so every `xo`
   // invocation in chained commands (`xo check . && xo test .`, subshells, scripts) uses it.
   let resolved_xo = resolve_xo_bin(os.fs, xo_bin)
-  let (code, body) = run_bounded_shell(os, root, raw_cmd, 25, 4194304, resolved_xo, deny_net)
+  let (code, body) = run_bounded_shell(os, root, raw_cmd, 25, 4194304, resolved_xo, deny_net, confine_writes)
   let trimmed = truncate_str(body, if max_bytes > 0 { max_bytes } else { 12000 })
   if code == 0 {
     if trimmed == "" { "OK (exit 0)" } else { trimmed }
@@ -977,6 +1019,8 @@ pub fn run_tool_ext(
   read_max_bytes: Int = 11000,
   grep_max_bytes: Int = 16000,
   bash_max_bytes: Int = 12000,
+  deny_net: Bool = true,
+  confine_writes: Bool = true,
 ) -> Str uses (clock, fs.read, fs.write, net.dial, proc) {
   if name.starts_with("mcp__") {
     return mcp.call_tool(os.net, os.clock, name, inp)
@@ -987,7 +1031,7 @@ pub fn run_tool_ext(
     "Glob" => exec_glob(os.fs, workspace, inp)
     "Edit" => exec_edit(os, workspace, xo_bin, inp)
     "Write" => exec_write(os, workspace, xo_bin, inp)
-    "Bash" => exec_bash(os, workspace, xo_bin, inp, bash_max_bytes)
+    "Bash" => exec_bash(os, workspace, xo_bin, inp, bash_max_bytes, deny_net, confine_writes)
     "XoLookup" => exec_xo_lookup(os, workspace, xo_bin, inp)
     "Scratchpad" => {
       sp = apply_scratchpad_update(sp, inp)

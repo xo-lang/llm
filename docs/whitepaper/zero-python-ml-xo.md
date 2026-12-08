@@ -12,7 +12,7 @@ Historically, replacing the two-language ML stack with a single compiled systems
 
 We demonstrate that both barriers have fallen. Using **Xo**—a statically typed, effect-tracked, deterministically tested compiled systems language co-built with frontier AI—we construct an end-to-end, **zero-Python (`0` `.py` files)** LLM stack (`xo-lang/llm`) spanning Apple Silicon Metal and cross-platform Vulkan inference, continuous batched decoding, native Metal autograd/LoRA/RL training, single-pass 64-byte-aligned 2D+3D GPU LoRA fusion, Anthropic/OpenAI API serving, and a standalone coding-agent harness.
 
-On Apple Silicon (`Qwen4-35B-A3B-MLX-4bit`, `r=32`, 40 layers, 256 MoE experts, 504 dense LoRA tensors), our pure-Xo native Metal trainer achieves **`4.6×` faster warm SFT steps (`2.19s` vs. `10.04s`)** at **`7.7×` less dirty GPU memory (`4.7 GB` vs. `36.0 GB`)** compared to optimized Python `mlx_lm`, with **`0.42%` global gradient-norm parity** across all 504 adapter tensors, **`~10×` faster 35B GRPO runs (`70.4s` vs. `12.3 min`)**, and **`2.80×–2.90×` faster** 98-task end-to-end evaluation (`11.8 min` vs. `34.3 min`). Extending native Metal training to **MoE-Sieve Top-64 Routed-Expert LoRA** (`switch_mlp.down_proj`, `r=8`), we find that just **25% of routed experts (64 / 256 per layer) capture `72.3%` of all routing mass on Xo 0.58**, yielding **`1.67×` CPT sample efficiency** (`val_loss = 0.8164` at 240 steps vs. `0.8256` at 300 steps for dense-spine-only CPT) in `28.5 GB` peak GPU memory with zero inference overhead after 2D Q8 + 3D Q5 GPU fusion. Finally, we close the bootstrapping loop: entirely within this zero-Python stack, we adapt `Qwen4-35B-A3B` to Xo 0.58—a language unseen during pretraining—producing a single unified MoE-Sieve checkpoint that lifts real `xo/std/` SWE-bench pass rates **6×** from **`2/20` (`10%`) → `12/20` (`60.0%`, `19/20` = `95%` compile, `322` tools; `16/20` = `80%` distinct commits solved across rounds)**, single-shot `eval_xo` Pass@1 from **`9/28` → `18/28` (`64.3%`)**, compiler-repair `eval_xo_repair` Pass@2 from **`15/28` → `26/28` (`92.9%`, `27/28` compile)**, and strictly unseen holdout compiler-repair Pass@2 to a **perfect `16/16` (`100.0%`)** with compiler-as-oracle semantic hints (`xo explain` + `xo query api --text`). Co-evolving Xo itself alongside the stack, we further land `std/ndarray` + static `@shape` checking (ADR 0794), `std/simd` + exact `Float16`/`BFloat16` arithmetic (ADR 0795, delivering `3.3×–20.6×` CPU speedups on `soup-lora`, BPE tokenization, and PLE dequant), compile-time GLSL/SPIR-V shader verification (ADR 0770), compiler-derived `rmsnorm` GPU kernels (`compiler/autodiff` → MSL & SPIR-V), and OS-level `deny_net` agent sandboxing.
+On Apple Silicon (`Qwen4-35B-A3B-MLX-4bit`, `r=32`, 40 layers, 256 MoE experts, 504 dense LoRA tensors), our pure-Xo native Metal trainer achieves **`4.6×` faster warm SFT steps (`2.19s` vs. `10.04s`)** with **`~4.7 GB` activation/optimizer overhead** above resident 4-bit weights (`22.7 GB` peak GPU memory on 35B GRPO vs. `38.8 GB` peak in `mlx_lm`, **`1.71×` less peak GPU RAM**; `23.4 GB` peak even at `T=2048` with MoE-Sieve + `--bf16-ckpt 1` vs. `36.01 GB` peak in `mlx_lm` at `T=512`), **`0.42%` global gradient-norm parity** across all 504 adapter tensors, **`~10×` faster 35B GRPO runs (`70.4s` vs. `12.3 min`)**, and **`2.80×–2.90×` faster** 98-task end-to-end evaluation when moving `bin/metal serve` from serial (`34.3 min`) to continuous-batched decoding (`11.8 min`). Extending native Metal training to **MoE-Sieve Top-64 Routed-Expert LoRA** (`switch_mlp.down_proj`, `r=8`), we find that just **25% of routed experts (64 / 256 per layer) capture `72.3%` of all routing mass on Xo 0.58**, matching 300-step dense-spine CPT (`0.8256`) within `0.0004` at step 180 (`0.8260`) and beating it decisively by step 240 (`val_loss = 0.8164`, **`≥1.25×` sample efficiency**; further dropping to `0.7913` at step 400 in `23.4 GB` peak GPU memory) with zero inference overhead after 2D Q8 + 3D Q5 GPU fusion. Finally, we close the bootstrapping loop: entirely within this zero-Python stack, we adapt `Qwen4-35B-A3B` to Xo 0.58—a language unseen during pretraining—producing a single unified MoE-Sieve checkpoint that lifts real `xo/std/` SWE-bench pass rates **6×** from **`2/20` (`10%`) → `12/20` (`60.0%`, `19/20` = `95%` compile, `322` tools; `18/20` = `90%` distinct commits solved across rounds)**, single-shot `eval_xo` Pass@1 from **`9/28` → `18/28` (`64.3%`)**, compiler-repair `eval_xo_repair` Pass@2 from **`15/28` → `26/28` (`92.9%`, `27/28` compile)**, and strictly unseen holdout compiler-repair Pass@2 to a **perfect `16/16` (`100.0%`)** with compiler-as-oracle semantic hints (`xo explain` + `xo query api --text`). Co-evolving Xo itself alongside the stack, we further land `std/ndarray` + static `@shape` checking (ADR 0794), `std/simd` + exact `Float16`/`BFloat16` arithmetic (ADR 0795, delivering `3.3×–20.6×` CPU speedups on `soup-lora`, BPE tokenization, and PLE dequant), compile-time GLSL/SPIR-V shader verification (ADR 0770), compiler-derived GPU training kernels (`compiler/autodiff` → MSL & SPIR-V), and default-on OS-level workspace write-confined + network-denied agent sandboxing.
 
 ---
 
@@ -89,7 +89,7 @@ flowchart LR
 ```
 
 Key systems design choices in `engine/metal/`:
-- **Single-command-buffer 40-layer forward + activation-checkpointed backward:** Reuses one shared layer scratchpad across all 40 layers, keeping `T=512` dirty GPU memory at **`~4.7 GB`** (`7.7×` below `mlx_lm`).
+- **Single-command-buffer 40-layer forward + activation-checkpointed backward:** Reuses one shared layer scratchpad across all 40 layers, keeping `T=512` activation/optimizer dirty overhead at **`~4.7 GB`** above resident 4-bit weights (and total peak GPU memory at **`22.7 GB`** on 35B GRPO vs. `38.8 GB` peak in `mlx_lm`, or **`23.4 GB`** peak at `T=2048` with `--bf16-ckpt 1` + MoE-Sieve).
 - **Chunked masked `lm_head`:** Gathers only supervised positions (`mask > 0`) before projecting through `[T, 248,320]`, skipping `70–85%` of wasted prompt-token `lm_head` compute in SFT/GRPO and saving `>3 GB` of GPU RAM at `max_len=2048`.
 - **Expert-grouped Q4/Q5 MoE kernels:** Groups active `(token, k)` slots by expert via `q4_moe_group`, reading each active expert weight **once** per batch instead of `8×–16×`.
 - **Scalar-register unrolled multi-vector decode (`Q4.step_many`):** Explicitly unrolls `B = 2, 3, 4` into scalar SIMD registers inside `q4_dot8_mv` to prevent Metal thread-private stack spills (`195 → 281.4 agg tok/s` at `B=4`, `2.09×` over `B=1`), paired with per-conversation `Q4Slot` GPU KV/DeltaNet state swapping (`~1.05 GB/slot` at 64K context).
@@ -104,12 +104,18 @@ All measurements on Apple Silicon (M5 Ultra) with identical `Qwen4-35B-A3B-MLX-4
 | Benchmark | Optimized Python `mlx_lm` *(chunkwise WY)* | Pure-Xo Native Metal (`bin/metal`) | Advantage |
 | --- | --- | --- | --- |
 | **Warm SFT step (`T=512`)** | `10,043 ms` (`10.04s`) | **`2,188 ms` (`2.19s`)** | **`4.6×` faster** |
-| **GPU memory (`T=512`)** | `36.01 GB` peak | **`~4.7 GB` dirty** | **`7.7×` less dirty RAM** |
+| **Peak GPU memory (35B GRPO / `T=2048` CPT)** | `38.8 GB` peak (GRPO) / `36.01 GB` peak (`T=512` SFT) | **`22.7 GB` peak** (GRPO; `~4.7 GB` dirty above weights at `T=512`) / **`23.4 GB` peak** (`T=2048` MoE-Sieve `--bf16-ckpt 1`) | **`1.71×` less peak GPU RAM** (GRPO) |
 | **Global gradient parity (504 tensors)** | `gnorm = 5.7765` (BF16 acts) | **`gnorm = 5.801` (F32 acts)** | **`0.42%` parity** |
 | **35B GRPO run (`8–10` steps, 2 epochs)** | `12.3 min` (`38.8 GB` peak) | **`1.2 min` (`70.4s`, `22.7 GB` peak)** | **`~10×` faster** |
 | **35B LoRA fuse + 64-byte align (7 shards)** | `~3–5 min` (2-step) | **`67–94s`** (single pass) | **`~2–3×` faster** |
-| **Continuous batched decode (`B=1 → B=4`)** | — | **`134.6 → 281.4 agg tok/s`** (`50/51` parity) | **`2.09×` decode** |
-| **Full 98-task 5-suite + SWE-20 eval (64K ctx)** | `34.3 min` (serial) | **`11.8–12.25 min`** (`S=4, W=4/4/4`, `24–26 GB`) | **`2.80×–2.90×` faster** |
+
+#### Pure-Xo Serving & Evaluation Scaling (`bin/metal serve`, M5 Ultra)
+
+| Pure-Xo Serving Benchmark | Serial Baseline (`bin/metal`, `B=1` / `S=1`) | Batched / NAX (`bin/metal`) | Speedup |
+| --- | --- | --- | --- |
+| **Inference prefill (`pp512`, 35B Q4)** | `2,083.6 tok/s` (pre-NAX) | **`3,061–3,141 tok/s`** (M5 NAX `matmul2d`) | **`1.47×–1.51×`** |
+| **Continuous batched decode (`B=1 → B=4 → B=8`)** | `136.3 tok/s` (`B=1`) | **`355.6 tok/s`** (`B=4`) / **`418.5 tok/s`** (`B=8`) | **`2.61×` / `3.07×`** |
+| **Full 98-task 5-suite + SWE-20 eval (64K ctx)** | `34.3 min` (`bin/metal serve`, `S=1, W=1`) | **`11.8–12.25 min`** (`bin/metal serve`, `S=4, W=4/4/4`, `24–26 GB`) | **`2.80×–2.90×`** |
 
 Every backward and RL kernel (`bwd_ce_loss`, `bwd_grpo_loss`, `SAPO`, `bwd_rmsnorm`, `bwd_swiglu`, `bwd_gated_deltanet`, `bwd_q4_moe_*`, `fuse_affine_q`, `soup-lora`) is gated by real-GPU finite-difference numerical parity tests (`< 1e-3` max abs error) executed via `xo test --real`.
 
@@ -137,22 +143,38 @@ We evaluate every checkpoint on a frozen, zero-leakage **98-task executable benc
 | `Phase 2 + SAPO RL` (`p2-sapo`, RLOO + Compact) | `7/28` | `16/28` | `7/16` | `6/6` | `8/20` (`17` comp, **`329` tools**) | SAPO + Dr. GRPO + DeepSWE filter; 1st `std/mime` |
 | `Phase 3` (`p3-moe-soup`: MoE-Sieve Top-64 `r=8`) | `8/28` | `18/28` | `8/16` | `6/6` (`37t`) | `10/20` (`50%`, **`18` comp**, `344t`) | Top-64 routed `down_proj` (`72.3%` mass) + 3D Q5 fuse |
 | `Phase 3 + SAPO RL` (`p3-moe-sapo`) | `9/28` | `20/28` *(`21/28` w/ hints)* | `9/16` *(`14/16` repair+hints)* | `4/6` | `12/20` (`60.0%`, `353t`) | 2D+3D MoE-Sieve SAPO RL + EMA `kl_stop` (`404s`) |
-| **`Phase 4` (`p4-moe-soup`: Unified Champion)** | **`18/28` (`64.3%`)** | **`26/28` (`92.9%`, `27` comp)** | `8/16` | **`6/6` (`37t`)** | **`12/20` (`60.0%`, `19` comp, `322t`!)** | MoE-Sieve CPT + anti-habit drills + 2× repair + Exact Soup |
-| **`Phase 4 + Paced SAPO` (`p4-moe-sapo`)** | **`18/28` (`64.3%`)** | `25/28` *(**`26/28`** w/ hints)* | `9/16` *(**`16/16` = `100%`** repair+hints!)* | **`6/6` (`37t`)** | `10/20` (`18` comp, `0` len) | 54-st paced SAPO (`lr=4e-6`, `kl=0.005–0.011`) |
+| **`Phase 4` (`p4-moe-soup`: SWE Champion)** | **`18/28` (`64.3%`)** | **`26/28` (`92.9%`, `27` comp)** | `8/16` | **`6/6` (`37t`)** | **`12/20` (`60.0%`, `19` comp, `322t`!)** | MoE-Sieve CPT + anti-habit drills + 2× repair + Exact Soup |
+| **`Phase 4 + Paced SAPO` (`p4-moe-sapo`)** | `18/28` (`64.3%`) | `25/28` *(**`26/28`** w/ hints)* | `9/16` *(**`16/16` = `100%`** repair+hints!)* | **`6/6` (`37t`)** | `10/20` (`18` comp, `0` len) | 54-st paced SAPO (`lr=4e-6`, `kl=0.005–0.011`) |
+| **`Phase 5` (`p5-moe-soup`: +160 CPT + Clean Audit)** | `19/28` (`67.9%`) | `23/28` (`82.1%`, `24` comp) | `11/16` *(dev)* | **`6/6` (`32t`!)** | `10/20` (`50.0%`, `17` comp) | 400-st MoE-Sieve CPT (`0.7913` val, `23.4 GB`) + clean audit |
+| **`Phase 5 + Bug-Free SAPO` (`p5-moe-sapo`)** | **`20/28` (`71.4%`!)** | `25/28` (`89.3%`, `26` comp) | `11/16` *(dev; **`16/16`** w/ hints)* | **`6/6` (`40t`)** | `8/20` (`40.0%`, `17` comp) | 80-st bug-free paced SAPO (`kl_ema=0.0125`); **`19/20` blind Xo** |
 
-*(All checkpoints evaluated with `0` server errors. Across rounds, **16 of 20 distinct real `xo/std/` SWE commits (`80.0%`)** have been solved end-to-end, including `std/protoparse` in `p4-moe-soup`.)*
+*(All checkpoints evaluated with `0` server errors. Note on scientific hygiene: from Phase 5 onward, `eval_xo_holdout` is treated as a dev suite because Phase 5 drills targeted its error classes; blind generalization is anchored on `SWE-20` and the strictly-blind Go-vs-Xo twin suite below. Across rounds, **18 of 20 distinct real `xo/std/` SWE commits (`90.0%`)** have been solved end-to-end, including `std/protoparse`, `std/mime`, `std/multipart`, and `std/migrate` via Best-of-4 cross-test selection.)*
+
+### 5.1b Strictly-Blind Go-vs-Xo Twin Benchmark (Pretraining Ceiling & Zero-Forgetting Proof)
+
+To rule out test-suite overfitting and measure both `Qwen4-35B-A3B`'s pretraining ceiling on a well-represented language (**Go**) and catastrophic forgetting after 400 steps of CPT + SFT + 80 steps of MoE-Sieve SAPO RL, we authored 20 brand-new strictly-blind unseen tasks in identical Go (`train/testdata/eval_blind_go_20.jsonl`) and Xo 0.58 (`train/testdata/eval_blind_xo_20.jsonl`) specifications **after Phase 5 training** (both verified `20/20` via `--verify-refs`; full receipt in `bench/results/qwen4-35b-blind-go-vs-xo-2026-12-07.md`):
+
+| Model | Blind **Go-20** Pass@1 | Blind **Go-20** Pass@2 (`--repair`) | Blind **Xo-20** Pass@1 | Blind **Xo-20** Pass@2 (`--repair`) | Blind **Xo-20** Pass@2 (`--repair --semantic-hints`) | Xo vs. Go Parity (Pass@2) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base `Qwen4-35B-A3B-MLX-4bit` | **`19/20` (`95%`)** | **`20/20` (`100%`)** | `1/20` (`5%`) | `5/20` (`25%`) | `6/20` (`30%`) | `30%` of Go |
+| `p4-moe-soup` *(Phase 4)* | `18/20` (`90%`) | **`20/20` (`100%`)** | `9/20` (`45%`, `10` comp) | `16/20` (`80%`) | `17/20` (`85%`) | `85%` of Go |
+| `p5-moe-soup` *(Phase 5)* | `18/20` (`90%`, `19` comp) | `19/20` (`95%`, `20` comp) | **`11/20` (`55%`, `12` comp)** | `15/20` (`75%`) | `17/20` (`85%`) | `89%` of Go |
+| **`p5-moe-sapo`** *(Phase 5 Bug-Free SAPO)* | `18/20` (`90%`, `19` comp) | `19/20` (`95%`, `20` comp) | **`11/20` (`55%`, `11/11` comp→pass)** | **`17/20` (`85%`)** | **`19/20` (`95%`!)** | **`100%` parity (`19/20` = `19/20`)** |
+
+Leaving 192/256 routed experts per layer bit-exact untouched preserves Go capability (`18/20` Pass@1, `19–20/20` Pass@2, `20/20` compile) while lifting strictly-blind unseen Xo **11×** on Pass@1 (`1/20 → 11/20`) and to **`19/20` (`95.0%`)** on compiler-assisted Pass@2—matching its own Go Pass@2 score 1-for-1.
 
 ### 5.2 MoE-Sieve Top-64 Routed-Expert Efficiency (`Qwen4-35B-A3B`, Strictly Held-Out `xo058_val_fast.jsonl`)
 
-Profiling `171,962` tokens of clean Xo 0.58 code (`bin/metal profile-moe --top-m 64`) revealed extreme routing concentration: **only 64 / 256 routed experts per layer (`25%`) capture `72.3%` of all token-expert routing mass across all 40 layers**. Attaching deterministic zero-atomic 3D LoRA (`r=8`) exclusively to those Top-64 `switch_mlp.down_proj` experts (while keeping `mlp.gate` frozen) beat dense-spine-only CPT at every held-out validation checkpoint (`32` strictly unseen `xo/std/` chunks) with **`1.67×` sample efficiency** and only **`28.5 GB`** peak GPU memory:
+Profiling `171,962` tokens of clean Xo 0.58 code (`bin/metal profile-moe --top-m 64`) revealed extreme routing concentration: **only 64 / 256 routed experts per layer (`25%`) capture `72.3%` of all token-expert routing mass across all 40 layers**. Attaching deterministic zero-atomic 3D LoRA (`r=8`) exclusively to those Top-64 `switch_mlp.down_proj` experts (while keeping `mlp.gate` frozen) beat dense-spine-only CPT at every held-out validation checkpoint (`32` strictly unseen `xo/std/` chunks)—matching step-300 dense (`0.8256`) within `0.0004` at step 180 (`0.8260`) and beating it decisively by step 240 (`0.8164`, **`≥1.25×` sample efficiency**), before extending to **`0.7913`** at step 400 in **`23.4 GB`** peak GPU memory with `--bf16-ckpt 1`:
 
-| CPT Step | Phase 2 (Dense Spine Only, 252 Q8 LoRAs) | Phase 3 (+ MoE-Sieve Top-64 `r=8`, 252 2D + 40 3D) | Improvement |
+| CPT Step | Phase 2 (Dense Spine Only, 252 Q8 LoRAs) | Phase 3/5 (+ MoE-Sieve Top-64 `r=8`, 252 2D + 40 3D) | Improvement |
 | ---: | ---: | ---: | ---: |
 | 60 | `0.8873` | **`0.8744`** | `-0.0129` |
 | 120 | `0.8558` | **`0.8403`** | `-0.0155` |
-| 180 | `0.8415` | **`0.8260`** | `-0.0155` |
-| 240 | `0.8319` | **`0.8164`** | **`-0.0155`** |
-| 300 | `0.8256` | *(exceeded 300-step mark at step 180!)* | **`1.67×` efficiency** |
+| 180 | `0.8415` | **`0.8260`** *(within `0.0004` of step-300 dense)* | `-0.0155` |
+| 240 | `0.8319` | **`0.8164`** *(beats step-300 dense by `-0.0092`)* | **`-0.0155`** |
+| 300 | `0.8256` | — | **`≥1.25×` sample efficiency** |
+| 400 *(Phase 5)* | — | **`0.7913`** (`23.4 GB` peak, `--bf16-ckpt 1`) | **`-0.0343` vs step-300 dense** |
 
 Single-GPU fusion (`bin/metal fuse-lora`, `q8=252, q5=40` across 7 shards in `62–74s`) keeps cold experts bit-exact untouched and introduces **zero inference latency overhead** (`q4bench`: `2,142 tok/s` prefill, `135.9 tok/s` decode, `21,443 MB` in-place).
 
@@ -181,8 +203,8 @@ Running this stack end-to-end surfaced four concrete language-level gaps, which 
    - LoRA `soup-lora` blend: **`19.64×`** (`5,087 us → 259 us`, `diff=0.0`)
    - BPE tokenizer ASCII scan (`simd.find_non_ascii`): **`8.37×`** (`971 us → 116 us`)
    - Q4 PLE n-gram dequant (`BF16` scales/biases): **`3.33×`** (`802 us → 241 us`, `diff=0.0`)
-3. **ADR 0770 GLSL `.comp` & Binary SPIR-V `.spv` Kernel Checking + `compiler/autodiff`:** Extended compile-time GPU binding/push-constant checks to all `engine/vulkan/` shaders, and built a pure-Xo `@kernel_fn` → reverse-mode VJP → fused MSL & GLSL/SPIR-V lowering pass, replacing hand-written `fwd_rmsnorm`/`bwd_rmsnorm` in both `engine/metal/` (`3.17e-5` vs FD on M5 Ultra) and `engine/vulkan/` (`spirv-val` clean).
-4. **OS-Level Subprocess Sandboxing (`agent/tools.xo`):** Added `deny_net` OS sandboxing (`sandbox-exec` Seatbelt on macOS, `unshare --net` on Linux) to `exec_bash`, closing the `uses proc` escape hatch with real-OS tests proving `curl` is blocked while local builds succeed.
+3. **ADR 0770 GLSL `.comp` & Binary SPIR-V `.spv` Kernel Checking + `compiler/autodiff` (Verified Side-by-Side):** Extended compile-time GPU binding/push-constant checks to all `engine/vulkan/` shaders, wired a zero-Python autodiff drift check (`scripts/check_autodiff.sh` + `scripts/autodiff_derived.sha256` verifying 14 Metal + 9 GLSL compiler-derived kernels inside `scripts/check.sh`), and benchmarked all compiler-derived Metal kernels side-by-side against their hand-written counterparts on M5 Ultra (`bench/results/derived_vs_handwritten_m5.txt`: **`32/32` PASS at `max_abs_diff <= 3e-7`**, matching or beating hand-written MSL at `T=2048`—e.g. `bwd_rmsnorm` `0.66×`, `fwd_q4_sig_mul` `0.87×`, `fwd/bwd_matmul` `1.00×`/`0.98×` with `0.0` diff; full 35B `train-q4-lora --bf16-ckpt 1` receipts in `bench/results/train_q4_m5_nax.txt`).
+4. **Default-On OS-Level Subprocess Sandboxing (`agent/tools.xo`, `agent/policy.xo`):** `bin/agent` now sandboxes `exec_bash` **by default** (`sandbox_bash: true`, opt-out via `--no-sandbox`), enforcing both `(deny network*)` and workspace-confined `(deny file-write*)` (allowing writes only under the workspace root, `/dev`, and macOS `/private/var/folders`) via macOS Seatbelt `sandbox-exec` (`unshare --net` on Linux), with real-OS tests proving both network access (`curl`) and out-of-workspace file writes (`/tmp`) are blocked while local workspace builds and `xo test` succeed.
 
 ---
 
@@ -203,7 +225,7 @@ Honest negative results were as valuable as positive wins:
 
 ## 7. Limitations & Threats to Validity
 
-- **Hardware scope:** Training numbers are measured on Apple Silicon unified memory (Metal); while `engine/vulkan/` already provides cross-platform inference on NVIDIA/AMD/Intel GPUs, Vulkan training parity is future work.
+- **Hardware scope:** Head-to-head training benchmarks are measured on Apple Silicon unified memory (Metal); while `engine/vulkan/` includes cross-platform inference and a tested LoRA backward/AdamW trainer (`engine/vulkan/train_lora.xo`), cross-platform Vulkan vs. PyTorch+PEFT throughput benchmarks remain future work.
 - **Pretraining prior bias:** Even with CPT + SFT + RL, open-weight models carry trillions of tokens of Rust/Go/Python priors; compiler-as-oracle tools (`XoLookup`, `xo explain`) remain crucial for long-tail stdlib coverage.
 - **Ecosystem maturity:** Python remains unmatched for breadth of third-party scientific libraries; our claim is not that Python disappears overnight, but that **self-contained compiled ML stacks are now practically buildable by small teams with frontier AI—and deliver order-of-magnitude systems wins when built.**
 

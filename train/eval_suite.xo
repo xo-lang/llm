@@ -51,6 +51,79 @@ pub fn sanitize_compiler_err(err: Str) -> Str {
   lines[0..lim].join("\n")
 }
 
+/// Extract the first fenced code block for `lang` (e.g. "go") or generic ``` block, falling back to trimmed raw text.
+pub fn extract_code_for_lang(raw: Str, lang: Str) -> Str {
+  if lang != "go" {
+    return extract_xo_code(raw)
+  }
+  let lines = raw.split("\n")
+  var in_block = false
+  var buf: List[Str] = []
+  for ln in lines {
+    let t = ln.trim()
+    if !in_block {
+      if t == "```go" || t == "```golang" || t == "```" {
+        in_block = true
+      }
+    } else {
+      if t == "```" {
+        return buf.join("\n").trim()
+      }
+      buf.push(ln)
+    }
+  }
+  if !buf.is_empty() {
+    return buf.join("\n").trim()
+  }
+  raw.trim()
+}
+
+/// Compile and test a generated Go solution against `test_code` in an isolated temp workspace.
+pub fn run_go_code_eval(os: Os, go_bin: Str, code: Str, test_code: Str, salt: Int) -> EvalOutcome uses (fs, env, clock, proc) {
+  if code.trim() == "" {
+    return EvalOutcome{compile_pass: false, test_pass: false, diags: [], error: "empty solution"}
+  }
+  let td = make_temp_dir(os, "go_eval", salt) ?? e => return EvalOutcome{compile_pass: false, test_pass: false, diags: [], error: "${e}"}
+  defer {
+    let _ = os.fs.remove_all(td).ignore_err("cleanup go eval temp dir")
+  }
+  let _ = os.fs.write(path.join(td, "go.mod"), "module example.com/eval_task\n\ngo 1.22\n".bytes()).ignore_err("write go.mod")
+  let _ = os.fs.write(path.join(td, "solution.go"), (code.trim() + "\n").bytes()).ignore_err("write solution.go")
+  if test_code.trim() != "" {
+    let _ = os.fs.write(path.join(td, "solution_test.go"), (test_code.trim() + "\n").bytes()).ignore_err("write solution_test.go")
+  }
+
+  let chk = os.proc.cmd(go_bin, ["test", "-c", "-o", "/dev/null", "."]).dir(td).merge_stderr().output()
+  match chk {
+    Ok(o) => {
+      if o.code != 0 {
+        let err = o.stdout.to_str_lossy().trim()
+        return EvalOutcome{compile_pass: false, test_pass: false, diags: [], error: err}
+      }
+    }
+    Err(e) => return EvalOutcome{compile_pass: false, test_pass: false, diags: [], error: "go test -c error: ${e}"}
+  }
+
+  let tst = os.proc.cmd(go_bin, ["test", "-count=1", "-timeout=15s", "."]).dir(td).merge_stderr().output()
+  match tst {
+    Ok(o) => {
+      if o.code == 0 {
+        return EvalOutcome{compile_pass: true, test_pass: true, diags: [], error: ""}
+      }
+      let err = o.stdout.to_str_lossy().trim()
+      EvalOutcome{compile_pass: true, test_pass: false, diags: [], error: err}
+    }
+    Err(e) => EvalOutcome{compile_pass: true, test_pass: false, diags: [], error: "go test error: ${e}"}
+  }
+}
+
+fn run_lang_code_eval(os: Os, lang: Str, xo_bin: Str, go_bin: Str, code: Str, test_code: Str, salt: Int) -> EvalOutcome uses (fs, env, clock, proc) {
+  if lang == "go" {
+    return run_go_code_eval(os, go_bin, code, test_code, salt)
+  }
+  run_xo_code_eval(os, xo_bin, code, test_code, salt)
+}
+
 /// Compile and test a generated Xo solution against `test_code` in an isolated temp workspace.
 pub fn run_xo_code_eval(os: Os, xo_bin: Str, code: Str, test_code: Str, salt: Int) -> EvalOutcome uses (fs, env, clock, proc) {
   if code.trim() == "" {
@@ -183,6 +256,8 @@ pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, pro
   var base_url = "http://127.0.0.1:18818/v1"
   var model = "qwen4"
   var xo_bin = "xo"
+  var go_bin = "go"
+  var lang = "xo"
   var effort = "none"
   var max_tokens = 1536
   var temp = 0.0
@@ -203,6 +278,10 @@ pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, pro
       model = flag_val(args, i); i += 2
     } else if a == "--xo" {
       xo_bin = flag_val(args, i); i += 2
+    } else if a == "--go-bin" {
+      go_bin = flag_val(args, i); i += 2
+    } else if a == "--lang" {
+      lang = flag_val(args, i); i += 2
     } else if a == "--reasoning-effort" {
       effort = flag_val(args, i); i += 2
     } else if a == "--max-tokens" {
@@ -239,7 +318,7 @@ pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, pro
     var pass_n = 0
     for idx in 0..tasks.len() {
       let t = tasks[idx]
-      let ev = run_xo_code_eval(os, xo_bin, t.ref_code, t.test_code, idx + 1)
+      let ev = run_lang_code_eval(os, lang, xo_bin, go_bin, t.ref_code, t.test_code, idx + 1)
       if ev.compile_pass { comp_n += 1 }
       if ev.test_pass { pass_n += 1 }
       let st = if ev.test_pass { "PASS" } else if ev.compile_pass { "TEST_FAIL" } else { "COMPILE_FAIL" }
@@ -288,8 +367,8 @@ pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, pro
             os.stdio.eprintln("[${idx + 1}/${n_tasks}] ${t.id} ERROR: ${e}")
             ("", 0.0)
           }
-          let code1 = extract_xo_code(raw1)
-          let ev1 = run_xo_code_eval(os, xo_bin, code1, t.test_code, idx * 2 + 1)
+          let code1 = extract_code_for_lang(raw1, lang)
+          let ev1 = run_lang_code_eval(os, lang, xo_bin, go_bin, code1, t.test_code, idx * 2 + 1)
           let j1 = outcome_to_json(t, ev1, dt1)
 
           if !repair {
@@ -307,10 +386,14 @@ pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, pro
             continue
           }
 
-          let phase = if !ev1.compile_pass { "xo check" } else { "xo test" }
+          let phase = if lang == "go" {
+            if !ev1.compile_pass { "go test -c" } else { "go test" }
+          } else {
+            if !ev1.compile_pass { "xo check" } else { "xo test" }
+          }
           let err_txt = sanitize_compiler_err(ev1.error)
           var extra_hints = ""
-          if semantic_hints && !ev1.compile_pass {
+          if lang != "go" && semantic_hints && !ev1.compile_pass {
             // Attach authoritative `xo explain` for first 2 unique diagnostic codes + `xo doc std/<mod>` for imported stdlib modules.
             var seen_c: Map[Str, Bool] = {}
             var exp_cnt = 0
@@ -354,16 +437,18 @@ pub fn cmd_eval(os: Os, args: List[Str]) -> Int uses (stdio, fs, env, clock, pro
               }
             }
           }
-          let fix_prompt = "`${phase}` failed on your code with:\n```\n${err_txt}\n```${extra_hints}\n\nFix all errors and output ONLY the corrected Xo code inside a single ```xo ... ``` fenced block."
+          let lang_fence = if lang == "go" { "go" } else { "xo" }
+          let lang_name = if lang == "go" { "Go" } else { "Xo" }
+          let fix_prompt = "`${phase}` failed on your code with:\n```\n${err_txt}\n```${extra_hints}\n\nFix all errors and output ONLY the corrected ${lang_name} code inside a single ```${lang_fence} ... ``` fenced block."
           let msgs2 = [
             jobj([("role", jstr("system")), ("content", jstr(t.system))]),
             jobj([("role", jstr("user")), ("content", jstr(t.prompt))]),
-            jobj([("role", jstr("assistant")), ("content", jstr("```xo\n${code1}\n```"))]),
+            jobj([("role", jstr("assistant")), ("content", jstr("```${lang_fence}\n${code1}\n```"))]),
             jobj([("role", jstr("user")), ("content", jstr(fix_prompt))]),
           ]
           let (raw2, dt2) = eval_chat_call(os.net, os.clock, base_url, model, msgs2, max_tokens, temp, effort) ?? _ => ("", 0.0)
-          let code2 = extract_xo_code(raw2)
-          let ev2 = run_xo_code_eval(os, xo_bin, code2, t.test_code, idx * 2 + 2)
+          let code2 = extract_code_for_lang(raw2, lang)
+          let ev2 = run_lang_code_eval(os, lang, xo_bin, go_bin, code2, t.test_code, idx * 2 + 2)
           let j2 = outcome_to_json(t, ev2, dt1 + dt2)
           let st2 = if ev2.test_pass { "FIXED@2" } else if ev2.compile_pass { "TEST_FAIL@2" } else { "FAIL@2 (${ev2.diags.join(",")})" }
           os.stdio.println("[${idx + 1}/${n_tasks}] ${t.id} ${st2} (${round4(dt1)}+${round4(dt2)}s)")
