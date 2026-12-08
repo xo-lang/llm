@@ -1256,16 +1256,23 @@ kernel void bwd_q4_split_qg(
   dqraw[raw_base + Hd + d] = dgate[idx];
 }
 
-// Elementwise sigmoid-gated multiply forward: y = a * sigmoid(b). p = [N]
+// Elementwise sigmoid-gated multiply forward (compiler-derived): out = a * sigmoid(b). p = [N]
+// xo:shape a: [N]
+// xo:shape b: [N]
+// xo:shape out: [N]
 kernel void fwd_q4_sig_mul(
     device const float *a [[buffer(0)]],
     device const float *b [[buffer(1)]],
-    device float       *y [[buffer(2)]],
-    constant uint      *p [[buffer(30)]],
-    uint idx              [[thread_position_in_grid]]) {
+    device float *out [[buffer(2)]],
+    constant uint *p [[buffer(30)]],
+    uint idx [[thread_position_in_grid]]) {
   uint N = p[0];
   if (idx >= N) return;
-  y[idx] = a[idx] * tq_sig(b[idx]);
+  float v_0 = a[idx];
+  float v_1 = b[idx];
+  float v_2 = (1.0f / (1.0f + exp(-v_1)));
+  float v_3 = (v_0 * v_2);
+  out[idx] = v_3;
 }
 
 // Slice/scatter V [T, vdim] from/to DeltaNet c [T, cdim] at offset v_off = 2*Hk*Dk

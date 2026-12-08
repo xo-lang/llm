@@ -110,7 +110,7 @@ kernel void fwd_rmsnorm(
   uint T_cnt = p[0];
   uint D = p[1];
   if (row >= T_cnt || D == 0u) return;
-  uint base = row * D;
+  ulong base = ulong(row) * ulong(D);
   float acc_5 = 0.0f;
   for (uint d = lid; d < D; d += tg_w) {
     float v_0 = x[base + d];

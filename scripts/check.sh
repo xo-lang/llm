@@ -23,6 +23,7 @@ for d in engine/chat serve agent train; do
   step "test $d" bash -c "cd '$LLM/$d' && '$XO' test ./..."
 done
 step "check all" bash -c "cd '$LLM' && '$XO' check ./..."
+step "autodiff drift" sh "$LLM/scripts/check_autodiff.sh" "$XO"
 echo "== git status (untracked build outputs?)"
 git -C "$LLM" status --short
 exit $rc

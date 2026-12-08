@@ -45,6 +45,281 @@ fn tb_alloc_zero_bytes(nbytes: Int) -> Int ! Str uses ffi {
   Ok(b)
 }
 
+fn tb_hw_ref_src() -> Str {
+  let s1 = "#include <metal_stdlib>\nusing namespace metal;\n"
+  let s2 = "kernel void hw_fwd_q4_sig_mul(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]], constant uint *p [[buffer(30)]], uint idx [[thread_position_in_grid]]) {\n  uint N = p[0]; if (idx >= N) return;\n  out[idx] = a[idx] * (1.0f / (1.0f + exp(-b[idx])));\n}\n"
+  let s3 = "kernel void hw_bwd_q4_sig_mul(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device const float *dy [[buffer(2)]], device float *da [[buffer(3)]], device float *db [[buffer(4)]], constant uint *p [[buffer(30)]], uint idx [[thread_position_in_grid]]) {\n  uint N = p[0]; if (idx >= N) return;\n  float s = 1.0f / (1.0f + exp(-b[idx])); float d = dy[idx];\n  da[idx] = d * s; db[idx] = d * a[idx] * s * (1.0f - s);\n}\n"
+  let s4 = "kernel void hw_bwd_swiglu(device const float *g [[buffer(0)]], device const float *u [[buffer(1)]], device const float *dy [[buffer(2)]], device float *dg [[buffer(3)]], device float *du [[buffer(4)]], constant uint *p [[buffer(30)]], uint idx [[thread_position_in_grid]]) {\n  uint N = p[0]; if (idx >= N) return;\n  float gv = g[idx], uv = u[idx], d = dy[idx];\n  float s = 1.0f / (1.0f + exp(-gv));\n  du[idx] = d * (gv * s);\n  dg[idx] = d * uv * (s * (1.0f + gv * (1.0f - s)));\n}\n"
+  let s5 = "kernel void hw_bwd_rmsnorm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *dy [[buffer(2)]], device float *dx [[buffer(3)]], constant uint *p [[buffer(30)]], uint tgp [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {\n  uint T_cnt = p[0], D = p[1]; if (tgp >= T_cnt || D == 0u) return;\n  ulong base = ulong(tgp) * ulong(D); float eps = as_type<float>(p[2]);\n  float ss = 0.0f, dot_v = 0.0f;\n  for (uint d = lid; d < D; d += 32u) { float xv = x[base + d]; ss += xv * xv; dot_v += dy[base + d] * w[d] * xv; }\n  ss = simd_sum(ss); dot_v = simd_sum(dot_v);\n  float r = rsqrt(ss / float(D) + eps); float c = (dot_v * r * r) / float(D);\n  for (uint d = lid; d < D; d += 32u) dx[base + d] = r * (dy[base + d] * w[d] - x[base + d] * c);\n}\n"
+  let s6 = "kernel void hw_bwd_q4_grms(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *dy [[buffer(2)]], device float *dx [[buffer(3)]], constant uint *p [[buffer(30)]], uint tgp [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {\n  uint T_cnt = p[0], D = p[1], hc = p[2]; if (tgp >= T_cnt * hc || D == 0u) return;\n  uint c = tgp % hc; ulong base = ulong(tgp) * ulong(D), wbase = ulong(c) * ulong(D); float eps = as_type<float>(p[3]);\n  float ss = 0.0f, dot_v = 0.0f;\n  for (uint d = lid; d < D; d += 32u) { float xv = x[base + d]; ss += xv * xv; dot_v += dy[base + d] * w[wbase + d] * xv; }\n  ss = simd_sum(ss); dot_v = simd_sum(dot_v);\n  float r = rsqrt(ss / float(D) + eps); float co = (dot_v * r * r) / float(D);\n  for (uint d = lid; d < D; d += 32u) dx[base + d] = r * (dy[base + d] * w[wbase + d] - x[base + d] * co);\n}\n"
+  let s7 = "kernel void hw_bwd_gnorm_gated(device const float *y [[buffer(0)]], device const float *z [[buffer(1)]], device const float *w [[buffer(2)]], device const float *dout [[buffer(3)]], device float *dy [[buffer(4)]], device float *dz [[buffer(5)]], constant uint *p [[buffer(30)]], uint tgp [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {\n  uint N = p[0], Dv = p[1]; if (tgp >= N || Dv == 0u) return;\n  ulong base = ulong(tgp) * ulong(Dv); float eps = as_type<float>(p[2]); bool sig_m = p[3] != 0u;\n  float ss = 0.0f, dot_v = 0.0f;\n  for (uint d = lid; d < Dv; d += 32u) { float yv = y[base + d], zv = z[base + d]; float s = 1.0f / (1.0f + exp(-zv)); float g = sig_m ? s : (zv * s); ss += yv * yv; dot_v += dout[base + d] * w[d] * g * yv; }\n  ss = simd_sum(ss); dot_v = simd_sum(dot_v);\n  float r = rsqrt(ss / float(Dv) + eps); float co = (dot_v * r * r) / float(Dv);\n  for (uint d = lid; d < Dv; d += 32u) {\n    float yv = y[base + d], zv = z[base + d]; float s = 1.0f / (1.0f + exp(-zv));\n    float g = sig_m ? s : (zv * s); float dg = sig_m ? (s * (1.0f - s)) : (s * (1.0f + zv * (1.0f - s))); float wd = dout[base + d] * w[d];\n    dy[base + d] = r * (wd * g - yv * co); dz[base + d] = wd * (yv * r) * dg;\n  }\n}\n"
+  let s8 = "kernel void hw_fwd_softmax(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant uint *p [[buffer(30)]], uint tgp [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {\n  uint T_cnt = p[0], V = p[1]; if (tgp >= T_cnt || V == 0u) return;\n  ulong base = ulong(tgp) * ulong(V); float m = -INFINITY;\n  for (uint d = lid; d < V; d += 32u) m = max(m, x[base + d]);\n  m = simd_max(m); float s = 0.0f;\n  for (uint d = lid; d < V; d += 32u) s += exp(x[base + d] - m);\n  s = simd_sum(s);\n  for (uint d = lid; d < V; d += 32u) out[base + d] = exp(x[base + d] - m) / s;\n}\n"
+  let s9 = "kernel void hw_bwd_softmax(device const float *x [[buffer(0)]], device const float *dy [[buffer(1)]], device float *dx [[buffer(2)]], constant uint *p [[buffer(30)]], uint tgp [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {\n  uint T_cnt = p[0], V = p[1]; if (tgp >= T_cnt || V == 0u) return;\n  ulong base = ulong(tgp) * ulong(V); float m = -INFINITY;\n  for (uint d = lid; d < V; d += 32u) m = max(m, x[base + d]);\n  m = simd_max(m); float s = 0.0f;\n  for (uint d = lid; d < V; d += 32u) s += exp(x[base + d] - m);\n  s = simd_sum(s); float dot_v = 0.0f;\n  for (uint d = lid; d < V; d += 32u) dot_v += (exp(x[base + d] - m) / s) * dy[base + d];\n  dot_v = simd_sum(dot_v);\n  for (uint d = lid; d < V; d += 32u) dx[base + d] = (exp(x[base + d] - m) / s) * (dy[base + d] - dot_v);\n}\n"
+  "${s1}${s2}${s3}${s4}${s5}${s6}${s7}${s8}${s9}"
+}
+
+fn tb_max_abs_diff(a: Int, b: Int, n: Int) -> Float uses ffi {
+  let raw_a = mg.xg_read_at(a, 0, n * 4)
+  let raw_b = mg.xg_read_at(b, 0, n * 4)
+  let va = raw_a.view[Float32]()
+  let vb = raw_b.view[Float32]()
+  var m = 0.0
+  for i in 0..n {
+    let fa = Float(va[i])
+    let fb = Float(vb[i])
+    if fa != fa || fb != fb { return 999999.0 }
+    let d = if fa > fb { fa - fb } else { fb - fa }
+    if d > m { m = d }
+  }
+  m
+}
+
+fn tb_bench_pair(
+  os: Os,
+  t_len: Int,
+  name: Str,
+  shape_s: Str,
+  hw_src: Str,
+  rounds: Int,
+  tol: Float,
+  hw_fn: fn() uses ffi,
+  der_fn: fn() uses ffi,
+  diff_fn: fn() -> Float uses ffi,
+) -> Bool uses (stdio, ffi) {
+  let hw_us = tb_time_us(rounds, hw_fn)
+  let der_us = tb_time_us(rounds, der_fn)
+  let diff = diff_fn()
+  let ok = diff < tol
+  let ratio = if hw_us > 0 { Float(der_us) / Float(hw_us) } else { 0.0 }
+  let status = if ok { "PASS" } else { "FAIL" }
+  os.stdio.println("| ${t_len} | ${name} | ${shape_s} | ${hw_src} | ${hw_us} | ${der_us} | ${ratio:.2f}x | ${diff:.7f} | ${status} |")
+  ok
+}
+
+/// Side-by-side parity & speed benchmark: every compiler-derived kernel vs its hand-written MSL counterpart.
+pub fn train_bench_derived(os: Os, rounds_in: Int) -> Bool uses (stdio, ffi) {
+  let rounds = if rounds_in < 1 { 5 } else { rounds_in }
+  let fks = load_train_fwd_kernels() ?? e => { os.stdio.println("train-bench derived: load fwd: ${e}"); return false }
+  let bks = load_train_bwd_kernels() ?? e => { os.stdio.println("train-bench derived: load bwd: ${e}"); return false }
+  let dks = load_train_derived_kernels() ?? e => { os.stdio.println("train-bench derived: load derived: ${e}"); return false }
+  let qks = load_train_q4_kernels() ?? e => { os.stdio.println("train-bench derived: load q4: ${e}"); return false }
+  let k_fill = mk_kernel(mmb_fill_src("float"), "fill") ?? e => { os.stdio.println("train-bench derived: fill: ${e}"); return false }
+  let k_fill_bf = mk_kernel(mmb_fill_src("bfloat"), "fill") ?? e => { os.stdio.println("train-bench derived: fill bf: ${e}"); return false }
+
+  let llama_s = metal_src(K_LLAMA, "llama.metal", ["XO_FAST 0"])
+  let k_pswiglu = mk_kernel(llama_s, "pswiglu") ?? e => { os.stdio.println("train-bench derived: pswiglu: ${e}"); return false }
+  let k_pmmn = mk_kernel(llama_s, "pmmn") ?? e => { os.stdio.println("train-bench derived: pmmn: ${e}"); return false }
+  let k_pmmt = mk_kernel(llama_s, "pmmt") ?? e => { os.stdio.println("train-bench derived: pmmt: ${e}"); return false }
+
+  let q4_s = "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
+  let k_qwrms = mk_kernel(q4_s, "qwrms") ?? e => { os.stdio.println("train-bench derived: qwrms: ${e}"); return false }
+  let k_q4_grms = mk_kernel(q4_s, "q4_grms") ?? e => { os.stdio.println("train-bench derived: q4_grms: ${e}"); return false }
+  let k_q4_gnorm_sig = mk_kernel(q4_s, "q4_gnorm_sig") ?? e => { os.stdio.println("train-bench derived: q4_gnorm_sig: ${e}"); return false }
+  let k_q35gnorm = mk_kernel(q4_s, "q35gnorm") ?? e => { os.stdio.println("train-bench derived: q35gnorm: ${e}"); return false }
+
+  let hw_s = tb_hw_ref_src()
+  let k_hw_fwd_sig_mul = mk_kernel(hw_s, "hw_fwd_q4_sig_mul") ?? e => { os.stdio.println("train-bench derived: hw_fwd_q4_sig_mul: ${e}"); return false }
+  let k_hw_bwd_sig_mul = mk_kernel(hw_s, "hw_bwd_q4_sig_mul") ?? e => { os.stdio.println("train-bench derived: hw_bwd_q4_sig_mul: ${e}"); return false }
+  let k_hw_bwd_swiglu = mk_kernel(hw_s, "hw_bwd_swiglu") ?? e => { os.stdio.println("train-bench derived: hw_bwd_swiglu: ${e}"); return false }
+  let k_hw_bwd_rms = mk_kernel(hw_s, "hw_bwd_rmsnorm") ?? e => { os.stdio.println("train-bench derived: hw_bwd_rmsnorm: ${e}"); return false }
+  let k_hw_bwd_grms = mk_kernel(hw_s, "hw_bwd_q4_grms") ?? e => { os.stdio.println("train-bench derived: hw_bwd_q4_grms: ${e}"); return false }
+  let k_hw_bwd_gnorm = mk_kernel(hw_s, "hw_bwd_gnorm_gated") ?? e => { os.stdio.println("train-bench derived: hw_bwd_gnorm_gated: ${e}"); return false }
+  let k_hw_fwd_soft = mk_kernel(hw_s, "hw_fwd_softmax") ?? e => { os.stdio.println("train-bench derived: hw_fwd_softmax: ${e}"); return false }
+  let k_hw_bwd_soft = mk_kernel(hw_s, "hw_bwd_softmax") ?? e => { os.stdio.println("train-bench derived: hw_bwd_softmax: ${e}"); return false }
+
+  let max_t = 2048
+  let dim = 2048
+  let hc = 4
+  let hv = 32
+  let dv = 128
+  let g_dim = hv * dv // 4096
+  let eps = 0.000001
+
+  let x = tb_alloc_filled_f32(k_fill, max_t * hc * dim, 101) ?? e => { os.stdio.println(e); return false }
+  let z = tb_alloc_filled_f32(k_fill, max_t * g_dim, 102) ?? e => { os.stdio.println(e); return false }
+  let dy = tb_alloc_filled_f32(k_fill, max_t * hc * dim, 103) ?? e => { os.stdio.println(e); return false }
+  let mat_b = tb_alloc_filled_f32(k_fill, dim * dim, 104) ?? e => { os.stdio.println(e); return false }
+
+  // Allocate BF16 weights on GPU and convert to exact F32 equivalents so BF16 hand-written vs F32 derived are mathematically identical.
+  let w_rms_bf = tb_alloc_filled_u16(k_fill_bf, dim, 105) ?? e => { os.stdio.println(e); return false }
+  let w_rms_f32 = tb_alloc_zero_bytes(dim * 4) ?? e => { os.stdio.println(e); return false }
+  let w_grms_bf = tb_alloc_filled_u16(k_fill_bf, hc * dim, 106) ?? e => { os.stdio.println(e); return false }
+  let w_grms_f32 = tb_alloc_zero_bytes(hc * dim * 4) ?? e => { os.stdio.println(e); return false }
+  let w_gn_bf = tb_alloc_filled_u16(k_fill_bf, dv, 107) ?? e => { os.stdio.println(e); return false }
+  let w_gn_f32 = tb_alloc_zero_bytes(dv * 4) ?? e => { os.stdio.println(e); return false }
+  let halt_zero = tb_alloc_zero_bytes(16) ?? e => { os.stdio.println(e); return false }
+
+  let _ = mg.xg_begin()
+  dispatch_bf16_to_f32(qks, w_rms_bf, w_rms_f32, dim)
+  dispatch_bf16_to_f32(qks, w_grms_bf, w_grms_f32, hc * dim)
+  dispatch_bf16_to_f32(qks, w_gn_bf, w_gn_f32, dv)
+  let _ = mg.xg_commit()
+
+  let out_hw_a = tb_alloc_zero_bytes(max_t * hc * dim * 4) ?? e => { os.stdio.println(e); return false }
+  let out_hw_b = tb_alloc_zero_bytes(max_t * g_dim * 4) ?? e => { os.stdio.println(e); return false }
+  let out_der_a = tb_alloc_zero_bytes(max_t * hc * dim * 4) ?? e => { os.stdio.println(e); return false }
+  let out_der_b = tb_alloc_zero_bytes(max_t * g_dim * 4) ?? e => { os.stdio.println(e); return false }
+
+  os.stdio.println("")
+  os.stdio.println("train-bench derived: side-by-side hand-written vs compiler-derived MSL | median GPU us over ${rounds} runs")
+  os.stdio.println("| T | kernel | shape | counterpart | hw_us | derived_us | ratio | max_abs_diff | parity |")
+  os.stdio.println("|---|---|---|---|---|---|---|---|---|")
+
+  var all_ok = true
+  for t_len in [512, 2048] {
+    let n_td = t_len * dim
+    let n_hc = t_len * hc * dim
+    let n_gn = t_len * hv
+    let n_gdim = t_len * g_dim
+
+    // 1. rmsnorm forward (qwrms BF16 weight vs fwd_rmsnorm F32 weight)
+    if !tb_bench_pair(os, t_len, "fwd_rmsnorm", "[${t_len}, ${dim}]", "qwen.metal:qwrms", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_qwrms, view_of([x, w_rms_bf, out_hw_a, halt_zero]), 32, t_len, 32, view_of([u(dim), fbits(eps)])) },
+      fn() uses ffi { dispatch_fwd_rmsnorm(fks, x, w_rms_f32, out_der_a, t_len, dim, eps, false) },
+      fn() -> Float uses ffi { tb_max_abs_diff(out_hw_a, out_der_a, n_td) },
+    ) { all_ok = false }
+
+    // 2. rmsnorm backward
+    if !tb_bench_pair(os, t_len, "bwd_rmsnorm", "[${t_len}, ${dim}]", "hw_bwd_rmsnorm", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_hw_bwd_rms, view_of([x, w_rms_f32, dy, out_hw_a]), t_len * 32, 1, 32, view_of([u(t_len), u(dim), fbits(eps)])) },
+      fn() uses ffi { dispatch_bwd_rmsnorm(bks, x, w_rms_f32, dy, out_der_a, t_len, dim, eps, false) },
+      fn() -> Float uses ffi { tb_max_abs_diff(out_hw_a, out_der_a, n_td) },
+    ) { all_ok = false }
+
+    // 3. swiglu forward (pswiglu vs fwd_swiglu)
+    if !tb_bench_pair(os, t_len, "fwd_swiglu", "[${n_td}]", "llama.metal:pswiglu", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_pswiglu, view_of([x, z, out_hw_a]), n_td, 1, 0, view_of([])) },
+      fn() uses ffi { dispatch_fwd_swiglu(fks, x, z, out_der_a, n_td) },
+      fn() -> Float uses ffi { tb_max_abs_diff(out_hw_a, out_der_a, n_td) },
+    ) { all_ok = false }
+
+    // 4. swiglu backward
+    if !tb_bench_pair(os, t_len, "bwd_swiglu", "[${n_td}]", "hw_bwd_swiglu", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_hw_bwd_swiglu, view_of([x, z, dy, out_hw_a, out_hw_b]), n_td, 1, 0, view_of([u(n_td)])) },
+      fn() uses ffi { dispatch_bwd_swiglu(bks, x, z, dy, out_der_a, out_der_b, n_td) },
+      fn() -> Float uses ffi {
+        let d1 = tb_max_abs_diff(out_hw_a, out_der_a, n_td)
+        let d2 = tb_max_abs_diff(out_hw_b, out_der_b, n_td)
+        if d1 > d2 { d1 } else { d2 }
+      },
+    ) { all_ok = false }
+
+    // 5. q4_sig_mul forward
+    if !tb_bench_pair(os, t_len, "fwd_q4_sig_mul", "[${n_td}]", "hw_fwd_q4_sig_mul", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_hw_fwd_sig_mul, view_of([x, z, out_hw_a]), n_td, 1, 0, view_of([u(n_td)])) },
+      fn() uses ffi { let _r = mg.xg_add(qks.fwd_sig_mul, view_of([x, z, out_der_a]), n_td, 1, 0, view_of([u(n_td)])) },
+      fn() -> Float uses ffi { tb_max_abs_diff(out_hw_a, out_der_a, n_td) },
+    ) { all_ok = false }
+
+    // 6. q4_sig_mul backward
+    if !tb_bench_pair(os, t_len, "bwd_q4_sig_mul", "[${n_td}]", "hw_bwd_q4_sig_mul", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_hw_bwd_sig_mul, view_of([x, z, dy, out_hw_a, out_hw_b]), n_td, 1, 0, view_of([u(n_td)])) },
+      fn() uses ffi { dispatch_bwd_q4_sig_mul(qks, x, z, dy, out_der_a, out_der_b, n_td) },
+      fn() -> Float uses ffi {
+        let d1 = tb_max_abs_diff(out_hw_a, out_der_a, n_td)
+        let d2 = tb_max_abs_diff(out_hw_b, out_der_b, n_td)
+        if d1 > d2 { d1 } else { d2 }
+      },
+    ) { all_ok = false }
+
+    // 7. q4_grms forward (q4_grms BF16 weight vs fwd_q4_grms F32 weight)
+    if !tb_bench_pair(os, t_len, "fwd_q4_grms", "[${t_len}, ${hc}, ${dim}]", "qwen4.metal:q4_grms", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_q4_grms, view_of([x, w_grms_bf, out_hw_a]), 32, t_len * hc, 32, view_of([u(dim), u(hc), fbits(eps)])) },
+      fn() uses ffi { dispatch_fwd_q4_grms(qks, x, w_grms_f32, out_der_a, t_len, dim, hc, eps) },
+      fn() -> Float uses ffi { tb_max_abs_diff(out_hw_a, out_der_a, n_hc) },
+    ) { all_ok = false }
+
+    // 8. q4_grms backward
+    if !tb_bench_pair(os, t_len, "bwd_q4_grms", "[${t_len}, ${hc}, ${dim}]", "hw_bwd_q4_grms", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_hw_bwd_grms, view_of([x, w_grms_f32, dy, out_hw_a]), t_len * hc * 32, 1, 32, view_of([u(t_len), u(dim), u(hc), fbits(eps)])) },
+      fn() uses ffi { dispatch_bwd_q4_grms(qks, x, w_grms_f32, dy, out_der_a, t_len, dim, hc, eps) },
+      fn() -> Float uses ffi { tb_max_abs_diff(out_hw_a, out_der_a, n_hc) },
+    ) { all_ok = false }
+
+    // 9. gnorm_gated forward sigmoid (q4_gnorm_sig BF16 weight vs fwd_gnorm_gated)
+    if !tb_bench_pair(os, t_len, "fwd_gnorm_sig", "[${n_gn}, ${dv}]", "qwen4.metal:q4_gnorm_sig", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_q4_gnorm_sig, view_of([x, z, w_gn_bf, out_hw_a]), 32, n_gn, 32, view_of([u(dv), fbits(eps)])) },
+      fn() uses ffi { dispatch_fwd_gnorm_gated(qks, x, z, w_gn_f32, out_der_a, n_gn, dv, eps, true) },
+      fn() -> Float uses ffi { tb_max_abs_diff(out_hw_a, out_der_a, n_gdim) },
+    ) { all_ok = false }
+
+    // 10. gnorm_gated forward silu (q35gnorm BF16 weight vs fwd_gnorm_gated)
+    if !tb_bench_pair(os, t_len, "fwd_gnorm_silu", "[${n_gn}, ${dv}]", "qwen35.metal:q35gnorm", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_q35gnorm, view_of([x, z, w_gn_bf, out_hw_a]), 32, n_gn, 32, view_of([u(dv), fbits(eps)])) },
+      fn() uses ffi { dispatch_fwd_gnorm_gated(qks, x, z, w_gn_f32, out_der_a, n_gn, dv, eps, false) },
+      fn() -> Float uses ffi { tb_max_abs_diff(out_hw_a, out_der_a, n_gdim) },
+    ) { all_ok = false }
+
+    // 11. gnorm_gated backward (sigmoid & silu)
+    if !tb_bench_pair(os, t_len, "bwd_gnorm_sig", "[${n_gn}, ${dv}]", "hw_bwd_gnorm_gated", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_hw_bwd_gnorm, view_of([x, z, w_gn_f32, dy, out_hw_a, out_hw_b]), n_gn * 32, 1, 32, view_of([u(n_gn), u(dv), fbits(eps), u(1)])) },
+      fn() uses ffi { dispatch_bwd_gnorm_gated(qks, x, z, w_gn_f32, dy, out_der_a, out_der_b, n_gn, dv, eps, true) },
+      fn() -> Float uses ffi {
+        let d1 = tb_max_abs_diff(out_hw_a, out_der_a, n_gdim)
+        let d2 = tb_max_abs_diff(out_hw_b, out_der_b, n_gdim)
+        if d1 > d2 { d1 } else { d2 }
+      },
+    ) { all_ok = false }
+
+    if !tb_bench_pair(os, t_len, "bwd_gnorm_silu", "[${n_gn}, ${dv}]", "hw_bwd_gnorm_gated", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_hw_bwd_gnorm, view_of([x, z, w_gn_f32, dy, out_hw_a, out_hw_b]), n_gn * 32, 1, 32, view_of([u(n_gn), u(dv), fbits(eps), u(0)])) },
+      fn() uses ffi { dispatch_bwd_gnorm_gated(qks, x, z, w_gn_f32, dy, out_der_a, out_der_b, n_gn, dv, eps, false) },
+      fn() -> Float uses ffi {
+        let d1 = tb_max_abs_diff(out_hw_a, out_der_a, n_gdim)
+        let d2 = tb_max_abs_diff(out_hw_b, out_der_b, n_gdim)
+        if d1 > d2 { d1 } else { d2 }
+      },
+    ) { all_ok = false }
+
+    // 12. softmax forward & backward
+    if !tb_bench_pair(os, t_len, "fwd_softmax", "[${t_len}, ${dim}]", "hw_fwd_softmax", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_hw_fwd_soft, view_of([x, out_hw_a]), t_len * 32, 1, 32, view_of([u(t_len), u(dim)])) },
+      fn() uses ffi { dispatch_fwd_softmax(dks, x, out_der_a, t_len, dim) },
+      fn() -> Float uses ffi { tb_max_abs_diff(out_hw_a, out_der_a, n_td) },
+    ) { all_ok = false }
+
+    if !tb_bench_pair(os, t_len, "bwd_softmax", "[${t_len}, ${dim}]", "hw_bwd_softmax", rounds, 0.00001,
+      fn() uses ffi { let _r = mg.xg_add(k_hw_bwd_soft, view_of([x, dy, out_hw_a]), t_len * 32, 1, 32, view_of([u(t_len), u(dim)])) },
+      fn() uses ffi { dispatch_bwd_softmax(dks, x, dy, out_der_a, t_len, dim) },
+      fn() -> Float uses ffi { tb_max_abs_diff(out_hw_a, out_der_a, n_td) },
+    ) { all_ok = false }
+
+    // 13. matmul2d forward (pmmn 32x64 NAX exact vs fwd_matmul)
+    let gx_mm = ((dim + 63) / 64) * 128
+    let gy_mm = (t_len + 31) / 32
+    if !tb_bench_pair(os, t_len, "fwd_matmul", "[${t_len}, ${dim}]x[${dim}, ${dim}]", "llama.metal:pmmn", rounds, 0.0001,
+      fn() uses ffi { let _r = mg.xg_add(k_pmmn, view_of([x, mat_b, out_hw_a]), gx_mm, gy_mm, 128, view_of([u(t_len), u(dim), u(dim), u(0), u(0), u(0)])) },
+      fn() uses ffi { dispatch_fwd_matmul(dks, x, mat_b, out_der_a, t_len, dim, dim) },
+      fn() -> Float uses ffi { tb_max_abs_diff(out_hw_a, out_der_a, n_td) },
+    ) { all_ok = false }
+
+    // 14. matmul2d backward wrt A (pmmt 32x64 NAX exact vs bwd_matmul_a)
+    if !tb_bench_pair(os, t_len, "bwd_matmul_a", "[${t_len}, ${dim}]x[${dim}, ${dim}]^T", "llama.metal:pmmt", rounds, 0.0001,
+      fn() uses ffi { let _r = mg.xg_add(k_pmmt, view_of([dy, mat_b, out_hw_a]), gx_mm, gy_mm, 128, view_of([u(t_len), u(dim), u(dim), u(0), u(0), u(0)])) },
+      fn() uses ffi { dispatch_bwd_matmul_a(dks, dy, mat_b, out_der_a, t_len, dim, dim) },
+      fn() -> Float uses ffi { tb_max_abs_diff(out_hw_a, out_der_a, n_td) },
+    ) { all_ok = false }
+  }
+
+  mg.xg_free(x)
+  mg.xg_free(z)
+  mg.xg_free(dy)
+  mg.xg_free(mat_b)
+  mg.xg_free(w_rms_bf)
+  mg.xg_free(w_rms_f32)
+  mg.xg_free(w_grms_bf)
+  mg.xg_free(w_grms_f32)
+  mg.xg_free(w_gn_bf)
+  mg.xg_free(w_gn_f32)
+  mg.xg_free(halt_zero)
+  mg.xg_free(out_hw_a)
+  mg.xg_free(out_hw_b)
+  mg.xg_free(out_der_a)
+  mg.xg_free(out_der_b)
+  os.stdio.println("train-bench derived parity: ${if all_ok { "ALL PASS" } else { "FAILED" }}")
+  all_ok
+}
+
 pub fn train_bench(os: Os, rounds_in: Int) uses (stdio, ffi) {
   let rounds = if rounds_in < 1 { 5 } else { rounds_in }
   let fks = match load_train_fwd_kernels() {
@@ -223,4 +498,6 @@ pub fn train_bench(os: Os, rounds_in: Int) uses (stdio, ffi) {
     mg.xg_free(x_cnt)
     mg.xg_free(x_slot)
   }
+
+  let _ = train_bench_derived(os, rounds)
 }
