@@ -2989,3 +2989,288 @@ kernel void q4_qsa_attend_shared(device const float *q [[buffer(0)]], device con
   device float *oh = out + ulong(h) * hd;
   for (uint j = 0u; j < 8u; j++) oh[j * 32u + t.x] = acc[j] * inv;
 }
+
+// ---- Parallel Multi-Threadgroup GPU Top-K / Top-P Sampling (248,320+ Vocab, Batched B >= 1) ----
+
+// Stage 1: Splits vocab V across 64 threadgroups per batch row (256 threads/TG -> <=16 elems/thread for V<=262144).
+// Single DRAM pass per row: when top_k_flag==0 computes exact chunk online logsumexp (chunk_m, chunk_s);
+// when top_k_flag!=0 skips all exp() calls completely; extracts exact chunk Top-K_eff in registers using
+// cached per-thread max (only the single winning thread per round rescans its <=16 register elements!).
+// Grid: gx = 256 * 64, gy = B, gw = 256. p = [V, K_eff, cap_bits, inv_temp_bits, top_k_flag]
+kernel void q4_sample_topk_s1(device const float *logits [[buffer(0)]],
+                              device float *cand_v [[buffer(1)]],
+                              device uint *cand_i [[buffer(2)]],
+                              device float *chunk_m [[buffer(3)]],
+                              device float *chunk_s [[buffer(4)]],
+                              constant uint *p [[buffer(30)]],
+                              uint3 tg [[threadgroup_position_in_grid]],
+                              uint lid [[thread_index_in_threadgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  uint V = p[0], K_eff = p[1], top_k_flag = p[4];
+  float cap = as_type<float>(p[2]);
+  float inv_temp = as_type<float>(p[3]);
+  uint c = tg.x;
+  uint b = tg.y;
+  uint start = uint((ulong(c) * ulong(V)) / 64ul);
+  uint end = uint((ulong(c + 1u) * ulong(V)) / 64ul);
+  const device float *row = logits + ulong(b) * ulong(V);
+
+  float vals[16];
+  uint idxs[16];
+  uint cnt = 0u;
+  float lm = -INFINITY, ls = 0.0f;
+  float bv = -INFINITY;
+  uint bi = 0xFFFFFFFFu;
+  uint bslot = 0u;
+  for (uint i = start + lid; i < end && cnt < 16u; i += 256u) {
+    float raw = row[i];
+    float v = (cap > 0.0f) ? (cap * tanh(raw / cap)) : raw;
+    vals[cnt] = v;
+    idxs[cnt] = i;
+    if (v > bv || (v == bv && i < bi)) {
+      bv = v;
+      bi = i;
+      bslot = cnt;
+    }
+    cnt++;
+    if (top_k_flag == 0u) {
+      float x = v * inv_temp;
+      if (x > lm) {
+        ls = (lm > -INFINITY ? ls * exp(lm - x) : 0.0f) + 1.0f;
+        lm = x;
+      } else if (x > -INFINITY) {
+        ls += exp(x - lm);
+      }
+    }
+  }
+
+  threadgroup float sg_v[8];
+  threadgroup uint sg_i[8];
+  threadgroup float sg_s[8];
+  threadgroup uint win_idx_tg;
+
+  if (top_k_flag == 0u) {
+    float sm = simd_max(lm);
+    float ss = simd_sum((lm > -INFINITY && sm > -INFINITY) ? (ls * exp(lm - sm)) : 0.0f);
+    if (lane == 0u) {
+      sg_v[sg] = sm;
+      sg_s[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      float m8 = (lane < 8u) ? sg_v[lane] : -INFINITY;
+      float s8 = (lane < 8u) ? sg_s[lane] : 0.0f;
+      float gm = simd_max(m8);
+      float gs = simd_sum((m8 > -INFINITY && gm > -INFINITY) ? (s8 * exp(m8 - gm)) : 0.0f);
+      if (lane == 0u) {
+        chunk_m[b * 64u + c] = gm;
+        chunk_s[b * 64u + c] = gs;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Exact chunk Top-K_eff extraction in registers: only the 1 winning thread rescans per k!
+  for (uint k = 0u; k < K_eff; k++) {
+    float smv = simd_max(bv);
+    uint smi = simd_min(bv == smv ? bi : 0xFFFFFFFFu);
+    if (lane == 0u) {
+      sg_v[sg] = smv;
+      sg_i[sg] = smi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      float v8 = (lane < 8u) ? sg_v[lane] : -INFINITY;
+      uint i8 = (lane < 8u) ? sg_i[lane] : 0xFFFFFFFFu;
+      float gmv = simd_max(v8);
+      uint gmi = simd_min(v8 == gmv ? i8 : 0xFFFFFFFFu);
+      if (lane == 0u) {
+        win_idx_tg = gmi;
+        ulong dst = (ulong(b) * 64ul + ulong(c)) * ulong(K_eff) + ulong(k);
+        cand_v[dst] = gmv;
+        cand_i[dst] = gmi;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (bi == win_idx_tg && bi != 0xFFFFFFFFu) {
+      vals[bslot] = -INFINITY;
+      bv = -INFINITY;
+      bi = 0xFFFFFFFFu;
+      for (uint j = 0u; j < cnt; j++) {
+        if (vals[j] > bv || (vals[j] == bv && idxs[j] < bi)) {
+          bv = vals[j];
+          bi = idxs[j];
+          bslot = j;
+        }
+      }
+    }
+  }
+}
+
+// Stage 2: Merges 64 * K_eff candidates per batch row -> exact global Top-K_eff sorted descending,
+// applies exact top_k / top_p nucleus cutoff & samples u_buf[b] into out_picks[b] (and exports
+// normalized top-K probs + mass for optional speculative rejection sampling!).
+// Grid: gx = 256, gy = B, gw = 256. p = [K_eff, top_k_flag, top_p_bits, inv_temp_bits]
+kernel void q4_sample_topk_s2(device const float *cand_v [[buffer(0)]],
+                              device const uint *cand_i [[buffer(1)]],
+                              device const float *chunk_m [[buffer(2)]],
+                              device const float *chunk_s [[buffer(3)]],
+                              device const float *u_buf [[buffer(4)]],
+                              device uint *out_picks [[buffer(5)]],
+                              device uint *out_ids [[buffer(6)]],
+                              device float *out_probs [[buffer(7)]],
+                              device float *out_mass [[buffer(8)]],
+                              constant uint *p [[buffer(30)]],
+                              uint3 tg [[threadgroup_position_in_grid]],
+                              uint lid [[thread_index_in_threadgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  uint K_eff = p[0], top_k_flag = p[1];
+  float top_p = as_type<float>(p[2]);
+  float inv_temp = as_type<float>(p[3]);
+  uint b = tg.y;
+  uint total_cands = 64u * K_eff;
+  ulong cbase = ulong(b) * ulong(total_cands);
+
+  threadgroup float sg_v[8];
+  threadgroup uint sg_i[8];
+  threadgroup float sg_s[8];
+  threadgroup float top_v[64];
+  threadgroup uint top_i[64];
+  threadgroup float g_m_tg;
+  threadgroup float g_z_tg;
+  threadgroup uint win_idx_tg;
+
+  // 1. Reduce exact full-vocab (global_m, global_Z) across the 64 chunks (only needed for pure top_p)
+  if (top_k_flag == 0u) {
+    float lm = (lid < 64u) ? chunk_m[b * 64u + lid] : -INFINITY;
+    float ls = (lid < 64u) ? chunk_s[b * 64u + lid] : 0.0f;
+    float sm = simd_max(lm);
+    float ss = simd_sum((lm > -INFINITY && sm > -INFINITY) ? (ls * exp(lm - sm)) : 0.0f);
+    if (lane == 0u) {
+      sg_v[sg] = sm;
+      sg_s[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      float m8 = (lane < 8u) ? sg_v[lane] : -INFINITY;
+      float s8 = (lane < 8u) ? sg_s[lane] : 0.0f;
+      float gm = simd_max(m8);
+      float gs = simd_sum((m8 > -INFINITY && gm > -INFINITY) ? (s8 * exp(m8 - gm)) : 0.0f);
+      if (lane == 0u) {
+        g_m_tg = gm;
+        g_z_tg = gs;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // 2. Load 64 * K_eff candidates into registers (<=16 per thread for K_eff <= 64) + cache thread max
+  float vals[16];
+  uint idxs[16];
+  uint cnt = 0u;
+  float bv = -INFINITY;
+  uint bi = 0xFFFFFFFFu;
+  uint bslot = 0u;
+  for (uint i = lid; i < total_cands && cnt < 16u; i += 256u) {
+    float v = cand_v[cbase + i];
+    uint id = cand_i[cbase + i];
+    vals[cnt] = v;
+    idxs[cnt] = id;
+    if (v > bv || (v == bv && id < bi)) {
+      bv = v;
+      bi = id;
+      bslot = cnt;
+    }
+    cnt++;
+  }
+
+  // 3. Extract exact global Top-K_eff sorted descending (only 1 winning thread rescans per k!)
+  for (uint k = 0u; k < K_eff; k++) {
+    float smv = simd_max(bv);
+    uint smi = simd_min(bv == smv ? bi : 0xFFFFFFFFu);
+    if (lane == 0u) {
+      sg_v[sg] = smv;
+      sg_i[sg] = smi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      float v8 = (lane < 8u) ? sg_v[lane] : -INFINITY;
+      uint i8 = (lane < 8u) ? sg_i[lane] : 0xFFFFFFFFu;
+      float gmv = simd_max(v8);
+      uint gmi = simd_min(v8 == gmv ? i8 : 0xFFFFFFFFu);
+      if (lane == 0u) {
+        top_v[k] = gmv;
+        top_i[k] = gmi;
+        win_idx_tg = gmi;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (bi == win_idx_tg && bi != 0xFFFFFFFFu) {
+      vals[bslot] = -INFINITY;
+      bv = -INFINITY;
+      bi = 0xFFFFFFFFu;
+      for (uint j = 0u; j < cnt; j++) {
+        if (vals[j] > bv || (vals[j] == bv && idxs[j] < bi)) {
+          bv = vals[j];
+          bi = idxs[j];
+          bslot = j;
+        }
+      }
+    }
+  }
+
+  // 4. Softmax, top_p nucleus truncation, and deterministic inverse-CDF draw on thread 0
+  if (lid == 0u) {
+    float v0 = top_v[0];
+    float probs[64];
+    float sum_k = 0.0f;
+    uint valid_k = 0u;
+    for (uint j = 0u; j < K_eff; j++) {
+      if (top_i[j] == 0xFFFFFFFFu) break;
+      float pj = exp((top_v[j] - v0) * inv_temp);
+      probs[j] = pj;
+      sum_k += pj;
+      valid_k = j + 1u;
+    }
+    if (valid_k == 0u) {
+      out_picks[b] = 0xFFFFFFFFu;
+      out_mass[b] = 0.0f;
+      return;
+    }
+    float total = (top_k_flag != 0u) ? sum_k : (g_z_tg * exp(g_m_tg - v0 * inv_temp));
+    float want = (top_p <= 0.0f || top_p > 1.0f) ? 1.0f : top_p;
+    if (top_k_flag == 0u && sum_k < want * total) {
+      // Flat distribution whose top_p nucleus exceeds 64 tokens -> signal exact CPU fallback
+      out_picks[b] = 0xFFFFFFFFu;
+      out_mass[b] = 0.0f;
+      return;
+    }
+    float mass = 0.0f;
+    uint kept = 0u;
+    ulong obase = ulong(b) * ulong(K_eff);
+    for (uint j = 0u; j < valid_k; j++) {
+      out_ids[obase + j] = top_i[j];
+      out_probs[obase + j] = probs[j];
+      mass += probs[j];
+      kept = j + 1u;
+      if (mass >= want * total) break;
+    }
+    for (uint j = kept; j < K_eff; j++) {
+      out_ids[obase + j] = 0xFFFFFFFFu;
+      out_probs[obase + j] = 0.0f;
+    }
+    out_mass[b] = mass;
+    float r = u_buf[b] * mass;
+    uint pick = top_i[kept - 1u];
+    for (uint j = 0u; j < kept; j++) {
+      r -= probs[j];
+      if (r <= 0.0f) {
+        pick = top_i[j];
+        break;
+      }
+    }
+    out_picks[b] = pick;
+  }
+}

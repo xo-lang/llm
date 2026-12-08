@@ -10,6 +10,7 @@ const Q4_BACK = 8
 
 struct Q4Run {
   m: Q4
+  sampler: GpuSampler
   held: List[List[Int]]
   pend_pos: List[Int]
   pend_in: List[List[Int]]
@@ -84,8 +85,9 @@ fn load_q4lm(os: Os, dir: Str, req_slots: Int) -> Q4Lm ! Str {
     pend_out.push([])
   }
   let cap = m.max_pos
+  let sampler = new_gpu_sampler(if slots > 8 { slots } else { 8 })?
   Ok(Q4Lm{
-    cell: Mutex.new(Q4Run{m: m, held: held, pend_pos: pend_pos, pend_in: pend_in, pend_out: pend_out}),
+    cell: Mutex.new(Q4Run{m: m, sampler: sampler, held: held, pend_pos: pend_pos, pend_in: pend_in, pend_out: pend_out}),
     open: Mutex.new(all),
     slots: slots,
     eos: [248046, 248044],
@@ -386,6 +388,48 @@ fn (n: Q4Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[B
       if out.len() != k {
         return []
       }
+      // Fast batched GPU sampling when all active sampled rows share unmasked temp/top_p
+      var all_gpu_ok = true
+      var same_t = 0.0
+      var same_p = 0.0
+      var any_samp = false
+      var us_batch: List[Float] = []
+      for i in 0..k {
+        if has_opts[i] {
+          let o = opts[i]
+          if o.temp <= 0.0 || !o.banned.is_empty() || !o.allowed.is_empty() || o.allow_mask.len() > 0 {
+            all_gpu_ok = false
+            break
+          }
+          if !any_samp {
+            same_t = o.temp
+            same_p = o.top_p
+            any_samp = true
+          } else if o.temp != same_t || o.top_p != same_p {
+            all_gpu_ok = false
+            break
+          }
+          us_batch.push(Float(o.seed) / 2147483648.0)
+        } else {
+          us_batch.push(0.5)
+        }
+      }
+      if any_samp && all_gpu_ok && k <= r.sampler.max_b && r.m.vocab <= 262144 {
+        let gp = r.sampler.sample_batch(r.m.b_logits, k, r.m.vocab, 0.0, same_t, 0, same_p, us_batch)
+        for i in 0..k {
+          r.held[slots[i]].push(toks[i])
+          if has_opts[i] {
+            if i < gp.len() && gp[i] >= 0 {
+              out[i] = gp[i]
+            } else {
+              let o = opts[i]
+              let d = sample_buf_at(r.m.b_logits, i * r.m.vocab, r.m.vocab, 0.0, o.temp, o.top_p, Float(o.seed) / 2147483648.0, o.banned, o.allowed, o.allow_mask)
+              if d >= 0 { out[i] = d }
+            }
+          }
+        }
+        return out
+      }
       for i in 0..k {
         r.held[slots[i]].push(toks[i])
         if has_opts[i] {
@@ -429,7 +473,19 @@ fn (n: Q4Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[B
 }
 
 fn (n: Q4Lm) sample_last(opts: SampleOpts) -> Int {
-  let (buf, vocab) = n.cell.with(fn(var r) { (r.m.logits, r.m.vocab) })
+  let unmasked = opts.temp > 0.0 && opts.banned.is_empty() && opts.allowed.is_empty() && opts.allow_mask.len() == 0
+  let (gpu_pick, buf, vocab) = n.cell.with(fn(var r) {
+    if unmasked && r.m.vocab <= 262144 {
+      let gp = r.sampler.sample_batch(r.m.logits, 1, r.m.vocab, 0.0, opts.temp, 0, opts.top_p, [Float(opts.seed) / 2147483648.0])
+      if gp.len() == 1 && gp[0] >= 0 {
+        return (gp[0], 0, 0)
+      }
+    }
+    (-1, r.m.logits, r.m.vocab)
+  })
+  if gpu_pick >= 0 {
+    return gpu_pick
+  }
   sample_buf(buf, vocab, 0.0, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0, opts.banned, opts.allowed, opts.allow_mask)
 }
 

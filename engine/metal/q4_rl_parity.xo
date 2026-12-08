@@ -1,0 +1,548 @@
+// Rollout-vs-Trainer Logprob Parity Diagnostic for Qwen4-35B-A3B (`bin/metal q4-rl-parity MODEL_DIR`).
+//
+// Compares exact token-level log-probabilities, top-1 argmax agreement, Schulman token KL,
+// and exact full-248,320-vocab KL(P_rollout || P_trainer) on identical 512- and 1024-token
+// English prose and Xo 0.58 code sequences across:
+//   (1) Inference rollout single-token decode (`Q4.step`),
+//   (2) Inference rollout prefill + batched decode (`Q4.run_many` + `Q4.step_many` at B=4),
+//   (3) RL trainer forward (`Q4TrainModel.compute_token_logps` / `ref_logp`, both bf16_ckpt=false & true).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use github.com/xo-lang/llm/engine/chat
+
+struct RlParityStats {
+  n_toks: Int
+  max_abs_diff: Float
+  mean_abs_diff: Float
+  p99_abs_diff: Float
+  top1_agree: Int
+  mean_schulman_kl: Float
+  mean_exact_vocab_kl: Float
+  max_exact_vocab_kl: Float
+  n_vocab_kl: Int
+}
+
+fn q4_exact_vocab_kl(lv_r: View[Float32], lv_t: View[Float32], vocab: Int) -> Float {
+  var mr = Float(lv_r[0])
+  var mt = Float(lv_t[0])
+  var i = 1
+  while i < vocab {
+    let vr = Float(lv_r[i])
+    let vt = Float(lv_t[i])
+    if vr > mr { mr = vr }
+    if vt > mt { mt = vt }
+    i += 1
+  }
+  var zr = 0.0
+  var zt = 0.0
+  i = 0
+  while i < vocab {
+    zr += (Float(lv_r[i]) - mr).exp()
+    zt += (Float(lv_t[i]) - mt).exp()
+    i += 1
+  }
+  let lse_r = mr + zr.log()
+  let lse_t = mt + zt.log()
+  var kl = 0.0
+  i = 0
+  while i < vocab {
+    let lpr = Float(lv_r[i]) - lse_r
+    let lpt = Float(lv_t[i]) - lse_t
+    let pr = lpr.exp()
+    if pr > 0.0 {
+      kl += pr * (lpr - lpt)
+    }
+    i += 1
+  }
+  kl
+}
+
+fn q4_summarize_parity(
+  lp_r: List[Float],
+  arg_r: List[Int],
+  lp_t: List[Float],
+  arg_t: List[Int],
+  vocab_kls: List[Float],
+) -> RlParityStats {
+  let n = lp_r.len()
+  var diffs: List[Float] = []
+  var max_d = 0.0
+  var sum_d = 0.0
+  var agree = 0
+  var sum_skl = 0.0
+  for i in 0..n {
+    let d = lp_t[i] - lp_r[i]
+    let ad = d.abs()
+    diffs.push(ad)
+    if ad > max_d { max_d = ad }
+    sum_d += ad
+    if arg_r[i] == arg_t[i] { agree += 1 }
+    // Schulman unbiased KL estimator: exp(logp_t - logp_r) - (logp_t - logp_r) - 1 >= 0
+    let skl = d.exp() - d - 1.0
+    sum_skl += skl
+  }
+  let sorted_d = diffs.sort()
+  let p99_idx = if n > 0 { ((n * 99) / 100) } else { 0 }
+  let p99_clamped = if p99_idx >= n { n - 1 } else { p99_idx }
+  let p99_d = if n > 0 { sorted_d[p99_clamped] } else { 0.0 }
+  var sum_vkl = 0.0
+  var max_vkl = 0.0
+  for v in vocab_kls {
+    sum_vkl += v
+    if v > max_vkl { max_vkl = v }
+  }
+  let mean_vkl = if vocab_kls.is_empty() { 0.0 } else { sum_vkl / Float(vocab_kls.len()) }
+  RlParityStats{
+    n_toks: n,
+    max_abs_diff: max_d,
+    mean_abs_diff: if n > 0 { sum_d / Float(n) } else { 0.0 },
+    p99_abs_diff: p99_d,
+    top1_agree: agree,
+    mean_schulman_kl: if n > 0 { sum_skl / Float(n) } else { 0.0 },
+    mean_exact_vocab_kl: mean_vkl,
+    max_exact_vocab_kl: max_vkl,
+    n_vocab_kl: vocab_kls.len(),
+  }
+}
+
+fn q4_print_parity(stdio: Stdio, tag: Str, st: RlParityStats) uses stdio {
+  let pct = if st.n_toks > 0 { Float(st.top1_agree) * 100.0 / Float(st.n_toks) } else { 0.0 }
+  stdio.println("  ${tag} (T=${st.n_toks}): max_abs_logp=${st.max_abs_diff} | mean_abs_logp=${st.mean_abs_diff} | p99=${st.p99_abs_diff} | top1=${st.top1_agree}/${st.n_toks} (${pct}%) | schulman_kl=${st.mean_schulman_kl} | vocab_kl(n=${st.n_vocab_kl}) mean=${st.mean_exact_vocab_kl} max=${st.max_exact_vocab_kl}")
+}
+
+/// Extract trainer per-token logprobs, top-1 argmax IDs, and sampled full-vocab logit snapshots
+/// using the exact `Q4TrainModel` forward path (`encode_body_fwd` + chunked `q4_lin_fwd` `lm_head`).
+fn q4_trainer_eval_seq(
+  tm: Q4TrainModel,
+  q4: Q4,
+  ids: List[Int],
+  targets: List[Int],
+  sample_positions: List[Int],
+) -> (List[Float], List[Int], Map[Int, Bytes]) ! Str uses ffi {
+  let t_len = ids.len()
+  let h = tm.cfg.hidden
+  let vocab = tm.cfg.vocab
+  tm.prep_inputs(ids)
+  mg.xg_begin()
+  tm.encode_body_fwd(t_len)
+  if mg.xg_commit() < 0 { return Err("trainer encode_body_fwd: ${mg.xg_last_error()}") }
+
+  var lps: List[Float] = []
+  var args: List[Int] = []
+  var snaps: Map[Int, Bytes] = {}
+  var c0 = 0
+  let b_arg_part = scratch(tm.lm_chunk * 128)?
+  let b_arg_pick = scratch(tm.lm_chunk)?
+  while c0 < t_len {
+    let c1 = if c0 + tm.lm_chunk < t_len { c0 + tm.lm_chunk } else { t_len }
+    let cl = c1 - c0
+    var sidx: List[Int] = []
+    for k in c0..c1 { sidx.push(k) }
+    mg.xg_write_at(tm.s_sup_idx, 0, u32_to_bytes(sidx))
+    mg.xg_write_at(tm.s_targets, 0, u32_to_bytes(targets[c0..c1]))
+    mg.xg_begin()
+    run_plain(tm.qks.gather_rows, [tm.s_x, tm.s_sup_idx, tm.s_x_sup], cl * h, [u(cl), u(h)])
+    q4_lin_fwd(tm.fks, tm.qks, tm.s_x_sup, tm.head, tm.s_logits, cl, vocab, h, false)
+    run_simd1d(tm.fks.token_logp, [tm.s_logits, tm.s_targets, tm.s_losses], cl, [u(cl), u(vocab)])
+    let _ap = kadd(q4.k_argp, [tm.s_logits, b_arg_part], 256, cl * 64, 256, [u(vocab), u(64)])
+    let _ar = kadd(q4.k_argr, [b_arg_part, b_arg_pick], 32, cl, 32, [u(64)])
+    if mg.xg_commit() < 0 {
+      mg.xg_free(b_arg_part)
+      mg.xg_free(b_arg_pick)
+      return Err("trainer head chunk: ${mg.xg_last_error()}")
+    }
+    let chunk_lps = gpu_read_f32(tm.s_losses, cl)
+    let chunk_args = mg.xg_read_at(b_arg_pick, 0, cl * 4).view[UInt32]()
+    for j in 0..cl {
+      lps.push(chunk_lps[j])
+      args.push(Int(chunk_args[j]))
+      let pos = c0 + j
+      if sample_positions.contains(pos) {
+        snaps.put(pos, mg.xg_read_at(tm.s_logits, j * vocab * 4, vocab * 4))
+      }
+    }
+    c0 = c1
+  }
+  mg.xg_free(b_arg_part)
+  mg.xg_free(b_arg_pick)
+  Ok((lps, args, snaps))
+}
+
+fn q4_build_long_seq(tk: chat.Tokenizer, base_text: Str, want_toks: Int) -> List[Int] {
+  var toks: List[Int] = tk.encode(base_text)
+  var rep = 0
+  while toks.len() < want_toks + 1 {
+    rep += 1
+    let extra = tk.encode("\n// section ${rep}\n${base_text}")
+    for id in extra {
+      toks.push(id)
+      if toks.len() >= want_toks + 1 { break }
+    }
+  }
+  toks[0..(want_toks + 1)]
+}
+
+fn q4_max_abs_vec(a: List[Float], b: List[Float]) -> Float {
+  var mx = 0.0
+  let n = if a.len() < b.len() { a.len() } else { b.len() }
+  for i in 0..n {
+    let d = (a[i] - b[i]).abs()
+    if d > mx { mx = d }
+  }
+  mx
+}
+
+/// Fast T=16 per-position + per-layer (pos=0) diagnostic to isolate any math bug vs precision drift.
+fn q4_rl_diag_layers(stdio: Stdio, tm: Q4TrainModel, var q4: Q4, ids: List[Int], targets: List[Int]) -> () ! Str uses (stdio, ffi) {
+  let t_len = if ids.len() > 16 { 16 } else { ids.len() }
+  let sub_ids = ids[0..t_len]
+  let sub_tgts = targets[0..t_len]
+  let h = q4.hidden
+  let hc = q4.hc
+  let hc_dim = hc * h
+  let vocab = q4.vocab
+  let eps = fbits(q4.eps)
+  let lr = q4.lowrank
+  let cdim = 2 * q4.hk * q4.dk + q4.hv * q4.dv
+  let qw = q4.heads * q4.hd
+  let hd = q4.hd
+  let none: List[UInt32] = []
+
+  // 1. Run trainer forward on T=16 (populates tm.h_ckpt[0..39] and tm.h_final)
+  var pos_all: List[Int] = []
+  for p in 0..t_len { pos_all.push(p) }
+  let (tr_lp, tr_arg, tr_snaps) = q4_trainer_eval_seq(tm, q4, sub_ids, sub_tgts, pos_all)?
+
+  // 2. Run Q4.step across pos=0..t_len-1 and print per-position logit diff & logp diff
+  q4.bind(0)
+  q4.reset()
+  stdio.println("=== DIAG per-position (T=${t_len}): rollout(step) vs trainer ===")
+  let b_tgt1 = scratch(4)?
+  let b_lp1 = scratch(4)?
+  for pos in 0..t_len {
+    let pick = q4.step(sub_ids[pos], pos)
+    if pick < 0 { return Err("diag step failed at pos=${pos}") }
+    mg.xg_write_at(b_tgt1, 0, u32_to_bytes([sub_tgts[pos]]))
+    mg.xg_begin()
+    run_simd1d(tm.fks.token_logp, [q4.logits, b_tgt1, b_lp1], 1, [u(1), u(vocab)])
+    if mg.xg_commit() < 0 { return Err("diag lp commit failed") }
+    let slp = gpu_read_f32(b_lp1, 1)[0]
+    let r_b = mg.xg_read_at(q4.logits, 0, vocab * 4).view[Float32]()
+    let t_b = (tr_snaps.get(pos) ?? return Err("missing snap at pos=${pos}")).view[Float32]()
+    var max_ld = 0.0
+    for v in 0..vocab {
+      let d = (Float(r_b[v]) - Float(t_b[v])).abs()
+      if d > max_ld { max_ld = d }
+    }
+    stdio.println("  pos=${pos}: step_arg=${pick} tr_arg=${tr_arg[pos]} | lp_diff=${(slp - tr_lp[pos]).abs()} | max_logit_diff=${max_ld}")
+  }
+  mg.xg_free(b_tgt1)
+  mg.xg_free(b_lp1)
+
+  // 3. Layer-by-layer at pos=0 (comparing Q4.step vs trainer sub-blocks: after attn, router, MoE experts, after layer!)
+  q4.bind(0)
+  q4.reset()
+  q4.ple_fill([sub_ids[0]], q4.ple_emb)
+  tm.prep_inputs([sub_ids[0]])
+  mg.xg_begin()
+  run_plain(q4.k_emb8, [q4.emb.w, q4.emb.s, q4.emb.b, q4.hbuf], h, [u(h), u(sub_ids[0]), u(hc)])
+  run_plain(q4.k_emb8b, [q4.emb.w, q4.emb.s, q4.emb.b, tm.s_ids, tm.h_ckpt[0]], h, [u(h), u(1), u(hc)])
+  if mg.xg_commit() < 0 { return Err("diag emb failed") }
+  let h0_step = gpu_read_f32(q4.hbuf, hc_dim)
+  let h0_tr = gpu_read_f32(tm.h_ckpt[0], hc_dim)
+  stdio.println("=== DIAG layer-by-layer (pos=0): rollout(step) vs trainer ===")
+  stdio.println("  emb: max_h_diff=${q4_max_abs_vec(h0_step, h0_tr)}")
+
+  for li in 0..q4.layers.len() {
+    let ly = q4.layers[li]
+    let tr_out = if li + 1 < q4.layers.len() { tm.h_ckpt[li + 1] } else { tm.h_final }
+    mg.xg_begin()
+    tm.encode_layer_fwd(li, tm.h_ckpt[li], tr_out, 1)
+    if ly.has_ple {
+      q4.lin8_1(ly.ple_k, q4.ple_emb, q4.ple_key, hc_dim, h)
+      q4.lin8_1(ly.ple_v, q4.ple_emb, q4.ple_val, h, h)
+      let _nk = kadd(q4.k_grms, [q4.ple_key, ly.ple_nk, q4.ple_keyn], 32, hc, 32, [u(h), u(hc), eps])
+      let _nq = kadd(q4.k_grms, [q4.hbuf, ly.ple_nq, q4.ple_qn], 32, hc, 32, [u(h), u(hc), eps])
+      let _pg = kadd(q4.k_ple_gate, [q4.ple_keyn, q4.ple_qn, q4.ple_val, q4.ple_gated], 32, hc, 32, [u(h), u(hc)])
+      let _nc = kadd(q4.k_grms, [q4.ple_gated, ly.ple_nc, q4.ple_gnorm], 32, hc, 32, [u(h), u(hc), eps])
+      run_plain(q4.k_ple_conv, [q4.ple_gated, q4.ple_gnorm, ly.ple_cst, ly.ple_conv, q4.hbuf], hc_dim, [u(hc_dim), u(0)])
+    }
+    let _an = kadd(q4.k_grms, [q4.hbuf, ly.ahc.norm, q4.normed], 32, hc, 32, [u(h), u(hc), eps])
+    let _ad = kadd(q4.k_hc_down, [ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, q4.normed, q4.hc_low, q4.inj], 128, (lr + hc + 3) / 4, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc)])
+    let _au = kadd(q4.k_hc_up_mix, [ly.ahc.up.w, ly.ahc.up.s, ly.ahc.up.b, q4.hc_low, q4.normed, q4.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
+    if ly.linear {
+      let tot4 = cdim + q4.hv * q4.dv + 2 * q4.hv
+      let _l4 = kadd(q4.k_lin8_4, [ly.qkv.w, ly.qkv.s, ly.qkv.b, ly.z.w, ly.z.s, ly.z.b, ly.a.w, ly.a.s, ly.a.b, ly.b.w, ly.b.s, ly.b.b, q4.x, q4.qkvb, q4.zb, q4.ab, q4.bb], 128, (tot4 + 3) / 4, 128, [u(h), u(cdim), u(q4.hv * q4.dv), u(q4.hv), u(tot4)])
+      run_plain(q4.k_conv, [q4.qkvb, ly.cst, ly.conv, q4.cb, q4.miss], cdim, [u(cdim)])
+      run(q4.k_qk, [q4.cb, q4.qnb, q4.knb], 2 * q4.hk, [u(q4.dk), u(q4.hk), fbits(0.000001)])
+      run(q4.k_delta, [q4.qnb, q4.knb, q4.cb, q4.ab, q4.bb, ly.alog, ly.dtb, ly.state, q4.yb, q4.miss], q4.hv * q4.dv, [u(q4.dk), u(q4.hk), u(q4.hv), u(q4.dv), u(2 * q4.hk * q4.dk)])
+      let _gn = kadd(q4.k_gnorm_sig, [q4.yb, q4.zb, ly.gn, q4.gb], 32, q4.hv, 32, [u(q4.dv), eps])
+      let _oi = kadd(q4.k_lin8_inject, [ly.outp.w, ly.outp.s, ly.outp.b, q4.gb, q4.inj, q4.hbuf], 128, (h + 3) / 4, 128, [u(q4.hv * q4.dv), u(h), u(hc)])
+    } else {
+      let tot3 = 2 * qw + 2 * q4.kvh * hd
+      let _l3 = kadd(q4.k_lin8_3, [ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, q4.x, q4.qraw, q4.kraw, q4.vraw], 128, (tot3 + 3) / 4, 128, [u(h), u(2 * qw), u(q4.kvh * hd), u(tot3)])
+      run(q4.k_qkv, [q4.qraw, q4.kraw, q4.vraw, ly.qn, ly.kn, q4.qb, q4.gatev, ly.k16, ly.v16], q4.heads + 2 * q4.kvh, [u(hd), u(q4.heads), u(q4.kvh), eps, u(0), fbits(q4.theta), u(q4.max_pos), fbits(1.0 / Float(hd).sqrt()), u(q4.rot)])
+      let hpg = q4.heads / q4.kvh
+      run_plain(q4.k_toh, [q4.qb, q4.qh], qw / 4, none)
+      let _f = kadd(q4.k_flseg, [q4.qh, ly.k16, ly.v16, q4.fpo, q4.fpm, q4.fps], 128, q4.kvh, 128, [u(hpg), u(hd), u(0), u(256), u(q4.max_pos * hd), u(1)])
+      run_plain(q4.k_flmerge, [q4.fpo, q4.fpm, q4.fps, q4.att], qw / 4, [u(q4.heads), u(hd), u(hpg), u(1)])
+      run_plain(q4.k_agate, [q4.att, q4.gatev], qw, none)
+      let _oi = kadd(q4.k_lin8_inject, [ly.o.w, ly.o.s, ly.o.b, q4.att, q4.inj, q4.hbuf], 128, (h + 3) / 4, 128, [u(qw), u(h), u(hc)])
+    }
+    if mg.xg_commit() < 0 { return Err("diag layer ${li} attn failed") }
+    let d_attn = q4_max_abs_vec(gpu_read_f32(q4.hbuf, hc_dim), gpu_read_f32(tm.s_h_after_attn, hc_dim))
+
+    mg.xg_begin()
+    let _mn = kadd(q4.k_grms, [q4.hbuf, ly.mhc.norm, q4.normed], 32, hc, 32, [u(h), u(hc), eps])
+    let _md = kadd(q4.k_hc_down, [ly.mhc.down.w, ly.mhc.down.s, ly.mhc.down.b, q4.normed, q4.hc_low, q4.inj], 128, (lr + hc + 3) / 4, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc)])
+    let _mu = kadd(q4.k_hc_up_mix, [ly.mhc.up.w, ly.mhc.up.s, ly.mhc.up.b, q4.hc_low, q4.normed, q4.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
+    let _rt = kadd(q4.k_bflin, [ly.gate, q4.x, q4.rsc], 128, (q4.experts + 3) / 4, 128, [u(h), u(q4.experts)])
+    let _rk = kadd(q4.k_top8, [q4.rsc, q4.sel_i, q4.sel_w], 32, 1, 32, [u(q4.experts), u(q4.top_k)])
+    let _gu = kadd(q4.k_moe_gu4, [ly.eg.w, ly.eg.s, ly.eg.b, ly.eu.w, ly.eu.s, ly.eu.b, q4.sel_i, q4.x, q4.ff], 128, (q4.top_k * q4.inter + 3) / 4, 128, [u(h), u(q4.inter), u(q4.top_k), u(1)])
+    let _sh = kadd(q4.k_shmlp8, [ly.sgp.w, ly.sgp.s, ly.sgp.b, ly.sup.w, ly.sup.s, ly.sup.b, ly.sg.w, ly.sg.s, ly.sg.b, q4.x, q4.sff, q4.sg1], 128, (q4.sinter + 1 + 3) / 4, 128, [u(h), u(q4.sinter), u(1)])
+    let _dn = kadd(q4.k_moe_down5, [ly.ed.w, ly.ed.s, ly.ed.b, ly.sdp.w, ly.sdp.s, ly.sdp.b, q4.sel_i, q4.sel_w, q4.ff, q4.sff, q4.sg1, q4.inj, q4.hbuf], 128, (h + 3) / 4, 128, [u(h), u(q4.inter), u(q4.sinter), u(q4.top_k), u(hc), u(1)])
+    if mg.xg_commit() < 0 { return Err("diag layer ${li} moe failed") }
+
+    let d_rsc = q4_max_abs_vec(gpu_read_f32(q4.rsc, q4.experts), gpu_read_f32(tm.s_rsc, q4.experts))
+    let si_s = mg.xg_read_at(q4.sel_i, 0, q4.top_k * 4).view[UInt32]()
+    let si_t = mg.xg_read_at(tm.s_seli, 0, q4.top_k * 4).view[UInt32]()
+    var exp_same = 0
+    for k in 0..q4.top_k {
+      for j in 0..q4.top_k {
+        if si_s[k] == si_t[j] { exp_same += 1 }
+      }
+    }
+    let d_h = q4_max_abs_vec(gpu_read_f32(q4.hbuf, hc_dim), gpu_read_f32(tr_out, hc_dim))
+    let kind = if ly.has_ple { "PLE+DN" } else if ly.linear { "DN    " } else { "ATTN  " }
+    stdio.println("  L${li} (${kind}): d_attn=${d_attn} | d_rsc=${d_rsc} | exp=${exp_same}/8 | d_h=${d_h}")
+  }
+
+  // 4. Isolate prefill_chunk (FP16 TensorOps) vs step_many(B=4) from step()-prefilled state on T=16!
+  q4.bind(0)
+  q4.reset()
+  var step_ref_b: Bytes = Bytes.zeroed(0)
+  for p in 0..t_len {
+    let _p = q4.step(sub_ids[p], p)
+    if p == t_len - 1 { step_ref_b = mg.xg_read_at(q4.logits, 0, vocab * 4) }
+  }
+  q4.bind(0)
+  q4.reset()
+  let _pf_pick = q4.run_many(sub_ids, 0, 512)
+  let pf_b = mg.xg_read_at(q4.logits, 0, vocab * 4)
+  // Now step_many(B=4) from exact step()-prefilled state (0..t_len-2 via step, last token via step_many(B=4))!
+  for s in 0..4 {
+    q4.bind(s)
+    q4.reset()
+    let slen = if s == 0 { t_len - 1 } else { 4 + s }
+    for p in 0..slen { let _x = q4.step(sub_ids[p], p) }
+  }
+  let _sm_picks = q4.step_many([sub_ids[t_len - 1], sub_ids[5], sub_ids[6], sub_ids[7]], [0, 1, 2, 3], [t_len - 1, 5, 6, 7])
+  let sm_b = mg.xg_read_at(q4.b_logits, 0, vocab * 4)
+  let rv = step_ref_b.view[Float32]()
+  let pv = pf_b.view[Float32]()
+  let sv = sm_b.view[Float32]()
+  var max_pf = 0.0
+  var max_sm = 0.0
+  for v in 0..vocab {
+    let dp = (Float(rv[v]) - Float(pv[v])).abs()
+    let ds = (Float(rv[v]) - Float(sv[v])).abs()
+    if dp > max_pf { max_pf = dp }
+    if ds > max_sm { max_sm = ds }
+  }
+  stdio.println("=== DIAG T=${t_len} final-token logit diff vs Q4.step() ===")
+  stdio.println("  prefill_chunk(FP16) vs step: max_logit_diff=${max_pf}")
+  stdio.println("  step_many(B=4,no_pf) vs step: max_logit_diff=${max_sm}")
+  Ok(())
+}
+
+/// CLI entrypoint: `bin/metal q4-rl-parity MODEL_DIR`
+fn q4_rl_parity_cmd(os: Os, dir: Str) -> () ! Str {
+  if os.env.get("XO_METAL_CONC").is_none() {
+    mg.xg_conc_set(7)
+  }
+  let mp = 2048
+  var q4 = load_q4(os.fs, dir, mp)?
+  // Match trainer full causal attention window (<=64K Q4Lm default!)
+  q4.idx_budget = q4.max_pos
+  if !q4.ensure_slots(4) {
+    return Err("q4 ensure_slots(4): ${mg.xg_last_error()}")
+  }
+  let tk = chat.load_tokenizer(os.fs, dir)?
+
+  let eng_seed = "<|im_start|>system\nYou are a careful systems engineer.<|im_end|>\n<|im_start|>user\nExplain Gated DeltaNet recurrent state updates, hyper-connection gated residuals, per-layer embeddings, and GRPO importance sampling ratio stability in hybrid mixture-of-experts transformers.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\nIn a hybrid transformer combining Gated DeltaNet linear attention layers with full grouped-query attention layers, numerical alignment between the inference rollout engine and the reinforcement learning trainer is essential. During rollout, tokens are generated autoregressively one step at a time or in continuous batches, while during GRPO policy evaluation the trainer processes entire prompt-plus-completion trajectories in parallel. Even minor discrepancies in normalization epsilon, RoPE frequency precision, QK L2 normalization, conv1d zero-padding, MoE routing tie-breaking, or matrix multiplication accumulation order can compound across forty layers and shift log-probabilities significantly. When the trainer recomputes old_logp or compares policy log-probabilities against rollout log-probabilities, large divergence inflates importance sampling variance and destabilizes clipped surrogate objectives."
+  let xo_src = os.fs.read_text("engine/metal/q4_mtp.xo").ok() ?? "fn main(os: Os) { os.stdio.println(\"hello xo 0.58\") }"
+  let xo_seed = "<|im_start|>system\nYou are an expert Xo 0.58 systems programmer.<|im_end|>\n<|im_start|>user\nReview and explain this Xo 0.58 Metal module.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n```xo\n${xo_src[0..(if xo_src.len() > 3800 { 3800 } else { xo_src.len() })]}\n```\n"
+
+  let seqs: List[(Str, List[Int])] = [
+    ("english_512", q4_build_long_seq(tk, eng_seed, 512)),
+    ("xo_code_512", q4_build_long_seq(tk, xo_seed, 512)),
+    ("english_1024", q4_build_long_seq(tk, eng_seed, 1024)),
+    ("xo_code_1024", q4_build_long_seq(tk, xo_seed, 1024)),
+  ]
+
+  // Wrap Q4 zero-copy for training (rank=8, B initialized to zero -> exact base forward!)
+  let tm_f32 = wrap_q4_for_training_ext(q4, 1024, 8, 16.0, 32, 0, [], false)?
+  let tm_bf16 = wrap_q4_for_training_ext(q4, 1024, 8, 16.0, 32, 0, [], true)?
+  let b_tgt1 = scratch(4)?
+  let b_lp1 = scratch(4)?
+  let vocab = q4.vocab
+
+  os.stdio.println("q4-rl-parity: model=${q4.bytes / 1048576} MB, vocab=${vocab}, layers=${q4.layers.len()}, max_pos=${mp}")
+
+  if os.env.get("XO_Q4_RL_DIAG").is_some() {
+    let (_, diag_seq) = seqs[0]
+    q4_rl_diag_layers(os.stdio, tm_f32, q4, diag_seq[0..16], diag_seq[1..17])?
+    mg.xg_free(b_tgt1)
+    mg.xg_free(b_lp1)
+    return Ok(())
+  }
+
+  for (label, full_seq) in seqs {
+    let t_len = full_seq.len() - 1
+    let ids = full_seq[0..t_len]
+    let targets = full_seq[1..(t_len + 1)]
+    // Sample 16 evenly spaced positions for exact full-248K-vocab KL(P_rollout || P_trainer)
+    var sample_pos: List[Int] = []
+    let stride = t_len / 16
+    for k in 0..16 {
+      let p = k * stride + stride / 2
+      if p < t_len { sample_pos.push(p) }
+    }
+
+    os.stdio.println("=== Sequence: ${label} (T=${t_len}) ===")
+
+    // 1. Trainer forward (F32 ckpt & BF16 ckpt)
+    let (tr_lp, tr_arg, tr_snaps) = q4_trainer_eval_seq(tm_f32, q4, ids, targets, sample_pos)?
+    let (tr_bf_lp, tr_bf_arg, _) = q4_trainer_eval_seq(tm_bf16, q4, ids, targets, [])?
+    let st_ckpt = q4_summarize_parity(tr_lp, tr_arg, tr_bf_lp, tr_bf_arg, [])
+    q4_print_parity(os.stdio, "trainer(f32_ckpt) vs trainer(bf16_ckpt)", st_ckpt)
+
+    // 2. Rollout Path A: exact single-token autoregressive Q4.step() across all T positions
+    let p_len = t_len / 2
+    let gen_len = t_len - p_len
+    q4.bind(0)
+    q4.reset()
+    var step_lp: List[Float] = []
+    var step_arg: List[Int] = []
+    var step_vkls: List[Float] = []
+    for pos in 0..t_len {
+      let pick = q4.step(ids[pos], pos)
+      if pick < 0 { return Err("q4.step failed at pos=${pos}") }
+      if pos == p_len - 1 {
+        q4.save_mark(p_len)
+      }
+      mg.xg_write_at(b_tgt1, 0, u32_to_bytes([targets[pos]]))
+      mg.xg_begin()
+      run_simd1d(tm_f32.fks.token_logp, [q4.logits, b_tgt1, b_lp1], 1, [u(1), u(vocab)])
+      if mg.xg_commit() < 0 { return Err("step token_logp failed") }
+      step_lp.push(gpu_read_f32(b_lp1, 1)[0])
+      step_arg.push(pick)
+      match tr_snaps.get(pos) {
+        Some(tr_b) => {
+          let r_b = mg.xg_read_at(q4.logits, 0, vocab * 4)
+          step_vkls.push(q4_exact_vocab_kl(r_b.view[Float32](), tr_b.view[Float32](), vocab))
+        }
+        None => {}
+      }
+    }
+    let st_step = q4_summarize_parity(step_lp, step_arg, tr_lp, tr_arg, step_vkls)
+    q4_print_parity(os.stdio, "rollout(step)     vs trainer(ref_logp) ", st_step)
+
+    // 3a. Rollout Path B1: step-prefilled slot 0 (restored from mark at p_len) + batched `step_many(B=4)`!
+    // Isolates pure B=4 continuous-batching invariance vs FP16 prefill_chunk drift.
+    let alt_prompts = [
+      ids[0..(p_len - 17)],
+      ids[0..(p_len - 9)],
+      ids[0..(p_len - 3)],
+    ]
+    var cur_poss_s = [p_len, p_len - 17, p_len - 9, p_len - 3]
+    var alt_toks_s = [0, 0, 0, 0]
+    for s in 1..4 {
+      q4.bind(s)
+      q4.reset()
+      alt_toks_s[s] = q4.run_many(alt_prompts[s - 1], 0, 512)
+    }
+    q4.bind(0)
+    q4.restore_mark()
+    var sb4_lp: List[Float] = []
+    var sb4_arg: List[Int] = []
+    var sb4_vkls: List[Float] = []
+    for k in 0..gen_len {
+      let pos = p_len + k
+      let batch_ids = [ids[pos], alt_toks_s[1], alt_toks_s[2], alt_toks_s[3]]
+      let picks = q4.step_many(batch_ids, [0, 1, 2, 3], cur_poss_s)
+      if picks.len() != 4 { return Err("step_many(step+B4) failed at pos=${pos}") }
+      for s in 0..4 { cur_poss_s[s] = cur_poss_s[s] + 1 }
+      alt_toks_s[1] = picks[1]
+      alt_toks_s[2] = picks[2]
+      alt_toks_s[3] = picks[3]
+      mg.xg_write_at(b_tgt1, 0, u32_to_bytes([targets[pos]]))
+      mg.xg_begin()
+      run_simd1d(tm_f32.fks.token_logp, [q4.b_logits, b_tgt1, b_lp1], 1, [u(1), u(vocab)])
+      if mg.xg_commit() < 0 { return Err("step+B4 token_logp failed") }
+      sb4_lp.push(gpu_read_f32(b_lp1, 1)[0])
+      sb4_arg.push(picks[0])
+      match tr_snaps.get(pos) {
+        Some(tr_b) => {
+          let r_b = mg.xg_read_at(q4.b_logits, 0, vocab * 4)
+          sb4_vkls.push(q4_exact_vocab_kl(r_b.view[Float32](), tr_b.view[Float32](), vocab))
+        }
+        None => {}
+      }
+    }
+    let st_sb4_tr = q4_summarize_parity(sb4_lp, sb4_arg, tr_lp[p_len..t_len], tr_arg[p_len..t_len], sb4_vkls)
+    q4_print_parity(os.stdio, "rollout(step+B4)  vs trainer(ref_logp) ", st_sb4_tr)
+    let st_sb4_st = q4_summarize_parity(sb4_lp, sb4_arg, step_lp[p_len..t_len], step_arg[p_len..t_len], [])
+    q4_print_parity(os.stdio, "rollout(step+B4)  vs rollout(step)     ", st_sb4_st)
+
+    // 3b. Rollout Path B2: prompt prefill (`run_many` on first half) + batched `step_many(B=4)` on second half!
+    // Mirrors exact `bin/metal serve ... fast 4` RL rollout pipeline (4 concurrent sequences with distinct lengths).
+    q4.bind(0)
+    q4.reset()
+    let _p0 = q4.run_many(ids[0..p_len], 0, 512)
+    var cur_poss = [p_len, p_len - 17, p_len - 9, p_len - 3]
+    var alt_toks = [0, 0, 0, 0]
+    for s in 1..4 {
+      q4.bind(s)
+      q4.reset()
+      alt_toks[s] = q4.run_many(alt_prompts[s - 1], 0, 512)
+    }
+
+    var batch_lp: List[Float] = []
+    var batch_arg: List[Int] = []
+    var batch_vkls: List[Float] = []
+    for k in 0..gen_len {
+      let pos = p_len + k
+      let batch_ids = [ids[pos], alt_toks[1], alt_toks[2], alt_toks[3]]
+      let picks = q4.step_many(batch_ids, [0, 1, 2, 3], cur_poss)
+      if picks.len() != 4 { return Err("step_many failed at pos=${pos}") }
+      for s in 0..4 { cur_poss[s] = cur_poss[s] + 1 }
+      alt_toks[1] = picks[1]
+      alt_toks[2] = picks[2]
+      alt_toks[3] = picks[3]
+
+      mg.xg_write_at(b_tgt1, 0, u32_to_bytes([targets[pos]]))
+      mg.xg_begin()
+      // Row 0 of `q4.b_logits` holds slot 0's exact logits!
+      run_simd1d(tm_f32.fks.token_logp, [q4.b_logits, b_tgt1, b_lp1], 1, [u(1), u(vocab)])
+      if mg.xg_commit() < 0 { return Err("batch token_logp failed") }
+      batch_lp.push(gpu_read_f32(b_lp1, 1)[0])
+      batch_arg.push(picks[0])
+      match tr_snaps.get(pos) {
+        Some(tr_b) => {
+          let r_b = mg.xg_read_at(q4.b_logits, 0, vocab * 4)
+          batch_vkls.push(q4_exact_vocab_kl(r_b.view[Float32](), tr_b.view[Float32](), vocab))
+        }
+        None => {}
+      }
+    }
+    let st_batch = q4_summarize_parity(batch_lp, batch_arg, tr_lp[p_len..t_len], tr_arg[p_len..t_len], batch_vkls)
+    q4_print_parity(os.stdio, "rollout(pf+B4)    vs trainer(ref_logp) ", st_batch)
+    let st_sb = q4_summarize_parity(batch_lp, batch_arg, step_lp[p_len..t_len], step_arg[p_len..t_len], [])
+    q4_print_parity(os.stdio, "rollout(pf+B4)    vs rollout(step)     ", st_sb)
+  }
+
+  mg.xg_free(b_tgt1)
+  mg.xg_free(b_lp1)
+  Ok(())
+}

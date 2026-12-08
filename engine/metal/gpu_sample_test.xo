@@ -1,0 +1,82 @@
+// Real-GPU parity & edge-case tests for parallel multi-threadgroup GPU top-k/top-p sampling (`gpu_sample.xo`).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+test "GpuSampler matches CPU reference 100% on V=248,320 B=1,4,8 top_k=20 top_p=0.95 temp=1.0" {
+  let vocab = 248320
+  let max_b = 8
+  let s = new_gpu_sampler(max_b)?
+  var logits: List[Float32] = List.with_capacity(max_b * vocab)
+  var st = 9876543
+  for b in 0..max_b {
+    for _ in 0..vocab {
+      st = (st * 1103515245 + 12345) % 2147483648
+      logits.push(Float32(Float(st % 8000) / 1000.0 - 4.0))
+    }
+    for j in 0..30 {
+      let tid = ((b + 3) * 10007 + j * 4999) % vocab
+      logits[b * vocab + tid] = Float32(16.5 - Float(j) * 0.4 + Float(b) * 0.15)
+    }
+  }
+  let buf = mg.xg_buffer(view_of(logits).as_bytes())
+  expect(buf > 0) == true
+  let us = [0.05, 0.22, 0.47, 0.61, 0.78, 0.85, 0.91, 0.99]
+
+  for bs in [1, 4, 8] {
+    let gp = s.sample_batch(buf, bs, vocab, 0.0, 1.0, 20, 0.95, us)
+    expect(gp.len()) == bs
+    for r in 0..bs {
+      let cp = cpu_sample_topk_topp(buf, r * vocab, vocab, 0.0, 1.0, 20, 0.95, us[r])
+      expect(gp[r]) == cp
+    }
+  }
+
+  // Verify dist_batch returns exact descending sorted IDs and normalized mass
+  let (aids, aps, ams) = s.dist_batch(buf, 4, vocab, 0.0, 1.0, 20, 0.95)
+  expect(aids.len()) == 4
+  for r in 0..4 {
+    expect(aids[r].len() >= 1 && aids[r].len() <= 20) == true
+    expect(ams[r] > 0.0) == true
+    // Top-1 id must match argmax of row r
+    let cp0 = cpu_sample_topk_topp(buf, r * vocab, vocab, 0.0, 1.0, 20, 0.95, 0.000001)
+    expect(aids[r][0]) == cp0
+    for j in 1..aps[r].len() {
+      expect(aps[r][j - 1] >= aps[r][j]) == true
+    }
+  }
+
+  mg.xg_free(buf)
+  s.free()
+}
+
+test "GpuSampler tie-breaking, soft-cap, and pure top_p fallback sentinel" {
+  let vocab = 4096
+  let s = new_gpu_sampler(2)?
+
+  // Row 0: exact ties at indices 500, 1000, 2000 -> must pick smallest ID first (500)
+  // Row 1: completely uniform distribution -> pure top_p=0.95 nucleus > 64 -> must return -1 sentinel!
+  var logits: List[Float32] = List.with_capacity(2 * vocab)
+  for i in 0..vocab {
+    let v = if i == 500 || i == 1000 || i == 2000 { 10.0 } else { -5.0 }
+    logits.push(Float32(v))
+  }
+  for _ in 0..vocab {
+    logits.push(Float32(0.0))
+  }
+  let buf = mg.xg_buffer(view_of(logits).as_bytes())
+
+  // Top-k=5 with soft-cap=30.0 on row 0: u=0.01 must pick 500 (smallest tied ID!)
+  let gp_tie = s.sample_batch(buf, 1, vocab, 30.0, 1.0, 5, 0.95, [0.01])
+  expect(gp_tie[0]) == 500
+  let cp_tie = cpu_sample_topk_topp(buf, 0, vocab, 30.0, 1.0, 5, 0.95, 0.01)
+  expect(gp_tie[0]) == cp_tie
+
+  // Pure top_p (top_k=0): row 0 is peaked (handled on GPU, matches CPU), row 1 is uniform (returns -1 sentinel)
+  let gp_pure = s.sample_batch(buf, 2, vocab, 0.0, 1.0, 0, 0.95, [0.5, 0.5])
+  let cp0 = sample_buf_at(buf, 0, vocab, 0.0, 1.0, 0.95, 0.5)
+  expect(gp_pure[0]) == cp0
+  expect(gp_pure[1]) == -1
+
+  mg.xg_free(buf)
+  s.free()
+}

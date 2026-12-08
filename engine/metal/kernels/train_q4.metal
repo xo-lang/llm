@@ -36,6 +36,21 @@ static inline void tq_unpack5_8_bf(const device uchar *bp, float sc, float bi, t
       float((hi >> 3) & 31u)) * sc + bi);
 }
 
+static inline void tq_unpack5_8_f32(const device uchar *bp, float sc, float bi, threadgroup packed_float4 *dst) {
+  uint lo = uint(bp[0]) | (uint(bp[1]) << 8) | (uint(bp[2]) << 16) | (uint(bp[3]) << 24);
+  uint hi = uint(bp[4]);
+  dst[0] = packed_float4(float4(
+      float(lo & 31u),
+      float((lo >> 5) & 31u),
+      float((lo >> 10) & 31u),
+      float((lo >> 15) & 31u)) * sc + bi);
+  dst[1] = packed_float4(float4(
+      float((lo >> 20) & 31u),
+      float((lo >> 25) & 31u),
+      float(((lo >> 30) | (hi << 2)) & 31u),
+      float((hi >> 3) & 31u)) * sc + bi);
+}
+
 static inline float tq_silu(float x) {
   return x / (1.0f + exp(-x));
 }
@@ -1592,8 +1607,9 @@ kernel void q4_moe_group(
   }
 }
 
-// Expert-Grouped Apple M5 NAX `matmul2d(64, 64, 64)` BF16-staged Q4 Gate+Up+SwiGLU Forward.
-// 16 KB shared union -> 2x occupancy + 2x fewer weight reads + NAX BF16 throughput!
+// Expert-Grouped Apple M5 NAX `matmul2d(32, 64, 32)` Exact FP32-staged Q4 Gate+Up+SwiGLU Forward.
+// 12 KB shared union -> 2x occupancy + exact FP32 parity with Q4.step()/step_many() (eliminates
+// 7-bit BF16 MoE truncation drift that caused Top-8 expert flips in deep GRPO forward passes!).
 // Dispatch: gx = ((I + 63) / 64) * 128, gy = E, gw = 128. p = [T, H, I, K]
 kernel void fwd_q4_moe_gu_q4(
     device const float  *x      [[buffer(0)]],
@@ -1622,21 +1638,21 @@ kernel void fwd_q4_moe_gu_q4(
   uint words_per_row = H >> 3;
   uint groups_per_row = H >> 6;
 
-  threadgroup uint tks[64];
-  threadgroup uint ts[64];
+  threadgroup uint tks[32];
+  threadgroup uint ts[32];
   threadgroup union {
-    struct { bfloat a[64 * 64]; bfloat b[64 * 64]; } ab;
-    float c[64 * 64];
+    struct { float a[32 * 32]; float b[64 * 32]; } ab;
+    float c[32 * 64];
   } smem;
 
-  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> A(smem.ab.a, dextents<int32_t, 2>(64, 64));
-  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> B(smem.ab.b, dextents<int32_t, 2>(64, 64));
-  tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> Ct(smem.c, dextents<int32_t, 2>(64, 64));
-  constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> A(smem.ab.a, dextents<int32_t, 2>(32, 32));
+  tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> B(smem.ab.b, dextents<int32_t, 2>(32, 64));
+  tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> Ct(smem.c, dextents<int32_t, 2>(64, 32));
+  constexpr auto desc = matmul2d_descriptor(32, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
 
-  for (uint m0 = 0u; m0 < cnt; m0 += 64u) {
-    uint mlen = min(64u, cnt - m0);
+  for (uint m0 = 0u; m0 < cnt; m0 += 32u) {
+    uint mlen = min(32u, cnt - m0);
     if (lid < mlen) {
       uint tk = x_slot[base_slot + m0 + lid];
       tks[lid] = tk;
@@ -1651,49 +1667,49 @@ kernel void fwd_q4_moe_gu_q4(
       if (ct_g.is_valid_element(i)) { ct_g[i] = 0.0f; ct_u[i] = 0.0f; }
     }
 
-    for (uint k0 = 0u; k0 < H; k0 += 64u) {
-      for (uint el = lid; el < 1024u; el += 128u) {
-        uint r = el >> 4, c4 = (el & 15u) << 2;
-        threadgroup bfloat4 *da = (threadgroup bfloat4 *)(smem.ab.a + r * 64u + c4);
+    for (uint k0 = 0u; k0 < H; k0 += 32u) {
+      for (uint el = lid; el < 256u; el += 128u) {
+        uint r = el >> 3, c4 = (el & 7u) << 2;
+        threadgroup packed_float4 *da = (threadgroup packed_float4 *)(smem.ab.a + r * 32u + c4);
         if (r < mlen && k0 + c4 < H) {
-          *da = bfloat4(*(const device packed_float4 *)(x + ulong(ts[r]) * ulong(H) + (k0 + c4)));
+          *da = *(const device packed_float4 *)(x + ulong(ts[r]) * ulong(H) + (k0 + c4));
         } else {
-          *da = bfloat4(bfloat(0.0f));
+          *da = packed_float4(float4(0.0f));
         }
       }
-      for (uint q = 0u; q < 4u; q++) {
-        uint wi = lid * 4u + q;
-        uint r = wi >> 3, wc = wi & 7u;
+      for (uint q = 0u; q < 2u; q++) {
+        uint wi = lid * 2u + q;
+        uint r = wi >> 2, wc = wi & 3u;
         uint i = n0 + r;
-        threadgroup bfloat4 *dst = (threadgroup bfloat4 *)(smem.ab.b + r * 64u + wc * 8u);
+        threadgroup packed_float4 *dst = (threadgroup packed_float4 *)(smem.ab.b + r * 32u + wc * 8u);
         if (i < I && k0 + wc * 8u < H) {
           ulong row_id = ulong(e) * ulong(I) + ulong(i);
           ulong goff = row_id * ulong(groups_per_row) + (k0 >> 6);
           float scg = tq_bf(eg_s[goff]), big = tq_bf(eg_b[goff]);
           uint pg = eg_w[row_id * ulong(words_per_row) + (k0 >> 3) + wc];
-          dst[0] = bfloat4(tq_nib4(pg) * scg + big);
-          dst[1] = bfloat4(tq_nib4(pg >> 16) * scg + big);
+          dst[0] = packed_float4(tq_nib4(pg) * scg + big);
+          dst[1] = packed_float4(tq_nib4(pg >> 16) * scg + big);
         } else {
-          dst[0] = bfloat4(bfloat(0.0f)); dst[1] = bfloat4(bfloat(0.0f));
+          dst[0] = packed_float4(float4(0.0f)); dst[1] = packed_float4(float4(0.0f));
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       op.run(A, B, ct_g);
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint q = 0u; q < 4u; q++) {
-        uint wi = lid * 4u + q;
-        uint r = wi >> 3, wc = wi & 7u;
+      for (uint q = 0u; q < 2u; q++) {
+        uint wi = lid * 2u + q;
+        uint r = wi >> 2, wc = wi & 3u;
         uint i = n0 + r;
-        threadgroup bfloat4 *dst = (threadgroup bfloat4 *)(smem.ab.b + r * 64u + wc * 8u);
+        threadgroup packed_float4 *dst = (threadgroup packed_float4 *)(smem.ab.b + r * 32u + wc * 8u);
         if (i < I && k0 + wc * 8u < H) {
           ulong row_id = ulong(e) * ulong(I) + ulong(i);
           ulong goff = row_id * ulong(groups_per_row) + (k0 >> 6);
           float scu = tq_bf(eu_s[goff]), biu = tq_bf(eu_b[goff]);
           uint pu = eu_w[row_id * ulong(words_per_row) + (k0 >> 3) + wc];
-          dst[0] = bfloat4(tq_nib4(pu) * scu + biu);
-          dst[1] = bfloat4(tq_nib4(pu >> 16) * scu + biu);
+          dst[0] = packed_float4(tq_nib4(pu) * scu + biu);
+          dst[1] = packed_float4(tq_nib4(pu >> 16) * scu + biu);
         } else {
-          dst[0] = bfloat4(bfloat(0.0f)); dst[1] = bfloat4(bfloat(0.0f));
+          dst[0] = packed_float4(float4(0.0f)); dst[1] = packed_float4(float4(0.0f));
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1703,14 +1719,14 @@ kernel void fwd_q4_moe_gu_q4(
 
     ct_g.store(Ct);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint el = lid; el < 4096u; el += 128u) {
+    for (uint el = lid; el < 2048u; el += 128u) {
       uint r = el >> 6, c = el & 63u;
       if (r < mlen && n0 + c < I) g_out[ulong(tks[r]) * ulong(I) + (n0 + c)] = smem.c[el];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     ct_u.store(Ct);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint el = lid; el < 4096u; el += 128u) {
+    for (uint el = lid; el < 2048u; el += 128u) {
       uint r = el >> 6, c = el & 63u;
       if (r < mlen && n0 + c < I) {
         ulong out_idx = ulong(tks[r]) * ulong(I) + (n0 + c);
@@ -1724,7 +1740,7 @@ kernel void fwd_q4_moe_gu_q4(
   }
 }
 
-// Expert-Grouped Apple M5 NAX `matmul2d(64, 64, 64)` BF16-staged Q5 Down Forward.
+// Expert-Grouped Apple M5 NAX `matmul2d(32, 64, 32)` Exact FP32-staged Q5 Down Forward.
 // Dispatch: gx = ((H + 63) / 64) * 128, gy = E, gw = 128. p = [T, H, I, K]
 kernel void fwd_q4_moe_down_q5(
     device const float  *m_in   [[buffer(0)]],
@@ -1748,20 +1764,20 @@ kernel void fwd_q4_moe_down_q5(
   uint row_bytes = (I >> 3) * 5u;
   uint groups_per_row = I >> 6;
 
-  threadgroup uint tks[64];
+  threadgroup uint tks[32];
   threadgroup union {
-    struct { bfloat a[64 * 64]; bfloat b[64 * 64]; } ab;
-    float c[64 * 64];
+    struct { float a[32 * 32]; float b[64 * 32]; } ab;
+    float c[32 * 64];
   } smem;
 
-  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> A(smem.ab.a, dextents<int32_t, 2>(64, 64));
-  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> B(smem.ab.b, dextents<int32_t, 2>(64, 64));
-  tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> Ct(smem.c, dextents<int32_t, 2>(64, 64));
-  constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> A(smem.ab.a, dextents<int32_t, 2>(32, 32));
+  tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> B(smem.ab.b, dextents<int32_t, 2>(32, 64));
+  tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> Ct(smem.c, dextents<int32_t, 2>(64, 32));
+  constexpr auto desc = matmul2d_descriptor(32, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
 
-  for (uint m0 = 0u; m0 < cnt; m0 += 64u) {
-    uint mlen = min(64u, cnt - m0);
+  for (uint m0 = 0u; m0 < cnt; m0 += 32u) {
+    uint mlen = min(32u, cnt - m0);
     if (lid < mlen) tks[lid] = x_slot[base_slot + m0 + lid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1769,29 +1785,29 @@ kernel void fwd_q4_moe_down_q5(
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] = 0.0f; }
 
-    for (uint k0 = 0u; k0 < I; k0 += 64u) {
-      for (uint el = lid; el < 1024u; el += 128u) {
-        uint r = el >> 4, c4 = (el & 15u) << 2;
-        threadgroup bfloat4 *da = (threadgroup bfloat4 *)(smem.ab.a + r * 64u + c4);
+    for (uint k0 = 0u; k0 < I; k0 += 32u) {
+      for (uint el = lid; el < 256u; el += 128u) {
+        uint r = el >> 3, c4 = (el & 7u) << 2;
+        threadgroup packed_float4 *da = (threadgroup packed_float4 *)(smem.ab.a + r * 32u + c4);
         if (r < mlen && k0 + c4 < I) {
-          *da = bfloat4(*(const device packed_float4 *)(m_in + ulong(tks[r]) * ulong(I) + (k0 + c4)));
+          *da = *(const device packed_float4 *)(m_in + ulong(tks[r]) * ulong(I) + (k0 + c4));
         } else {
-          *da = bfloat4(bfloat(0.0f));
+          *da = packed_float4(float4(0.0f));
         }
       }
-      for (uint q = 0u; q < 4u; q++) {
-        uint wi = lid * 4u + q;
-        uint r = wi >> 3, ch = wi & 7u;
+      for (uint q = 0u; q < 2u; q++) {
+        uint wi = lid * 2u + q;
+        uint r = wi >> 2, ch = wi & 3u;
         uint h = n0 + r;
-        threadgroup bfloat4 *dst = (threadgroup bfloat4 *)(smem.ab.b + r * 64u + ch * 8u);
+        threadgroup packed_float4 *dst = (threadgroup packed_float4 *)(smem.ab.b + r * 32u + ch * 8u);
         if (h < H && k0 + ch * 8u < I) {
           ulong row_id = ulong(e) * ulong(H) + ulong(h);
           ulong goff = row_id * ulong(groups_per_row) + (k0 >> 6);
           float sc = tq_bf(ed_s[goff]), bi = tq_bf(ed_b[goff]);
           const device uchar *bp = ed_w + row_id * ulong(row_bytes) + ulong((k0 >> 3) + ch) * 5ul;
-          tq_unpack5_8_bf(bp, sc, bi, dst);
+          tq_unpack5_8_f32(bp, sc, bi, dst);
         } else {
-          dst[0] = bfloat4(bfloat(0.0f)); dst[1] = bfloat4(bfloat(0.0f));
+          dst[0] = packed_float4(float4(0.0f)); dst[1] = packed_float4(float4(0.0f));
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1802,7 +1818,7 @@ kernel void fwd_q4_moe_down_q5(
     ct.store(Ct);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint el = lid; el < 4096u; el += 128u) {
+    for (uint el = lid; el < 2048u; el += 128u) {
       uint r = el >> 6, c = el & 63u;
       if (r < mlen && n0 + c < H) part[ulong(tks[r]) * ulong(H) + (n0 + c)] = smem.c[el];
     }

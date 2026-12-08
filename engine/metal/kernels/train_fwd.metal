@@ -173,26 +173,52 @@ kernel void fwd_linear_bf16(
     device const ushort *W [[buffer(1)]],
     device float        *y [[buffer(2)]],
     constant uint       *p [[buffer(30)]],
-    uint2 tg               [[threadgroup_position_in_grid]]) {
+    uint2 tg               [[threadgroup_position_in_grid]],
+    uint lid               [[thread_index_in_threadgroup]]) {
   uint M = p[0], N = p[1], K = p[2], accum = p[3];
   uint m0 = tg.y * 64u, n0 = tg.x * 64u;
   if (m0 >= M || n0 >= N) return;
+  // Exact FP32 matmul2d (staging BF16 weights -> FP32 in threadgroup) so FP32 activations
+  // are never truncated to 7-bit BF16 (critical for zero-mismatch MoE router parity!).
+  threadgroup float wt[64 * 64];
   tensor<device float, dextents<int32_t, 2>, tensor_inline> A((device float *)x, dextents<int32_t, 2>(K, M));
-  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> B((device bfloat *)W, dextents<int32_t, 2>(K, N));
+  tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> B(wt, dextents<int32_t, 2>(64, 64));
   tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(N, M));
-  constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
-  auto mA = A.slice(0, m0);
-  auto mB = B.slice(0, n0);
   auto mC = C.slice(n0, m0);
-  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, metal::remove_addrspace_t<decltype(mB)>, float>();
+  auto a0 = A.slice(0, m0);
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a0)>, metal::remove_addrspace_t<decltype(B)>, float>();
   if (accum != 0u) {
     ct.load(mC);
   } else {
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] = 0.0f; }
   }
-  op.run(mA, mB, ct);
+  for (uint kk = 0u; kk < K; kk += 64u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint q = 0u; q < 8u; q++) {
+      uint wi = lid * 8u + q;
+      uint r = wi >> 4;
+      uint wc = wi & 15u;
+      uint o = n0 + r;
+      uint col = kk + wc * 4u;
+      threadgroup packed_float4 *dst = (threadgroup packed_float4 *)(wt + r * 64u + wc * 4u);
+      if (o < N && col < K) {
+        ulong base = ulong(o) * ulong(K) + col;
+        dst[0] = packed_float4(float4(
+            tf_bf(W[base]),
+            (col + 1u < K) ? tf_bf(W[base + 1u]) : 0.0f,
+            (col + 2u < K) ? tf_bf(W[base + 2u]) : 0.0f,
+            (col + 3u < K) ? tf_bf(W[base + 3u]) : 0.0f));
+      } else {
+        dst[0] = packed_float4(float4(0.0f));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto mA = A.slice(kk, m0);
+    op.run(mA, B, ct);
+  }
   ct.store(mC);
 }
 

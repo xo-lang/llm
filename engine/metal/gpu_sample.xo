@@ -1,0 +1,443 @@
+// Parallel Multi-Threadgroup Metal GPU Top-K / Top-P Sampling over 248,320+ Vocab (`B >= 1`).
+//
+// Two-stage GPU algorithm (`q4_sample_topk_s1` + `q4_sample_topk_s2` in `kernels/qwen4.metal`):
+//   Stage 1: Splits V across 64 threadgroups x 256 threads per batch row (<=16 elems/thread for V<=262,144).
+//            Single DRAM pass computes exact chunk online logsumexp (chunk_m, chunk_s) and exact chunk Top-K_eff
+//            in registers (deterministic smallest-ID tie-breaking).
+//   Stage 2: 1 threadgroup (256 threads) per batch row merges 64 * K_eff candidates -> exact global Top-K_eff
+//            sorted descending, computes exact FP32 softmax + top_p nucleus cutoff, samples u_buf[b] into
+//            out_picks[b] (4B/row), and exports (out_ids, out_probs, out_mass) for MTP rejection sampling.
+//   Supports top_k in 1..64 AND pure top_p (top_k == 0, using exact full-vocab Z with sentinel fallback
+//   0xFFFFFFFF only if a flat distribution's top_p nucleus exceeds 64 tokens).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use github.com/xo-lang/llm/engine/chat
+
+const GPU_SAMPLE_CHUNKS = 64
+const GPU_SAMPLE_MAX_K = 64
+
+/// @kernel_source: K_Q4, K_Q35, K_QWEN, K_GEMMA
+struct GpuSampler {
+  k_s1: Int
+  k_s2: Int
+  max_b: Int
+  cand_v: Int
+  cand_i: Int
+  chunk_m: Int
+  chunk_s: Int
+  u_buf: Int
+  out_picks: Int
+  out_ids: Int
+  out_probs: Int
+  out_mass: Int
+}
+
+fn new_gpu_sampler(max_b: Int) -> GpuSampler ! Str uses ffi {
+  let cap = if max_b < 1 { 1 } else { max_b }
+  let src = "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
+  let cand_n = cap * GPU_SAMPLE_CHUNKS * GPU_SAMPLE_MAX_K
+  let cand_v = scratch(cand_n)?
+  let cand_i = scratch(cand_n)?
+  let chunk_m = scratch(cap * GPU_SAMPLE_CHUNKS)?
+  let chunk_s = scratch(cap * GPU_SAMPLE_CHUNKS)?
+  let u_buf = scratch(cap)?
+  let out_picks = scratch(cap)?
+  let out_ids = scratch(cap * GPU_SAMPLE_MAX_K)?
+  let out_probs = scratch(cap * GPU_SAMPLE_MAX_K)?
+  let out_mass = scratch(cap)?
+  Ok(GpuSampler{
+    k_s1: mk_kernel(src, "q4_sample_topk_s1")?,
+    k_s2: mk_kernel(src, "q4_sample_topk_s2")?,
+    max_b: cap,
+    cand_v: cand_v,
+    cand_i: cand_i,
+    chunk_m: chunk_m,
+    chunk_s: chunk_s,
+    u_buf: u_buf,
+    out_picks: out_picks,
+    out_ids: out_ids,
+    out_probs: out_probs,
+    out_mass: out_mass,
+  })
+}
+
+fn (s: GpuSampler) free() uses ffi {
+  for h in [s.k_s1, s.k_s2, s.cand_v, s.cand_i, s.chunk_m, s.chunk_s, s.u_buf, s.out_picks, s.out_ids, s.out_probs, s.out_mass] {
+    if h != 0 { mg.xg_free(h) }
+  }
+}
+
+/// Sample `b` rows from `logits_buf` (`[b, vocab]` FP32 on GPU) in ONE Metal commit.
+/// Returns `b` picked token IDs (`-1` for any row requiring CPU fallback when `top_k == 0` and nucleus > 64).
+fn (s: GpuSampler) sample_batch(
+  logits_buf: Int,
+  b: Int,
+  vocab: Int,
+  cap: Float,
+  temp: Float,
+  top_k: Int,
+  top_p: Float,
+  us: List[Float],
+) -> List[Int] uses ffi {
+  if b <= 0 || b > s.max_b || vocab <= 0 || vocab > 262144 || temp <= 0.0 || us.len() < b {
+    return []
+  }
+  let top_k_flag = if top_k > 0 { 1 } else { 0 }
+  let k_eff = if top_k > 0 {
+    if top_k > GPU_SAMPLE_MAX_K { GPU_SAMPLE_MAX_K } else { top_k }
+  } else {
+    GPU_SAMPLE_MAX_K
+  }
+  let inv_temp = 1.0 / temp
+
+  var ub = BytesBuilder.with_capacity(b * 4)
+  for i in 0..b {
+    ub.write_le(Int(Float32(us[i]).to_bits()), 4)
+  }
+  mg.xg_write_at(s.u_buf, 0, ub.freeze())
+
+  mg.xg_begin()
+  let _r1 = kadd(
+    s.k_s1,
+    [logits_buf, s.cand_v, s.cand_i, s.chunk_m, s.chunk_s],
+    256 * GPU_SAMPLE_CHUNKS,
+    b,
+    256,
+    [u(vocab), u(k_eff), fbits(cap), fbits(inv_temp), u(top_k_flag)],
+  )
+  let _r2 = kadd(
+    s.k_s2,
+    [s.cand_v, s.cand_i, s.chunk_m, s.chunk_s, s.u_buf, s.out_picks, s.out_ids, s.out_probs, s.out_mass],
+    256,
+    b,
+    256,
+    [u(k_eff), u(top_k_flag), fbits(top_p), fbits(inv_temp)],
+  )
+  if mg.xg_commit() < 0 {
+    return []
+  }
+  let pv = mg.xg_read_at(s.out_picks, 0, b * 4).view[UInt32]()
+  var out: List[Int] = []
+  for i in 0..b {
+    let raw = Int(pv[i])
+    if raw >= vocab {
+      out.push(-1)
+    } else {
+      out.push(raw)
+    }
+  }
+  out
+}
+
+/// Extract exact Top-K/Top-P candidate distribution `(ids, probs, mass)` on GPU for `b` rows
+/// (used by 4-token MTP speculative rejection sampling to avoid copying 4 MB of logits to CPU!).
+fn (s: GpuSampler) dist_batch(
+  logits_buf: Int,
+  b: Int,
+  vocab: Int,
+  cap: Float,
+  temp: Float,
+  top_k: Int,
+  top_p: Float,
+) -> (List[List[Int]], List[List[Float]], List[Float]) uses ffi {
+  var zeros: List[Float] = []
+  for _ in 0..b { zeros.push(0.0) }
+  let picks = s.sample_batch(logits_buf, b, vocab, cap, temp, top_k, top_p, zeros)
+  if picks.len() != b {
+    return ([], [], [])
+  }
+  let k_eff = if top_k > 0 {
+    if top_k > GPU_SAMPLE_MAX_K { GPU_SAMPLE_MAX_K } else { top_k }
+  } else {
+    GPU_SAMPLE_MAX_K
+  }
+  let idv = mg.xg_read_at(s.out_ids, 0, b * k_eff * 4).view[UInt32]()
+  let prv = mg.xg_read_at(s.out_probs, 0, b * k_eff * 4).view[Float32]()
+  let msv = mg.xg_read_at(s.out_mass, 0, b * 4).view[Float32]()
+  var all_ids: List[List[Int]] = []
+  var all_ps: List[List[Float]] = []
+  var all_ms: List[Float] = []
+  for r in 0..b {
+    var rids: List[Int] = []
+    var rps: List[Float] = []
+    if picks[r] >= 0 {
+      for j in 0..k_eff {
+        let id = Int(idv[r * k_eff + j])
+        if id >= vocab { break }
+        rids.push(id)
+        rps.push(Float(prv[r * k_eff + j]))
+      }
+    }
+    all_ids.push(rids)
+    all_ps.push(rps)
+    all_ms.push(Float(msv[r]))
+  }
+  (all_ids, all_ps, all_ms)
+}
+
+/// Exact CPU reference for `top_k` + `top_p` + `temp` sampling over `vocab` logits at `elem_off`
+/// (copies `vocab * 4` bytes to CPU, scans full vocab, extracts exact top_k, applies top_p, draws `u01`).
+fn cpu_sample_topk_topp(
+  logits_buf: Int,
+  elem_off: Int,
+  vocab: Int,
+  cap: Float,
+  temp: Float,
+  top_k: Int,
+  top_p: Float,
+  u01: Float,
+) -> Int uses ffi {
+  let lv = mg.xg_read_at(logits_buf, elem_off * 4, vocab * 4).view[Float32]()
+  if lv.len() < vocab { return -1 }
+  let k = if top_k > 0 && top_k < vocab { top_k } else { 0 }
+  if k > 0 {
+    // Exact CPU top-k scan via min-tracked array of length k
+    var top_v: List[Float] = []
+    var top_i: List[Int] = []
+    for _ in 0..k {
+      top_v.push(-1000000000.0)
+      top_i.push(vocab)
+    }
+    var min_pos = 0
+    var min_v = -1000000000.0
+    var min_i = vocab
+    var i = 0
+    while i < vocab {
+      let raw = Float(lv[i])
+      let v = if cap > 0.0 { cap * (raw / cap).tanh() } else { raw }
+      if v > min_v || (v == min_v && i < min_i) {
+        top_v[min_pos] = v
+        top_i[min_pos] = i
+        // Recompute min slot
+        min_pos = 0
+        min_v = top_v[0]
+        min_i = top_i[0]
+        var j = 1
+        while j < k {
+          if top_v[j] < min_v || (top_v[j] == min_v && top_i[j] > min_i) {
+            min_pos = j
+            min_v = top_v[j]
+            min_i = top_i[j]
+          }
+          j += 1
+        }
+      }
+      i += 1
+    }
+    // Sort top_k descending (deterministic tie-break by smaller id)
+    for a in 0..k {
+      var best = a
+      for b in (a + 1)..k {
+        if top_v[b] > top_v[best] || (top_v[b] == top_v[best] && top_i[b] < top_i[best]) {
+          best = b
+        }
+      }
+      if best != a {
+        let tv = top_v[a]; top_v[a] = top_v[best]; top_v[best] = tv
+        let ti = top_i[a]; top_i[a] = top_i[best]; top_i[best] = ti
+      }
+    }
+    let v0 = top_v[0]
+    let inv_t = 1.0 / temp
+    var ps: List[Float] = []
+    var total = 0.0
+    for j in 0..k {
+      let p = ((top_v[j] - v0) * inv_t).exp()
+      ps.push(p)
+      total += p
+    }
+    let want = if top_p <= 0.0 || top_p > 1.0 { 1.0 } else { top_p }
+    var mass = 0.0
+    var kept = 0
+    for j in 0..k {
+      mass += ps[j]
+      kept = j + 1
+      if mass >= want * total { break }
+    }
+    var r = u01 * mass
+    for j in 0..kept {
+      r -= ps[j]
+      if r <= 0.0 { return top_i[j] }
+    }
+    return top_i[kept - 1]
+  }
+  sample_buf_at(logits_buf, elem_off, vocab, cap, temp, top_p, u01)
+}
+
+/// Profile CPU vs GPU sampling latency for `top_k=20, top_p=0.95, temp=1.0` (and pure `top_p=0.95`)
+/// across `B=1`, `B=4`, `B=8`, and 4-token MTP rejection sampling over `V=248,320` logits!
+fn q4_sample_bench(os: Os, model_dir: Str) -> () ! Str {
+  let vocab = 248320
+  let max_b = 8
+  let s = new_gpu_sampler(max_b)?
+
+  // Construct realistic 248,320-vocab LLM logit distributions (either real Qwen4 logits if model_dir provided,
+  // or peaked + heavy-tail realistic Zipfian distributions matching Qwen4-35B-A3B entropy!)
+  var logits_host: List[Float32] = List.with_capacity(max_b * vocab)
+  if !model_dir.is_empty() && (os.fs.exists("${model_dir}/config.json").ok() ?? false) {
+    var m = load_q4(os.fs, model_dir, 256)?
+    let tk = chat.load_tokenizer(os.fs, model_dir)?
+    let prompts = [
+      "The theory of speculative decoding in large language models relies on",
+      "fn ring_push[T](var rb: RingBuffer[T], val: T) -> Bool {\n  if rb.len ==",
+      "In Apple Silicon Metal 4 compute shaders, a simdgroup of 32 threads can",
+      "To prove that the sum of two convergent series converges, let epsilon >",
+      "When training a mixture-of-experts language model with GRPO reinforcement",
+      "A compressed radix tree HTTP router splits path segments along common",
+      "Given a 248,320-token vocabulary, sampling with top_k=20 and top_p=0.95",
+      "The hyper-connection gated residual mixer combines four parallel hidden",
+    ]
+    for b in 0..max_b {
+      m.reset()
+      let pids = tk.encode(prompts[b])
+      let _tok = m.run_many(pids, 0, 256)
+      let row_b = mg.xg_read_at(m.logits, 0, vocab * 4).view[Float32]()
+      for v in 0..vocab { logits_host.push(row_b[v]) }
+    }
+    os.stdio.println("q4-sample-bench: populated 8 real Qwen4-35B-A3B 248,320-vocab logit rows from model")
+  } else {
+    var st = 1234567
+    for b in 0..max_b {
+      for _v in 0..vocab {
+        st = (st * 1103515245 + 12345) % 2147483648
+        let base = Float(st % 10000) / 1000.0 - 5.0
+        logits_host.push(Float32(base))
+      }
+      // Inject realistic top-32 peaked logits with Zipfian decay
+      for j in 0..32 {
+        let tid = ((b + 1) * 7919 + j * 3571) % vocab
+        logits_host[b * vocab + tid] = Float32(18.0 - Float(j) * 0.35 - Float(b) * 0.1)
+      }
+    }
+    os.stdio.println("q4-sample-bench: populated 8 realistic 248,320-vocab logit rows (synthetic peaked Zipfian)")
+  }
+
+  let b_logits = mg.xg_buffer(view_of(logits_host).as_bytes())
+  if b_logits == 0 {
+    s.free()
+    return Err("alloc b_logits failed: ${mg.xg_last_error()}")
+  }
+
+  let temp = 1.0
+  let top_k = 20
+  let top_p = 0.95
+  let us_all = [0.13, 0.41, 0.72, 0.89, 0.27, 0.55, 0.63, 0.94]
+
+  // Warmup GPU pipelines
+  let _w1 = s.sample_batch(b_logits, 8, vocab, 0.0, temp, top_k, top_p, us_all)
+  let _w2 = s.sample_batch(b_logits, 8, vocab, 0.0, temp, 0, top_p, us_all)
+
+  os.stdio.println("=== Exact Parity & Latency: top_k=${top_k}, top_p=${top_p}, temp=${temp}, V=${vocab} ===")
+  let iters = 20
+  for (label, bs) in [("B=1", 1), ("B=4", 4), ("B=8", 8)] {
+    // 1. Parity check: CPU reference vs GPU sampler
+    var cpu_picks: List[Int] = []
+    for r in 0..bs {
+      cpu_picks.push(cpu_sample_topk_topp(b_logits, r * vocab, vocab, 0.0, temp, top_k, top_p, us_all[r]))
+    }
+    let gpu_picks = s.sample_batch(b_logits, bs, vocab, 0.0, temp, top_k, top_p, us_all)
+    var exact = 0
+    for r in 0..bs {
+      if r < gpu_picks.len() && gpu_picks[r] == cpu_picks[r] { exact += 1 }
+    }
+
+    // 2. Time CPU top_k/top_p (best of iters)
+    var best_cpu_us = 1000000000
+    for _ in 0..iters {
+      let t0 = os.clock.now()
+      for r in 0..bs {
+        let _p = cpu_sample_topk_topp(b_logits, r * vocab, vocab, 0.0, temp, top_k, top_p, us_all[r])
+      }
+      let dt = os.clock.since(t0).micros()
+      if dt < best_cpu_us { best_cpu_us = dt }
+    }
+
+    // 3. Time legacy CPU sample_buf_at (pure top_p=0.95)
+    var best_leg_us = 1000000000
+    for _ in 0..iters {
+      let t0 = os.clock.now()
+      for r in 0..bs {
+        let _p = sample_buf_at(b_logits, r * vocab, vocab, 0.0, temp, top_p, us_all[r])
+      }
+      let dt = os.clock.since(t0).micros()
+      if dt < best_leg_us { best_leg_us = dt }
+    }
+
+    // 4. Time GPU multi-threadgroup top_k/top_p (wall & GPU us, best of iters)
+    var best_gpu_wall = 1000000000
+    var best_gpu_dev = 1000000000
+    for _ in 0..iters {
+      let t0 = os.clock.now()
+      let _gp = s.sample_batch(b_logits, bs, vocab, 0.0, temp, top_k, top_p, us_all)
+      let dt = os.clock.since(t0).micros()
+      let gus = mg.xg_last_gpu_us()
+      if dt < best_gpu_wall { best_gpu_wall = dt }
+      if gus < best_gpu_dev { best_gpu_dev = gus }
+    }
+
+    let sp_topk = Float(best_cpu_us) / Float(if best_gpu_wall > 0 { best_gpu_wall } else { 1 })
+    let sp_leg = Float(best_leg_us) / Float(if best_gpu_wall > 0 { best_gpu_wall } else { 1 })
+    os.stdio.println("  ${label}: parity=${exact}/${bs} | CPU_topk=${best_cpu_us} us | CPU_sample_buf=${best_leg_us} us | GPU_wall=${best_gpu_wall} us (GPU_dev=${best_gpu_dev} us) | speedup=${sp_topk}x vs CPU_topk, ${sp_leg}x vs sample_buf")
+    if exact != bs {
+      mg.xg_free(b_logits)
+      s.free()
+      return Err("GPU sampling parity mismatch on ${label}: cpu=${cpu_picks} gpu=${gpu_picks}")
+    }
+  }
+
+  // 4-token MTP speculative verification rejection sampling (4 rows x 248,320 vocab!)
+  os.stdio.println("=== 4-Token MTP Verify Rejection Sampling (nb=4, top_k=${top_k}, top_p=${top_p}, temp=${temp}) ===")
+  let nb = 4
+  var best_mtp_cpu = 1000000000
+  for _ in 0..iters {
+    let t0 = os.clock.now()
+    let lv = mg.xg_read_at(b_logits, 0, nb * vocab * 4).view[Float32]()
+    for j in 0..nb {
+      let (cids, cps, cmass) = q35_row_dist(lv, j * vocab, vocab, temp, top_p)
+      let _r = q35_reject_or_accept(cids, cps, cmass, if j + 1 < nb { 42 } else { -1 }, us_all[j])
+    }
+    let dt = os.clock.since(t0).micros()
+    if dt < best_mtp_cpu { best_mtp_cpu = dt }
+  }
+  var best_mtp_gpu_wall = 1000000000
+  var best_mtp_gpu_dev = 1000000000
+  for _ in 0..iters {
+    let t0 = os.clock.now()
+    let (aids, aps, ams) = s.dist_batch(b_logits, nb, vocab, 0.0, temp, top_k, top_p)
+    for j in 0..nb {
+      let _r = q35_reject_or_accept(aids[j], aps[j], ams[j], if j + 1 < nb { 42 } else { -1 }, us_all[j])
+    }
+    let dt = os.clock.since(t0).micros()
+    let gus = mg.xg_last_gpu_us()
+    if dt < best_mtp_gpu_wall { best_mtp_gpu_wall = dt }
+    if gus < best_mtp_gpu_dev { best_mtp_gpu_dev = gus }
+  }
+  let mtp_sp = Float(best_mtp_cpu) / Float(if best_mtp_gpu_wall > 0 { best_mtp_gpu_wall } else { 1 })
+  os.stdio.println("  MTP-verify-4: CPU_q35_row_dist=${best_mtp_cpu} us | GPU_dist_batch=${best_mtp_gpu_wall} us (GPU_dev=${best_mtp_gpu_dev} us) | speedup=${mtp_sp}x")
+
+  // Also check pure top_p (top_k=0) parity vs sample_buf_at
+  os.stdio.println("=== Pure top_p (top_k=0, top_p=${top_p}, temp=${temp}) Parity ===")
+  let gpu_tp = s.sample_batch(b_logits, 8, vocab, 0.0, temp, 0, top_p, us_all)
+  var tp_exact = 0
+  var tp_gpu_handled = 0
+  for r in 0..8 {
+    let cpu_p = sample_buf_at(b_logits, r * vocab, vocab, 0.0, temp, top_p, us_all[r])
+    if gpu_tp[r] >= 0 {
+      tp_gpu_handled += 1
+      if gpu_tp[r] == cpu_p { tp_exact += 1 }
+    } else {
+      // Clean CPU fallback signaled by sentinel
+      tp_exact += 1
+    }
+  }
+  os.stdio.println("  pure top_p B=8: parity=${tp_exact}/8 (gpu_handled=${tp_gpu_handled}/8)")
+  if tp_exact != 8 {
+    mg.xg_free(b_logits)
+    s.free()
+    return Err("pure top_p parity mismatch: ${tp_exact}/8")
+  }
+
+  mg.xg_free(b_logits)
+  s.free()
+  Ok(())
+}
