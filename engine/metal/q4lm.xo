@@ -32,13 +32,12 @@ fn load_q4lm(os: Os, dir: Str, req_slots: Int) -> Q4Lm ! Str {
   if os.env.get("XO_METAL_CONC").is_none() {
     mg.xg_conc_set(7)
   }
-  let mp = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 16384
+  let mp0 = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 16384
+  let mp = if mp0 < 64 { 64 } else { mp0 }
   let slots = if req_slots < 1 { 1 } else { req_slots }
-  var m = load_q4(os.fs, dir, if mp < 64 { 64 } else { mp })?
-  if (os.env.get("XO_Q4_QSA") ?? "") != "1" && m.max_pos <= 65536 {
-    // Use hardware Metal 4 FlashAttention (q35flash / q35flseg) across the full <=64K window
-    m.idx_budget = m.max_pos
-  }
+  let use_nvfp4 = q4_kv_nvfp4_from_env(os)?
+  let dense_fa = q4_dense_fa_from_env(os, mp)
+  var m = load_q4_opts(os.fs, dir, mp, use_nvfp4, dense_fa)?
   let mtp_env = os.env.get("XO_Q4_MTP") ?? ""
   let mtp_path = if mtp_env == "0" || mtp_env == "off" || mtp_env == "none" {
     ""
@@ -53,9 +52,13 @@ fn load_q4lm(os: Os, dir: Str, req_slots: Int) -> Q4Lm ! Str {
   }
   let mtp_k = Int.parse(os.env.get("XO_Q4_MTP_K") ?? "") ?? 2
   if !mtp_path.is_empty() && mtp_k > 0 {
-    let mtp = load_q4_mtp(os.fs, m, mtp_path)?
-    m.mtp.push(mtp)
-    os.stdio.eprintln("q4: loaded native MTP from ${mtp_path} (${mtp.bytes / 1048576} MB, K=${mtp_k})")
+    if use_nvfp4 {
+      os.stdio.eprintln("q4: MTP speculative decode requires FP16 KV; skipping MTP while XO_Q4_KV=nvfp4")
+    } else {
+      let mtp = load_q4_mtp(os.fs, m, mtp_path)?
+      m.mtp.push(mtp)
+      os.stdio.eprintln("q4: loaded native MTP from ${mtp_path} (${mtp.bytes / 1048576} MB, K=${mtp_k})")
+    }
   }
   let lora_dir = os.env.get("XO_Q4_LORA") ?? (os.env.get("XO_Q35_LORA") ?? "")
   if !lora_dir.is_empty() {
@@ -610,11 +613,19 @@ fn (n: Q4Lm) is_gemma() -> Bool { false }
 
 fn (n: Q4Lm) last_error() -> Str { mg.xg_last_error() }
 
-fn (n: Q4Lm) stats() -> Str {
-  let (lr, ldir, mtp_on, rnds, dr, ac) = n.cell.with(fn(var r) {
-    (r.m.lora_rank, r.m.lora_dir, !r.m.mtp.is_empty(), r.m.spec_rounds, r.m.spec_drafted, r.m.spec_accepted)
+fn (n: Q4Lm) kv_desc() -> Str {
+  let (mode, slot_mb) = n.cell.with(fn(var r) {
+    (r.m.kv_mode_name(), r.m.kv_slot_bytes() / 1048576)
   })
-  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"slots\":${n.slots},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)},\"mtp\":${mtp_on},\"mtp_k\":${n.mtp_k},\"spec_rounds\":${rnds},\"spec_drafted\":${dr},\"spec_accepted\":${ac}"
+  "kv=${mode} (${slot_mb} MB/slot, ${n.slots * slot_mb} MB total)"
+}
+
+fn (n: Q4Lm) stats() -> Str {
+  let (lr, ldir, kv_mode, kv_slot_bytes, mtp_on, rnds, dr, ac) = n.cell.with(fn(var r) {
+    (r.m.lora_rank, r.m.lora_dir, r.m.kv_mode_name(), r.m.kv_slot_bytes(), !r.m.mtp.is_empty(), r.m.spec_rounds, r.m.spec_drafted, r.m.spec_accepted)
+  })
+  let kv_total_mb = (n.slots * kv_slot_bytes) / 1048576
+  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"slots\":${n.slots},\"kv_mode\":${json.encode_str(kv_mode)},\"kv_slot_bytes\":${kv_slot_bytes},\"kv_total_mb\":${kv_total_mb},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)},\"mtp\":${mtp_on},\"mtp_k\":${n.mtp_k},\"spec_rounds\":${rnds},\"spec_drafted\":${dr},\"spec_accepted\":${ac}"
 }
 
 fn (n: Q4Lm) id() -> Str { n.name }

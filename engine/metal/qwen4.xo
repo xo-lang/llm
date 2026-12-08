@@ -267,6 +267,20 @@ struct Q4 {
   k_qkv_batch: Int
   k_flseg_batch: Int
   k_flmerge_batch: Int
+  // NVFP4 KV cache & FP8 QSA indexer mode (opt-in via XO_Q4_KV=nvfp4)
+  kv_nvfp4: Bool = false
+  k_qkv_nvfp4: Int
+  k_qkvb_nvfp4: Int
+  k_qkv_batch_nvfp4: Int
+  k_flash_nvfp4: Int
+  k_flseg_nvfp4: Int
+  k_flseg_batch_nvfp4: Int
+  k_qsa_attend_nvfp4: Int
+  k_qsa_attend_b_nvfp4: Int
+  k_qsa_qk_fp8: Int
+  k_qsa_bk_fp8: Int
+  k_qsa_score_fp8: Int
+  k_qsa_score_b_fp8: Int
   // Single-token scratch buffers
   hbuf: Int
   normed: Int
@@ -571,7 +585,68 @@ fn q4_load_hc(var l: XLoader, pfx: Str) -> Q4HC ! Str {
   })
 }
 
+/// Returns true when `XO_Q4_KV` selects NVFP4 KV cache compression (`nvfp4` / `fp4` / `q4`).
+fn q4_kv_nvfp4_from_env(os: Os) -> Bool ! Str {
+  let v = (os.env.get("XO_Q4_KV") ?? "").trim().to_lower()
+  if v.is_empty() || v == "fp16" || v == "f16" || v == "bf16" || v == "default" {
+    return Ok(false)
+  }
+  if v == "nvfp4" || v == "fp4" || v == "q4" {
+    return Ok(true)
+  }
+  Err("unsupported XO_Q4_KV=${v} (expected fp16 or nvfp4)")
+}
+
+/// Selects dense Metal 4 FlashAttention (`idx_budget = max_pos`, skipping indexer allocations)
+/// vs QSA sparse attention (`idx_budget < max_pos`).
+fn q4_dense_fa_from_env(os: Os, max_pos: Int) -> Bool {
+  let v = (os.env.get("XO_Q4_QSA") ?? "").trim().to_lower()
+  if v == "0" || v == "false" || v == "dense" {
+    return true
+  }
+  if v == "1" || v == "true" || v == "qsa" {
+    return false
+  }
+  if os.env.get("XO_Q4_LONG").is_some() {
+    return false
+  }
+  max_pos <= 65536
+}
+
+fn (m: Q4) kv_row_bytes() -> Int {
+  if m.kv_nvfp4 { 144 } else { m.hd * 2 }
+}
+
+fn (m: Q4) idx_row_bytes() -> Int {
+  if m.kv_nvfp4 { 132 } else { m.idx_hd * 2 }
+}
+
+fn (m: Q4) attn_layers_count() -> Int {
+  var n = 0
+  for ly in m.layers {
+    if !ly.linear { n += 1 }
+  }
+  n
+}
+
+fn (m: Q4) kv_slot_bytes() -> Int {
+  let al = m.attn_layers_count()
+  let kv_per_layer = 2 * m.kvh * m.max_pos * m.kv_row_bytes()
+  let idx_per_layer = if m.idx_budget < m.max_pos { 2 * m.max_pos * m.idx_row_bytes() } else { 0 }
+  al * (kv_per_layer + idx_per_layer)
+}
+
+fn (m: Q4) kv_mode_name() -> Str {
+  let fmt = if m.kv_nvfp4 { "nvfp4" } else { "fp16" }
+  let attn = if m.idx_budget < m.max_pos { "qsa" } else { "dense" }
+  "${fmt}+${attn}"
+}
+
 fn load_q4(fs: Fs, dir: Str, max_pos: Int) -> Q4 ! Str {
+  load_q4_opts(fs, dir, max_pos, false, false)
+}
+
+fn load_q4_opts(fs: Fs, dir: Str, max_pos: Int, kv_nvfp4: Bool, dense_fa: Bool) -> Q4 ! Str {
   let raw = fs.read_text("${dir}/config.json") ?? e => return Err("config.json: ${e}")
   let root = json.parse_value(raw) ?? e => return Err("config.json: ${e}")
   let tc = root.get("text_config") ?? root
@@ -606,6 +681,15 @@ fn load_q4(fs: Fs, dir: Str, max_pos: Int) -> Q4 ! Str {
   let theta = q4_jfloat(rp, "rope_theta", 10000000.0)
   let prf = q4_jfloat(rp, "partial_rotary_factor", 0.25)
   let rot = Int(Float(hd) * prf)
+  let effective_budget = if dense_fa { max_pos } else { idx_budget }
+  if kv_nvfp4 && hd != 256 {
+    return Err("XO_Q4_KV=nvfp4 requires head_dim=256 (got ${hd})")
+  }
+  if kv_nvfp4 && effective_budget < max_pos && idx_hd != 128 {
+    return Err("XO_Q4_KV=nvfp4 with QSA requires indexer_head_dim=128 (got ${idx_hd})")
+  }
+  let kv_rb = if kv_nvfp4 { 144 } else { hd * 2 }
+  let idx_rb = if kv_nvfp4 { 132 } else { idx_hd * 2 }
 
   var eos = 248046
   match tc.get("eos_token_id") {
@@ -770,12 +854,17 @@ fn load_q4(fs: Fs, dir: Str, max_pos: Int) -> Q4 ! Str {
       iqk = loader.qp("${p}.self_attn.indexer.index_qk_proj")?
       iqn = loader.buf("${p}.self_attn.indexer.q_layernorm.weight", "BF16")?
       ikn = loader.buf("${p}.self_attn.indexer.k_layernorm.weight", "BF16")?
-      k16 = mg.xg_alloc(kvh * max_pos * hd * 2)
-      v16 = mg.xg_alloc(kvh * max_pos * hd * 2)
-      idx_k = mg.xg_alloc(max_pos * idx_hd * 2)
-      idx_bk = mg.xg_alloc(max_pos * idx_hd * 2)
-      if k16 == 0 || v16 == 0 || idx_k == 0 || idx_bk == 0 {
+      k16 = mg.xg_alloc(kvh * max_pos * kv_rb)
+      v16 = mg.xg_alloc(kvh * max_pos * kv_rb)
+      if k16 == 0 || v16 == 0 {
         return Err("layer ${i} kv alloc: ${mg.xg_last_error()}")
+      }
+      if effective_budget < max_pos {
+        idx_k = mg.xg_alloc(max_pos * idx_rb)
+        idx_bk = mg.xg_alloc(max_pos * idx_rb)
+        if idx_k == 0 || idx_bk == 0 {
+          return Err("layer ${i} qsa idx alloc: ${mg.xg_last_error()}")
+        }
       }
     }
 
@@ -814,7 +903,7 @@ fn load_q4(fs: Fs, dir: Str, max_pos: Int) -> Q4 ! Str {
     hidden: hidden, hc: hc, lowrank: lowrank, heads: heads, kvh: kvh, hd: hd,
     inter: inter, sinter: sinter, experts: experts, top_k: top_k, vocab: vocab,
     eps: eps, theta: theta, rot: rot, hk: hk, hv: hv, dk: dk, dv: dv,
-    idx_nq: idx_nq, idx_hd: idx_hd, idx_budget: idx_budget, idx_cr: idx_cr, idx_topk: idx_topk,
+    idx_nq: idx_nq, idx_hd: idx_hd, idx_budget: effective_budget, idx_cr: idx_cr, idx_topk: idx_topk,
     max_pos: max_pos, layers: layers, ple_tabs: ple_tabs, emb: emb, fhc: fhc, head: head,
     keep: loader.keep, bytes: loader.bytes,
     k_emb8: mk_kernel(src, "q4_emb8")?,
@@ -911,6 +1000,19 @@ fn load_q4(fs: Fs, dir: Str, max_pos: Int) -> Q4 ! Str {
     k_qkv_batch: mk_kernel(src, "q4_qkv_batch")?,
     k_flseg_batch: mk_kernel(src, "q4_flseg_batch")?,
     k_flmerge_batch: mk_kernel(src, "q4_flmerge_batch")?,
+    kv_nvfp4: kv_nvfp4,
+    k_qkv_nvfp4: mk_kernel(src, "q4_qkv_nvfp4")?,
+    k_qkvb_nvfp4: mk_kernel(src, "q4_qkvb_nvfp4")?,
+    k_qkv_batch_nvfp4: mk_kernel(src, "q4_qkv_batch_nvfp4")?,
+    k_flash_nvfp4: mk_kernel(src, "q4_flash_nvfp4")?,
+    k_flseg_nvfp4: mk_kernel(src, "q4_flseg_nvfp4")?,
+    k_flseg_batch_nvfp4: mk_kernel(src, "q4_flseg_batch_nvfp4")?,
+    k_qsa_attend_nvfp4: mk_kernel(src, "q4_qsa_attend_nvfp4")?,
+    k_qsa_attend_b_nvfp4: mk_kernel(src, "q4_qsa_attend_b_nvfp4")?,
+    k_qsa_qk_fp8: mk_kernel(src, "q4_qsa_qk_fp8")?,
+    k_qsa_bk_fp8: mk_kernel(src, "q4_qsa_bk_fp8")?,
+    k_qsa_score_fp8: mk_kernel(src, "q4_qsa_score_fp8")?,
+    k_qsa_score_b_fp8: mk_kernel(src, "q4_qsa_score_b_fp8")?,
     hbuf: scratch(hc_dim)?,
     normed: scratch(hc_dim)?,
     hc_low: scratch(lowrank + 16)?,
@@ -1157,8 +1259,8 @@ fn (var m: Q4) ensure_slots(want: Int) -> Bool {
   }
   let hc_dim = m.hc * m.hidden
   let cdim = 2 * m.hk * m.dk + m.hv * m.dv
-  let kv_bytes = m.kvh * m.max_pos * m.hd * 2
-  let idx_bytes = m.max_pos * m.idx_hd * 2
+  let kv_bytes = m.kvh * m.max_pos * m.kv_row_bytes()
+  let idx_bytes = m.max_pos * m.idx_row_bytes()
   while m.slots.len() < target {
     var ls: List[Q4LayerSlot] = []
     for ly in m.layers {
@@ -1192,9 +1294,12 @@ fn (var m: Q4) ensure_slots(want: Int) -> Bool {
       } else {
         k16 = mg.xg_alloc(kv_bytes)
         v16 = mg.xg_alloc(kv_bytes)
-        idx_k = mg.xg_alloc(idx_bytes)
-        idx_bk = mg.xg_alloc(idx_bytes)
-        if k16 == 0 || v16 == 0 || idx_k == 0 || idx_bk == 0 { return false }
+        if k16 == 0 || v16 == 0 { return false }
+        if m.idx_budget < m.max_pos {
+          idx_k = mg.xg_alloc(idx_bytes)
+          idx_bk = mg.xg_alloc(idx_bytes)
+          if idx_k == 0 || idx_bk == 0 { return false }
+        }
       }
       ls.push(Q4LayerSlot{
         ple_cst: ple_cst, ple_scst: ple_scst,
@@ -1297,18 +1402,17 @@ fn (var m: Q4) copy_slot(src: Int, dst: Int, from_mark: Bool, kv_len: Int) -> Bo
       mg.xg_copy(dl.sstate, src_st, sb)
       mg.xg_copy(dl.scst, src_c, cb)
     } else if clamped_kv > 0 {
-      let row_bytes = clamped_kv * m.hd * 2
+      let kv_rb = m.kv_row_bytes()
+      let row_bytes = clamped_kv * kv_rb
       for kh in 0..m.kvh {
-        let off = kh * m.max_pos * m.hd * 2
+        let off = kh * m.max_pos * kv_rb
         mg.xg_copy_at(dl.k16, off, sl.k16, off, row_bytes)
         mg.xg_copy_at(dl.v16, off, sl.v16, off, row_bytes)
       }
       if m.idx_budget < m.max_pos {
-        mg.xg_copy(dl.idx_k, sl.idx_k, clamped_kv * m.idx_hd * 2)
-        let nblks = (clamped_kv + m.idx_cr - 1) / m.idx_cr
-        if nblks > 0 {
-          mg.xg_copy(dl.idx_bk, sl.idx_bk, nblks * m.idx_hd * 2)
-        }
+        let idx_rb = m.idx_row_bytes()
+        mg.xg_copy(dl.idx_k, sl.idx_k, clamped_kv * idx_rb)
+        mg.xg_copy(dl.idx_bk, sl.idx_bk, clamped_kv * idx_rb)
       }
     }
   }
@@ -1516,25 +1620,34 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
         m.lora(1, m.x, h, ly.la_k, ly.lb_k, m.kraw, m.kvh * hd)
         m.lora(1, m.x, h, ly.la_v, ly.lb_v, m.vraw, m.kvh * hd)
       }
-      run(m.k_qkv, [m.qraw, m.kraw, m.vraw, ly.qn, ly.kn, m.qb, m.gatev, ly.k16, ly.v16], m.heads + 2 * m.kvh, [u(hd), u(m.heads), u(m.kvh), eps, u(pos), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
+      let qkv_k = if m.kv_nvfp4 { m.k_qkv_nvfp4 } else { m.k_qkv }
+      run(qkv_k, [m.qraw, m.kraw, m.vraw, ly.qn, ly.kn, m.qb, m.gatev, ly.k16, ly.v16], m.heads + 2 * m.kvh, [u(hd), u(m.heads), u(m.kvh), eps, u(pos), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
       if m.idx_budget < m.max_pos {
         // QSA indexer update (keep idx_k / idx_bk populated for sparse long context)
+        let qk_k = if m.kv_nvfp4 { m.k_qsa_qk_fp8 } else { m.k_qsa_qk }
+        let bk_k = if m.kv_nvfp4 { m.k_qsa_bk_fp8 } else { m.k_qsa_bk }
         m.lin8_1(ly.iqk, m.x, m.iqk_raw, (m.idx_nq + 1) * m.idx_hd, h)
-        let _iqk = kadd(m.k_qsa_qk, [m.iqk_raw, ly.iqn, ly.ikn, m.q_idx, ly.idx_k, ly.idx_bk], 32, m.idx_nq + 1, 32, [u(m.idx_hd), u(m.idx_nq), u(pos), u(m.max_pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
-        let _ibk = kadd(m.k_qsa_bk, [ly.idx_k, ly.ikn, ly.idx_bk], 32, 1, 32, [u(m.idx_hd), u(pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
+        let _iqk = kadd(qk_k, [m.iqk_raw, ly.iqn, ly.ikn, m.q_idx, ly.idx_k, ly.idx_bk], 32, m.idx_nq + 1, 32, [u(m.idx_hd), u(m.idx_nq), u(pos), u(m.max_pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
+        let _ibk = kadd(bk_k, [ly.idx_k, ly.ikn, ly.idx_bk], 32, 1, 32, [u(m.idx_hd), u(pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
       }
       if pos + 1 <= m.idx_budget {
         let hpg = m.heads / m.kvh
         let sg = if pos < 6144 { 256 } else { 512 }
         let segs = pos / sg + 1
-        run_plain(m.k_toh, [m.qb, m.qh], qw / 4, none)
-        let _f = kadd(m.k_flseg, [m.qh, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 128 * segs, m.kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(m.max_pos * hd), u(segs)])
+        if m.kv_nvfp4 {
+          let _f = kadd(m.k_flseg_nvfp4, [m.qb, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 32 * hpg * segs, m.kvh, 32 * hpg, [u(hpg), u(hd), u(pos), u(sg), u(m.max_pos), u(segs)])
+        } else {
+          run_plain(m.k_toh, [m.qb, m.qh], qw / 4, none)
+          let _f = kadd(m.k_flseg, [m.qh, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 128 * segs, m.kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(m.max_pos * hd), u(segs)])
+        }
         run_plain(m.k_flmerge, [m.fpo, m.fpm, m.fps, m.att], qw / 4, [u(m.heads), u(hd), u(hpg), u(segs)])
       } else {
         let nb = (pos + 1) / m.idx_cr
-        let _sc = kadd(m.k_qsa_score, [m.q_idx, ly.idx_bk, m.bscores], 32, nb, 32, [u(m.idx_hd), u(m.idx_nq), u(m.idx_cr)])
+        let sc_k = if m.kv_nvfp4 { m.k_qsa_score_fp8 } else { m.k_qsa_score }
+        let sa_k = if m.kv_nvfp4 { m.k_qsa_attend_nvfp4 } else { m.k_qsa_attend }
+        let _sc = kadd(sc_k, [m.q_idx, ly.idx_bk, m.bscores], 32, nb, 32, [u(m.idx_hd), u(m.idx_nq), u(m.idx_cr)])
         let _tp = kadd(m.k_qsa_top, [m.bscores, m.sel_blk], 1, 1, 1, [u(nb), u(m.idx_topk)])
-        let _sa = kadd(m.k_qsa_attend, [m.qb, ly.k16, ly.v16, m.sel_blk, m.att], 32, m.heads, 32, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(pos)])
+        let _sa = kadd(sa_k, [m.qb, ly.k16, ly.v16, m.sel_blk, m.att], 32, m.heads, 32, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(pos)])
       }
       run_plain(m.k_agate, [m.att, m.gatev], qw, none)
       if has_lora && ly.la_o != 0 {
@@ -1677,28 +1790,38 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
       m.lora(n, m.b_x, h, ly.la_k, ly.lb_k, m.b_kraw, m.kvh * hd)
       m.lin8_mm(ly.v, m.b_xh, m.b_vraw, n, m.kvh * hd, h)
       m.lora(n, m.b_x, h, ly.la_v, ly.lb_v, m.b_vraw, m.kvh * hd)
-      run(m.k_qkvb, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qb, m.b_gate, ly.k16, ly.v16], n * (m.heads + 2 * m.kvh), [u(hd), u(m.heads), u(m.kvh), eps, u(p0), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
+      let qkvb_k = if m.kv_nvfp4 { m.k_qkvb_nvfp4 } else { m.k_qkvb }
+      run(qkvb_k, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qb, m.b_gate, ly.k16, ly.v16], n * (m.heads + 2 * m.kvh), [u(hd), u(m.heads), u(m.kvh), eps, u(p0), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
       if m.idx_budget < m.max_pos {
         // Keep QSA indexer cache up to date across the prompt when sparse attention is enabled
+        let qk_k = if m.kv_nvfp4 { m.k_qsa_qk_fp8 } else { m.k_qsa_qk }
+        let bk_k = if m.kv_nvfp4 { m.k_qsa_bk_fp8 } else { m.k_qsa_bk }
         m.lin8_mm(ly.iqk, m.b_xh, m.b_iqk, n, (m.idx_nq + 1) * m.idx_hd, h)
-        let _iqk = kadd(m.k_qsa_qk, [m.b_iqk, ly.iqn, ly.ikn, m.b_qidx, ly.idx_k, ly.idx_bk], 32, n * (m.idx_nq + 1), 32, [u(m.idx_hd), u(m.idx_nq), u(p0), u(m.max_pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
-        let _ibk = kadd(m.k_qsa_bk, [ly.idx_k, ly.ikn, ly.idx_bk], 32, n, 32, [u(m.idx_hd), u(p0), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
+        let _iqk = kadd(qk_k, [m.b_iqk, ly.iqn, ly.ikn, m.b_qidx, ly.idx_k, ly.idx_bk], 32, n * (m.idx_nq + 1), 32, [u(m.idx_hd), u(m.idx_nq), u(p0), u(m.max_pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
+        let _ibk = kadd(bk_k, [ly.idx_k, ly.ikn, ly.idx_bk], 32, n, 32, [u(m.idx_hd), u(p0), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
       }
       if p0 + n <= m.idx_budget {
-        // FlashAttention prefill (exact causal for p0 + n <= 2048!)
+        // FlashAttention prefill (exact causal for p0 + n <= idx_budget)
         let hpg = m.heads / m.kvh
-        let blk = n * hpg
-        let ta = (blk + 31) / 32
-        run_plain(m.k_qpermh, [m.b_qb, m.b_qph], n * qw, [u(n), u(m.heads), u(m.kvh), u(hd), u(0)])
-        let _fl = kadd(m.k_flash, [m.b_qph, ly.k16, ly.v16, m.b_qb], 128, m.kvh * ta, 128, [u(blk), u(hd), u(hpg), u(p0), u(ta), u(m.max_pos * hd), u(0)])
-        run_plain(m.k_qperm, [m.b_qb, m.b_att], n * qw, [u(n), u(m.heads), u(m.kvh), u(hd), u(1)])
+        if m.kv_nvfp4 {
+          let qblks = (n + 3) / 4
+          let _fl = kadd(m.k_flash_nvfp4, [m.b_qb, ly.k16, ly.v16, m.b_att], 32 * hpg, qblks * m.kvh, 32 * hpg, [u(n), u(hd), u(m.heads), u(m.kvh), u(p0), u(m.max_pos)])
+        } else {
+          let blk = n * hpg
+          let ta = (blk + 31) / 32
+          run_plain(m.k_qpermh, [m.b_qb, m.b_qph], n * qw, [u(n), u(m.heads), u(m.kvh), u(hd), u(0)])
+          let _fl = kadd(m.k_flash, [m.b_qph, ly.k16, ly.v16, m.b_qb], 128, m.kvh * ta, 128, [u(blk), u(hd), u(hpg), u(p0), u(ta), u(m.max_pos * hd), u(0)])
+          run_plain(m.k_qperm, [m.b_qb, m.b_att], n * qw, [u(n), u(m.heads), u(m.kvh), u(hd), u(1)])
+        }
       } else {
         // Batched QSA sparse attention prefill past idx_budget (GQA-grouped 8 simdgroups sharing KV loads!)
         let nb_max = (p0 + n) / m.idx_cr
         let hpg = m.heads / m.kvh
-        let _sc = kadd(m.k_qsa_score_b, [m.b_qidx, ly.idx_bk, m.b_bscores], 32 * nb_max, n, 32, [u(m.idx_hd), u(m.idx_nq), u(m.idx_cr), u(p0), u(nb_max)])
+        let scb_k = if m.kv_nvfp4 { m.k_qsa_score_b_fp8 } else { m.k_qsa_score_b }
+        let sab_k = if m.kv_nvfp4 { m.k_qsa_attend_b_nvfp4 } else { m.k_qsa_attend_b }
+        let _sc = kadd(scb_k, [m.b_qidx, ly.idx_bk, m.b_bscores], 32 * nb_max, n, 32, [u(m.idx_hd), u(m.idx_nq), u(m.idx_cr), u(p0), u(nb_max)])
         run_plain(m.k_qsa_top_b, [m.b_bscores, m.b_sel_blk], n, [u(p0), u(nb_max), u(m.idx_topk), u(m.idx_cr), u(m.idx_budget), u(n)])
-        let _sa = kadd(m.k_qsa_attend_b, [m.b_qb, ly.k16, ly.v16, m.b_sel_blk, m.b_att], 32 * hpg, n * m.kvh, 32 * hpg, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(p0), u(m.idx_budget)])
+        let _sa = kadd(sab_k, [m.b_qb, ly.k16, ly.v16, m.b_sel_blk, m.b_att], 32 * hpg, n * m.kvh, 32 * hpg, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(p0), u(m.idx_budget)])
       }
       run_plain(m.k_agate, [m.b_att, m.b_gate], n * qw, none)
       run_plain(m.k_f2h4, [m.b_att, m.b_xh], (n * qw) / 4, none)
@@ -1831,8 +1954,9 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
     sg8.push(u(sgi))
     segs8.push(u(nsi))
   }
+  let fls_stride = if m.kv_nvfp4 { m.max_pos } else { m.max_pos * hd }
   let qkv_ps: List[UInt32] = [u(hd), u(m.heads), u(m.kvh), eps, fbits(m.theta), u(m.max_pos), inv_s, u(m.rot), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7]]
-  let fls_ps: List[UInt32] = [u(hpg), u(hd), u(m.kvh), u(m.max_pos * hd), u(max_segs), u(m.heads), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7], sg8[0], sg8[1], sg8[2], sg8[3], sg8[4], sg8[5], sg8[6], sg8[7], segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
+  let fls_ps: List[UInt32] = [u(hpg), u(hd), u(m.kvh), u(fls_stride), u(max_segs), u(m.heads), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7], sg8[0], sg8[1], sg8[2], sg8[3], sg8[4], sg8[5], sg8[6], sg8[7], segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
   let flm_ps: List[UInt32] = [u(m.heads), u(hd), u(hpg), u(max_segs), u(n), segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
   let ple_ps: List[UInt32] = [u(hc_dim), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7]]
 
@@ -1938,8 +2062,13 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
       let v6 = m.slots[s8[6]].layers[li].v16
       let v7 = m.slots[s8[7]].layers[li].v16
       // All `n` slots' QKV norm+RoPE, Metal 4 FlashAttention segments, and merge in 3 single dispatches!
-      run(m.k_qkv_batch, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qh_all, m.b_gate, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7], n * (m.heads + 2 * m.kvh), qkv_ps)
-      let _f = kadd(m.k_flseg_batch, [m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7], 128 * max_segs, n * m.kvh, 128, fls_ps)
+      let qkvb_batch_k = if m.kv_nvfp4 { m.k_qkv_batch_nvfp4 } else { m.k_qkv_batch }
+      run(qkvb_batch_k, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qh_all, m.b_gate, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7], n * (m.heads + 2 * m.kvh), qkv_ps)
+      if m.kv_nvfp4 {
+        let _f = kadd(m.k_flseg_batch_nvfp4, [m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7], 32 * hpg * max_segs, n * m.kvh, 32 * hpg, fls_ps)
+      } else {
+        let _f = kadd(m.k_flseg_batch, [m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7], 128 * max_segs, n * m.kvh, 128, fls_ps)
+      }
       run_plain(m.k_flmerge_batch, [m.b_fpo_all, m.b_fpm_all, m.b_fps_all, m.b_att], (n * qw) / 4, flm_ps)
       run_plain(m.k_agate, [m.b_att, m.b_gate], n * qw, none)
       if has_lora && ly.la_o != 0 {
@@ -2116,8 +2245,14 @@ fn (var m: Q4) load_lora(fs: Fs, dir: Str) -> Int ! Str {
 
 // CLI probe + llama-bench style benchmark (pp128, pp512, tg32, tg128)
 fn q4_ids(os: Os, dir: Str, list: Str, max_tokens: Int) -> () ! Str {
+  let raw_list = if list.starts_with("@") {
+    let p = list.trim_prefix("@")
+    os.fs.read_text(p) ?? e => return Err("read ids ${p}: ${e}")
+  } else {
+    list
+  }
   var ids: List[Int] = []
-  for part in list.split(",") {
+  for part in raw_list.split(",") {
     let s = part.trim()
     if !s.is_empty() {
       ids.push(Int.parse(s) ?? return Err("bad id: ${s}"))
@@ -2125,7 +2260,9 @@ fn q4_ids(os: Os, dir: Str, list: Str, max_tokens: Int) -> () ! Str {
   }
   if ids.is_empty() { ids.push(1) }
   let mp = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 8192
-  var m = load_q4(os.fs, dir, mp)?
+  let use_nvfp4 = q4_kv_nvfp4_from_env(os)?
+  let dense_fa = q4_dense_fa_from_env(os, mp)
+  var m = load_q4_opts(os.fs, dir, mp, use_nvfp4, dense_fa)?
   m.use_moe_dedup = os.env.get("XO_Q4_DEDUP").is_some()
   let lora_dir = os.env.get("XO_Q4_LORA") ?? ""
   if !lora_dir.is_empty() {
@@ -2135,13 +2272,18 @@ fn q4_ids(os: Os, dir: Str, list: Str, max_tokens: Int) -> () ! Str {
   let mtp_env = os.env.get("XO_Q4_MTP") ?? ""
   let mtp_k = Int.parse(os.env.get("XO_Q4_MTP_K") ?? "") ?? 2
   if !mtp_env.is_empty() && mtp_env != "0" {
-    let mtp_path = q4_resolve_mtp_path(os.fs, dir, mtp_env)
-    if mtp_path != "" {
-      let mtp = load_q4_mtp(os.fs, m, mtp_path)?
-      m.mtp.push(mtp)
-      os.stdio.println("q4: loaded MTP ${mtp_path} (${mtp.bytes / 1048576} MB, K=${mtp_k})")
+    if use_nvfp4 {
+      os.stdio.println("q4: MTP speculative decode requires FP16 KV; skipping MTP while XO_Q4_KV=nvfp4")
+    } else {
+      let mtp_path = q4_resolve_mtp_path(os.fs, dir, mtp_env)
+      if mtp_path != "" {
+        let mtp = load_q4_mtp(os.fs, m, mtp_path)?
+        m.mtp.push(mtp)
+        os.stdio.println("q4: loaded MTP ${mtp_path} (${mtp.bytes / 1048576} MB, K=${mtp_k})")
+      }
     }
   }
+  os.stdio.println("q4ids: kv=${m.kv_mode_name()} (${m.kv_slot_bytes() / 1048576} MB/slot, max_pos=${m.max_pos}, prompt_len=${ids.len()})")
   // Warm up 1 token
   let _w = m.step(0, 0)
   m.reset()
@@ -2158,6 +2300,46 @@ fn q4_ids(os: Os, dir: Str, list: Str, max_tokens: Int) -> () ! Str {
   }
   let pp_us = os.clock.since(t0).micros()
   if tok < 0 { return Err("prefill failed: ${mg.xg_last_error()}") }
+
+  let logits_out = (os.env.get("XO_Q4_LOGITS_OUT") ?? "").trim()
+  let logits_ref = (os.env.get("XO_Q4_LOGITS_REF") ?? "").trim()
+  if !logits_out.is_empty() || !logits_ref.is_empty() {
+    let raw_l = mg.xg_read_at(m.logits, 0, m.vocab * 4)
+    if !logits_out.is_empty() {
+      os.fs.write(logits_out, raw_l) ?? e => return Err("write logits ${logits_out}: ${e}")
+    }
+    if !logits_ref.is_empty() {
+      let ref_l = os.fs.read(logits_ref) ?? e => return Err("read logits ${logits_ref}: ${e}")
+      let gv = raw_l.view[Float32]()
+      let rv = ref_l.view[Float32]()
+      let vn = if gv.len() < rv.len() { gv.len() } else { rv.len() }
+      var max_abs = 0.0
+      var sum_sq = 0.0
+      var dot_lr = 0.0
+      var ng = 0.0
+      var nr = 0.0
+      var top_r = 0
+      var top_g = 0
+      var best_r = -1000000000.0
+      var best_g = -1000000000.0
+      for vi in 0..vn {
+        let g = Float(gv[vi])
+        let r = Float(rv[vi])
+        let d = (g - r).abs()
+        if d > max_abs { max_abs = d }
+        sum_sq += d * d
+        dot_lr += g * r
+        ng += g * g
+        nr += r * r
+        if r > best_r { best_r = r; top_r = vi }
+        if g > best_g { best_g = g; top_g = vi }
+      }
+      let rmse = if vn > 0 { (sum_sq / Float(vn)).sqrt() } else { 0.0 }
+      let denom = ng.sqrt() * nr.sqrt()
+      let cos = if denom > 0.0 { dot_lr / denom } else { 0.0 }
+      os.stdio.println("logit_parity: max_abs=${max_abs} rmse=${rmse} cos=${cos} top1_got=${top_g} top1_ref=${top_r} top1_match=${top_g == top_r}")
+    }
+  }
 
   var out: List[Int] = [tok]
   let t1 = os.clock.now()
@@ -2187,9 +2369,11 @@ fn q4_ids(os: Os, dir: Str, list: Str, max_tokens: Int) -> () ! Str {
 
 fn q4_bench(os: Os, dir: Str) -> () ! Str {
   let mp = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 8192
-  var m = load_q4(os.fs, dir, mp)?
+  let use_nvfp4 = q4_kv_nvfp4_from_env(os)?
+  let dense_fa = q4_dense_fa_from_env(os, mp)
+  var m = load_q4_opts(os.fs, dir, mp, use_nvfp4, dense_fa)?
   m.use_moe_dedup = os.env.get("XO_Q4_DEDUP").is_some()
-  os.stdio.println("q4bench: loaded ${m.bytes / 1048576} MB in-place (PLE tables mmap CPU-only)")
+  os.stdio.println("q4bench: loaded ${m.bytes / 1048576} MB in-place (kv=${m.kv_mode_name()}, kv_slot=${m.kv_slot_bytes() / 1048576} MB, max_pos=${m.max_pos}, PLE tables mmap CPU-only)")
   // Warmup decode + prefill (pages in mmap'd weights just like llama-bench's warmup)
   let _w = m.step(0, 0)
   m.reset()
@@ -2198,28 +2382,31 @@ fn q4_bench(os: Os, dir: Str) -> () ! Str {
   let _wp = m.run_many(wids, 0, 512)
   m.reset()
 
-  // pp128 & pp512
-  for np in [128, 512] {
-    var ids: List[Int] = []
-    for i in 0..np { ids.push(100 + (i % 1000)) }
-    var best_us = 1000000000
-    for r in 0..3 {
-      m.reset()
-      let prof = os.env.get("XO_Q4_PROF").is_some() && np == 512 && r == 2
-      if prof { let _ = mg.xg_prof(1) }
-      let t0 = os.clock.now()
-      let tok = m.run_many(ids, 0, 512)
-      let dt = os.clock.since(t0).micros()
-      if prof {
-        os.stdio.println("--- xg_prof pp512 ---")
-        os.stdio.println(mg.xg_prof_report())
-        let _ = mg.xg_prof(0)
+  let skip_short = (os.env.get("XO_Q4_SKIP_SHORT") ?? "").trim() == "1"
+  if !skip_short {
+    // pp128 & pp512
+    for np in [128, 512] {
+      var ids: List[Int] = []
+      for i in 0..np { ids.push(100 + (i % 1000)) }
+      var best_us = 1000000000
+      for r in 0..3 {
+        m.reset()
+        let prof = os.env.get("XO_Q4_PROF").is_some() && np == 512 && r == 2
+        if prof { let _ = mg.xg_prof(1) }
+        let t0 = os.clock.now()
+        let tok = m.run_many(ids, 0, 512)
+        let dt = os.clock.since(t0).micros()
+        if prof {
+          os.stdio.println("--- xg_prof pp512 ---")
+          os.stdio.println(mg.xg_prof_report())
+          let _ = mg.xg_prof(0)
+        }
+        if tok < 0 { return Err("pp${np}: ${mg.xg_last_error()}") }
+        if dt < best_us { best_us = dt }
       }
-      if tok < 0 { return Err("pp${np}: ${mg.xg_last_error()}") }
-      if dt < best_us { best_us = dt }
+      let tps = Float(np) * 1000000.0 / Float(best_us)
+      os.stdio.println("  pp${np}: ${tps} tok/s (${best_us / 1000} ms)")
     }
-    let tps = Float(np) * 1000000.0 / Float(best_us)
-    os.stdio.println("  pp${np}: ${tps} tok/s (${best_us / 1000} ms)")
   }
 
   // Optional long-context uncached prefill benchmark (XO_Q4_LONG=1, e.g. XO_QWEN_POS=12288):
@@ -2239,23 +2426,86 @@ fn q4_bench(os: Os, dir: Str) -> () ! Str {
     os.stdio.println("  pp512@8K: ${tps} tok/s (${dt / 1000} ms, tok=${tok})")
   }
 
-  // tg32 & tg128
-  for nt in [32, 128] {
-    var best_us = 1000000000
-    for _r in 0..3 {
-      m.reset()
-      var tok = m.step(100, 0)
-      let t0 = os.clock.now()
-      for i in 1..nt {
-        tok = m.step(tok, i)
-        if tok < 0 { return Err("tg${nt}: ${mg.xg_last_error()}") }
+  if !skip_short {
+    // tg32 & tg128
+    for nt in [32, 128] {
+      var best_us = 1000000000
+      for _r in 0..3 {
+        m.reset()
+        var tok = m.step(100, 0)
+        let t0 = os.clock.now()
+        for i in 1..nt {
+          tok = m.step(tok, i)
+          if tok < 0 { return Err("tg${nt}: ${mg.xg_last_error()}") }
+        }
+        let dt = os.clock.since(t0).micros()
+        if dt < best_us { best_us = dt }
       }
-      let dt = os.clock.since(t0).micros()
-      if dt < best_us { best_us = dt }
+      let tps = Float(nt - 1) * 1000000.0 / Float(best_us)
+      os.stdio.println("  tg${nt}: ${tps} tok/s (${best_us / 1000} ms)")
     }
-    let tps = Float(nt - 1) * 1000000.0 / Float(best_us)
-    os.stdio.println("  tg${nt}: ${tps} tok/s (${best_us / 1000} ms)")
   }
+  var ctx_list: List[Int] = []
+  let ctxs_raw = (os.env.get("XO_Q4_CTXS") ?? "").trim()
+  if !ctxs_raw.is_empty() {
+    for part in ctxs_raw.split(",") {
+      let p = part.trim()
+      if !p.is_empty() {
+        let v = Int.parse(p) ?? return Err("bad XO_Q4_CTXS item: ${p}")
+        if v > 0 { ctx_list.push(v) }
+      }
+    }
+  } else {
+    let single = Int.parse(os.env.get("XO_Q4_CTX") ?? "") ?? 0
+    if single > 0 { ctx_list.push(single) }
+  }
+  if !ctx_list.is_empty() {
+    m.reset()
+    var pcur = 0
+    var tok = 100
+    for ctx_target in ctx_list {
+      if ctx_target > m.max_pos {
+        return Err("target ctx=${ctx_target} exceeds max_pos=${m.max_pos}")
+      }
+      let fill_to = if ctx_target + 640 <= m.max_pos { ctx_target } else { m.max_pos - 640 }
+      if fill_to > pcur {
+        let delta = fill_to - pcur
+        var cids: List[Int] = []
+        for i in 0..delta { cids.push(100 + ((pcur + i) % 1000)) }
+        let t_pref = os.clock.now()
+        tok = m.run_many(cids, pcur, 512)
+        let dt_pref = os.clock.since(t_pref).micros()
+        if tok < 0 { return Err("ctx_fill(${pcur}..${fill_to}): ${mg.xg_last_error()}") }
+        let pp_tps = Float(delta) * 1000000.0 / Float(if dt_pref > 0 { dt_pref } else { 1 })
+        os.stdio.println("  fill ${pcur}->${fill_to} (${delta} tok): ${pp_tps} tok/s (${dt_pref / 1000} ms)")
+        pcur = fill_to
+      }
+      if pcur + 512 + 128 <= m.max_pos {
+        var tids: List[Int] = []
+        for i in 0..512 { tids.push(200 + ((pcur + i) % 1000)) }
+        let t_p5 = os.clock.now()
+        tok = m.run_many(tids, pcur, 512)
+        let dt_p5 = os.clock.since(t_p5).micros()
+        if tok < 0 { return Err("pp512@${pcur}: ${mg.xg_last_error()}") }
+        let p5_tps = 512.0 * 1000000.0 / Float(if dt_p5 > 0 { dt_p5 } else { 1 })
+        os.stdio.println("  pp512@${ctx_target} (pos=${pcur}): ${p5_tps} tok/s (${dt_p5 / 1000} ms, tok=${tok})")
+        pcur += 512
+      }
+      if pcur + 128 <= m.max_pos {
+        let tg_pos = pcur
+        let t_tg = os.clock.now()
+        for j in 0..128 {
+          tok = m.step(tok, tg_pos + j)
+          if tok < 0 { return Err("tg128@${tg_pos}: ${mg.xg_last_error()}") }
+        }
+        let dt_tg = os.clock.since(t_tg).micros()
+        let tg_tps = 128.0 * 1000000.0 / Float(if dt_tg > 0 { dt_tg } else { 1 })
+        os.stdio.println("  tg128@${ctx_target} (pos=${tg_pos}): ${tg_tps} tok/s (${dt_tg / 1000} ms, tok=${tok}, peak=${mg.xg_peak_footprint() / 1048576}MB)")
+        pcur += 128
+      }
+    }
+  }
+
   os.stdio.println("  peak_footprint=${mg.xg_peak_footprint() / 1048576} MB")
   Ok(())
 }
@@ -2268,18 +2518,19 @@ fn q4_batch_bench(os: Os, dir: Str) -> () ! Str {
   let mp = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 8192
   let max_b = Int.parse(os.env.get("XO_Q4_MAXB") ?? "") ?? 8
   let n_slots = if max_b < 4 { 4 } else if max_b > 8 { 8 } else { max_b }
-  var m = load_q4(os.fs, dir, mp)?
+  let use_nvfp4 = q4_kv_nvfp4_from_env(os)?
+  var m = load_q4_opts(os.fs, dir, mp, use_nvfp4, true)?
   m.use_moe_dedup = os.env.get("XO_Q4_DEDUP").is_some()
   let lora_dir = os.env.get("XO_Q4_LORA") ?? ""
   if !lora_dir.is_empty() {
     let np = m.load_lora(os.fs, lora_dir)?
     os.stdio.println("q4batch: loaded LoRA ${lora_dir} (r=${m.lora_rank}, pairs=${np})")
   }
-  m.idx_budget = m.max_pos
   if !m.ensure_slots(n_slots) {
     return Err("ensure_slots(${n_slots}): ${mg.xg_last_error()}")
   }
-  os.stdio.println("q4batch: loaded ${m.bytes / 1048576} MB, ${n_slots} slots, max_pos=${mp}")
+  let kv_slot_mb = m.kv_slot_bytes() / 1048576
+  os.stdio.println("q4batch: loaded ${m.bytes / 1048576} MB, ${n_slots} slots, max_pos=${mp}, kv=${m.kv_mode_name()} (${kv_slot_mb} MB/slot, ${n_slots * kv_slot_mb} MB KV total)")
 
   // 1a. Exact token parity check: 4 completely different prompts of different lengths (B=4 vs serial B=1)
   let diverse_seeds = [
@@ -2364,19 +2615,64 @@ fn q4_batch_bench(os: Os, dir: Str) -> () ! Str {
 
   // 2. Throughput sweep B = 1, 2, 4, (and 8 if n_slots >= 8) (64 decode steps each)
   let steps = 64
-  var bs_list = [1, 2, 4]
-  if n_slots >= 8 { bs_list.push(8) }
+  let ctx_b = Int.parse(os.env.get("XO_Q4_CTX") ?? "") ?? 0
+  let fill_b = if ctx_b > 0 {
+    let lim = m.max_pos - steps - 4
+    if ctx_b <= lim { ctx_b } else { lim }
+  } else { 0 }
+  if fill_b > 0 {
+    var fids: List[Int] = []
+    for i in 0..fill_b { fids.push(100 + (i % 1000)) }
+    m.bind(0)
+    m.reset()
+    if m.run_many(fids, 0, 512) < 0 { return Err("batch ctx_fill(${fill_b}): ${mg.xg_last_error()}") }
+    for s in 1..n_slots {
+      if !m.copy_slot(0, s, false, fill_b) { return Err("batch copy_slot(0 -> ${s}): failed") }
+    }
+    os.stdio.println("  prefilled ${fill_b} context tokens across ${n_slots} slots")
+  }
+  var bs_list: List[Int] = []
+  let bs_env = (os.env.get("XO_Q4_BS") ?? "").trim()
+  if !bs_env.is_empty() {
+    for part in bs_env.split(",") {
+      let p = part.trim()
+      if !p.is_empty() {
+        let bv = Int.parse(p) ?? 0
+        if bv >= 1 && bv <= n_slots { bs_list.push(bv) }
+      }
+    }
+  }
+  if bs_list.is_empty() {
+    bs_list = [1, 2, 4]
+    if n_slots >= 8 { bs_list.push(8) }
+  }
   for bs in bs_list {
     var toks: List[Int] = []
     var sls: List[Int] = []
     var poss: List[Int] = []
-    for s in 0..bs {
-      m.bind(s)
-      m.reset()
-      let t = m.step(100 + s * 17, 0)
-      toks.push(t)
-      sls.push(s)
-      poss.push(1)
+    if fill_b > 0 {
+      let anchor = n_slots - 1
+      for s in 0..bs {
+        if s != anchor {
+          if !m.copy_slot(anchor, s, false, fill_b) { return Err("batch copy_slot(${anchor} -> ${s}): failed") }
+        }
+      }
+      for s in 0..bs {
+        m.bind(s)
+        let t = m.step(100 + s * 17, fill_b)
+        toks.push(t)
+        sls.push(s)
+        poss.push(fill_b + 1)
+      }
+    } else {
+      for s in 0..bs {
+        m.bind(s)
+        m.reset()
+        let t = m.step(100 + s * 17, 0)
+        toks.push(t)
+        sls.push(s)
+        poss.push(1)
+      }
     }
     // Warmup 2 steps
     for _w in 0..2 {

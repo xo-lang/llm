@@ -3274,3 +3274,651 @@ kernel void q4_sample_topk_s2(device const float *cand_v [[buffer(0)]],
     out_picks[b] = pick;
   }
 }
+
+// ---- NVFP4 (FP4 E2M1 + block-16 FP8 E4M3) KV Cache & FP8 QSA Indexer ----
+// NVFP4 row layout per (kh, pos) with Hd=256:
+//   bytes [0..127]:  32 x uint32 (8 nibbles/word, even dim in low nibble)
+//   bytes [128..143]: 16 x uchar FP8 E4M3 non-negative scales (block size 16)
+// Total = 144 bytes/row (16-byte aligned; 3.56x smaller than 512-byte FP16).
+// QSA indexer FP8 row layout per pos with idx_hd=128:
+//   bytes [0..127]:  128 x uchar signed FP8 E4M3 values
+//   bytes [128..131]: 1 x float scale
+// Total = 132 bytes/row (4-byte aligned; 1.94x smaller than 256-byte FP16).
+
+#define Q4_NVFP4_ROW 144ul
+#define Q4_FP8_IDX_ROW 132ul
+
+static inline half4 q4_u16_to_h4(ushort4 nib) {
+  ushort4 raw = ((nib & ushort4(7u)) << ushort4(9u)) | ((nib & ushort4(8u)) << ushort4(12u));
+  return as_type<half4>(raw) * 16384.0h;
+}
+
+static inline half q4_e4m3_to_h(uchar bits) {
+  ushort v = bits & 127u;
+  ushort sign_bit = ushort(ushort((bits >> 7) & 1u) << 15);
+  ushort u = ushort((v << 7) | (((v + 1u) >> 7) << 14) | sign_bit);
+  return as_type<half>(u) * 256.0h;
+}
+
+static inline uchar q4_f2e4m3(float x) {
+  if (!(x > 0.0f)) return 0u;
+  if (x >= 448.0f) return 0x7Eu;
+  if (x < 0.015625f) {
+    return uchar(min(8u, uint(rint(x * 512.0f))));
+  }
+  uint bits = as_type<uint>(x);
+  uint f = (((bits >> 23) - 120u) << 3) | ((bits >> 20) & 7u);
+  uint rem = bits & 0xFFFFFu;
+  if (rem > 0x80000u || (rem == 0x80000u && (f & 1u) != 0u)) {
+    f += 1u;
+  }
+  return uchar(min(f, 126u));
+}
+
+static inline uchar q4_f2e4m3_signed(float x) {
+  uchar mag = q4_f2e4m3(fabs(x));
+  return (x < 0.0f && mag != 0u) ? uchar(mag | 0x80u) : mag;
+}
+
+static inline uchar q4_f2fp4(float x) {
+  float ax = fabs(x);
+  if (!(ax > 0.25f)) return 0u;
+  uchar c;
+  if (ax <= 2.5f) {
+    c = (ax <= 1.25f) ? (ax < 0.75f ? 1u : 2u) : (ax < 1.75f ? 3u : 4u);
+  } else {
+    c = (ax <= 5.0f) ? (ax < 3.5f ? 5u : 6u) : 7u;
+  }
+  return (x < 0.0f) ? uchar(c | 8u) : c;
+}
+
+static inline void q4_deq8_fp4_raw(uint w, thread half4 &out0, thread half4 &out1) {
+  ushort4 lo = ushort4(w & 0xFu, (w >> 4u) & 0xFu, (w >> 8u) & 0xFu, (w >> 12u) & 0xFu);
+  ushort4 hi = ushort4((w >> 16u) & 0xFu, (w >> 20u) & 0xFu, (w >> 24u) & 0xFu, (w >> 28u) & 0xFu);
+  out0 = q4_u16_to_h4(lo);
+  out1 = q4_u16_to_h4(hi);
+}
+
+static inline void q4_pack8_nvfp4(device uchar *row, uint lane, thread const float vals[8]) {
+  float m8 = 0.0f;
+  #pragma clang loop unroll(full)
+  for (uint k = 0u; k < 8u; k++) m8 = max(m8, fabs(vals[k]));
+  float amax = max(m8, simd_shuffle_xor(m8, 1u));
+  uchar sb = q4_f2e4m3(amax / 6.0f);
+  float sq = float(q4_e4m3_to_h(sb));
+  float inv = (sq > 0.0f) ? (1.0f / sq) : 0.0f;
+  uint word = 0u;
+  #pragma clang loop unroll(full)
+  for (uint k = 0u; k < 8u; k++) {
+    word |= uint(q4_f2fp4(vals[k] * inv)) << (4u * k);
+  }
+  ((device uint *)row)[lane] = word;
+  if ((lane & 1u) == 0u) {
+    row[128u + (lane >> 1u)] = sb;
+  }
+}
+
+static inline float q4_warp_max(float v) {
+  v = max(v, simd_shuffle_xor(v, 16u));
+  v = max(v, simd_shuffle_xor(v, 8u));
+  v = max(v, simd_shuffle_xor(v, 4u));
+  v = max(v, simd_shuffle_xor(v, 2u));
+  return max(v, simd_shuffle_xor(v, 1u));
+}
+
+static inline void q4_pack4_fp8(device uchar *row, uint lane, float4 v) {
+  float m4 = max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w)));
+  float amax = q4_warp_max(m4);
+  float sc = (amax > 0.0f) ? (amax / 448.0f) : 0.0f;
+  float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  row[lane] = q4_f2e4m3_signed(v.x * inv);
+  row[lane + 32u] = q4_f2e4m3_signed(v.y * inv);
+  row[lane + 64u] = q4_f2e4m3_signed(v.z * inv);
+  row[lane + 96u] = q4_f2e4m3_signed(v.w * inv);
+  if (lane == 0u) {
+    ((device float *)(row + 128u))[0] = sc;
+  }
+}
+
+template <bool QHalf>
+static inline void q4_qkv_one_nvfp4(const device float *qr, const device float *kr, const device float *vr,
+                                    const device ushort *wq, const device ushort *wk,
+                                    device float *q_f32, device half *q_f16, device float *gate,
+                                    device uchar *k4, device uchar *v4,
+                                    uint ly, uint lane, uint hd, uint heads, uint kvh,
+                                    uint max_pos, uint at_pos, float eps, float theta, float scale, uint R) {
+  uint off = lane * 8u;
+  if (ly >= heads + kvh) {
+    uint vh = ly - heads - kvh;
+    if (hd == 256u) {
+      const device float *vp = vr + ulong(vh) * hd + off;
+      float vals[8];
+      #pragma clang loop unroll(full)
+      for (uint k = 0u; k < 8u; k++) vals[k] = vp[k];
+      q4_pack8_nvfp4(v4 + (ulong(vh) * max_pos + at_pos) * Q4_NVFP4_ROW, lane, vals);
+    }
+    return;
+  }
+  bool isq = ly < heads;
+  uint hi = isq ? ly : ly - heads;
+  const device float *src = isq ? qr + ulong(hi) * 2ul * hd : kr + ulong(hi) * hd;
+  const device ushort *w = isq ? wq : wk;
+  float ss = 0.0f;
+  float vals[8];
+  #pragma clang loop unroll(full)
+  for (uint k = 0u; k < 8u; k++) {
+    float x = src[off + k];
+    ss += x * x;
+    vals[k] = x;
+  }
+  ss = simd_sum(ss);
+  float r = rsqrt(ss / float(hd) + eps);
+  #pragma clang loop unroll(full)
+  for (uint k = 0u; k < 8u; k++) {
+    vals[k] = vals[k] * r * bf(w[off + k]);
+  }
+  uint hf = R >> 1u;
+  if (R == 64u) {
+    float fpos = float(at_pos);
+    bool is_lo = (lane < 4u);
+    uint lo_base = (lane & 3u) * 8u;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 8u; k++) {
+      float pval = simd_shuffle_xor(vals[k], 4u);
+      if (lane < 8u) {
+        uint lo = lo_base + k;
+        float a = is_lo ? vals[k] : pval;
+        float b = is_lo ? pval : vals[k];
+        float ang = fpos * pow(theta, -float(lo) / 32.0f);
+        float cs = cos(ang), sn = sin(ang);
+        vals[k] = is_lo ? (a * cs - b * sn) : (a * sn + b * cs);
+      }
+    }
+  } else if (R > 0u) {
+    float fpos = float(at_pos);
+    for (uint k = 0u; k < 8u; k++) {
+      uint i = off + k;
+      if (i < R) {
+        uint lo = (i < hf) ? i : (i - hf);
+        float a = src[lo] * r * bf(w[lo]);
+        float b = src[lo + hf] * r * bf(w[lo + hf]);
+        float ang = fpos * pow(theta, -float(lo) / float(hf));
+        float cs = cos(ang), sn = sin(ang);
+        vals[k] = (i < hf) ? (a * cs - b * sn) : (a * sn + b * cs);
+      }
+    }
+  }
+  if (isq) {
+    ulong qoff = ulong(hi) * hd + off;
+    if (QHalf) {
+      half4 q0 = half4(float4(vals[0], vals[1], vals[2], vals[3]) * scale);
+      half4 q1 = half4(float4(vals[4], vals[5], vals[6], vals[7]) * scale);
+      *(device packed_half4 *)(q_f16 + qoff) = packed_half4(q0);
+      *(device packed_half4 *)(q_f16 + qoff + 4u) = packed_half4(q1);
+    } else {
+      float4 q0 = float4(vals[0], vals[1], vals[2], vals[3]) * scale;
+      float4 q1 = float4(vals[4], vals[5], vals[6], vals[7]) * scale;
+      *(device packed_float4 *)(q_f32 + qoff) = packed_float4(q0);
+      *(device packed_float4 *)(q_f32 + qoff + 4u) = packed_float4(q1);
+    }
+    *(device packed_float4 *)(gate + qoff) = *(const device packed_float4 *)(src + hd + off);
+    *(device packed_float4 *)(gate + qoff + 4u) = *(const device packed_float4 *)(src + hd + off + 4u);
+  } else if (hd == 256u) {
+    q4_pack8_nvfp4(k4 + (ulong(hi) * max_pos + at_pos) * Q4_NVFP4_ROW, lane, vals);
+  }
+}
+
+static inline void q4_nvfp4_dot_acc(uint lane,
+                                    const device uchar *krow,
+                                    const device uchar *vrow,
+                                    float4 q0, float4 q1,
+                                    thread float4 &acc0, thread float4 &acc1,
+                                    thread float &mx, thread float &sm) {
+  uint kw = ((const device uint *)krow)[lane];
+  float ksc = float(q4_e4m3_to_h(krow[128u + (lane >> 1u)]));
+  half4 kh0, kh1;
+  q4_deq8_fp4_raw(kw, kh0, kh1);
+  float part = (dot(q0, float4(kh0)) + dot(q1, float4(kh1))) * ksc;
+  float sc = simd_sum(part);
+  float nm = max(mx, sc);
+  float alpha = isinf(mx) ? 0.0f : exp(mx - nm);
+  float beta = exp(sc - nm);
+  sm = sm * alpha + beta;
+  mx = nm;
+  uint vw = ((const device uint *)vrow)[lane];
+  float vsc = float(q4_e4m3_to_h(vrow[128u + (lane >> 1u)]));
+  half4 vh0, vh1;
+  q4_deq8_fp4_raw(vw, vh0, vh1);
+  float bv = beta * vsc;
+  acc0 = acc0 * alpha + bv * float4(vh0);
+  acc1 = acc1 * alpha + bv * float4(vh1);
+}
+
+// Single-token QKV norm + RoPE + NVFP4 KV cache write.
+// Grid: gx = 32, gy = heads + 2 * kvh, gw = 32. p = [hd, heads, kvh, eps, pos, theta, max_pos, scale, R]
+kernel void q4_qkv_nvfp4(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]],
+                         device const float *vraw [[buffer(2)]], device const ushort *wq [[buffer(3)]],
+                         device const ushort *wk [[buffer(4)]], device float *q [[buffer(5)]],
+                         device float *gate [[buffer(6)]],
+                         device uchar *k4 [[buffer(7)]], device uchar *v4 [[buffer(8)]],
+                         constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
+  q4_qkv_one_nvfp4<false>(qraw, kraw, vraw, wq, wk, q, nullptr, gate, k4, v4,
+                          t.y, t.x, p[0], p[1], p[2], p[6], p[4],
+                          as_type<float>(p[3]), as_type<float>(p[5]), as_type<float>(p[7]), p[8]);
+}
+
+// Prefill batched QKV norm + RoPE + NVFP4 KV cache write (`n` tokens starting at p[4]).
+// Grid: gx = 32, gy = n * (heads + 2 * kvh), gw = 32. p = [hd, heads, kvh, eps, p0, theta, max_pos, scale, R]
+kernel void q4_qkvb_nvfp4(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]],
+                          device const float *vraw [[buffer(2)]], device const ushort *wq [[buffer(3)]],
+                          device const ushort *wk [[buffer(4)]], device float *q [[buffer(5)]],
+                          device float *gate [[buffer(6)]],
+                          device uchar *k4 [[buffer(7)]], device uchar *v4 [[buffer(8)]],
+                          constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
+  uint hd = p[0], heads = p[1], kvh = p[2], per = heads + 2u * kvh;
+  uint pp = t.y / per, ly = t.y - pp * per;
+  q4_qkv_one_nvfp4<false>(qraw + ulong(pp) * 2ul * heads * hd,
+                          kraw + ulong(pp) * kvh * hd,
+                          vraw + ulong(pp) * kvh * hd,
+                          wq, wk, q + ulong(pp) * heads * hd, nullptr,
+                          gate + ulong(pp) * heads * hd, k4, v4,
+                          ly, t.x, hd, heads, kvh, p[6], p[4] + pp,
+                          as_type<float>(p[3]), as_type<float>(p[5]), as_type<float>(p[7]), p[8]);
+}
+
+// Multi-slot batched decode QKV norm + RoPE + NVFP4 KV cache write across n slots.
+// Grid: gx = 32, gy = n * (heads + 2 * kvh), gw = 32. p = [hd, heads, kvh, eps, theta, max_pos, scale, R, n, pos0..pos7]
+kernel void q4_qkv_batch_nvfp4(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]],
+                               device const float *vraw [[buffer(2)]], device const ushort *wq [[buffer(3)]],
+                               device const ushort *wk [[buffer(4)]], device half *qh_all [[buffer(5)]],
+                               device float *gate [[buffer(6)]],
+                               device uchar *k0 [[buffer(7)]], device uchar *k1 [[buffer(8)]],
+                               device uchar *k2 [[buffer(9)]], device uchar *k3 [[buffer(10)]],
+                               device uchar *k4 [[buffer(11)]], device uchar *k5 [[buffer(12)]],
+                               device uchar *k6 [[buffer(13)]], device uchar *k7 [[buffer(14)]],
+                               device uchar *v0 [[buffer(15)]], device uchar *v1 [[buffer(16)]],
+                               device uchar *v2 [[buffer(17)]], device uchar *v3 [[buffer(18)]],
+                               device uchar *v4 [[buffer(19)]], device uchar *v5 [[buffer(20)]],
+                               device uchar *v6 [[buffer(21)]], device uchar *v7 [[buffer(22)]],
+                               constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
+  uint hd = p[0], heads = p[1], kvh = p[2], n = p[8], per = heads + 2u * kvh;
+  uint b_idx = t.y / per, ly = t.y - b_idx * per;
+  if (b_idx >= n) return;
+  uint pos_u = p[9u + b_idx];
+  device uchar *k_buf = (b_idx == 0u) ? k0 : (b_idx == 1u) ? k1 : (b_idx == 2u) ? k2 : (b_idx == 3u) ? k3
+                      : (b_idx == 4u) ? k4 : (b_idx == 5u) ? k5 : (b_idx == 6u) ? k6 : k7;
+  device uchar *v_buf = (b_idx == 0u) ? v0 : (b_idx == 1u) ? v1 : (b_idx == 2u) ? v2 : (b_idx == 3u) ? v3
+                      : (b_idx == 4u) ? v4 : (b_idx == 5u) ? v5 : (b_idx == 6u) ? v6 : v7;
+  q4_qkv_one_nvfp4<true>(qraw + ulong(b_idx) * 2ul * heads * hd,
+                         kraw + ulong(b_idx) * kvh * hd,
+                         vraw + ulong(b_idx) * kvh * hd,
+                         wq, wk, nullptr, qh_all + ulong(b_idx) * heads * hd,
+                         gate + ulong(b_idx) * heads * hd, k_buf, v_buf,
+                         ly, t.x, hd, heads, kvh, p[5], pos_u,
+                         as_type<float>(p[3]), as_type<float>(p[4]), as_type<float>(p[6]), p[7]);
+}
+
+// Single-slot decode FlashAttention segment pass over NVFP4 KV cache (reads float q directly).
+// Grid: gx = 32 * hpg * segs, gy = kvh, gw = 32 * hpg. p = [hpg, hd, pos, sg, max_pos, segs]
+kernel void q4_flseg_nvfp4(device const float *q [[buffer(0)]], device const uchar *k4 [[buffer(1)]],
+                           device const uchar *v4 [[buffer(2)]], device float *po [[buffer(3)]],
+                           device float *pm [[buffer(4)]], device float *ps [[buffer(5)]],
+                           constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  uint hpg = p[0], hd = p[1], pos = p[2], sg_sz = p[3], max_pos = p[4], segs = p[5];
+  uint seg = tg.x, kh = tg.y;
+  if (seg >= segs || sg >= hpg) return;
+  uint off = lane * 8u;
+  const device float *qh = q + (ulong(kh) * hpg + sg) * hd + off;
+  float4 q0 = ld4(qh);
+  float4 q1 = ld4(qh + 4u);
+  const device uchar *kbase = k4 + ulong(kh) * max_pos * Q4_NVFP4_ROW;
+  const device uchar *vbase = v4 + ulong(kh) * max_pos * Q4_NVFP4_ROW;
+  uint kb = seg * sg_sz;
+  uint kp_end = (kb <= pos) ? min(pos, kb + sg_sz - 1u) : 0u;
+  float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+  float mx = -INFINITY, sm = 0.0f;
+  if (kb <= pos) {
+    for (uint kp = kb; kp <= kp_end; kp++) {
+      q4_nvfp4_dot_acc(lane, kbase + ulong(kp) * Q4_NVFP4_ROW, vbase + ulong(kp) * Q4_NVFP4_ROW,
+                       q0, q1, acc0, acc1, mx, sm);
+    }
+  }
+  ulong slot = (ulong(kh) * segs + seg) * hpg + sg;
+  *(device packed_float4 *)(po + slot * hd + off) = packed_float4(acc0);
+  *(device packed_float4 *)(po + slot * hd + off + 4u) = packed_float4(acc1);
+  if (lane == 0u) {
+    pm[slot] = mx;
+    ps[slot] = sm;
+  }
+}
+
+// Multi-slot batched decode FlashAttention segment pass over NVFP4 KV caches across n slots.
+// Grid: gx = 32 * hpg * max_segs, gy = n * kvh, gw = 32 * hpg.
+// p = [hpg, hd, kvh, max_pos, max_segs, heads, n, pos0..pos7, sg0..sg7, segs0..segs7]
+kernel void q4_flseg_batch_nvfp4(device const half *qh_all [[buffer(0)]], device float *po_all [[buffer(1)]],
+                                 device float *pm_all [[buffer(2)]], device float *ps_all [[buffer(3)]],
+                                 device const uchar *k0 [[buffer(4)]], device const uchar *k1 [[buffer(5)]],
+                                 device const uchar *k2 [[buffer(6)]], device const uchar *k3 [[buffer(7)]],
+                                 device const uchar *k4 [[buffer(8)]], device const uchar *k5 [[buffer(9)]],
+                                 device const uchar *k6 [[buffer(10)]], device const uchar *k7 [[buffer(11)]],
+                                 device const uchar *v0 [[buffer(12)]], device const uchar *v1 [[buffer(13)]],
+                                 device const uchar *v2 [[buffer(14)]], device const uchar *v3 [[buffer(15)]],
+                                 device const uchar *v4 [[buffer(16)]], device const uchar *v5 [[buffer(17)]],
+                                 device const uchar *v6 [[buffer(18)]], device const uchar *v7 [[buffer(19)]],
+                                 constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  uint rows = p[0], hd = p[1], kvh = p[2], max_pos = p[3], max_segs = p[4], heads = p[5], n = p[6];
+  uint b_idx = tg.y / kvh;
+  uint kh = tg.y - b_idx * kvh;
+  uint seg = tg.x;
+  if (b_idx >= n || sg >= rows) return;
+  uint pos = p[7u + b_idx];
+  uint sg_sz = p[15u + b_idx];
+  uint segs = p[23u + b_idx];
+  if (seg >= segs) return;
+  const device uchar *k_buf = (b_idx == 0u) ? k0 : (b_idx == 1u) ? k1 : (b_idx == 2u) ? k2 : (b_idx == 3u) ? k3
+                            : (b_idx == 4u) ? k4 : (b_idx == 5u) ? k5 : (b_idx == 6u) ? k6 : k7;
+  const device uchar *v_buf = (b_idx == 0u) ? v0 : (b_idx == 1u) ? v1 : (b_idx == 2u) ? v2 : (b_idx == 3u) ? v3
+                            : (b_idx == 4u) ? v4 : (b_idx == 5u) ? v5 : (b_idx == 6u) ? v6 : v7;
+  uint off = lane * 8u;
+  const device half *qh = qh_all + ulong(b_idx) * heads * hd + (ulong(kh) * rows + sg) * hd + off;
+  float4 q0 = float4(*(const device packed_half4 *)(qh));
+  float4 q1 = float4(*(const device packed_half4 *)(qh + 4u));
+  const device uchar *kbase = k_buf + ulong(kh) * max_pos * Q4_NVFP4_ROW;
+  const device uchar *vbase = v_buf + ulong(kh) * max_pos * Q4_NVFP4_ROW;
+  uint kb = seg * sg_sz;
+  uint kp_end = (kb <= pos) ? min(pos, kb + sg_sz - 1u) : 0u;
+  float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+  float mx = -INFINITY, sm = 0.0f;
+  if (kb <= pos) {
+    for (uint kp = kb; kp <= kp_end; kp++) {
+      q4_nvfp4_dot_acc(lane, kbase + ulong(kp) * Q4_NVFP4_ROW, vbase + ulong(kp) * Q4_NVFP4_ROW,
+                       q0, q1, acc0, acc1, mx, sm);
+    }
+  }
+  ulong slot = ((ulong(b_idx) * kvh + kh) * max_segs + seg) * rows + sg;
+  *(device packed_float4 *)(po_all + slot * hd + off) = packed_float4(acc0);
+  *(device packed_float4 *)(po_all + slot * hd + off + 4u) = packed_float4(acc1);
+  if (lane == 0u) {
+    pm_all[slot] = mx;
+    ps_all[slot] = sm;
+  }
+}
+
+// Prefill causal FlashAttention over NVFP4 KV cache (4-query GQA warp-shared register kernel, zero qpermh/qperm).
+// Grid: gx = 32 * hpg, gy = ((n + 3) / 4) * kvh, gw = 32 * hpg. p = [n, hd, heads, kvh, p0, max_pos]
+kernel void q4_flash_nvfp4(device const float *q [[buffer(0)]], device const uchar *k4 [[buffer(1)]],
+                           device const uchar *v4 [[buffer(2)]], device float *out [[buffer(3)]],
+                           constant uint *p [[buffer(30)]], uint2 tgp [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  uint n = p[0], hd = p[1], heads = p[2], kvh = p[3], p0 = p[4], max_pos = p[5];
+  uint hpg = heads / kvh;
+  uint qblk = tgp.y / kvh, kh = tgp.y - qblk * kvh;
+  if (sg >= hpg) return;
+  uint h = kh * hpg + sg;
+  uint pp0 = qblk * 4u;
+  if (pp0 >= n) return;
+  uint off = lane * 8u;
+
+  float4 q0[4], q1[4], a0[4], a1[4];
+  float mx[4], sm[4];
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < 4u; r++) {
+    uint pp = pp0 + r;
+    if (pp < n) {
+      const device float *qh = q + ulong(pp * heads + h) * hd + off;
+      q0[r] = ld4(qh);
+      q1[r] = ld4(qh + 4u);
+    } else {
+      q0[r] = float4(0.0f);
+      q1[r] = float4(0.0f);
+    }
+    a0[r] = float4(0.0f);
+    a1[r] = float4(0.0f);
+    mx[r] = -INFINITY;
+    sm[r] = 0.0f;
+  }
+
+  const device uchar *kbase = k4 + ulong(kh) * max_pos * Q4_NVFP4_ROW;
+  const device uchar *vbase = v4 + ulong(kh) * max_pos * Q4_NVFP4_ROW;
+  uint last_pp = min(pp0 + 3u, n - 1u);
+  uint p_end = p0 + last_pp;
+
+  for (uint kp = 0u; kp <= p_end; kp++) {
+    const device uchar *krow = kbase + ulong(kp) * Q4_NVFP4_ROW;
+    uint kw = ((const device uint *)krow)[lane];
+    float ksc = float(q4_e4m3_to_h(krow[128u + (lane >> 1u)]));
+    half4 kh0, kh1;
+    q4_deq8_fp4_raw(kw, kh0, kh1);
+    float4 kf0 = float4(kh0);
+    float4 kf1 = float4(kh1);
+
+    const device uchar *vrow = vbase + ulong(kp) * Q4_NVFP4_ROW;
+    uint vw = ((const device uint *)vrow)[lane];
+    float vsc = float(q4_e4m3_to_h(vrow[128u + (lane >> 1u)]));
+    half4 vh0, vh1;
+    q4_deq8_fp4_raw(vw, vh0, vh1);
+    float4 vf0 = float4(vh0) * vsc;
+    float4 vf1 = float4(vh1) * vsc;
+
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 4u; r++) {
+      uint pp = pp0 + r;
+      if (pp < n && kp <= p0 + pp) {
+        float part = (dot(q0[r], kf0) + dot(q1[r], kf1)) * ksc;
+        float sc = simd_sum(part);
+        float nm = max(mx[r], sc);
+        float alpha = isinf(mx[r]) ? 0.0f : exp(mx[r] - nm);
+        float beta = exp(sc - nm);
+        sm[r] = sm[r] * alpha + beta;
+        mx[r] = nm;
+        a0[r] = a0[r] * alpha + beta * vf0;
+        a1[r] = a1[r] * alpha + beta * vf1;
+      }
+    }
+  }
+
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < 4u; r++) {
+    uint pp = pp0 + r;
+    if (pp < n) {
+      float inv = 1.0f / sm[r];
+      device float *oh = out + ulong(pp * heads + h) * hd + off;
+      *(device packed_float4 *)(oh) = packed_float4(a0[r] * inv);
+      *(device packed_float4 *)(oh + 4u) = packed_float4(a1[r] * inv);
+    }
+  }
+}
+
+// Single-token QSA sparse attention over NVFP4 KV cache.
+// Grid: gx = 32, gy = heads, gw = 32. p = [hd, heads, kvh, max_pos, K, cr, pos]
+kernel void q4_qsa_attend_nvfp4(device const float *q [[buffer(0)]], device const uchar *k4 [[buffer(1)]],
+                                device const uchar *v4 [[buffer(2)]], device const uint *sel_blk [[buffer(3)]],
+                                device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
+                                uint2 t [[thread_position_in_grid]]) {
+  uint hd = p[0], heads = p[1], kvh = p[2], max_pos = p[3], K = p[4], cr = p[5], pos = p[6];
+  uint h = t.y, kh = h / (heads / kvh), lane = t.x, off = lane * 8u;
+  const device float *qh = q + ulong(h) * hd + off;
+  float4 q0 = ld4(qh);
+  float4 q1 = ld4(qh + 4u);
+  const device uchar *kbase = k4 + ulong(kh) * max_pos * Q4_NVFP4_ROW;
+  const device uchar *vbase = v4 + ulong(kh) * max_pos * Q4_NVFP4_ROW;
+  float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+  float mx = -INFINITY, sm = 0.0f;
+  uint n_complete = (pos + 1u) / cr;
+  uint tail_start = n_complete * cr;
+  uint n_tail = pos + 1u - tail_start;
+  uint k_tot = K * cr;
+  uint total = k_tot + n_tail;
+  for (uint idx = 0u; idx < total; idx++) {
+    uint kp = idx < k_tot ? sel_blk[idx / cr] * cr + (idx % cr) : tail_start + (idx - k_tot);
+    q4_nvfp4_dot_acc(lane, kbase + ulong(kp) * Q4_NVFP4_ROW, vbase + ulong(kp) * Q4_NVFP4_ROW,
+                     q0, q1, acc0, acc1, mx, sm);
+  }
+  float inv = 1.0f / sm;
+  device float *oh = out + ulong(h) * hd + off;
+  *(device packed_float4 *)(oh) = packed_float4(acc0 * inv);
+  *(device packed_float4 *)(oh + 4u) = packed_float4(acc1 * inv);
+}
+
+// Batched QSA sparse prefill attention over NVFP4 KV cache.
+// Grid: gx = 32 * hpg, gy = n * kvh, gw = 32 * hpg. p = [hd, heads, kvh, max_pos, K, cr, p0, budget]
+kernel void q4_qsa_attend_b_nvfp4(device const float *q [[buffer(0)]], device const uchar *k4 [[buffer(1)]],
+                                  device const uchar *v4 [[buffer(2)]], device const uint *sel_blk [[buffer(3)]],
+                                  device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
+                                  uint2 tgp [[threadgroup_position_in_grid]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+  uint hd = p[0], heads = p[1], kvh = p[2], max_pos = p[3], K = p[4], cr = p[5], p0 = p[6], budget = p[7];
+  uint hpg = heads / kvh;
+  uint pp = tgp.y / kvh, kh = tgp.y % kvh;
+  uint h = kh * hpg + sg;
+  if (sg >= hpg) return;
+  uint pos = p0 + pp, off = lane * 8u;
+  const device float *qh = q + ulong(pp * heads + h) * hd + off;
+  float4 q0 = ld4(qh);
+  float4 q1 = ld4(qh + 4u);
+  const device uchar *kbase = k4 + ulong(kh) * max_pos * Q4_NVFP4_ROW;
+  const device uchar *vbase = v4 + ulong(kh) * max_pos * Q4_NVFP4_ROW;
+  float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+  float mx = -INFINITY, sm = 0.0f;
+  if (pos + 1u <= budget) {
+    for (uint kp = 0u; kp <= pos; kp++) {
+      q4_nvfp4_dot_acc(lane, kbase + ulong(kp) * Q4_NVFP4_ROW, vbase + ulong(kp) * Q4_NVFP4_ROW,
+                       q0, q1, acc0, acc1, mx, sm);
+    }
+  } else {
+    const device uint *sb = sel_blk + ulong(pp) * K;
+    uint n_complete = (pos + 1u) / cr;
+    uint tail_start = n_complete * cr;
+    uint n_tail = pos + 1u - tail_start;
+    uint k_tot = K * cr;
+    uint total = k_tot + n_tail;
+    for (uint idx = 0u; idx < total; idx++) {
+      uint kp = idx < k_tot ? sb[idx / cr] * cr + (idx % cr) : tail_start + (idx - k_tot);
+      q4_nvfp4_dot_acc(lane, kbase + ulong(kp) * Q4_NVFP4_ROW, vbase + ulong(kp) * Q4_NVFP4_ROW,
+                       q0, q1, acc0, acc1, mx, sm);
+    }
+  }
+  float inv = 1.0f / sm;
+  device float *oh = out + ulong(pp * heads + h) * hd + off;
+  *(device packed_float4 *)(oh) = packed_float4(acc0 * inv);
+  *(device packed_float4 *)(oh + 4u) = packed_float4(acc1 * inv);
+}
+
+// QSA sparse indexer with FP8 E4M3 + per-row float scale (132 B/row vs 256 B/row FP16).
+kernel void q4_qsa_qk_fp8(device const float *qk_raw [[buffer(0)]], device const ushort *qn [[buffer(1)]],
+                          device const ushort *kn [[buffer(2)]], device float *q_idx [[buffer(3)]],
+                          device uchar *idx_k [[buffer(4)]], device uchar *idx_bk [[buffer(5)]],
+                          constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
+  uint D = p[0], nq = p[1], p0 = p[2], R = p[4], hf = R >> 1;
+  uint stride = nq + 1u;
+  uint pp = t.y / stride, h = t.y % stride;
+  uint pos = p0 + pp;
+  const device float *v = qk_raw + ulong(pp * stride + h) * D;
+  if (h < nq) {
+    float ss = 0.0f;
+    for (uint i = t.x; i < D; i += 32u) ss += v[i] * v[i];
+    float r = rsqrt(simd_sum(ss) / float(D) + as_type<float>(p[6]));
+    device float *o = q_idx + ulong(pp * nq + h) * D;
+    for (uint i = t.x; i < D; i += 32u) {
+      float val = v[i] * r * bf(qn[i]);
+      if (i < R) {
+        uint lo = i < hf ? i : i - hf;
+        float a = v[lo] * r * bf(qn[lo]), b = v[lo + hf] * r * bf(qn[lo + hf]);
+        float ang = float(pos) * pow(as_type<float>(p[5]), -float(lo) / float(hf));
+        float cs = cos(ang), sn = sin(ang);
+        val = i < hf ? a * cs - b * sn : a * sn + b * cs;
+      }
+      o[i] = val;
+    }
+  } else if (D == 128u) {
+    float4 kv = float4(v[t.x], v[t.x + 32u], v[t.x + 64u], v[t.x + 96u]);
+    q4_pack4_fp8(idx_k + ulong(pos) * Q4_FP8_IDX_ROW, t.x, kv);
+  }
+}
+
+kernel void q4_qsa_bk_fp8(device const uchar *idx_k [[buffer(0)]], device const ushort *kn [[buffer(1)]],
+                          device uchar *idx_bk [[buffer(2)]], constant uint *p [[buffer(30)]],
+                          uint2 t [[thread_position_in_grid]]) {
+  uint D = p[0], pos = p[1] + t.y, R = p[2], hf = R >> 1, cr = p[5], lane = t.x;
+  if (D != 128u) return;
+  float p0v = 0.0f, p1v = 0.0f, p2v = 0.0f, p3v = 0.0f;
+  for (uint j = 0u; j < cr; j++) {
+    int at = int(pos) - int(cr - 1u) + int(j);
+    if (at >= 0) {
+      const device uchar *kr = idx_k + ulong(at) * Q4_FP8_IDX_ROW;
+      float sc = ((const device float *)(kr + 128u))[0];
+      p0v += float(q4_e4m3_to_h(kr[lane])) * sc;
+      p1v += float(q4_e4m3_to_h(kr[lane + 32u])) * sc;
+      p2v += float(q4_e4m3_to_h(kr[lane + 64u])) * sc;
+      p3v += float(q4_e4m3_to_h(kr[lane + 96u])) * sc;
+    }
+  }
+  float inv_cr = 1.0f / float(cr);
+  p0v *= inv_cr; p1v *= inv_cr; p2v *= inv_cr; p3v *= inv_cr;
+  float ss = p0v * p0v + p1v * p1v + p2v * p2v + p3v * p3v;
+  float r = rsqrt(simd_sum(ss) / float(D) + as_type<float>(p[4]));
+  float off = float(int(pos) - int(cr - 1u));
+  float a = p0v * r * bf(kn[lane]);
+  float b = p1v * r * bf(kn[lane + 32u]);
+  float ang = off * pow(as_type<float>(p[3]), -float(lane) / float(hf));
+  float cs = cos(ang), sn = sin(ang);
+  float4 outv = float4(a * cs - b * sn, a * sn + b * cs,
+                       p2v * r * bf(kn[lane + 64u]), p3v * r * bf(kn[lane + 96u]));
+  q4_pack4_fp8(idx_bk + ulong(pos) * Q4_FP8_IDX_ROW, lane, outv);
+}
+
+kernel void q4_qsa_score_fp8(device const float *q_idx [[buffer(0)]], device const uchar *idx_bk [[buffer(1)]],
+                             device float *bscores [[buffer(2)]], constant uint *p [[buffer(30)]],
+                             uint2 t [[thread_position_in_grid]]) {
+  uint D = p[0], nq = p[1], cr = p[2], blk = t.y, lane = t.x;
+  if (D != 128u) return;
+  const device uchar *bk = idx_bk + ulong(blk * cr + (cr - 1u)) * Q4_FP8_IDX_ROW;
+  float sc = ((const device float *)(bk + 128u))[0];
+  float4 bv = float4(float(q4_e4m3_to_h(bk[lane])),
+                     float(q4_e4m3_to_h(bk[lane + 32u])),
+                     float(q4_e4m3_to_h(bk[lane + 64u])),
+                     float(q4_e4m3_to_h(bk[lane + 96u]))) * sc;
+  float tot = 0.0f;
+  for (uint h = 0u; h < nq; h++) {
+    const device float *qh = q_idx + ulong(h) * D;
+    float4 qv = float4(qh[lane], qh[lane + 32u], qh[lane + 64u], qh[lane + 96u]);
+    float d = simd_sum(dot(qv, bv));
+    tot += max(d, 0.0f);
+  }
+  if (lane == 0u) bscores[blk] = tot;
+}
+
+kernel void q4_qsa_score_b_fp8(device const float *q_idx [[buffer(0)]], device const uchar *idx_bk [[buffer(1)]],
+                               device float *bscores [[buffer(2)]], constant uint *p [[buffer(30)]],
+                               uint2 t [[thread_position_in_grid]]) {
+  uint D = p[0], nq = p[1], cr = p[2], p0 = p[3], nb_max = p[4];
+  uint pp = t.y, blk = t.x >> 5, lane = t.x & 31u;
+  uint pos = p0 + pp;
+  uint nb = (pos + 1u) / cr;
+  if (blk >= nb) {
+    if (lane == 0u) bscores[ulong(pp) * nb_max + blk] = -1e30f;
+    return;
+  }
+  if (D != 128u) return;
+  const device uchar *bk = idx_bk + ulong(blk * cr + (cr - 1u)) * Q4_FP8_IDX_ROW;
+  float sc = ((const device float *)(bk + 128u))[0];
+  float4 bv = float4(float(q4_e4m3_to_h(bk[lane])),
+                     float(q4_e4m3_to_h(bk[lane + 32u])),
+                     float(q4_e4m3_to_h(bk[lane + 64u])),
+                     float(q4_e4m3_to_h(bk[lane + 96u]))) * sc;
+  const device float *qb = q_idx + ulong(pp) * nq * D;
+  float tot = 0.0f;
+  for (uint h = 0u; h < nq; h++) {
+    const device float *qh = qb + ulong(h) * D;
+    float4 qv = float4(qh[lane], qh[lane + 32u], qh[lane + 64u], qh[lane + 96u]);
+    float d = simd_sum(dot(qv, bv));
+    tot += max(d, 0.0f);
+  }
+  if (lane == 0u) bscores[ulong(pp) * nb_max + blk] = tot;
+}

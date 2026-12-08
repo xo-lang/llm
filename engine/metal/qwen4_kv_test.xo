@@ -1,0 +1,630 @@
+// Real-GPU NVFP4 (FP4 E2M1 + block-16 FP8 E4M3) KV cache & FP8 QSA indexer
+// kernel parity tests against the FP16 Metal 4 reference kernels.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+fn q4t_src() -> Str {
+  "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
+}
+
+fn q4t_read_f32(buf: Int, count: Int) -> List[Float] {
+  let raw = mg.xg_read_at(buf, 0, count * 4)
+  let v = raw.view[Float32]()
+  var out: List[Float] = []
+  for i in 0..count {
+    out.push(Float(v[i]))
+  }
+  out
+}
+
+fn q4t_free_all(handles: List[Int]) {
+  for h in handles {
+    if h != 0 { mg.xg_free(h) }
+  }
+}
+
+fn q4t_stats(a: List[Float], b: List[Float]) -> (Float, Float, Float, Int) {
+  var dot_ab = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var mx = 0.0
+  var sum_abs = 0.0
+  var nans = 0
+  for i in 0..a.len() {
+    let x = a[i]
+    let y = b[i]
+    if x.is_nan() || y.is_nan() || x.is_inf() || y.is_inf() {
+      nans += 1
+      continue
+    }
+    let d = (x - y).abs()
+    if d > mx { mx = d }
+    sum_abs += d
+    dot_ab += x * y
+    na += x * x
+    nb += y * y
+  }
+  let denom = na.sqrt() * nb.sqrt()
+  let cos = if nans > 0 { -1.0 } else if denom > 0.0 { dot_ab / denom } else { 0.0 }
+  let mean_abs = if nans > 0 { 999999.0 } else if a.is_empty() { 0.0 } else { sum_abs / Float(a.len()) }
+  if nans > 0 { mx = 999999.0 }
+  (cos, mean_abs, mx, nans)
+}
+
+fn q4t_vec(n: Int, seed: Int, amp: Float) -> List[Float] {
+  var out: List[Float] = []
+  var x = seed
+  for i in 0..n {
+    x = (x * 1103515245 + 12345 + i * 7) % 2147483648
+    let v = (Float(x % 2001 - 1000) / 1000.0) * amp
+    out.push(v)
+  }
+  out
+}
+
+fn q4t_weights(n: Int, seed: Int) -> List[Float] {
+  var out: List[Float] = []
+  var x = seed
+  for _i in 0..n {
+    x = (x * 1664525 + 1013904223) % 2147483648
+    out.push(0.5 + Float(x % 1001) / 1000.0)
+  }
+  out
+}
+
+test "nvfp4 single-token qkv + multi-segment flseg matches fp16 reference with bit-exact gates" {
+  let src = q4t_src()
+  let k_q35qkv = mk_kernel(src, "q35qkv") ?? e => { expect(e) == ""; return }
+  let k_toh = mk_kernel(src, "qwtoh") ?? e => { expect(e) == ""; return }
+  let k_flseg16 = mk_kernel(src, "q35flseg") ?? e => { expect(e) == ""; return }
+  let k_flmerge = mk_kernel(src, "qwflmerge") ?? e => { expect(e) == ""; return }
+  let k_qkv4 = mk_kernel(src, "q4_qkv_nvfp4") ?? e => { expect(e) == ""; return }
+  let k_flseg4 = mk_kernel(src, "q4_flseg_nvfp4") ?? e => { expect(e) == ""; return }
+
+  let heads = 16
+  let kvh = 2
+  let hd = 256
+  let hpg = heads / kvh
+  let qw = heads * hd
+  let rot = 64
+  let max_pos = 512 // q35flseg reads 256-row tensor tiles
+  let n_pos = 320 // > 256 -> exercises 2 segments + qwflmerge
+  let eps = fbits(0.000001)
+  let theta = fbits(10000000.0)
+  let scale = fbits(1.0 / Float(hd).sqrt())
+  let none: List[UInt32] = []
+
+  let b_wq = mg.xg_buffer(q35t_bf16s(q4t_weights(hd, 11)))
+  let b_wk = mg.xg_buffer(q35t_bf16s(q4t_weights(hd, 29)))
+  let b_qraw = mg.xg_alloc(2 * qw * 4)
+  let b_kraw = mg.xg_alloc(kvh * hd * 4)
+  let b_vraw = mg.xg_alloc(kvh * hd * 4)
+  let b_q16 = mg.xg_alloc(qw * 4)
+  let b_qh16 = mg.xg_alloc(qw * 2)
+  let b_q4 = mg.xg_alloc(qw * 4)
+  let b_g16 = mg.xg_alloc(qw * 4)
+  let b_g4 = mg.xg_alloc(qw * 4)
+  let b_k16 = mg.xg_alloc(kvh * max_pos * hd * 2)
+  let b_v16 = mg.xg_alloc(kvh * max_pos * hd * 2)
+  mg.xg_zero(b_k16)
+  mg.xg_zero(b_v16)
+  let b_k4 = mg.xg_alloc(kvh * max_pos * 144)
+  let b_v4 = mg.xg_alloc(kvh * max_pos * 144)
+  let b_fpo = mg.xg_alloc(2 * qw * 4)
+  let b_fpm = mg.xg_alloc(2 * heads * 4)
+  let b_fps = mg.xg_alloc(2 * heads * 4)
+  let b_att16 = mg.xg_alloc(qw * 4)
+  let b_att4 = mg.xg_alloc(qw * 4)
+
+  let qkv_per = heads + 2 * kvh
+  for pos in 0..n_pos {
+    let qr = q35t_f32s(q4t_vec(2 * qw, 100 + pos * 31, 0.8))
+    let kr = q35t_f32s(q4t_vec(kvh * hd, 200 + pos * 37, 0.9))
+    let vr = q35t_f32s(q4t_vec(kvh * hd, 300 + pos * 41, 1.2))
+    mg.xg_write_at(b_qraw, 0, qr)
+    mg.xg_write_at(b_kraw, 0, kr)
+    mg.xg_write_at(b_vraw, 0, vr)
+    mg.xg_begin()
+    run(k_q35qkv, [b_qraw, b_kraw, b_vraw, b_wq, b_wk, b_q16, b_g16, b_k16, b_v16], qkv_per, [u(hd), u(heads), u(kvh), eps, u(pos), theta, u(max_pos), scale, u(rot)])
+    run(k_qkv4, [b_qraw, b_kraw, b_vraw, b_wq, b_wk, b_q4, b_g4, b_k4, b_v4], qkv_per, [u(hd), u(heads), u(kvh), eps, u(pos), theta, u(max_pos), scale, u(rot)])
+    expect(mg.xg_commit()) >= 0
+  }
+
+  let pos = n_pos - 1
+  let sg = 256
+  let segs = pos / sg + 1
+  expect(segs) == 2
+
+  mg.xg_begin()
+  run_plain(k_toh, [b_q16, b_qh16], qw / 4, none)
+  let _f16 = kadd(k_flseg16, [b_qh16, b_k16, b_v16, b_fpo, b_fpm, b_fps], 128 * segs, kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(max_pos * hd), u(segs)])
+  run_plain(k_flmerge, [b_fpo, b_fpm, b_fps, b_att16], qw / 4, [u(heads), u(hd), u(hpg), u(segs)])
+  expect(mg.xg_commit()) >= 0
+
+  mg.xg_begin()
+  let _f4 = kadd(k_flseg4, [b_q4, b_k4, b_v4, b_fpo, b_fpm, b_fps], 32 * hpg * segs, kvh, 32 * hpg, [u(hpg), u(hd), u(pos), u(sg), u(max_pos), u(segs)])
+  run_plain(k_flmerge, [b_fpo, b_fpm, b_fps, b_att4], qw / 4, [u(heads), u(hd), u(hpg), u(segs)])
+  expect(mg.xg_commit()) >= 0
+
+  let q16 = q4t_read_f32(b_q16, qw)
+  let q4 = q4t_read_f32(b_q4, qw)
+  let (q_cos, _, q_max, q_nans) = q4t_stats(q16, q4)
+  expect(q_nans) == 0
+  expect(q_max) < 0.0001
+  expect(q_cos) > 0.99999
+
+  let g16 = q4t_read_f32(b_g16, qw)
+  let g4 = q4t_read_f32(b_g4, qw)
+  let (g_cos, _, g_max, g_nans) = q4t_stats(g16, g4)
+  expect(g_nans) == 0
+  expect(g_max) == 0.0
+  expect(g_cos) == 1.0
+
+  let att16 = q4t_read_f32(b_att16, qw)
+  let att4 = q4t_read_f32(b_att4, qw)
+  let (cos, mean_abs, max_abs, nans) = q4t_stats(att16, att4)
+  expect(nans) == 0
+  expect(cos) > 0.985
+  expect(mean_abs) < 0.02
+  expect(max_abs) < 0.12
+
+  q4t_free_all([b_wq, b_wk, b_qraw, b_kraw, b_vraw, b_q16, b_qh16, b_q4, b_g16, b_g4, b_k16, b_v16, b_k4, b_v4, b_fpo, b_fpm, b_fps, b_att16, b_att4])
+}
+
+test "nvfp4 batched prefill q4_qkvb_nvfp4 + q4_flash_nvfp4 matches fp16 causal TensorOps flash attention" {
+  let src = q4t_src()
+  let k_qkvb16 = mk_kernel(src, "q35qkvb") ?? e => { expect(e) == ""; return }
+  let k_flash16 = mk_kernel(src, "q35flash") ?? e => { expect(e) == ""; return }
+  let k_qkvb4 = mk_kernel(src, "q4_qkvb_nvfp4") ?? e => { expect(e) == ""; return }
+  let k_flash4 = mk_kernel(src, "q4_flash_nvfp4") ?? e => { expect(e) == ""; return }
+  let k_qpermh = mk_kernel(src, "qwqpermh") ?? e => { expect(e) == ""; return }
+  let k_qperm = mk_kernel(src, "qperm") ?? e => { expect(e) == ""; return }
+
+  let heads = 16
+  let kvh = 2
+  let hd = 256
+  let hpg = heads / kvh
+  let qw = heads * hd
+  let rot = 64
+  let max_pos = 256 // q35flash reads 256-row tensor tiles
+  let p_pre = 15
+  let n = 70 // > 2 * K_TILE(32), partial tail tile + non-zero p0 causal mask
+  let eps = fbits(0.000001)
+  let theta = fbits(10000000.0)
+  let scale = fbits(1.0 / Float(hd).sqrt())
+
+  let b_wq = mg.xg_buffer(q35t_bf16s(q4t_weights(hd, 51)))
+  let b_wk = mg.xg_buffer(q35t_bf16s(q4t_weights(hd, 73)))
+  let b_k16 = mg.xg_alloc(kvh * max_pos * hd * 2)
+  let b_v16 = mg.xg_alloc(kvh * max_pos * hd * 2)
+  mg.xg_zero(b_k16)
+  mg.xg_zero(b_v16)
+  let b_k4 = mg.xg_alloc(kvh * max_pos * 144)
+  let b_v4 = mg.xg_alloc(kvh * max_pos * 144)
+
+  // Prefix of 15 tokens first
+  let pre_qr = mg.xg_buffer(q35t_f32s(q4t_vec(p_pre * 2 * qw, 501, 0.75)))
+  let pre_kr = mg.xg_buffer(q35t_f32s(q4t_vec(p_pre * kvh * hd, 601, 0.9)))
+  let pre_vr = mg.xg_buffer(q35t_f32s(q4t_vec(p_pre * kvh * hd, 701, 1.1)))
+  let pre_q = mg.xg_alloc(p_pre * qw * 4)
+  let pre_g = mg.xg_alloc(p_pre * qw * 4)
+  mg.xg_begin()
+  run(k_qkvb16, [pre_qr, pre_kr, pre_vr, b_wq, b_wk, pre_q, pre_g, b_k16, b_v16], p_pre * (heads + 2 * kvh), [u(hd), u(heads), u(kvh), eps, u(0), theta, u(max_pos), scale, u(rot)])
+  run(k_qkvb4, [pre_qr, pre_kr, pre_vr, b_wq, b_wk, pre_q, pre_g, b_k4, b_v4], p_pre * (heads + 2 * kvh), [u(hd), u(heads), u(kvh), eps, u(0), theta, u(max_pos), scale, u(rot)])
+  expect(mg.xg_commit()) >= 0
+
+  // Second chunk: n=70 starting at p0=15
+  let b_qr = mg.xg_buffer(q35t_f32s(q4t_vec(n * 2 * qw, 809, 0.85)))
+  let b_kr = mg.xg_buffer(q35t_f32s(q4t_vec(n * kvh * hd, 907, 0.95)))
+  let b_vr = mg.xg_buffer(q35t_f32s(q4t_vec(n * kvh * hd, 1009, 1.3)))
+  let b_q = mg.xg_alloc(n * qw * 4)
+  let b_qh = mg.xg_alloc(n * qw * 2)
+  let b_g = mg.xg_alloc(n * qw * 4)
+  let b_out16 = mg.xg_alloc(n * qw * 4)
+  let b_out4 = mg.xg_alloc(n * qw * 4)
+
+  let blk = n * hpg
+  let ta = (blk + 31) / 32
+
+  mg.xg_begin()
+  run(k_qkvb16, [b_qr, b_kr, b_vr, b_wq, b_wk, b_q, b_g, b_k16, b_v16], n * (heads + 2 * kvh), [u(hd), u(heads), u(kvh), eps, u(p_pre), theta, u(max_pos), scale, u(rot)])
+  run_plain(k_qpermh, [b_q, b_qh], n * qw, [u(n), u(heads), u(kvh), u(hd), u(0)])
+  let _f16 = kadd(k_flash16, [b_qh, b_k16, b_v16, b_q], 128, kvh * ta, 128, [u(blk), u(hd), u(hpg), u(p_pre), u(ta), u(max_pos * hd), u(0)])
+  run_plain(k_qperm, [b_q, b_out16], n * qw, [u(n), u(heads), u(kvh), u(hd), u(1)])
+  expect(mg.xg_commit()) >= 0
+
+  mg.xg_begin()
+  run(k_qkvb4, [b_qr, b_kr, b_vr, b_wq, b_wk, b_q, b_g, b_k4, b_v4], n * (heads + 2 * kvh), [u(hd), u(heads), u(kvh), eps, u(p_pre), theta, u(max_pos), scale, u(rot)])
+  let qblks = (n + 3) / 4
+  let _f4 = kadd(k_flash4, [b_q, b_k4, b_v4, b_out4], 32 * hpg, qblks * kvh, 32 * hpg, [u(n), u(hd), u(heads), u(kvh), u(p_pre), u(max_pos)])
+  expect(mg.xg_commit()) >= 0
+
+  let out16 = q4t_read_f32(b_out16, n * qw)
+  let out4 = q4t_read_f32(b_out4, n * qw)
+  let (cos, mean_abs, max_abs, nans) = q4t_stats(out16, out4)
+  expect(nans) == 0
+  expect(cos) > 0.985
+  expect(mean_abs) < 0.02
+  expect(max_abs) < 0.25
+
+  q4t_free_all([b_wq, b_wk, b_k16, b_v16, b_k4, b_v4, pre_qr, pre_kr, pre_vr, pre_q, pre_g, b_qr, b_kr, b_vr, b_q, b_qh, b_g, b_out16, b_out4])
+}
+
+test "nvfp4 8-slot batched decode q4_qkv_batch_nvfp4 + q4_flseg_batch_nvfp4 matches single-slot step parity" {
+  let src = q4t_src()
+  let k_qkv1 = mk_kernel(src, "q4_qkv_nvfp4") ?? e => { expect(e) == ""; return }
+  let k_flseg1 = mk_kernel(src, "q4_flseg_nvfp4") ?? e => { expect(e) == ""; return }
+  let k_flm1 = mk_kernel(src, "qwflmerge") ?? e => { expect(e) == ""; return }
+  let k_qkvb = mk_kernel(src, "q4_qkv_batch_nvfp4") ?? e => { expect(e) == ""; return }
+  let k_flsegb = mk_kernel(src, "q4_flseg_batch_nvfp4") ?? e => { expect(e) == ""; return }
+  let k_flmb = mk_kernel(src, "q4_flmerge_batch") ?? e => { expect(e) == ""; return }
+
+  let heads = 16
+  let kvh = 2
+  let hd = 256
+  let hpg = heads / kvh
+  let qw = heads * hd
+  let rot = 64
+  let n_slots = 8
+  // Heterogeneous lengths crossing sg=256 and sg=512 boundaries
+  let poss = [0, 17, 255, 256, 300, 511, 6144, 6200]
+  let max_pos = 6400
+  let eps = fbits(0.000001)
+  let theta = fbits(10000000.0)
+  let scale = fbits(1.0 / Float(hd).sqrt())
+
+  let b_wq = mg.xg_buffer(q35t_bf16s(q4t_weights(hd, 113)))
+  let b_wk = mg.xg_buffer(q35t_bf16s(q4t_weights(hd, 131)))
+
+  var ks_single: List[Int] = []
+  var vs_single: List[Int] = []
+  var ks_batch: List[Int] = []
+  var vs_batch: List[Int] = []
+  for _s in 0..n_slots {
+    let ks = mg.xg_alloc(kvh * max_pos * 144)
+    let vs = mg.xg_alloc(kvh * max_pos * 144)
+    let kb = mg.xg_alloc(kvh * max_pos * 144)
+    let vb = mg.xg_alloc(kvh * max_pos * 144)
+    // Fill prefix KV history cleanly up to max_pos with deterministic pattern via q4_qkv_nvfp4 or shared prefix?
+    // Populate actual K/V via q4_qkv_nvfp4 only for used positions in each slot using xg_copy on shared donor!
+    ks_single.push(ks)
+    vs_single.push(vs)
+    ks_batch.push(kb)
+    vs_batch.push(vb)
+  }
+  // Populate donor KV buffer for positions 0..6199 once, then GPU-copy per slot!
+  let b_qr1 = mg.xg_alloc(2 * qw * 4)
+  let b_kr1 = mg.xg_alloc(kvh * hd * 4)
+  let b_vr1 = mg.xg_alloc(kvh * hd * 4)
+  let b_q1 = mg.xg_alloc(qw * 4)
+  let b_g1 = mg.xg_alloc(qw * 4)
+  // Fill random-by-step for 32 positions and loop across 6200 rows so all slots share realistic non-trivial NVFP4 blocks
+  let qkvb = mk_kernel(src, "q4_qkvb_nvfp4") ?? e => { expect(e) == ""; return }
+  let chunk_n = 32
+  let b_qr_c = mg.xg_buffer(q35t_f32s(q4t_vec(chunk_n * 2 * qw, 401, 0.8)))
+  let b_kr_c = mg.xg_buffer(q35t_f32s(q4t_vec(chunk_n * kvh * hd, 402, 0.85)))
+  let b_vr_c = mg.xg_buffer(q35t_f32s(q4t_vec(chunk_n * kvh * hd, 403, 1.1)))
+  let b_q_c = mg.xg_alloc(chunk_n * qw * 4)
+  let b_g_c = mg.xg_alloc(chunk_n * qw * 4)
+  var p_fill = 0
+  while p_fill < 6200 {
+    let take = if p_fill + chunk_n <= max_pos { chunk_n } else { max_pos - p_fill }
+    mg.xg_begin()
+    run(qkvb, [b_qr_c, b_kr_c, b_vr_c, b_wq, b_wk, b_q_c, b_g_c, ks_single[0], vs_single[0]], take * (heads + 2 * kvh), [u(hd), u(heads), u(kvh), eps, u(p_fill), theta, u(max_pos), scale, u(rot)])
+    expect(mg.xg_commit()) >= 0
+    p_fill += chunk_n
+  }
+  for s in 0..n_slots {
+    if s > 0 {
+      mg.xg_copy(ks_single[s], ks_single[0], kvh * max_pos * 144)
+      mg.xg_copy(vs_single[s], vs_single[0], kvh * max_pos * 144)
+    }
+    mg.xg_copy(ks_batch[s], ks_single[0], kvh * max_pos * 144)
+    mg.xg_copy(vs_batch[s], vs_single[0], kvh * max_pos * 144)
+  }
+
+  // Step inputs for each of 8 slots
+  let b_qr_b = mg.xg_buffer(q35t_f32s(q4t_vec(n_slots * 2 * qw, 701, 0.9)))
+  let b_kr_b = mg.xg_buffer(q35t_f32s(q4t_vec(n_slots * kvh * hd, 702, 0.95)))
+  let b_vr_b = mg.xg_buffer(q35t_f32s(q4t_vec(n_slots * kvh * hd, 703, 1.25)))
+  let b_qh_all = mg.xg_alloc(n_slots * qw * 2)
+  let b_g_b = mg.xg_alloc(n_slots * qw * 4)
+  let max_segs = max_pos / 256 + 2
+  let b_fpo_b = mg.xg_alloc(n_slots * max_segs * qw * 4)
+  let b_fpm_b = mg.xg_alloc(n_slots * max_segs * heads * 4)
+  let b_fps_b = mg.xg_alloc(n_slots * max_segs * heads * 4)
+  let b_att_b = mg.xg_alloc(n_slots * qw * 4)
+
+  var sg8: List[UInt32] = []
+  var segs8: List[UInt32] = []
+  var ms = 1
+  for s in 0..n_slots {
+    let pi = poss[s]
+    let sgi = if pi < 6144 { 256 } else { 512 }
+    let nsi = pi / sgi + 1
+    if nsi > ms { ms = nsi }
+    sg8.push(u(sgi))
+    segs8.push(u(nsi))
+  }
+  let qkv_ps: List[UInt32] = [u(hd), u(heads), u(kvh), eps, theta, u(max_pos), scale, u(rot), u(n_slots), u(poss[0]), u(poss[1]), u(poss[2]), u(poss[3]), u(poss[4]), u(poss[5]), u(poss[6]), u(poss[7])]
+  let fls_ps: List[UInt32] = [u(hpg), u(hd), u(kvh), u(max_pos), u(ms), u(heads), u(n_slots), u(poss[0]), u(poss[1]), u(poss[2]), u(poss[3]), u(poss[4]), u(poss[5]), u(poss[6]), u(poss[7]), sg8[0], sg8[1], sg8[2], sg8[3], sg8[4], sg8[5], sg8[6], sg8[7], segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
+  let flm_ps: List[UInt32] = [u(heads), u(hd), u(hpg), u(ms), u(n_slots), segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
+
+  mg.xg_begin()
+  run(k_qkvb, [b_qr_b, b_kr_b, b_vr_b, b_wq, b_wk, b_qh_all, b_g_b, ks_batch[0], ks_batch[1], ks_batch[2], ks_batch[3], ks_batch[4], ks_batch[5], ks_batch[6], ks_batch[7], vs_batch[0], vs_batch[1], vs_batch[2], vs_batch[3], vs_batch[4], vs_batch[5], vs_batch[6], vs_batch[7]], n_slots * (heads + 2 * kvh), qkv_ps)
+  let _fb = kadd(k_flsegb, [b_qh_all, b_fpo_b, b_fpm_b, b_fps_b, ks_batch[0], ks_batch[1], ks_batch[2], ks_batch[3], ks_batch[4], ks_batch[5], ks_batch[6], ks_batch[7], vs_batch[0], vs_batch[1], vs_batch[2], vs_batch[3], vs_batch[4], vs_batch[5], vs_batch[6], vs_batch[7]], 32 * hpg * ms, n_slots * kvh, 32 * hpg, fls_ps)
+  run_plain(k_flmb, [b_fpo_b, b_fpm_b, b_fps_b, b_att_b], (n_slots * qw) / 4, flm_ps)
+  expect(mg.xg_commit()) >= 0
+
+  let batch_att = q4t_read_f32(b_att_b, n_slots * qw)
+  let b_fpo1 = mg.xg_alloc(ms * qw * 4)
+  let b_fpm1 = mg.xg_alloc(ms * heads * 4)
+  let b_fps1 = mg.xg_alloc(ms * heads * 4)
+  let b_att1 = mg.xg_alloc(qw * 4)
+  let qr_b_all = q4t_read_f32(b_qr_b, n_slots * 2 * qw)
+  let kr_b_all = q4t_read_f32(b_kr_b, n_slots * kvh * hd)
+  let vr_b_all = q4t_read_f32(b_vr_b, n_slots * kvh * hd)
+
+  for s in 0..n_slots {
+    var sq: List[Float] = []
+    var sk: List[Float] = []
+    var sv: List[Float] = []
+    for i in 0..2 * qw { sq.push(qr_b_all[s * 2 * qw + i]) }
+    for i in 0..kvh * hd {
+      sk.push(kr_b_all[s * kvh * hd + i])
+      sv.push(vr_b_all[s * kvh * hd + i])
+    }
+    mg.xg_write_at(b_qr1, 0, q35t_f32s(sq))
+    mg.xg_write_at(b_kr1, 0, q35t_f32s(sk))
+    mg.xg_write_at(b_vr1, 0, q35t_f32s(sv))
+    let pi = poss[s]
+    let sgi = if pi < 6144 { 256 } else { 512 }
+    let nsi = pi / sgi + 1
+    mg.xg_begin()
+    run(k_qkv1, [b_qr1, b_kr1, b_vr1, b_wq, b_wk, b_q1, b_g1, ks_single[s], vs_single[s]], heads + 2 * kvh, [u(hd), u(heads), u(kvh), eps, u(pi), theta, u(max_pos), scale, u(rot)])
+    let _f1 = kadd(k_flseg1, [b_q1, ks_single[s], vs_single[s], b_fpo1, b_fpm1, b_fps1], 32 * hpg * nsi, kvh, 32 * hpg, [u(hpg), u(hd), u(pi), u(sgi), u(max_pos), u(nsi)])
+    run_plain(k_flm1, [b_fpo1, b_fpm1, b_fps1, b_att1], qw / 4, [u(heads), u(hd), u(hpg), u(nsi)])
+    expect(mg.xg_commit()) >= 0
+
+    let single_s = q4t_read_f32(b_att1, qw)
+    var batch_s: List[Float] = []
+    for i in 0..qw { batch_s.push(batch_att[s * qw + i]) }
+    let (cos, _, mx, bnans) = q4t_stats(single_s, batch_s)
+    expect(bnans) == 0
+    expect(cos) > 0.99995
+    expect(mx) < 0.005
+  }
+
+  q4t_free_all(ks_single)
+  q4t_free_all(vs_single)
+  q4t_free_all(ks_batch)
+  q4t_free_all(vs_batch)
+  q4t_free_all([b_wq, b_wk, b_qr1, b_kr1, b_vr1, b_q1, b_g1, b_qr_c, b_kr_c, b_vr_c, b_q_c, b_g_c, b_qr_b, b_kr_b, b_vr_b, b_qh_all, b_g_b, b_fpo_b, b_fpm_b, b_fps_b, b_att_b, b_fpo1, b_fpm1, b_fps1, b_att1])
+}
+
+test "qsa fp8 indexer + nvfp4 sparse attention single and batched prefill match fp16 qsa reference" {
+  let src = q4t_src()
+  let k_qkvb16 = mk_kernel(src, "q35qkvb") ?? e => { expect(e) == ""; return }
+  let k_qkvb4 = mk_kernel(src, "q4_qkvb_nvfp4") ?? e => { expect(e) == ""; return }
+  let k_qk16 = mk_kernel(src, "q4_qsa_qk") ?? e => { expect(e) == ""; return }
+  let k_bk16 = mk_kernel(src, "q4_qsa_bk") ?? e => { expect(e) == ""; return }
+  let k_sc16 = mk_kernel(src, "q4_qsa_score") ?? e => { expect(e) == ""; return }
+  let k_top = mk_kernel(src, "q4_qsa_top") ?? e => { expect(e) == ""; return }
+  let k_att16 = mk_kernel(src, "q4_qsa_attend") ?? e => { expect(e) == ""; return }
+  let k_scb16 = mk_kernel(src, "q4_qsa_score_b") ?? e => { expect(e) == ""; return }
+  let k_topb = mk_kernel(src, "q4_qsa_top_b") ?? e => { expect(e) == ""; return }
+  let k_attb16 = mk_kernel(src, "q4_qsa_attend_b") ?? e => { expect(e) == ""; return }
+
+  let k_qk8 = mk_kernel(src, "q4_qsa_qk_fp8") ?? e => { expect(e) == ""; return }
+  let k_bk8 = mk_kernel(src, "q4_qsa_bk_fp8") ?? e => { expect(e) == ""; return }
+  let k_sc8 = mk_kernel(src, "q4_qsa_score_fp8") ?? e => { expect(e) == ""; return }
+  let k_att4 = mk_kernel(src, "q4_qsa_attend_nvfp4") ?? e => { expect(e) == ""; return }
+  let k_scb8 = mk_kernel(src, "q4_qsa_score_b_fp8") ?? e => { expect(e) == ""; return }
+  let k_attb4 = mk_kernel(src, "q4_qsa_attend_b_nvfp4") ?? e => { expect(e) == ""; return }
+
+  let heads = 16
+  let kvh = 2
+  let hd = 256
+  let hpg = heads / kvh
+  let qw = heads * hd
+  let rot = 64
+  let idx_nq = 4
+  let idx_hd = 128
+  let idx_cr = 4
+  let budget = 64
+  let topk = 16
+  let max_pos = 256
+  let n_hist = 200
+  let eps = fbits(0.000001)
+  let theta = fbits(10000000.0)
+  let scale = fbits(1.0 / Float(hd).sqrt())
+
+  let b_wq = mg.xg_buffer(q35t_bf16s(q4t_weights(hd, 211)))
+  let b_wk = mg.xg_buffer(q35t_bf16s(q4t_weights(hd, 223)))
+  let b_iqn = mg.xg_buffer(q35t_bf16s(q4t_weights(idx_hd, 233)))
+  let b_ikn = mg.xg_buffer(q35t_bf16s(q4t_weights(idx_hd, 241)))
+
+  let b_k16 = mg.xg_alloc(kvh * max_pos * hd * 2)
+  let b_v16 = mg.xg_alloc(kvh * max_pos * hd * 2)
+  mg.xg_zero(b_k16)
+  mg.xg_zero(b_v16)
+  let b_k4 = mg.xg_alloc(kvh * max_pos * 144)
+  let b_v4 = mg.xg_alloc(kvh * max_pos * 144)
+  let b_ik16 = mg.xg_alloc(max_pos * idx_hd * 2)
+  let b_ibk16 = mg.xg_alloc(max_pos * idx_hd * 2)
+  let b_ik8 = mg.xg_alloc(max_pos * 132)
+  let b_ibk8 = mg.xg_alloc(max_pos * 132)
+
+  // Populate 200 tokens in batched prefill first (exercises both <=budget and >budget in one history!)
+  let b_qr_h = mg.xg_buffer(q35t_f32s(q4t_vec(n_hist * 2 * qw, 301, 0.8)))
+  let b_kr_h = mg.xg_buffer(q35t_f32s(q4t_vec(n_hist * kvh * hd, 302, 0.9)))
+  let b_vr_h = mg.xg_buffer(q35t_f32s(q4t_vec(n_hist * kvh * hd, 303, 1.2)))
+  let b_iq_h = mg.xg_buffer(q35t_f32s(q4t_vec(n_hist * (idx_nq + 1) * idx_hd, 304, 1.0)))
+  let b_q_h = mg.xg_alloc(n_hist * qw * 4)
+  let b_g_h = mg.xg_alloc(n_hist * qw * 4)
+  let b_qidx_h = mg.xg_alloc(n_hist * idx_nq * idx_hd * 4)
+
+  mg.xg_begin()
+  run(k_qkvb16, [b_qr_h, b_kr_h, b_vr_h, b_wq, b_wk, b_q_h, b_g_h, b_k16, b_v16], n_hist * (heads + 2 * kvh), [u(hd), u(heads), u(kvh), eps, u(0), theta, u(max_pos), scale, u(rot)])
+  let _iq16 = kadd(k_qk16, [b_iq_h, b_iqn, b_ikn, b_qidx_h, b_ik16, b_ibk16], 32, n_hist * (idx_nq + 1), 32, [u(idx_hd), u(idx_nq), u(0), u(max_pos), u(rot), theta, eps, u(idx_cr)])
+  let _ib16 = kadd(k_bk16, [b_ik16, b_ikn, b_ibk16], 32, n_hist, 32, [u(idx_hd), u(0), u(rot), theta, eps, u(idx_cr)])
+  run(k_qkvb4, [b_qr_h, b_kr_h, b_vr_h, b_wq, b_wk, b_q_h, b_g_h, b_k4, b_v4], n_hist * (heads + 2 * kvh), [u(hd), u(heads), u(kvh), eps, u(0), theta, u(max_pos), scale, u(rot)])
+  let _iq8 = kadd(k_qk8, [b_iq_h, b_iqn, b_ikn, b_qidx_h, b_ik8, b_ibk8], 32, n_hist * (idx_nq + 1), 32, [u(idx_hd), u(idx_nq), u(0), u(max_pos), u(rot), theta, eps, u(idx_cr)])
+  let _ib8 = kadd(k_bk8, [b_ik8, b_ikn, b_ibk8], 32, n_hist, 32, [u(idx_hd), u(0), u(rot), theta, eps, u(idx_cr)])
+  expect(mg.xg_commit()) >= 0
+
+  // Single-token QSA score & attend at pos = 200 (query scaled by 1/sqrt(hd) = 0.0625 like real attention)
+  let p1 = n_hist
+  let nb = (p1 + 1) / idx_cr
+  let b_q1 = mg.xg_buffer(q35t_f32s(q4t_vec(qw, 811, 0.0625)))
+  let b_qi1 = mg.xg_buffer(q35t_f32s(q4t_vec(idx_nq * idx_hd, 812, 0.9)))
+  let b_sc16 = mg.xg_alloc(nb * 4)
+  let b_sc8 = mg.xg_alloc(nb * 4)
+  let b_sel16 = mg.xg_alloc(topk * 4)
+  let b_sel8 = mg.xg_alloc(topk * 4)
+  let b_out16 = mg.xg_alloc(qw * 4)
+  let b_out4 = mg.xg_alloc(qw * 4)
+
+  mg.xg_begin()
+  let _s16 = kadd(k_sc16, [b_qi1, b_ibk16, b_sc16], 32, nb, 32, [u(idx_hd), u(idx_nq), u(idx_cr)])
+  let _t16 = kadd(k_top, [b_sc16, b_sel16], 1, 1, 1, [u(nb), u(topk)])
+  let _a16 = kadd(k_att16, [b_q1, b_k16, b_v16, b_sel16, b_out16], 32, heads, 32, [u(hd), u(heads), u(kvh), u(max_pos), u(topk), u(idx_cr), u(p1)])
+  let _s8 = kadd(k_sc8, [b_qi1, b_ibk8, b_sc8], 32, nb, 32, [u(idx_hd), u(idx_nq), u(idx_cr)])
+  let _t8 = kadd(k_top, [b_sc8, b_sel8], 1, 1, 1, [u(nb), u(topk)])
+  let _a4 = kadd(k_att4, [b_q1, b_k4, b_v4, b_sel8, b_out4], 32, heads, 32, [u(hd), u(heads), u(kvh), u(max_pos), u(topk), u(idx_cr), u(p1)])
+  expect(mg.xg_commit()) >= 0
+
+  let sc16 = q4t_read_f32(b_sc16, nb)
+  let sc8 = q4t_read_f32(b_sc8, nb)
+  let (sc_cos, sc_mean, _, sc_nans) = q4t_stats(sc16, sc8)
+  expect(sc_nans) == 0
+  expect(sc_cos) > 0.999
+  expect(sc_mean) < 0.4
+
+  let o16 = q4t_read_f32(b_out16, qw)
+  let o4 = q4t_read_f32(b_out4, qw)
+  let (o_cos, _o_mean, _, o_nans) = q4t_stats(o16, o4)
+  // Also isolate q4_qsa_attend_nvfp4 with identical sel16 blocks to measure pure NVFP4 KV error vs top-K tie swaps
+  let b_out4_same = mg.xg_alloc(qw * 4)
+  mg.xg_begin()
+  let _as = kadd(k_att4, [b_q1, b_k4, b_v4, b_sel16, b_out4_same], 32, heads, 32, [u(hd), u(heads), u(kvh), u(max_pos), u(topk), u(idx_cr), u(p1)])
+  expect(mg.xg_commit()) >= 0
+  let o4s = q4t_read_f32(b_out4_same, qw)
+  mg.xg_free(b_out4_same)
+  let (os_cos, os_mean, _, os_nans) = q4t_stats(o16, o4s)
+  if os_nans > 0 || os_cos < 0.985 || o_cos < 0.80 {
+    expect("qsa diag o_cos=${o_cos} os_cos=${os_cos} os_mean=${os_mean}") == ""
+  }
+  expect(os_nans) == 0
+  expect(os_cos) > 0.985
+  expect(os_mean) < 0.025
+  expect(o_nans) == 0
+  expect(o_cos) > 0.80
+
+  // Batched QSA prefill crossing budget boundary: p0 = 48, n_b = 40 (pos 48..87, budget=64)
+  let p0_b = 48
+  let n_b = 40
+  let nb_max = (p0_b + n_b) / idx_cr
+  let b_qb = mg.xg_buffer(q35t_f32s(q4t_vec(n_b * qw, 911, 0.0625)))
+  let b_qib = mg.xg_buffer(q35t_f32s(q4t_vec(n_b * idx_nq * idx_hd, 912, 0.9)))
+  let b_bsc16 = mg.xg_alloc(n_b * nb_max * 4)
+  let b_bsc8 = mg.xg_alloc(n_b * nb_max * 4)
+  let b_bsel16 = mg.xg_alloc(n_b * topk * 4)
+  let b_bsel8 = mg.xg_alloc(n_b * topk * 4)
+  let b_bout16 = mg.xg_alloc(n_b * qw * 4)
+  let b_bout4 = mg.xg_alloc(n_b * qw * 4)
+
+  mg.xg_begin()
+  let _sb16 = kadd(k_scb16, [b_qib, b_ibk16, b_bsc16], 32 * nb_max, n_b, 32, [u(idx_hd), u(idx_nq), u(idx_cr), u(p0_b), u(nb_max)])
+  run_plain(k_topb, [b_bsc16, b_bsel16], n_b, [u(p0_b), u(nb_max), u(topk), u(idx_cr), u(budget), u(n_b)])
+  let _ab16 = kadd(k_attb16, [b_qb, b_k16, b_v16, b_bsel16, b_bout16], 32 * hpg, n_b * kvh, 32 * hpg, [u(hd), u(heads), u(kvh), u(max_pos), u(topk), u(idx_cr), u(p0_b), u(budget)])
+
+  let _sb8 = kadd(k_scb8, [b_qib, b_ibk8, b_bsc8], 32 * nb_max, n_b, 32, [u(idx_hd), u(idx_nq), u(idx_cr), u(p0_b), u(nb_max)])
+  run_plain(k_topb, [b_bsc8, b_bsel8], n_b, [u(p0_b), u(nb_max), u(topk), u(idx_cr), u(budget), u(n_b)])
+  let _ab4 = kadd(k_attb4, [b_qb, b_k4, b_v4, b_bsel8, b_bout4], 32 * hpg, n_b * kvh, 32 * hpg, [u(hd), u(heads), u(kvh), u(max_pos), u(topk), u(idx_cr), u(p0_b), u(budget)])
+  expect(mg.xg_commit()) >= 0
+
+  let bo16 = q4t_read_f32(b_bout16, n_b * qw)
+  let bo4 = q4t_read_f32(b_bout4, n_b * qw)
+  let (bo_cos, bo_mean, _, bo_nans) = q4t_stats(bo16, bo4)
+  expect(bo_nans) == 0
+  expect(bo_cos) > 0.985
+  expect(bo_mean) < 0.025
+
+  q4t_free_all([b_wq, b_wk, b_iqn, b_ikn, b_k16, b_v16, b_k4, b_v4, b_ik16, b_ibk16, b_ik8, b_ibk8, b_qr_h, b_kr_h, b_vr_h, b_iq_h, b_q_h, b_g_h, b_qidx_h, b_q1, b_qi1, b_sc16, b_sc8, b_sel16, b_sel8, b_out16, b_out4, b_qb, b_qib, b_bsc16, b_bsc8, b_bsel16, b_bsel8, b_bout16, b_bout4])
+}
+
+test "nvfp4 kernel packing exact block-16 representable round-trip has zero error" {
+  let src = q4t_src()
+  let k_qkv4 = mk_kernel(src, "q4_qkv_nvfp4") ?? e => { expect(e) == ""; return }
+  let k_flseg4 = mk_kernel(src, "q4_flseg_nvfp4") ?? e => { expect(e) == ""; return }
+  let k_flm = mk_kernel(src, "qwflmerge") ?? e => { expect(e) == ""; return }
+
+  // Feed exact representable block-16 values into V (e.g. multiple of 0.5 up to 6.0 -> zero quantization loss!)
+  // and unit query q = [1, 0, ...] attending to 1 position pos=0 so output equals V[0]!
+  let heads = 16
+  let kvh = 2
+  let hd = 256
+  let hpg = heads / kvh
+  let qw = heads * hd
+  let max_pos = 64
+  let rot = 64
+  let eps = fbits(0.000001)
+  let theta = fbits(10000000.0)
+  let scale = fbits(1.0)
+
+  var w_one: List[Float] = []
+  for _i in 0..hd { w_one.push(1.0) }
+  var qr: List[Float] = []
+  for _h in 0..heads {
+    for d in 0..hd { qr.push(if d == 0 { 1.0 } else { 0.0 }) }
+    for _d in 0..hd { qr.push(0.0) }
+  }
+  var kr: List[Float] = []
+  for _kh in 0..kvh {
+    for d in 0..hd { kr.push(if d == 0 { 1.0 } else { 0.0 }) }
+  }
+  let e2m1_vals = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0, 0.0]
+  var vr: List[Float] = []
+  for kh in 0..kvh {
+    for b in 0..16 {
+      let sc = if (b + kh) % 3 == 0 { 1.0 } else if (b + kh) % 3 == 1 { 0.5 } else { 2.0 }
+      for j in 0..16 {
+        vr.push(e2m1_vals[j] * sc)
+      }
+    }
+  }
+
+  let b_wq = mg.xg_buffer(q35t_bf16s(w_one))
+  let b_wk = mg.xg_buffer(q35t_bf16s(w_one))
+  let b_qr = mg.xg_buffer(q35t_f32s(qr))
+  let b_kr = mg.xg_buffer(q35t_f32s(kr))
+  let b_vr = mg.xg_buffer(q35t_f32s(vr))
+  let b_q = mg.xg_alloc(qw * 4)
+  let b_g = mg.xg_alloc(qw * 4)
+  let b_k4 = mg.xg_alloc(kvh * max_pos * 144)
+  let b_v4 = mg.xg_alloc(kvh * max_pos * 144)
+  let b_fpo = mg.xg_alloc(qw * 4)
+  let b_fpm = mg.xg_alloc(heads * 4)
+  let b_fps = mg.xg_alloc(heads * 4)
+  let b_att = mg.xg_alloc(qw * 4)
+
+  mg.xg_begin()
+  run(k_qkv4, [b_qr, b_kr, b_vr, b_wq, b_wk, b_q, b_g, b_k4, b_v4], heads + 2 * kvh, [u(hd), u(heads), u(kvh), eps, u(0), theta, u(max_pos), scale, u(rot)])
+  let _f = kadd(k_flseg4, [b_q, b_k4, b_v4, b_fpo, b_fpm, b_fps], 32 * hpg, kvh, 32 * hpg, [u(hpg), u(hd), u(0), u(256), u(max_pos), u(1)])
+  run_plain(k_flm, [b_fpo, b_fpm, b_fps, b_att], qw / 4, [u(heads), u(hd), u(hpg), u(1)])
+  expect(mg.xg_commit()) >= 0
+
+  let att = q4t_read_f32(b_att, qw)
+  var worst = 0.0
+  for kh in 0..kvh {
+    for d in 0..hd {
+      let got = att[(kh * hpg) * hd + d]
+      let want = vr[kh * hd + d]
+      let err = (got - want).abs()
+      if err > worst { worst = err }
+    }
+  }
+  expect(worst) < 0.0001
+  q4t_free_all([b_wq, b_wk, b_qr, b_kr, b_vr, b_q, b_g, b_k4, b_v4, b_fpo, b_fpm, b_fps, b_att])
+}
