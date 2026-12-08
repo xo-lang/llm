@@ -64,6 +64,22 @@ Hard gates on `xo_code_1024`: **`rollout(step) vs trainer(ref_logp)` top-1 >= 96
 | `gu` = `FP32` 32x64x64 (`24 KB` smem), `down` = `half` 64x64x64 | PASS (`AUDIT\|Q8\|MoE`) | 4565 / 1239 / 1529 / 604 us | 1001/1024 (97.754%) | 0.013718 | Slower `gu` (`24 KB` occupancy loss) |
 | **Final (`gu` = `FP32` 32x64x32 `packed_uint2` + `g_reg`, `down` = `half` 64x64x64, `fwd_q8` = `FP32` `uint4`, `bwd_q8_dx` = `half` `uint4`)** | **ALL 41 TRAIN/AUDIT PASS** | **4157 / 1227 / 1579 / 610 us** | **1001/1024 (97.754%)** | **0.013718** | **PASS (Accepted)** |
 
+### Precision Boundary Lessons (Why Aggressive FP16 Hurt Forward Parity)
+
+Rollout decoding (`Q4.step()` in `engine/metal/kernels/qwen4.metal`) computes exact FP32 dot products (`float` activations × FP32-dequantized weights). Any forward-pass rounding added to training `matmul2d` kernels introduces a rollout-vs-trainer mismatch that compounds across 40 layers, 30 recurrent Gated DeltaNet layers, and 40 discrete Top-8 MoE routers:
+
+1. **`fwd_linear_q8` must stay FP32 (`reduced_precision_allow=false`):**
+   - MLX affine Q8 computes `float(u8) * bf16_scale + bf16_bias`, whose near-zero-crossing values and small group scales exceed FP16's 10-bit mantissa and hit FP16's `6.1e-5` subnormal cliff.
+   - Setting `reduced_precision_allow=true` also downcasts `device float` activations to 16-bit inside NAX `matmul2d` (`94.73%` top-1, `KL=0.0297`); even with `rp=false`, rounding weights to `half` fails the strict adjoint identity (`train_q4_ops_test.xo:259`) and drops top-1 to `96.19%` (`KL=0.0234`) across 515 Q8 forward projections/step (attention, DeltaNet, 4-stream Hyper-Connections, shared experts, and `lm_head`).
+2. **`fwd_q4_moe_gu_q4` (Gate+Up+SwiGLU) must stay FP32, while `fwd_q4_moe_down_q5` is safe in FP16:**
+   - `gu` computes the multiplicative nonlinearity `SiLU(x @ W_gate) * (x @ W_up)` on hidden states `x` containing large Hyper-Connection outlier channels; rounding `x` and `W` to FP16 loses precision on both outliers and small channels and quadratically amplifies errors across the product (`KL=0.01565 > 0.015`).
+   - `down_proj` is a pure linear contraction (`I=512 -> H=2048`) on already-exact FP32 `m = SiLU(g) * u` with FP32 accumulation (`rp=false`), and its output is averaged across 8 router-weighted experts (`~1/sqrt(8)` noise cancellation), improving `xo_code_1024` top-1 to `97.754%` (`KL=0.013718`).
+3. **`bwd_q8_dx` is safe in FP16 (`2.88x` faster), while `bfloat` fails:**
+   - Backward-only GEMMs have zero impact on forward RL logprob parity and only need finite-difference gradient accuracy.
+   - `bfloat` (7-bit mantissa) truncates the LSB of 8-bit Q8 weights and fails `train_audit_test.xo:80`; `half` (10-bit mantissa) preserves all 8 bits of Q8 while halving SMEM (`16 KB -> 8 KB`) and unlocking 16-bit NAX throughput.
+
+**Rule of thumb:** Keep forward kernels that feed recurrent states, Top-8 routers, or multiplicative SwiGLU gates in FP32 (`fwd_linear_q8`, `fwd_q4_moe_gu_q4`, router `fwd_linear_bf16`); use FP16 NAX (`half`, FP32 accum) on expert-averaged linear contractions (`fwd_q4_moe_down_q5`) and backward-only GEMMs (`bwd_q8_dx`).
+
 ### Full Final `q4-rl-parity` Metrics
 
 - `english_512` `rollout(step)`: `top1 = 497/512 (97.070%)`, `schulman_kl = 0.065800`

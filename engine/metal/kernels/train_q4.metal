@@ -109,6 +109,9 @@ static inline float tq_sig(float x) {
 //    Dispatch: run_tile64 (gx = ((N + 63) / 64) * 128, gy = (M + 63) / 64, gw = 128)
 // ============================================================================
 
+// Precision invariant (see bench/results/qwen4-35b-train-nax-speedup-2026-12-08.md):
+// Keep fwd_linear_q8 in exact FP32 (rp=false): affine u8*sc+bi + 515 dense/DeltaNet/HC/lm_head
+// calls per step fail Q8 adjoint tests and violate RL logprob parity if staged in half/bfloat.
 kernel void fwd_linear_q8(
     device const float  *x      [[buffer(0)]],
     device const uint   *w_q8   [[buffer(1)]],
@@ -183,6 +186,8 @@ kernel void fwd_linear_q8(
   ct.store(mC);
 }
 
+// Backward-only (zero RL fwd parity impact): half (10-bit mantissa) preserves all 8 Q8 bits
+// and passes FD/audit tests at 2.5x-2.9x speed; do NOT downgrade to bfloat (7-bit fails audit).
 kernel void bwd_q8_dx(
     device const float  *dy     [[buffer(0)]],
     device const uint   *w_q8   [[buffer(1)]],
