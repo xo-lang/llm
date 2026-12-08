@@ -633,7 +633,7 @@ fn (m: Q4) attn_layers_count() -> Int {
 }
 
 fn (m: Q4) kv_slot_bytes() -> Int {
-  let al = m.attn_layers_count()
+  let al = m.attn_layers_count() + (if !m.mtp.is_empty() { 1 } else { 0 })
   let kv_per_layer = 2 * m.kvh * m.max_pos * m.kv_row_bytes()
   let idx_per_layer = if m.idx_budget < m.max_pos { 2 * m.max_pos * m.idx_row_bytes() } else { 0 }
   al * (kv_per_layer + idx_per_layer)
@@ -1621,7 +1621,7 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
 
     // 2. Attention/DeltaNet hyper-connection mix
     let _an = kadd(m.k_grms, [m.hbuf, ly.ahc.norm, m.normed], 32, hc, 32, [u(h), u(hc), eps])
-    let _ad = kadd(m.k_hc_down, [ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, m.normed, m.hc_low, m.inj], 128, (lr + hc + 3) / 4, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc)])
+    let _ad = kadd(m.k_hc_down_mv, [ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, m.normed, m.hc_low, m.inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(1)])
     let _au = kadd(m.k_hc_up_mix, [ly.ahc.up.w, ly.ahc.up.s, ly.ahc.up.b, m.hc_low, m.normed, m.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
 
     if ly.linear {
@@ -1691,11 +1691,11 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
 
     // 3. MLP hyper-connection mix
     let _mn = kadd(m.k_grms, [m.hbuf, ly.mhc.norm, m.normed], 32, hc, 32, [u(h), u(hc), eps])
-    let _md = kadd(m.k_hc_down, [ly.mhc.down.w, ly.mhc.down.s, ly.mhc.down.b, m.normed, m.hc_low, m.inj], 128, (lr + hc + 3) / 4, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc)])
+    let _md = kadd(m.k_hc_down_mv, [ly.mhc.down.w, ly.mhc.down.s, ly.mhc.down.b, m.normed, m.hc_low, m.inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(1)])
     let _mu = kadd(m.k_hc_up_mix, [ly.mhc.up.w, ly.mhc.up.s, ly.mhc.up.b, m.hc_low, m.normed, m.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
 
     // 4. Sparse MoE (256 Top-8, 4-bit gate/up, 5-bit down) + 8-bit shared expert + fused _inject!
-    let _rt = kadd(m.k_bflin, [ly.gate, m.x, m.rsc], 128, (m.experts + 3) / 4, 128, [u(h), u(m.experts)])
+    let _rt = kadd(m.k_bflin_mv, [ly.gate, m.x, m.rsc], 128, m.experts, 128, [u(h), u(m.experts), u(1)])
     let _rk = kadd(m.k_top8, [m.rsc, m.sel_i, m.sel_w], 32, 1, 32, [u(m.experts), u(m.top_k)])
     let _gu = kadd(m.k_moe_gu4, [ly.eg.w, ly.eg.s, ly.eg.b, ly.eu.w, ly.eu.s, ly.eu.b, m.sel_i, m.x, m.ff], 128, (m.top_k * m.inter + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(1)])
     if has_lora && (ly.la_sgp != 0 || ly.la_sup != 0) {
@@ -1717,7 +1717,7 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
 
   // Final hyper-connection mixer (use_combine = false -> 256 rows, no inject)
   let _fn = kadd(m.k_grms, [m.hbuf, m.fhc.norm, m.normed], 32, hc, 32, [u(h), u(hc), eps])
-  let _fd = kadd(m.k_hc_down, [m.fhc.down.w, m.fhc.down.s, m.fhc.down.b, m.normed, m.hc_low, m.inj], 128, (lr + 3) / 4, 128, [u(hc_dim), u(lr), u(lr), u(hc)])
+  let _fd = kadd(m.k_hc_down_mv, [m.fhc.down.w, m.fhc.down.s, m.fhc.down.b, m.normed, m.hc_low, m.inj], 128, lr, 128, [u(hc_dim), u(lr), u(lr), u(hc), u(1)])
   let _fu = kadd(m.k_hc_up_mix, [m.fhc.up.w, m.fhc.up.s, m.fhc.up.b, m.hc_low, m.normed, m.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
 
   // LM head + GPU argmax
@@ -2334,15 +2334,11 @@ fn q4_ids(os: Os, dir: Str, list: Str, max_tokens: Int) -> () ! Str {
   let mtp_env = os.env.get("XO_Q4_MTP") ?? ""
   let mtp_k = Int.parse(os.env.get("XO_Q4_MTP_K") ?? "") ?? 2
   if !mtp_env.is_empty() && mtp_env != "0" {
-    if use_nvfp4 {
-      os.stdio.println("q4: MTP speculative decode requires FP16 KV; skipping MTP while XO_Q4_KV=nvfp4")
-    } else {
-      let mtp_path = q4_resolve_mtp_path(os.fs, dir, mtp_env)
-      if mtp_path != "" {
-        let mtp = load_q4_mtp(os.fs, m, mtp_path)?
-        m.mtp.push(mtp)
-        os.stdio.println("q4: loaded MTP ${mtp_path} (${mtp.bytes / 1048576} MB, K=${mtp_k})")
-      }
+    let mtp_path = q4_resolve_mtp_path(os.fs, dir, mtp_env)
+    if mtp_path != "" {
+      let mtp = load_q4_mtp(os.fs, m, mtp_path)?
+      m.mtp.push(mtp)
+      os.stdio.println("q4: loaded MTP ${mtp_path} (${mtp.bytes / 1048576} MB, K=${mtp_k}, kv=${m.kv_mode_name()})")
     }
   }
   os.stdio.println("q4ids: kv=${m.kv_mode_name()} (${m.kv_slot_bytes() / 1048576} MB/slot, max_pos=${m.max_pos}, prompt_len=${ids.len()})")

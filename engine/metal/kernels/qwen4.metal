@@ -1735,7 +1735,7 @@ kernel void q4_hc_down_mv(device const uint *w [[buffer(0)]], device const ushor
   const device ushort *br = b + ulong(row) * grp;
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
   const device float *x0p = normed;
-  const device float *x1p = normed + K;
+  const device float *x1p = (n > 1u) ? (normed + K) : normed;
   const device float *x2p = (n > 2u) ? (normed + 2ul * K) : normed;
   const device float *x3p = (n > 3u) ? (normed + 3ul * K) : normed;
   const device float *x4p = (n > 4u) ? (normed + 4ul * K) : normed;
@@ -1754,9 +1754,11 @@ kernel void q4_hc_down_mv(device const uint *w [[buffer(0)]], device const ushor
     float4 p0 = ld4(x0p + base), p1 = ld4(x0p + base + 4u), p2 = ld4(x0p + base + 8u), p3 = ld4(x0p + base + 12u);
     float4 ps0 = p0 + p1 + p2 + p3;
     a0 += (dot(u0, p0) + dot(u1, p1) + dot(u2, p2) + dot(u3, p3)) * sc + (ps0.x + ps0.y + ps0.z + ps0.w) * bi_v;
-    p0 = ld4(x1p + base); p1 = ld4(x1p + base + 4u); p2 = ld4(x1p + base + 8u); p3 = ld4(x1p + base + 12u);
-    ps0 = p0 + p1 + p2 + p3;
-    a1 += (dot(u0, p0) + dot(u1, p1) + dot(u2, p2) + dot(u3, p3)) * sc + (ps0.x + ps0.y + ps0.z + ps0.w) * bi_v;
+    if (n > 1u) {
+      p0 = ld4(x1p + base); p1 = ld4(x1p + base + 4u); p2 = ld4(x1p + base + 8u); p3 = ld4(x1p + base + 12u);
+      ps0 = p0 + p1 + p2 + p3;
+      a1 += (dot(u0, p0) + dot(u1, p1) + dot(u2, p2) + dot(u3, p3)) * sc + (ps0.x + ps0.y + ps0.z + ps0.w) * bi_v;
+    }
     if (n > 2u) {
       p0 = ld4(x2p + base); p1 = ld4(x2p + base + 4u); p2 = ld4(x2p + base + 8u); p3 = ld4(x2p + base + 12u);
       ps0 = p0 + p1 + p2 + p3;
@@ -1788,7 +1790,8 @@ kernel void q4_hc_down_mv(device const uint *w [[buffer(0)]], device const ushor
       a7 += (dot(u0, p0) + dot(u1, p1) + dot(u2, p2) + dot(u3, p3)) * sc + (ps0.x + ps0.y + ps0.z + ps0.w) * bi_v;
     }
   }
-  a0 = simd_sum(a0); a1 = simd_sum(a1);
+  a0 = simd_sum(a0);
+  if (n > 1u) a1 = simd_sum(a1);
   if (n > 2u) a2 = simd_sum(a2);
   if (n > 3u) a3 = simd_sum(a3);
   if (n > 4u) a4 = simd_sum(a4);
@@ -2358,7 +2361,7 @@ kernel void q4_bflin_mv(device const uint *w [[buffer(0)]], device const float *
   const device uint2 *wr = (const device uint2 *)(w + ulong(row) * (K >> 1));
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
   const device float *x0p = X;
-  const device float *x1p = X + K;
+  const device float *x1p = (n > 1u) ? (X + K) : X;
   const device float *x2p = (n > 2u) ? (X + 2ul * K) : X;
   const device float *x3p = (n > 3u) ? (X + 3ul * K) : X;
   const device float *x4p = (n > 4u) ? (X + 4ul * K) : X;
@@ -2371,7 +2374,7 @@ kernel void q4_bflin_mv(device const uint *w [[buffer(0)]], device const float *
                        as_type<float>((v.y & 0xFFFFu) << 16), as_type<float>(v.y & 0xFFFF0000u));
     uint base = i << 2;
     a0 += dot(wf, ld4(x0p + base));
-    a1 += dot(wf, ld4(x1p + base));
+    if (n > 1u) a1 += dot(wf, ld4(x1p + base));
     if (n > 2u) a2 += dot(wf, ld4(x2p + base));
     if (n > 3u) a3 += dot(wf, ld4(x3p + base));
     if (n > 4u) a4 += dot(wf, ld4(x4p + base));
@@ -2379,7 +2382,8 @@ kernel void q4_bflin_mv(device const uint *w [[buffer(0)]], device const float *
     if (n > 6u) a6 += dot(wf, ld4(x6p + base));
     if (n > 7u) a7 += dot(wf, ld4(x7p + base));
   }
-  a0 = simd_sum(a0); a1 = simd_sum(a1);
+  a0 = simd_sum(a0);
+  if (n > 1u) a1 = simd_sum(a1);
   if (n > 2u) a2 = simd_sum(a2);
   if (n > 3u) a3 = simd_sum(a3);
   if (n > 4u) a4 = simd_sum(a4);
@@ -3526,7 +3530,36 @@ kernel void q4_qkvb_nvfp4(device const float *qraw [[buffer(0)]], device const f
                           as_type<float>(p[3]), as_type<float>(p[5]), as_type<float>(p[7]), p[8]);
 }
 
-// Multi-slot batched decode QKV norm + RoPE + NVFP4 KV cache write across n slots.
+template <bool QHalf>
+static inline void q4_qkv_batch_nvfp4_core(
+    const device float *qraw, const device float *kraw, const device float *vraw,
+    const device ushort *wq, const device ushort *wk,
+    device float *qf_all, device half *qh_all, device float *gate,
+    device uchar *k0, device uchar *k1, device uchar *k2, device uchar *k3,
+    device uchar *k4, device uchar *k5, device uchar *k6, device uchar *k7,
+    device uchar *v0, device uchar *v1, device uchar *v2, device uchar *v3,
+    device uchar *v4, device uchar *v5, device uchar *v6, device uchar *v7,
+    constant uint *p, uint2 t) {
+  uint hd = p[0], heads = p[1], kvh = p[2], n = p[8], per = heads + 2u * kvh;
+  uint b_idx = t.y / per, ly = t.y - b_idx * per;
+  if (b_idx >= n) return;
+  uint pos_u = p[9u + b_idx];
+  device uchar *k_buf = (b_idx == 0u) ? k0 : (b_idx == 1u) ? k1 : (b_idx == 2u) ? k2 : (b_idx == 3u) ? k3
+                      : (b_idx == 4u) ? k4 : (b_idx == 5u) ? k5 : (b_idx == 6u) ? k6 : k7;
+  device uchar *v_buf = (b_idx == 0u) ? v0 : (b_idx == 1u) ? v1 : (b_idx == 2u) ? v2 : (b_idx == 3u) ? v3
+                      : (b_idx == 4u) ? v4 : (b_idx == 5u) ? v5 : (b_idx == 6u) ? v6 : v7;
+  q4_qkv_one_nvfp4<QHalf>(qraw + ulong(b_idx) * 2ul * heads * hd,
+                          kraw + ulong(b_idx) * kvh * hd,
+                          vraw + ulong(b_idx) * kvh * hd,
+                          wq, wk,
+                          QHalf ? nullptr : (qf_all + ulong(b_idx) * heads * hd),
+                          QHalf ? (qh_all + ulong(b_idx) * heads * hd) : nullptr,
+                          gate + ulong(b_idx) * heads * hd, k_buf, v_buf,
+                          ly, t.x, hd, heads, kvh, p[5], pos_u,
+                          as_type<float>(p[3]), as_type<float>(p[4]), as_type<float>(p[6]), p[7]);
+}
+
+// Multi-slot batched decode QKV norm + RoPE + NVFP4 KV cache write across n slots (half Q).
 // Grid: gx = 32, gy = n * (heads + 2 * kvh), gw = 32. p = [hd, heads, kvh, eps, theta, max_pos, scale, R, n, pos0..pos7]
 kernel void q4_qkv_batch_nvfp4(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]],
                                device const float *vraw [[buffer(2)]], device const ushort *wq [[buffer(3)]],
@@ -3541,21 +3574,27 @@ kernel void q4_qkv_batch_nvfp4(device const float *qraw [[buffer(0)]], device co
                                device uchar *v4 [[buffer(19)]], device uchar *v5 [[buffer(20)]],
                                device uchar *v6 [[buffer(21)]], device uchar *v7 [[buffer(22)]],
                                constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
-  uint hd = p[0], heads = p[1], kvh = p[2], n = p[8], per = heads + 2u * kvh;
-  uint b_idx = t.y / per, ly = t.y - b_idx * per;
-  if (b_idx >= n) return;
-  uint pos_u = p[9u + b_idx];
-  device uchar *k_buf = (b_idx == 0u) ? k0 : (b_idx == 1u) ? k1 : (b_idx == 2u) ? k2 : (b_idx == 3u) ? k3
-                      : (b_idx == 4u) ? k4 : (b_idx == 5u) ? k5 : (b_idx == 6u) ? k6 : k7;
-  device uchar *v_buf = (b_idx == 0u) ? v0 : (b_idx == 1u) ? v1 : (b_idx == 2u) ? v2 : (b_idx == 3u) ? v3
-                      : (b_idx == 4u) ? v4 : (b_idx == 5u) ? v5 : (b_idx == 6u) ? v6 : v7;
-  q4_qkv_one_nvfp4<true>(qraw + ulong(b_idx) * 2ul * heads * hd,
-                         kraw + ulong(b_idx) * kvh * hd,
-                         vraw + ulong(b_idx) * kvh * hd,
-                         wq, wk, nullptr, qh_all + ulong(b_idx) * heads * hd,
-                         gate + ulong(b_idx) * heads * hd, k_buf, v_buf,
-                         ly, t.x, hd, heads, kvh, p[5], pos_u,
-                         as_type<float>(p[3]), as_type<float>(p[4]), as_type<float>(p[6]), p[7]);
+  q4_qkv_batch_nvfp4_core<true>(qraw, kraw, vraw, wq, wk, nullptr, qh_all, gate,
+                                k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, t);
+}
+
+// Batched QKV norm + RoPE + NVFP4 KV cache write keeping float Q (exact parity with single-token q4_qkv_nvfp4).
+// Grid: gx = 32, gy = n * (heads + 2 * kvh), gw = 32. p = [hd, heads, kvh, eps, theta, max_pos, scale, R, n, pos0..pos7]
+kernel void q4_qkv_batch_f32_nvfp4(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]],
+                                   device const float *vraw [[buffer(2)]], device const ushort *wq [[buffer(3)]],
+                                   device const ushort *wk [[buffer(4)]], device float *qf_all [[buffer(5)]],
+                                   device float *gate [[buffer(6)]],
+                                   device uchar *k0 [[buffer(7)]], device uchar *k1 [[buffer(8)]],
+                                   device uchar *k2 [[buffer(9)]], device uchar *k3 [[buffer(10)]],
+                                   device uchar *k4 [[buffer(11)]], device uchar *k5 [[buffer(12)]],
+                                   device uchar *k6 [[buffer(13)]], device uchar *k7 [[buffer(14)]],
+                                   device uchar *v0 [[buffer(15)]], device uchar *v1 [[buffer(16)]],
+                                   device uchar *v2 [[buffer(17)]], device uchar *v3 [[buffer(18)]],
+                                   device uchar *v4 [[buffer(19)]], device uchar *v5 [[buffer(20)]],
+                                   device uchar *v6 [[buffer(21)]], device uchar *v7 [[buffer(22)]],
+                                   constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
+  q4_qkv_batch_nvfp4_core<false>(qraw, kraw, vraw, wq, wk, qf_all, nullptr, gate,
+                                 k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, t);
 }
 
 // Single-slot decode FlashAttention segment pass over NVFP4 KV cache (reads float q directly).
@@ -3594,22 +3633,15 @@ kernel void q4_flseg_nvfp4(device const float *q [[buffer(0)]], device const uch
   }
 }
 
-// Multi-slot batched decode FlashAttention segment pass over NVFP4 KV caches across n slots.
-// Grid: gx = 32 * hpg * max_segs, gy = n * kvh, gw = 32 * hpg.
-// p = [hpg, hd, kvh, max_pos, max_segs, heads, n, pos0..pos7, sg0..sg7, segs0..segs7]
-kernel void q4_flseg_batch_nvfp4(device const half *qh_all [[buffer(0)]], device float *po_all [[buffer(1)]],
-                                 device float *pm_all [[buffer(2)]], device float *ps_all [[buffer(3)]],
-                                 device const uchar *k0 [[buffer(4)]], device const uchar *k1 [[buffer(5)]],
-                                 device const uchar *k2 [[buffer(6)]], device const uchar *k3 [[buffer(7)]],
-                                 device const uchar *k4 [[buffer(8)]], device const uchar *k5 [[buffer(9)]],
-                                 device const uchar *k6 [[buffer(10)]], device const uchar *k7 [[buffer(11)]],
-                                 device const uchar *v0 [[buffer(12)]], device const uchar *v1 [[buffer(13)]],
-                                 device const uchar *v2 [[buffer(14)]], device const uchar *v3 [[buffer(15)]],
-                                 device const uchar *v4 [[buffer(16)]], device const uchar *v5 [[buffer(17)]],
-                                 device const uchar *v6 [[buffer(18)]], device const uchar *v7 [[buffer(19)]],
-                                 constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
-                                 uint sg [[simdgroup_index_in_threadgroup]],
-                                 uint lane [[thread_index_in_simdgroup]]) {
+template <bool QHalf>
+static inline void q4_flseg_batch_nvfp4_core(
+    const device half *qh_all, const device float *qf_all,
+    device float *po_all, device float *pm_all, device float *ps_all,
+    const device uchar *k0, const device uchar *k1, const device uchar *k2, const device uchar *k3,
+    const device uchar *k4, const device uchar *k5, const device uchar *k6, const device uchar *k7,
+    const device uchar *v0, const device uchar *v1, const device uchar *v2, const device uchar *v3,
+    const device uchar *v4, const device uchar *v5, const device uchar *v6, const device uchar *v7,
+    constant uint *p, uint3 tg, uint sg, uint lane) {
   uint rows = p[0], hd = p[1], kvh = p[2], max_pos = p[3], max_segs = p[4], heads = p[5], n = p[6];
   uint b_idx = tg.y / kvh;
   uint kh = tg.y - b_idx * kvh;
@@ -3624,9 +3656,16 @@ kernel void q4_flseg_batch_nvfp4(device const half *qh_all [[buffer(0)]], device
   const device uchar *v_buf = (b_idx == 0u) ? v0 : (b_idx == 1u) ? v1 : (b_idx == 2u) ? v2 : (b_idx == 3u) ? v3
                             : (b_idx == 4u) ? v4 : (b_idx == 5u) ? v5 : (b_idx == 6u) ? v6 : v7;
   uint off = lane * 8u;
-  const device half *qh = qh_all + ulong(b_idx) * heads * hd + (ulong(kh) * rows + sg) * hd + off;
-  float4 q0 = float4(*(const device packed_half4 *)(qh));
-  float4 q1 = float4(*(const device packed_half4 *)(qh + 4u));
+  float4 q0, q1;
+  if (QHalf) {
+    const device half *qh = qh_all + ulong(b_idx) * heads * hd + (ulong(kh) * rows + sg) * hd + off;
+    q0 = float4(*(const device packed_half4 *)(qh));
+    q1 = float4(*(const device packed_half4 *)(qh + 4u));
+  } else {
+    const device float *qf = qf_all + ulong(b_idx) * heads * hd + (ulong(kh) * rows + sg) * hd + off;
+    q0 = ld4(qf);
+    q1 = ld4(qf + 4u);
+  }
   const device uchar *kbase = k_buf + ulong(kh) * max_pos * Q4_NVFP4_ROW;
   const device uchar *vbase = v_buf + ulong(kh) * max_pos * Q4_NVFP4_ROW;
   uint kb = seg * sg_sz;
@@ -3646,6 +3685,46 @@ kernel void q4_flseg_batch_nvfp4(device const half *qh_all [[buffer(0)]], device
     pm_all[slot] = mx;
     ps_all[slot] = sm;
   }
+}
+
+// Multi-slot batched decode FlashAttention segment pass over NVFP4 KV caches across n slots (half Q).
+// Grid: gx = 32 * hpg * max_segs, gy = n * kvh, gw = 32 * hpg.
+// p = [hpg, hd, kvh, max_pos, max_segs, heads, n, pos0..pos7, sg0..sg7, segs0..segs7]
+kernel void q4_flseg_batch_nvfp4(device const half *qh_all [[buffer(0)]], device float *po_all [[buffer(1)]],
+                                 device float *pm_all [[buffer(2)]], device float *ps_all [[buffer(3)]],
+                                 device const uchar *k0 [[buffer(4)]], device const uchar *k1 [[buffer(5)]],
+                                 device const uchar *k2 [[buffer(6)]], device const uchar *k3 [[buffer(7)]],
+                                 device const uchar *k4 [[buffer(8)]], device const uchar *k5 [[buffer(9)]],
+                                 device const uchar *k6 [[buffer(10)]], device const uchar *k7 [[buffer(11)]],
+                                 device const uchar *v0 [[buffer(12)]], device const uchar *v1 [[buffer(13)]],
+                                 device const uchar *v2 [[buffer(14)]], device const uchar *v3 [[buffer(15)]],
+                                 device const uchar *v4 [[buffer(16)]], device const uchar *v5 [[buffer(17)]],
+                                 device const uchar *v6 [[buffer(18)]], device const uchar *v7 [[buffer(19)]],
+                                 constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  q4_flseg_batch_nvfp4_core<true>(qh_all, nullptr, po_all, pm_all, ps_all,
+                                  k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, tg, sg, lane);
+}
+
+// Batched FlashAttention segment pass over NVFP4 KV with float Q (exact parity with q4_flseg_nvfp4).
+// Grid: gx = 32 * hpg * max_segs, gy = n * kvh, gw = 32 * hpg.
+// p = [hpg, hd, kvh, max_pos, max_segs, heads, n, pos0..pos7, sg0..sg7, segs0..segs7]
+kernel void q4_flseg_batch_f32_nvfp4(device const float *qf_all [[buffer(0)]], device float *po_all [[buffer(1)]],
+                                     device float *pm_all [[buffer(2)]], device float *ps_all [[buffer(3)]],
+                                     device const uchar *k0 [[buffer(4)]], device const uchar *k1 [[buffer(5)]],
+                                     device const uchar *k2 [[buffer(6)]], device const uchar *k3 [[buffer(7)]],
+                                     device const uchar *k4 [[buffer(8)]], device const uchar *k5 [[buffer(9)]],
+                                     device const uchar *k6 [[buffer(10)]], device const uchar *k7 [[buffer(11)]],
+                                     device const uchar *v0 [[buffer(12)]], device const uchar *v1 [[buffer(13)]],
+                                     device const uchar *v2 [[buffer(14)]], device const uchar *v3 [[buffer(15)]],
+                                     device const uchar *v4 [[buffer(16)]], device const uchar *v5 [[buffer(17)]],
+                                     device const uchar *v6 [[buffer(18)]], device const uchar *v7 [[buffer(19)]],
+                                     constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+  q4_flseg_batch_nvfp4_core<false>(nullptr, qf_all, po_all, pm_all, ps_all,
+                                   k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, tg, sg, lane);
 }
 
 // Prefill causal FlashAttention over NVFP4 KV cache (4-query GQA warp-shared register kernel, zero qpermh/qperm).
@@ -3734,13 +3813,11 @@ kernel void q4_flash_nvfp4(device const float *q [[buffer(0)]], device const uch
   }
 }
 
-// Single-token QSA sparse attention over NVFP4 KV cache.
-// Grid: gx = 32, gy = heads, gw = 32. p = [hd, heads, kvh, max_pos, K, cr, pos]
-kernel void q4_qsa_attend_nvfp4(device const float *q [[buffer(0)]], device const uchar *k4 [[buffer(1)]],
-                                device const uchar *v4 [[buffer(2)]], device const uint *sel_blk [[buffer(3)]],
-                                device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
-                                uint2 t [[thread_position_in_grid]]) {
-  uint hd = p[0], heads = p[1], kvh = p[2], max_pos = p[3], K = p[4], cr = p[5], pos = p[6];
+static inline void q4_qsa_attend_nvfp4_core(const device float *q, const device uchar *k4,
+                                              const device uchar *v4, const device uint *sel_blk,
+                                              device float *out, uint hd, uint heads, uint kvh,
+                                              uint max_pos, uint K, uint cr, uint pos, uint sel_pos,
+                                              uint2 t) {
   uint h = t.y, kh = h / (heads / kvh), lane = t.x, off = lane * 8u;
   const device float *qh = q + ulong(h) * hd + off;
   float4 q0 = ld4(qh);
@@ -3749,9 +3826,9 @@ kernel void q4_qsa_attend_nvfp4(device const float *q [[buffer(0)]], device cons
   const device uchar *vbase = v4 + ulong(kh) * max_pos * Q4_NVFP4_ROW;
   float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
   float mx = -INFINITY, sm = 0.0f;
-  uint n_complete = (pos + 1u) / cr;
+  uint n_complete = (sel_pos + 1u) / cr;
   uint tail_start = n_complete * cr;
-  uint n_tail = pos + 1u - tail_start;
+  uint n_tail = (pos + 1u > tail_start) ? (pos + 1u - tail_start) : 0u;
   uint k_tot = K * cr;
   uint total = k_tot + n_tail;
   for (uint idx = 0u; idx < total; idx++) {
@@ -3763,6 +3840,24 @@ kernel void q4_qsa_attend_nvfp4(device const float *q [[buffer(0)]], device cons
   device float *oh = out + ulong(h) * hd + off;
   *(device packed_float4 *)(oh) = packed_float4(acc0 * inv);
   *(device packed_float4 *)(oh + 4u) = packed_float4(acc1 * inv);
+}
+
+// Single-token QSA sparse attention over NVFP4 KV cache.
+// Grid: gx = 32, gy = heads, gw = 32. p = [hd, heads, kvh, max_pos, K, cr, pos]
+kernel void q4_qsa_attend_nvfp4(device const float *q [[buffer(0)]], device const uchar *k4 [[buffer(1)]],
+                                device const uchar *v4 [[buffer(2)]], device const uint *sel_blk [[buffer(3)]],
+                                device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
+                                uint2 t [[thread_position_in_grid]]) {
+  q4_qsa_attend_nvfp4_core(q, k4, v4, sel_blk, out, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[6], t);
+}
+
+// QSA sparse attention with shared top-k blocks from MTP step 0 (`index_share_for_mtp_iteration`) over NVFP4 KV.
+// Grid: gx = 32, gy = heads, gw = 32. p = [hd, heads, kvh, max_pos, K, cr, pos, sel_pos]
+kernel void q4_qsa_attend_shared_nvfp4(device const float *q [[buffer(0)]], device const uchar *k4 [[buffer(1)]],
+                                       device const uchar *v4 [[buffer(2)]], device const uint *sel_blk [[buffer(3)]],
+                                       device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
+                                       uint2 t [[thread_position_in_grid]]) {
+  q4_qsa_attend_nvfp4_core(q, k4, v4, sel_blk, out, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], t);
 }
 
 // Batched QSA sparse prefill attention over NVFP4 KV cache.

@@ -303,14 +303,15 @@ fn q4_test_stub(max_pos: Int, idx_budget: Int, kv_nvfp4: Bool) -> Q4 ! Str uses 
 }
 
 fn q4_test_mtp_stub(m: Q4) -> Q4MTP ! Str uses ffi {
-  let kv_bytes = m.kvh * m.max_pos * m.hd * 2
+  let kv_bytes = m.kvh * m.max_pos * m.kv_row_bytes()
   let k16 = mg.xg_alloc(kv_bytes)
   let v16 = mg.xg_alloc(kv_bytes)
   var idx_k = 0
   var idx_bk = 0
   if m.idx_budget < m.max_pos {
-    idx_k = mg.xg_alloc(m.max_pos * m.idx_hd * 2)
-    idx_bk = mg.xg_alloc(m.max_pos * m.idx_hd * 2)
+    let idx_bytes = m.max_pos * m.idx_row_bytes()
+    idx_k = mg.xg_alloc(idx_bytes)
+    idx_bk = mg.xg_alloc(idx_bytes)
   }
   let empty_hc = Q4HC{norm: 0, down: q4_none(), up: q4_none()}
   let ly = Q4Layer{
@@ -329,7 +330,8 @@ fn q4_test_mtp_stub(m: Q4) -> Q4MTP ! Str uses ffi {
   Ok(Q4MTP{
     enorm: 0, hnorm: 0, fc_emb: q4_none(), fc_hid: q4_none(), fhc: empty_hc,
     layer: ly, keep: [], bytes: 0,
-    k_rms_full: 0, k_emb8_buf: 0, k_fch_add: 0, k_argr_at: 0, k_qsa_attend_sh: 0,
+    k_rms_full: 0, k_emb8_buf: 0, k_fch_add: 0, k_argr_at: 0,
+    k_qsa_attend_sh: 0, k_qsa_attend_sh_nvfp4: 0,
     demb: 0, en: 0, hn: 0, fc_e: 0, hbuf: 0, hview: 0, draft_ids: 0, sel_blk: 0, dlast: 0,
   })
 }
@@ -455,33 +457,256 @@ test "q4_slot isolates per-slot hbuf and copy_slot preserves full MTP idx_bk on 
   for h in m.mtp[0].slot_idx_bk { if h != 0 { mg.xg_free(h) } }
 }
 
-test "q4_mtp guards kv_nvfp4, skips indexer alloc in dense FA, and shares LoRA tail prefill rule" {
-  // 1. Defense-in-depth: load_q4_mtp returns Err immediately when m.kv_nvfp4 is true
-  let m_nvfp4 = q4_test_stub(32, 32, true)?
-  let res = load_q4_mtp(os.fs, m_nvfp4, "/nonexistent/mtp.safetensors")
-  match res {
-    Ok(_) => fault("expected Err for kv_nvfp4=true")
-    Err(msg) => expect(msg.contains("kv_nvfp4")) == true
+fn free_test_q4_mtp_slots(m: Q4) {
+  for s in m.slots {
+    if s.hbuf != 0 { mg.xg_free(s.hbuf) }
+    if s.shbuf != 0 { mg.xg_free(s.shbuf) }
   }
-  mg.xg_free(m_nvfp4.hbuf)
-  mg.xg_free(m_nvfp4.shbuf)
+  if !m.mtp.is_empty() {
+    for h in m.mtp[0].slot_k16 { if h != 0 { mg.xg_free(h) } }
+    for h in m.mtp[0].slot_v16 { if h != 0 { mg.xg_free(h) } }
+    for h in m.mtp[0].slot_idx_k { if h != 0 { mg.xg_free(h) } }
+    for h in m.mtp[0].slot_idx_bk { if h != 0 { mg.xg_free(h) } }
+  }
+}
 
-  // 2. Dense FA (idx_budget >= max_pos): mtp_ensure_slots skips idx_k/idx_bk allocations (handles stay 0)
-  var m_dense = q4_test_stub(32, 32, false)?
+fn free_full_test_q4(m: Q4) {
+  for s in m.slots {
+    for ls in s.layers {
+      for h in [ls.ple_cst, ls.ple_scst, ls.state, ls.cst, ls.sstate, ls.scst, ls.k16, ls.v16, ls.idx_k, ls.idx_bk] {
+        if h != 0 { mg.xg_free(h) }
+      }
+    }
+    if s.hbuf != 0 { mg.xg_free(s.hbuf) }
+    if s.shbuf != 0 { mg.xg_free(s.shbuf) }
+  }
+  if m.slots.is_empty() {
+    for ly in m.layers {
+      for h in [ly.ple_cst, ly.ple_scst, ly.state, ly.cst, ly.sstate, ly.scst, ly.k16, ly.v16, ly.idx_k, ly.idx_bk] {
+        if h != 0 { mg.xg_free(h) }
+      }
+    }
+    if m.hbuf != 0 { mg.xg_free(m.hbuf) }
+    if m.shbuf != 0 { mg.xg_free(m.shbuf) }
+  }
+  if !m.mtp.is_empty() {
+    let mtp = m.mtp[0]
+    if mtp.slot_k16.is_empty() {
+      for h in [mtp.layer.k16, mtp.layer.v16, mtp.layer.idx_k, mtp.layer.idx_bk] {
+        if h != 0 { mg.xg_free(h) }
+      }
+    } else {
+      for h in mtp.slot_k16 { if h != 0 { mg.xg_free(h) } }
+      for h in mtp.slot_v16 { if h != 0 { mg.xg_free(h) } }
+      for h in mtp.slot_idx_k { if h != 0 { mg.xg_free(h) } }
+      for h in mtp.slot_idx_bk { if h != 0 { mg.xg_free(h) } }
+    }
+  }
+}
+
+fn fill_pattern_bf16(rows: Int, cols: Int, seed: Int, amp: Float) -> Bytes {
+  var nb: NumBuf[BFloat16] = NumBuf.zeroed(rows * cols)
+  for i in 0..(rows * cols) {
+    let v = Float(((i * 37 + seed * 17) % 97) - 48) * amp
+    nb.set(i, BFloat16(Float32(v)))
+  }
+  nb.freeze().as_bytes()
+}
+
+fn fill_norm_bf16(n: Int, seed: Int) -> Bytes {
+  var nb: NumBuf[BFloat16] = NumBuf.zeroed(n)
+  for i in 0..n {
+    let v = 0.85 + Float((i * 13 + seed) % 31) * 0.01
+    nb.set(i, BFloat16(Float32(v)))
+  }
+  nb.freeze().as_bytes()
+}
+
+fn mk_test_qwen4_mtp_dir(fs: Fs, dir: Str, k_quant: Int, idx_budget: Int) -> () ! Str uses (fs.write, fs.read, ffi) {
+  let _ = fs.remove_all(dir).ignore_err("clean dir")
+  fs.create_dir_all(dir) ?? e => return Err("${e}")
+  let h = 256
+  let hc = 4
+  let hc_dim = hc * h
+  let lr = 64
+  let heads = 4
+  let kvh = 1
+  let hd = 256
+  let inter = 64
+  let sinter = 64
+  let experts = 8
+  let top_k = 2
+  let vocab = 256
+  let hk = 1
+  let hv = 1
+  let dk = 128
+  let dv = 128
+  let cdim = 2 * hk * dk + hv * dv
+  let idx_nq = 2
+  let idx_hd = 128
+  let cfg = "{\"text_config\":{\"hidden_size\":${h},\"num_hidden_layers\":2,\"num_attention_heads\":${heads},\"num_key_value_heads\":${kvh},\"head_dim\":${hd},\"moe_intermediate_size\":${inter},\"shared_expert_intermediate_size\":${sinter},\"num_experts\":${experts},\"num_experts_per_tok\":${top_k},\"vocab_size\":${vocab},\"rms_norm_eps\":1e-6,\"hc_count\":${hc},\"hc_lowrank\":${lr},\"linear_num_key_heads\":${hk},\"linear_num_value_heads\":${hv},\"linear_key_head_dim\":${dk},\"linear_value_head_dim\":${dv},\"indexer_n_heads\":${idx_nq},\"indexer_head_dim\":${idx_hd},\"indexer_budget\":${idx_budget},\"indexer_compress_ratio\":4,\"ngram_size\":3,\"heads_per_ngram\":2,\"ple_embed_dim\":256,\"eos_token_id\":2,\"layer_types\":[\"linear_attention\",\"full_attention\"],\"ple_layer_ids\":[1],\"rope_parameters\":{\"rope_theta\":10000000.0,\"partial_rotary_factor\":0.25}}}"
+  fs.write("${dir}/config.json", cfg.bytes()) ?? e => return Err("${e}")
+
+  var main_t: List[Q4PackTensor] = []
+  q4_push_q2d(main_t, k_quant, "model.embed_tokens", fill_pattern_bf16(vocab, h, 1, 0.03), vocab, h, 8)?
+  q4_push_q2d(main_t, k_quant, "lm_head", fill_pattern_bf16(vocab, h, 2, 0.03), vocab, h, 8)?
+  main_t.push(Q4PackTensor{name: "model.hyper_connection_mixer.hc_norm.weight", dtype: "BF16", shape: [hc_dim], data: fill_norm_bf16(hc_dim, 3)})
+  q4_push_q2d(main_t, k_quant, "model.hyper_connection_mixer.input_mix_weight_down", fill_pattern_bf16(lr, hc_dim, 4, 0.02), lr, hc_dim, 8)?
+  q4_push_q2d(main_t, k_quant, "model.hyper_connection_mixer.input_mix_weight_up", fill_pattern_bf16(hc_dim, lr, 5, 0.02), hc_dim, lr, 8)?
+
+  for li in 0..2 {
+    let p = "model.layers.${li}"
+    main_t.push(Q4PackTensor{name: "${p}.attn_hyper_connection.hc_norm.weight", dtype: "BF16", shape: [hc_dim], data: fill_norm_bf16(hc_dim, 10 + li)})
+    q4_push_q2d(main_t, k_quant, "${p}.attn_hyper_connection.input_mix_weight_down", fill_pattern_bf16(lr + hc, hc_dim, 12 + li, 0.02), lr + hc, hc_dim, 8)?
+    q4_push_q2d(main_t, k_quant, "${p}.attn_hyper_connection.input_mix_weight_up", fill_pattern_bf16(hc_dim, lr, 14 + li, 0.02), hc_dim, lr, 8)?
+    main_t.push(Q4PackTensor{name: "${p}.mlp_hyper_connection.hc_norm.weight", dtype: "BF16", shape: [hc_dim], data: fill_norm_bf16(hc_dim, 16 + li)})
+    q4_push_q2d(main_t, k_quant, "${p}.mlp_hyper_connection.input_mix_weight_down", fill_pattern_bf16(lr + hc, hc_dim, 18 + li, 0.02), lr + hc, hc_dim, 8)?
+    q4_push_q2d(main_t, k_quant, "${p}.mlp_hyper_connection.input_mix_weight_up", fill_pattern_bf16(hc_dim, lr, 20 + li, 0.02), hc_dim, lr, 8)?
+
+    if li == 0 {
+      q4_push_q2d(main_t, k_quant, "${p}.ple.key_proj", fill_pattern_bf16(hc_dim, h, 22, 0.02), hc_dim, h, 8)?
+      q4_push_q2d(main_t, k_quant, "${p}.ple.value_proj", fill_pattern_bf16(h, h, 23, 0.02), h, h, 8)?
+      main_t.push(Q4PackTensor{name: "${p}.ple.norm_key.weight", dtype: "BF16", shape: [h], data: fill_norm_bf16(h, 24)})
+      main_t.push(Q4PackTensor{name: "${p}.ple.norm_query.weight", dtype: "BF16", shape: [h], data: fill_norm_bf16(h, 25)})
+      main_t.push(Q4PackTensor{name: "${p}.ple.norm_conv.weight", dtype: "BF16", shape: [h], data: fill_norm_bf16(h, 26)})
+      main_t.push(Q4PackTensor{name: "${p}.ple.conv1d.weight", dtype: "BF16", shape: [hc_dim * 4], data: fill_pattern_bf16(hc_dim, 4, 27, 0.02)})
+      for ph in 0..4 {
+        q4_push_q2d(main_t, k_quant, "${p}.ple.ple_embedding.ngram_embedding.${ph}", fill_pattern_bf16(64, 64, 30 + ph, 0.02), 64, 64, 4)?
+      }
+      q4_push_q2d(main_t, k_quant, "${p}.linear_attn.in_proj_qkv", fill_pattern_bf16(cdim, h, 40, 0.02), cdim, h, 8)?
+      q4_push_q2d(main_t, k_quant, "${p}.linear_attn.in_proj_z", fill_pattern_bf16(hv * dv, h, 41, 0.02), hv * dv, h, 8)?
+      q4_push_q2d(main_t, k_quant, "${p}.linear_attn.in_proj_a", fill_pattern_bf16(hv, h, 42, 0.02), hv, h, 8)?
+      q4_push_q2d(main_t, k_quant, "${p}.linear_attn.in_proj_b", fill_pattern_bf16(hv, h, 43, 0.02), hv, h, 8)?
+      main_t.push(Q4PackTensor{name: "${p}.linear_attn.conv1d.weight", dtype: "BF16", shape: [cdim * 4], data: fill_pattern_bf16(cdim, 4, 44, 0.02)})
+      var alog_f: List[Float32] = []
+      for hi in 0..hv {
+        alog_f.push(Float32(-1.0 - Float(hi) * 0.25))
+      }
+      main_t.push(Q4PackTensor{name: "${p}.linear_attn.A_log", dtype: "F32", shape: [hv], data: view_of(alog_f).as_bytes()})
+      main_t.push(Q4PackTensor{name: "${p}.linear_attn.dt_bias", dtype: "BF16", shape: [hv], data: fill_pattern_bf16(1, hv, 45, 0.01)})
+      main_t.push(Q4PackTensor{name: "${p}.linear_attn.norm.weight", dtype: "BF16", shape: [dv], data: fill_norm_bf16(dv, 46)})
+      q4_push_q2d(main_t, k_quant, "${p}.linear_attn.out_proj", fill_pattern_bf16(h, hv * dv, 47, 0.02), h, hv * dv, 8)?
+    } else {
+      q4_push_q2d(main_t, k_quant, "${p}.self_attn.q_proj", fill_pattern_bf16(2 * heads * hd, h, 50, 0.02), 2 * heads * hd, h, 8)?
+      q4_push_q2d(main_t, k_quant, "${p}.self_attn.k_proj", fill_pattern_bf16(kvh * hd, h, 51, 0.02), kvh * hd, h, 8)?
+      q4_push_q2d(main_t, k_quant, "${p}.self_attn.v_proj", fill_pattern_bf16(kvh * hd, h, 52, 0.02), kvh * hd, h, 8)?
+      q4_push_q2d(main_t, k_quant, "${p}.self_attn.o_proj", fill_pattern_bf16(h, heads * hd, 53, 0.02), h, heads * hd, 8)?
+      main_t.push(Q4PackTensor{name: "${p}.self_attn.q_norm.weight", dtype: "BF16", shape: [hd], data: fill_norm_bf16(hd, 54)})
+      main_t.push(Q4PackTensor{name: "${p}.self_attn.k_norm.weight", dtype: "BF16", shape: [hd], data: fill_norm_bf16(hd, 55)})
+      q4_push_q2d(main_t, k_quant, "${p}.self_attn.indexer.index_qk_proj", fill_pattern_bf16((idx_nq + 1) * idx_hd, h, 56, 0.02), (idx_nq + 1) * idx_hd, h, 8)?
+      main_t.push(Q4PackTensor{name: "${p}.self_attn.indexer.q_layernorm.weight", dtype: "BF16", shape: [idx_hd], data: fill_norm_bf16(idx_hd, 57)})
+      main_t.push(Q4PackTensor{name: "${p}.self_attn.indexer.k_layernorm.weight", dtype: "BF16", shape: [idx_hd], data: fill_norm_bf16(idx_hd, 58)})
+    }
+
+    main_t.push(Q4PackTensor{name: "${p}.mlp.gate.weight", dtype: "BF16", shape: [experts, h], data: fill_pattern_bf16(experts, h, 60 + li, 0.02)})
+    q4_push_q3d(main_t, k_quant, "${p}.mlp.switch_mlp.gate_proj", fill_pattern_bf16(experts * inter, h, 62 + li, 0.02), experts, inter, h, 4)?
+    q4_push_q3d(main_t, k_quant, "${p}.mlp.switch_mlp.up_proj", fill_pattern_bf16(experts * inter, h, 64 + li, 0.02), experts, inter, h, 4)?
+    q4_push_q3d(main_t, k_quant, "${p}.mlp.switch_mlp.down_proj", fill_pattern_bf16(experts * h, inter, 66 + li, 0.02), experts, h, inter, 5)?
+    q4_push_q2d(main_t, k_quant, "${p}.mlp.shared_expert.gate_proj", fill_pattern_bf16(sinter, h, 68 + li, 0.02), sinter, h, 8)?
+    q4_push_q2d(main_t, k_quant, "${p}.mlp.shared_expert.up_proj", fill_pattern_bf16(sinter, h, 70 + li, 0.02), sinter, h, 8)?
+    q4_push_q2d(main_t, k_quant, "${p}.mlp.shared_expert.down_proj", fill_pattern_bf16(h, sinter, 72 + li, 0.02), h, sinter, 8)?
+    q4_push_q2d(main_t, k_quant, "${p}.mlp.shared_expert_gate", fill_pattern_bf16(1, h, 74 + li, 0.02), 1, h, 8)?
+  }
+  let _ms = q4_write_aligned_safetensors(fs, "${dir}/model.safetensors", main_t, 64)?
+
+  var mtp_t: List[Q4PackTensor] = []
+  mtp_t.push(Q4PackTensor{name: "mtp.pre_fc_norm_embedding.weight", dtype: "BF16", shape: [h], data: fill_norm_bf16(h, 80)})
+  mtp_t.push(Q4PackTensor{name: "mtp.pre_fc_norm_hidden.weight", dtype: "BF16", shape: [hc_dim], data: fill_norm_bf16(hc_dim, 81)})
+  q4_push_q2d(mtp_t, k_quant, "mtp.fc_embedding", fill_pattern_bf16(h, h, 82, 0.02), h, h, 8)?
+  q4_push_q2d(mtp_t, k_quant, "mtp.fc_hidden", fill_pattern_bf16(h, h, 83, 0.02), h, h, 8)?
+  mtp_t.push(Q4PackTensor{name: "mtp.hyper_connection_mixer.hc_norm.weight", dtype: "BF16", shape: [hc_dim], data: fill_norm_bf16(hc_dim, 84)})
+  q4_push_q2d(mtp_t, k_quant, "mtp.hyper_connection_mixer.input_mix_weight_down", fill_pattern_bf16(lr, hc_dim, 85, 0.02), lr, hc_dim, 8)?
+  q4_push_q2d(mtp_t, k_quant, "mtp.hyper_connection_mixer.input_mix_weight_up", fill_pattern_bf16(hc_dim, lr, 86, 0.02), hc_dim, lr, 8)?
+  let mp = "mtp.layers.0"
+  mtp_t.push(Q4PackTensor{name: "${mp}.attn_hyper_connection.hc_norm.weight", dtype: "BF16", shape: [hc_dim], data: fill_norm_bf16(hc_dim, 87)})
+  q4_push_q2d(mtp_t, k_quant, "${mp}.attn_hyper_connection.input_mix_weight_down", fill_pattern_bf16(lr + hc, hc_dim, 88, 0.02), lr + hc, hc_dim, 8)?
+  q4_push_q2d(mtp_t, k_quant, "${mp}.attn_hyper_connection.input_mix_weight_up", fill_pattern_bf16(hc_dim, lr, 89, 0.02), hc_dim, lr, 8)?
+  mtp_t.push(Q4PackTensor{name: "${mp}.mlp_hyper_connection.hc_norm.weight", dtype: "BF16", shape: [hc_dim], data: fill_norm_bf16(hc_dim, 90)})
+  q4_push_q2d(mtp_t, k_quant, "${mp}.mlp_hyper_connection.input_mix_weight_down", fill_pattern_bf16(lr + hc, hc_dim, 91, 0.02), lr + hc, hc_dim, 8)?
+  q4_push_q2d(mtp_t, k_quant, "${mp}.mlp_hyper_connection.input_mix_weight_up", fill_pattern_bf16(hc_dim, lr, 92, 0.02), hc_dim, lr, 8)?
+  q4_push_q2d(mtp_t, k_quant, "${mp}.self_attn.q_proj", fill_pattern_bf16(2 * heads * hd, h, 93, 0.02), 2 * heads * hd, h, 8)?
+  q4_push_q2d(mtp_t, k_quant, "${mp}.self_attn.k_proj", fill_pattern_bf16(kvh * hd, h, 94, 0.02), kvh * hd, h, 8)?
+  q4_push_q2d(mtp_t, k_quant, "${mp}.self_attn.v_proj", fill_pattern_bf16(kvh * hd, h, 95, 0.02), kvh * hd, h, 8)?
+  q4_push_q2d(mtp_t, k_quant, "${mp}.self_attn.o_proj", fill_pattern_bf16(h, heads * hd, 96, 0.02), h, heads * hd, 8)?
+  mtp_t.push(Q4PackTensor{name: "${mp}.self_attn.q_norm.weight", dtype: "BF16", shape: [hd], data: fill_norm_bf16(hd, 97)})
+  mtp_t.push(Q4PackTensor{name: "${mp}.self_attn.k_norm.weight", dtype: "BF16", shape: [hd], data: fill_norm_bf16(hd, 98)})
+  q4_push_q2d(mtp_t, k_quant, "${mp}.self_attn.indexer.index_qk_proj", fill_pattern_bf16((idx_nq + 1) * idx_hd, h, 99, 0.02), (idx_nq + 1) * idx_hd, h, 8)?
+  mtp_t.push(Q4PackTensor{name: "${mp}.self_attn.indexer.q_layernorm.weight", dtype: "BF16", shape: [idx_hd], data: fill_norm_bf16(idx_hd, 100)})
+  mtp_t.push(Q4PackTensor{name: "${mp}.self_attn.indexer.k_layernorm.weight", dtype: "BF16", shape: [idx_hd], data: fill_norm_bf16(idx_hd, 101)})
+  mtp_t.push(Q4PackTensor{name: "${mp}.mlp.gate.weight", dtype: "BF16", shape: [experts, h], data: fill_pattern_bf16(experts, h, 102, 0.02)})
+  q4_push_q3d(mtp_t, k_quant, "${mp}.mlp.switch_mlp.gate_proj", fill_pattern_bf16(experts * inter, h, 103, 0.02), experts, inter, h, 4)?
+  q4_push_q3d(mtp_t, k_quant, "${mp}.mlp.switch_mlp.up_proj", fill_pattern_bf16(experts * inter, h, 104, 0.02), experts, inter, h, 4)?
+  q4_push_q3d(mtp_t, k_quant, "${mp}.mlp.switch_mlp.down_proj", fill_pattern_bf16(experts * h, inter, 105, 0.02), experts, h, inter, 5)?
+  q4_push_q2d(mtp_t, k_quant, "${mp}.mlp.shared_expert.gate_proj", fill_pattern_bf16(sinter, h, 106, 0.02), sinter, h, 8)?
+  q4_push_q2d(mtp_t, k_quant, "${mp}.mlp.shared_expert.up_proj", fill_pattern_bf16(sinter, h, 107, 0.02), sinter, h, 8)?
+  q4_push_q2d(mtp_t, k_quant, "${mp}.mlp.shared_expert.down_proj", fill_pattern_bf16(h, sinter, 108, 0.02), h, sinter, 8)?
+  q4_push_q2d(mtp_t, k_quant, "${mp}.mlp.shared_expert_gate", fill_pattern_bf16(1, h, 109, 0.02), 1, h, 8)?
+  let _mt = q4_write_aligned_safetensors(fs, "${dir}/mtp.safetensors", mtp_t, 64)?
+  Ok(())
+}
+
+test "q4_mtp supports kv_nvfp4 sparse QSA and dense FA slot layout, and shares LoRA tail prefill rule" {
+  // 1. NVFP4 + sparse QSA (idx_budget=8 < max_pos=32): allocates 144B/row KV and 132B/row FP8 indexer, copies full clamped rows
+  var m_nv = q4_test_stub(32, 8, true)?
+  let mtp_nv = q4_test_mtp_stub(m_nv)?
+  m_nv.mtp.push(mtp_nv)
+  expect(m_nv.kv_row_bytes()) == 144
+  expect(m_nv.idx_row_bytes()) == 132
+  expect(m_nv.ensure_slots(2)) == true
+  expect(m_nv.mtp[0].slot_k16[0] != 0) == true
+  expect(m_nv.mtp[0].slot_k16[1] != 0) == true
+  expect(m_nv.mtp[0].slot_idx_k[0] != 0) == true
+  expect(m_nv.mtp[0].slot_idx_bk[1] != 0) == true
+
+  let clamped = 24
+  let kv_copy_bytes = clamped * 144
+  let idx_copy_bytes = clamped * 132
+  var kv_src = BytesBuilder.with_capacity(kv_copy_bytes)
+  for b in 0..kv_copy_bytes { kv_src.write_le((b * 11 + 5) % 251 + 1, 1) }
+  var ik_src = BytesBuilder.with_capacity(idx_copy_bytes)
+  for b in 0..idx_copy_bytes { ik_src.write_le((b * 19 + 7) % 251 + 1, 1) }
+  let kv_b = kv_src.freeze()
+  let ik_b = ik_src.freeze()
+  mg.xg_write_at(m_nv.mtp[0].slot_k16[0], 0, kv_b)
+  mg.xg_write_at(m_nv.mtp[0].slot_v16[0], 0, kv_b)
+  mg.xg_write_at(m_nv.mtp[0].slot_idx_k[0], 0, ik_b)
+  mg.xg_write_at(m_nv.mtp[0].slot_idx_bk[0], 0, ik_b)
+  mg.xg_zero(m_nv.mtp[0].slot_k16[1])
+  mg.xg_zero(m_nv.mtp[0].slot_v16[1])
+  mg.xg_zero(m_nv.mtp[0].slot_idx_k[1])
+  mg.xg_zero(m_nv.mtp[0].slot_idx_bk[1])
+  expect(m_nv.copy_slot(0, 1, false, clamped)) == true
+  let got_k1 = mg.xg_read_at(m_nv.mtp[0].slot_k16[1], 0, kv_copy_bytes)
+  let got_v1 = mg.xg_read_at(m_nv.mtp[0].slot_v16[1], 0, kv_copy_bytes)
+  let got_ik1 = mg.xg_read_at(m_nv.mtp[0].slot_idx_k[1], 0, idx_copy_bytes)
+  let got_ibk1 = mg.xg_read_at(m_nv.mtp[0].slot_idx_bk[1], 0, idx_copy_bytes)
+  for b in 0..kv_copy_bytes {
+    expect(got_k1[b]) == kv_b[b]
+    expect(got_v1[b]) == kv_b[b]
+  }
+  for b in 0..idx_copy_bytes {
+    expect(got_ik1[b]) == ik_b[b]
+    expect(got_ibk1[b]) == ik_b[b]
+  }
+  m_nv.bind(1)
+  expect(m_nv.mtp[0].layer.k16) == m_nv.mtp[0].slot_k16[1]
+  expect(m_nv.mtp[0].layer.idx_bk) == m_nv.mtp[0].slot_idx_bk[1]
+  // kv_slot_bytes adds 1 attention layer when MTP is loaded (2*1*32*144 + 2*32*132 = 17664 B)
+  expect(m_nv.kv_slot_bytes()) == 17664
+  free_test_q4_mtp_slots(m_nv)
+
+  // 2. NVFP4 + Dense FA (idx_budget >= max_pos): skips idx_k/idx_bk allocations cleanly (handles stay 0)
+  var m_dense = q4_test_stub(32, 32, true)?
   let mtp_dense = q4_test_mtp_stub(m_dense)?
   m_dense.mtp.push(mtp_dense)
+  expect(m_dense.kv_slot_bytes()) == (2 * 1 * 32 * 144)
   expect(m_dense.ensure_slots(2)) == true
   expect(m_dense.mtp[0].slot_idx_k[0]) == 0
   expect(m_dense.mtp[0].slot_idx_bk[0]) == 0
   expect(m_dense.mtp[0].slot_idx_k[1]) == 0
   expect(m_dense.mtp[0].slot_idx_bk[1]) == 0
   expect(m_dense.copy_slot(0, 1, false, 16)) == true
-  for s in m_dense.slots {
-    if s.hbuf != 0 { mg.xg_free(s.hbuf) }
-    if s.shbuf != 0 { mg.xg_free(s.shbuf) }
-  }
-  for h in m_dense.mtp[0].slot_k16 { if h != 0 { mg.xg_free(h) } }
-  for h in m_dense.mtp[0].slot_v16 { if h != 0 { mg.xg_free(h) } }
+  free_test_q4_mtp_slots(m_dense)
 
   // 3. Shared prefill_chunk / prefill_with_mtp LoRA tail diversion predicate
   expect(q4_prefill_uses_step(1, 0)) == true
@@ -490,4 +715,322 @@ test "q4_mtp guards kv_nvfp4, skips indexer alloc in dense FA, and shares LoRA t
   expect(q4_prefill_uses_step(2, 16)) == true
   expect(q4_prefill_uses_step(15, 16)) == true
   expect(q4_prefill_uses_step(16, 16)) == false
+}
+
+test "q4_qsa_attend_shared_nvfp4 matches q4_qsa_attend_nvfp4 and FP16 q4_qsa_attend_shared across tail extension" {
+  let src = "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
+  let k_qkvb16 = mk_kernel(src, "q35qkvb")?
+  let k_qkvb4 = mk_kernel(src, "q4_qkvb_nvfp4")?
+  let k_qk8 = mk_kernel(src, "q4_qsa_qk_fp8")?
+  let k_bk8 = mk_kernel(src, "q4_qsa_bk_fp8")?
+  let k_sc8 = mk_kernel(src, "q4_qsa_score_fp8")?
+  let k_top = mk_kernel(src, "q4_qsa_top")?
+  let k_att4 = mk_kernel(src, "q4_qsa_attend_nvfp4")?
+  let k_att_sh4 = mk_kernel(src, "q4_qsa_attend_shared_nvfp4")?
+  let k_att_sh16 = mk_kernel(src, "q4_qsa_attend_shared")?
+
+  let heads = 16
+  let kvh = 2
+  let hd = 256
+  let qw = heads * hd
+  let rot = 64
+  let idx_nq = 4
+  let idx_hd = 128
+  let idx_cr = 4
+  let topk = 16
+  let max_pos = 256
+  let n_hist = 204
+  let eps = fbits(0.000001)
+  let theta = fbits(10000000.0)
+  let scale = fbits(1.0 / Float(hd).sqrt())
+
+  let b_wq = mg.xg_buffer(fill_norm_bf16(hd, 21))
+  let b_wk = mg.xg_buffer(fill_norm_bf16(hd, 23))
+  let b_iqn = mg.xg_buffer(fill_norm_bf16(idx_hd, 25))
+  let b_ikn = mg.xg_buffer(fill_norm_bf16(idx_hd, 27))
+  let b_k16 = mg.xg_alloc(kvh * max_pos * hd * 2)
+  let b_v16 = mg.xg_alloc(kvh * max_pos * hd * 2)
+  let b_k4 = mg.xg_alloc(kvh * max_pos * 144)
+  let b_v4 = mg.xg_alloc(kvh * max_pos * 144)
+  let b_ik8 = mg.xg_alloc(max_pos * 132)
+  let b_ibk8 = mg.xg_alloc(max_pos * 132)
+
+  var qr_f: List[Float32] = []
+  var kr_f: List[Float32] = []
+  var vr_f: List[Float32] = []
+  var iq_f: List[Float32] = []
+  for i in 0..(n_hist * 2 * qw) { qr_f.push(Float32(Float(((i * 17) % 53) - 26) * 0.03)) }
+  for i in 0..(n_hist * kvh * hd) {
+    kr_f.push(Float32(Float(((i * 19) % 47) - 23) * 0.03))
+    vr_f.push(Float32(Float(((i * 23) % 61) - 30) * 0.03))
+  }
+  for i in 0..(n_hist * (idx_nq + 1) * idx_hd) { iq_f.push(Float32(Float(((i * 13) % 43) - 21) * 0.03)) }
+  let b_qr = mg.xg_buffer(view_of(qr_f).as_bytes())
+  let b_kr = mg.xg_buffer(view_of(kr_f).as_bytes())
+  let b_vr = mg.xg_buffer(view_of(vr_f).as_bytes())
+  let b_iq = mg.xg_buffer(view_of(iq_f).as_bytes())
+  let b_q = mg.xg_alloc(n_hist * qw * 4)
+  let b_g = mg.xg_alloc(n_hist * qw * 4)
+  let b_qidx = mg.xg_alloc(n_hist * idx_nq * idx_hd * 4)
+
+  mg.xg_begin()
+  run(k_qkvb16, [b_qr, b_kr, b_vr, b_wq, b_wk, b_q, b_g, b_k16, b_v16], n_hist * (heads + 2 * kvh), [u(hd), u(heads), u(kvh), eps, u(0), theta, u(max_pos), scale, u(rot)])
+  run(k_qkvb4, [b_qr, b_kr, b_vr, b_wq, b_wk, b_q, b_g, b_k4, b_v4], n_hist * (heads + 2 * kvh), [u(hd), u(heads), u(kvh), eps, u(0), theta, u(max_pos), scale, u(rot)])
+  let _iq = kadd(k_qk8, [b_iq, b_iqn, b_ikn, b_qidx, b_ik8, b_ibk8], 32, n_hist * (idx_nq + 1), 32, [u(idx_hd), u(idx_nq), u(0), u(max_pos), u(rot), theta, eps, u(idx_cr)])
+  let _ib = kadd(k_bk8, [b_ik8, b_ikn, b_ibk8], 32, n_hist, 32, [u(idx_hd), u(0), u(rot), theta, eps, u(idx_cr)])
+  expect(mg.xg_commit()) >= 0
+
+  // Case A: same block tail (sel_pos=200, pos=202 -> n_complete=50, tail_start=200): shared NVFP4 matches regular NVFP4 bit-for-bit!
+  // Case B: crossed block boundary (sel_pos=200, pos=203 -> n_tail=4): shared NVFP4 matches FP16 q4_qsa_attend_shared!
+  let sel_pos = 200
+  let pos_same = 202
+  let pos_cross = 203
+  let nb = (sel_pos + 1) / idx_cr
+  var q1_f: List[Float32] = []
+  var qi1_f: List[Float32] = []
+  for i in 0..qw { q1_f.push(Float32(Float(((i * 29) % 41) - 20) * 0.003)) }
+  for i in 0..(idx_nq * idx_hd) { qi1_f.push(Float32(Float(((i * 31) % 37) - 18) * 0.03)) }
+  let b_q1 = mg.xg_buffer(view_of(q1_f).as_bytes())
+  let b_qi1 = mg.xg_buffer(view_of(qi1_f).as_bytes())
+  let b_sc = mg.xg_alloc(nb * 4)
+  let b_sel = mg.xg_alloc(topk * 4)
+  let b_o_sh4 = mg.xg_alloc(qw * 4)
+  let b_o_reg4 = mg.xg_alloc(qw * 4)
+  let b_o_sh4_cross = mg.xg_alloc(qw * 4)
+  let b_o_sh16 = mg.xg_alloc(qw * 4)
+
+  mg.xg_begin()
+  let _sc = kadd(k_sc8, [b_qi1, b_ibk8, b_sc], 32, nb, 32, [u(idx_hd), u(idx_nq), u(idx_cr)])
+  let _tp = kadd(k_top, [b_sc, b_sel], 1, 1, 1, [u(nb), u(topk)])
+  let _sh4s = kadd(k_att_sh4, [b_q1, b_k4, b_v4, b_sel, b_o_sh4], 32, heads, 32, [u(hd), u(heads), u(kvh), u(max_pos), u(topk), u(idx_cr), u(pos_same), u(sel_pos)])
+  let _rg4s = kadd(k_att4, [b_q1, b_k4, b_v4, b_sel, b_o_reg4], 32, heads, 32, [u(hd), u(heads), u(kvh), u(max_pos), u(topk), u(idx_cr), u(pos_same)])
+  let _sh4c = kadd(k_att_sh4, [b_q1, b_k4, b_v4, b_sel, b_o_sh4_cross], 32, heads, 32, [u(hd), u(heads), u(kvh), u(max_pos), u(topk), u(idx_cr), u(pos_cross), u(sel_pos)])
+  let _sh16 = kadd(k_att_sh16, [b_q1, b_k16, b_v16, b_sel, b_o_sh16], 32, heads, 32, [u(hd), u(heads), u(kvh), u(max_pos), u(topk), u(idx_cr), u(pos_cross), u(sel_pos)])
+  expect(mg.xg_commit()) >= 0
+
+  let v_sh4 = mg.xg_read(b_o_sh4).view[Float32]()
+  let v_reg4 = mg.xg_read(b_o_reg4).view[Float32]()
+  let v_sh4c = mg.xg_read(b_o_sh4_cross).view[Float32]()
+  let v_sh16 = mg.xg_read(b_o_sh16).view[Float32]()
+  var dot = 0.0
+  var n4 = 0.0
+  var n16 = 0.0
+  for i in 0..qw {
+    let a = Float(v_sh4[i])
+    let b = Float(v_reg4[i])
+    let ac = Float(v_sh4c[i])
+    let c = Float(v_sh16[i])
+    expect(a.is_nan()) == false
+    expect(ac.is_nan()) == false
+    expect((a - b).abs() < 0.00001) == true
+    dot += ac * c
+    n4 += ac * ac
+    n16 += c * c
+  }
+  let cos = dot / ((n4 * n16).sqrt() + 0.000000001)
+  expect(cos > 0.985) == true
+
+  for hnd in [b_wq, b_wk, b_iqn, b_ikn, b_k16, b_v16, b_k4, b_v4, b_ik8, b_ibk8, b_qr, b_kr, b_vr, b_iq, b_q, b_g, b_qidx, b_q1, b_qi1, b_sc, b_sel, b_o_sh4, b_o_reg4, b_o_sh4_cross, b_o_sh16, k_qkvb16, k_qkvb4, k_qk8, k_bk8, k_sc8, k_top, k_att4, k_att_sh4, k_att_sh16] {
+    mg.xg_free(hnd)
+  }
+}
+
+test "GPU NVFP4 KV + MTP exact greedy parity (K=1..4), multi-slot fork+truncate, dense FA, and sparse QSA" {
+  let src = "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
+  let k_quant = mk_kernel(src, "q4_quant_bf16_affine")?
+  let dir_qsa = "/tmp/xo_test_q4_nvfp4_mtp_qsa"
+  mk_test_qwen4_mtp_dir(os.fs, dir_qsa, k_quant, 8)?
+  mg.xg_free(k_quant)
+
+  // 1. NVFP4 + Dense FA (idx_budget >= max_pos) + MTP K=1..4 exact greedy parity vs NVFP4 MTP=0
+  var m_dense = load_q4_opts(os.fs, dir_qsa, 32, true, true)?
+  let _wd = m_dense.step(0, 0)
+  m_dense.reset()
+  let prompt = [10, 21, 32, 43]
+  let b0 = m_dense.run_many(prompt, 0, 512)
+  expect(b0 >= 0) == true
+  var ref_dense: List[Int] = [b0]
+  var cur_d = b0
+  for i in 1..12 {
+    cur_d = m_dense.step(cur_d, prompt.len() + i - 1)
+    expect(cur_d >= 0) == true
+    ref_dense.push(cur_d)
+  }
+  let mtp_d = load_q4_mtp(os.fs, m_dense, "${dir_qsa}/mtp.safetensors")?
+  expect(mtp_d.layer.idx_k) == 0
+  expect(mtp_d.layer.idx_bk) == 0
+  m_dense.mtp.push(mtp_d)
+  for k in [1, 2, 3, 4] {
+    m_dense.reset()
+    let t0 = m_dense.prefill_with_mtp(prompt, 0)
+    let got = m_dense.gen_mtp_greedy(t0, prompt.len(), 12, k)
+    expect(got.len()) == 12
+    for j in 0..12 { expect(got[j]) == ref_dense[j] }
+  }
+  free_full_test_q4(m_dense)
+
+  // 2. NVFP4 + Sparse QSA (idx_budget=8 < max_pos=48, crossing dense->QSA + shared-K/V MTP) + MTP K=1..4 parity
+  var m_qsa = load_q4_opts(os.fs, dir_qsa, 48, true, false)?
+  let _wq = m_qsa.step(0, 0)
+  m_qsa.reset()
+  let q0 = m_qsa.run_many(prompt, 0, 512)
+  expect(q0 >= 0) == true
+  var ref_qsa: List[Int] = [q0]
+  var cur_q = q0
+  for i in 1..32 {
+    cur_q = m_qsa.step(cur_q, prompt.len() + i - 1)
+    expect(cur_q >= 0) == true
+    ref_qsa.push(cur_q)
+  }
+  let mtp_q = load_q4_mtp(os.fs, m_qsa, "${dir_qsa}/mtp.safetensors")?
+  expect(mtp_q.layer.idx_k != 0) == true
+  expect(mtp_q.layer.idx_bk != 0) == true
+  m_qsa.mtp.push(mtp_q)
+  for k in [1, 2, 3, 4] {
+    m_qsa.reset()
+    let t0 = m_qsa.prefill_with_mtp(prompt, 0)
+    let got = m_qsa.gen_mtp_greedy(t0, prompt.len(), 32, k)
+    expect(got.len()) == 32
+    for j in 0..32 { expect(got[j]) == ref_qsa[j] }
+  }
+
+  // 3. Multi-slot + fork (copy_slot live & mark) + truncate (reconcile_slot) with NVFP4 + Sparse QSA + MTP enabled
+  expect(m_qsa.ensure_slots(2)) == true
+  let samp = new_gpu_sampler(2)?
+  var r = Q4Run{m: m_qsa, sampler: samp, held: [[], []], pend_pos: [0, 0], pend_in: [[], []], pend_out: [[], []]}
+  r.m.bind(0)
+  r.m.reset()
+  let pf0 = r.m.prefill_with_mtp(prompt, 0)
+  expect(pf0 >= 0) == true
+  r.held[0] = prompt
+  r.m.save_mark(prompt.len())
+
+  // Advance slot 0 through position 10 (past idx_budget=8!) via MTP verify/feed, fork -> slot 1, advance both, then truncate slot 0 to mark
+  var sl0_tok = pf0
+  var sl0_pos = prompt.len()
+  for _ in 0..6 {
+    let draft = r.m.mtp_draft_k(sl0_tok, r.m.hbuf, 0, sl0_pos - 1, 2)
+    expect(draft.len()) == 2
+    var batch: List[Int] = [sl0_tok, draft[0], draft[1]]
+    let acc = r.m.step_verify(batch, sl0_pos)
+    expect(acc.len() >= 1) == true
+    let kept = acc.len()
+    if kept > 1 {
+      let _f1 = r.m.mtp_feed_true(acc[0..(kept - 1)], r.m.b_h, sl0_pos)
+    }
+    for j in 0..kept { r.held[0].push(batch[j]) }
+    sl0_tok = acc[kept - 1]
+    sl0_pos += kept
+  }
+  expect(r.m.copy_slot(0, 1, false, sl0_pos)) == true
+  r.held[1] = r.held[0]
+  // Slot 1 continues 4 more MTP tokens past slot 0's fork point
+  r.m.bind(1)
+  let br_fork = r.m.gen_mtp_greedy(sl0_tok, sl0_pos, 5, 2)
+  // Slot 0 truncates directly back to prompt.len() (mark) via reconcile_slot and resumes without re-prefill!
+  expect(r.reconcile_slot(0, prompt.len(), 64)) == true
+  expect(r.held[0].len()) == prompt.len()
+  r.m.bind(0)
+  let after_trunc = r.m.gen_mtp_greedy(pf0, prompt.len(), sl0_pos - prompt.len() + 5, 2)
+  for j in 0..br_fork.len() {
+    let off = (sl0_pos - prompt.len()) + j
+    expect(br_fork[j]) == ref_qsa[off]
+    expect(after_trunc[off]) == ref_qsa[off]
+  }
+  // Also verify partial truncate past mark (`sl0_pos - 2`) replays tail accurately with NVFP4+QSA+MTP!
+  r.held[0] = prompt
+  for j in 0..(sl0_pos - prompt.len()) { r.held[0].push(ref_qsa[j]) }
+  expect(r.reconcile_slot(0, sl0_pos - 2, 64)) == true
+  expect(r.held[0].len()) == (sl0_pos - 2)
+  let mid_tok = ref_qsa[sl0_pos - 2 - prompt.len()]
+  r.m.bind(0)
+  let mid_resume = r.m.gen_mtp_greedy(mid_tok, sl0_pos - 2, 5, 2)
+  for j in 0..5 {
+    expect(mid_resume[j]) == ref_qsa[(sl0_pos - 2 - prompt.len()) + j]
+  }
+  samp.free()
+  free_full_test_q4(r.m)
+
+  // 3b. Exercise Q4Lm.read(), Q4Lm.ahead(), Q4Lm.mark(), Q4Lm.fork(), and Q4Lm.truncate() directly with NVFP4+QSA+MTP
+  var m_lm = load_q4_opts(os.fs, dir_qsa, 48, true, false)?
+  let mtp_lm = load_q4_mtp(os.fs, m_lm, "${dir_qsa}/mtp.safetensors")?
+  m_lm.mtp.push(mtp_lm)
+  expect(m_lm.ensure_slots(2)) == true
+  let lm_samp = new_gpu_sampler(2)?
+  let lm = Q4Lm{
+    cell: Mutex.new(Q4Run{m: m_lm, sampler: lm_samp, held: [[], []], pend_pos: [0, 0], pend_in: [[], []], pend_out: [[], []]}),
+    open: Mutex.new([1, 0]),
+    slots: 2,
+    eos: [2],
+    cap: 48,
+    chunk: 64,
+    name: "qwen4",
+    mtp_k: 2,
+  }
+  let (t_lm0, c_lm0) = lm.read(prompt, Cache{keys: [], values: [], len: 0})
+  expect(t_lm0) == ref_qsa[0]
+  lm.mark(c_lm0)
+  var cur_c = c_lm0
+  var tok_lm = t_lm0
+  for step_i in 1..10 {
+    let (nexts, nc) = lm.ahead([tok_lm], cur_c)
+    expect(nexts.len()) == 1
+    expect(nexts[0]) == ref_qsa[step_i]
+    tok_lm = nexts[0]
+    cur_c = nc
+  }
+  // Fork live past QSA boundary, generate 3 tokens via Q4Lm.ahead, then truncate original back to mark and verify
+  let c_fork = lm.fork(cur_c, cur_c.len)
+  expect(c_fork.keys.len()) == 1
+  expect(c_fork.len) == cur_c.len
+  var fc = c_fork
+  var ftok = tok_lm
+  for step_i in 10..13 {
+    let (nexts, nc) = lm.ahead([ftok], fc)
+    expect(nexts.len()) == 1
+    expect(nexts[0]) == ref_qsa[step_i]
+    ftok = nexts[0]
+    fc = nc
+  }
+  let c_trunc = lm.truncate(cur_c, prompt.len())
+  expect(c_trunc.len) == prompt.len()
+  let (nexts_after, _) = lm.ahead([ref_qsa[0]], c_trunc)
+  expect(nexts_after.len()) == 1
+  expect(nexts_after[0]) == ref_qsa[1]
+  lm.free(fc)
+  lm.free(c_trunc)
+  let _ = lm.cell.with(fn(var rr) {
+    lm_samp.free()
+    free_full_test_q4(rr.m)
+    0
+  })
+
+  // 4. Regression guard: FP16 KV (max_pos=256 >= q35flseg 256-row tile) + MTP K=2 exact parity still holds
+  var m_fp16 = load_q4_opts(os.fs, dir_qsa, 256, false, false)?
+  for ly in m_fp16.layers {
+    if !ly.linear {
+      mg.xg_zero(ly.k16)
+      mg.xg_zero(ly.v16)
+    }
+  }
+  let _wf = m_fp16.step(0, 0)
+  m_fp16.reset()
+  let f0 = m_fp16.run_many(prompt, 0, 512)
+  var ref_f16: List[Int] = [f0]
+  var cf = f0
+  for i in 1..12 {
+    cf = m_fp16.step(cf, prompt.len() + i - 1)
+    ref_f16.push(cf)
+  }
+  let mtp_f = load_q4_mtp(os.fs, m_fp16, "${dir_qsa}/mtp.safetensors")?
+  mg.xg_zero(mtp_f.layer.k16)
+  mg.xg_zero(mtp_f.layer.v16)
+  m_fp16.mtp.push(mtp_f)
+  m_fp16.reset()
+  let tf0 = m_fp16.prefill_with_mtp(prompt, 0)
+  let got_f16 = m_fp16.gen_mtp_greedy(tf0, prompt.len(), 12, 2)
+  for j in 0..12 { expect(got_f16[j]) == ref_f16[j] }
+  free_full_test_q4(m_fp16)
+
+  let _ = os.fs.remove_all(dir_qsa).ignore_err("clean temp dir")
 }

@@ -36,6 +36,7 @@ struct Q4MTP {
   k_fch_add: Int
   k_argr_at: Int
   k_qsa_attend_sh: Int
+  k_qsa_attend_sh_nvfp4: Int
   // Dedicated MTP scratch (never clobbers main model's m.hbuf)
   demb: Int
   en: Int
@@ -59,6 +60,8 @@ struct Q4Verify {
   k_deltab_v: Int
   k_ple_conv_v: Int
   k_ple_conv_replay: Int
+  k_qkv_batch_f32_nvfp4: Int
+  k_flseg_batch_f32_nvfp4: Int
   vqkv: List[Int]
   va: List[Int]
   vb: List[Int]
@@ -358,9 +361,6 @@ fn q4_resolve_mtp_path(fs: Fs, dir: Str, env_val: Str) -> Str {
 }
 
 fn load_q4_mtp(fs: Fs, m: Q4, path: Str) -> Q4MTP ! Str {
-  if m.kv_nvfp4 {
-    return Err("q4 mtp load ${path}: MTP requires FP16 KV cache (unsupported with kv_nvfp4=true)")
-  }
   let sf = safetensors.load(fs, path) ?? e => return Err("q4 mtp load ${path}: ${e}")
   var loader = XLoader{fs: fs, files: [sf], keep: [], bytes: 0}
 
@@ -391,16 +391,18 @@ fn load_q4_mtp(fs: Fs, m: Q4, path: Str) -> Q4MTP ! Str {
   let sdp = loader.qp("${p}.mlp.shared_expert.down_proj")?
   let sg = loader.qp("${p}.mlp.shared_expert_gate")?
 
-  let k16 = mg.xg_alloc(m.kvh * m.max_pos * m.hd * 2)
-  let v16 = mg.xg_alloc(m.kvh * m.max_pos * m.hd * 2)
+  let kv_bytes = m.kvh * m.max_pos * m.kv_row_bytes()
+  let k16 = mg.xg_alloc(kv_bytes)
+  let v16 = mg.xg_alloc(kv_bytes)
   if k16 == 0 || v16 == 0 {
     return Err("q4 mtp kv alloc: ${mg.xg_last_error()}")
   }
   var idx_k = 0
   var idx_bk = 0
   if m.idx_budget < m.max_pos {
-    idx_k = mg.xg_alloc(m.max_pos * m.idx_hd * 2)
-    idx_bk = mg.xg_alloc(m.max_pos * m.idx_hd * 2)
+    let idx_bytes = m.max_pos * m.idx_row_bytes()
+    idx_k = mg.xg_alloc(idx_bytes)
+    idx_bk = mg.xg_alloc(idx_bytes)
     if idx_k == 0 || idx_bk == 0 {
       return Err("q4 mtp indexer alloc: ${mg.xg_last_error()}")
     }
@@ -436,6 +438,7 @@ fn load_q4_mtp(fs: Fs, m: Q4, path: Str) -> Q4MTP ! Str {
     k_fch_add: mk_kernel(src, "q4_mtp_fch_add")?,
     k_argr_at: mk_kernel(src, "q4_argr_at")?,
     k_qsa_attend_sh: mk_kernel(src, "q4_qsa_attend_shared")?,
+    k_qsa_attend_sh_nvfp4: mk_kernel(src, "q4_qsa_attend_shared_nvfp4")?,
     demb: scratch(h)?,
     en: scratch(h)?,
     hn: scratch(hc_dim)?,
@@ -460,8 +463,8 @@ fn (var m: Q4) mtp_ensure_slots(want: Int) -> Bool {
     mtp.slot_idx_k.push(mtp.layer.idx_k)
     mtp.slot_idx_bk.push(mtp.layer.idx_bk)
   }
-  let kv_bytes = m.kvh * m.max_pos * m.hd * 2
-  let idx_bytes = m.max_pos * m.idx_hd * 2
+  let kv_bytes = m.kvh * m.max_pos * m.kv_row_bytes()
+  let idx_bytes = m.max_pos * m.idx_row_bytes()
   while mtp.slot_k16.len() < target {
     let k16 = mg.xg_alloc(kv_bytes)
     let v16 = mg.xg_alloc(kv_bytes)
@@ -510,14 +513,15 @@ fn (var m: Q4) mtp_copy_slot(src: Int, dst: Int, kv_len: Int) {
     return
   }
   let clamped = if kv_len > m.max_pos { m.max_pos } else { kv_len }
-  let row_bytes = clamped * m.hd * 2
+  let kv_rb = m.kv_row_bytes()
+  let row_bytes = clamped * kv_rb
   for kh in 0..m.kvh {
-    let off = kh * m.max_pos * m.hd * 2
+    let off = kh * m.max_pos * kv_rb
     mg.xg_copy_at(mtp.slot_k16[dst], off, mtp.slot_k16[src], off, row_bytes)
     mg.xg_copy_at(mtp.slot_v16[dst], off, mtp.slot_v16[src], off, row_bytes)
   }
   if m.idx_budget < m.max_pos && mtp.slot_idx_k[src] != 0 && mtp.slot_idx_k[dst] != 0 {
-    let idx_bytes = clamped * m.idx_hd * 2
+    let idx_bytes = clamped * m.idx_row_bytes()
     mg.xg_copy(mtp.slot_idx_k[dst], mtp.slot_idx_k[src], idx_bytes)
     mg.xg_copy(mtp.slot_idx_bk[dst], mtp.slot_idx_bk[src], idx_bytes)
   }
@@ -570,43 +574,53 @@ fn (m: Q4) mtp_enc(
 
   // 4. mtp.layers.0: Attn HC mix -> QSA Attention -> Attn HC inject
   let _an = kadd(m.k_grms, [mtp.hbuf, ly.ahc.norm, m.normed], 32, hc, 32, [u(h), u(hc), eps])
-  let _ad = kadd(m.k_hc_down, [ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, m.normed, m.hc_low, m.inj], 128, (lr + hc + 3) / 4, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc)])
+  let _ad = kadd(m.k_hc_down_mv, [ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, m.normed, m.hc_low, m.inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(1)])
   let _au = kadd(m.k_hc_up_mix, [ly.ahc.up.w, ly.ahc.up.s, ly.ahc.up.b, m.hc_low, m.normed, m.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
 
   let tot3 = 2 * qw + 2 * m.kvh * hd
   let _l3 = kadd(m.k_lin8_3, [ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, m.x, m.qraw, m.kraw, m.vraw], 128, (tot3 + 3) / 4, 128, [u(h), u(2 * qw), u(m.kvh * hd), u(tot3)])
-  run(m.k_qkv, [m.qraw, m.kraw, m.vraw, ly.qn, ly.kn, m.qb, m.gatev, ly.k16, ly.v16], m.heads + 2 * m.kvh, [u(hd), u(m.heads), u(m.kvh), eps, u(pos), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
+  let qkv_k = if m.kv_nvfp4 { m.k_qkv_nvfp4 } else { m.k_qkv }
+  run(qkv_k, [m.qraw, m.kraw, m.vraw, ly.qn, ly.kn, m.qb, m.gatev, ly.k16, ly.v16], m.heads + 2 * m.kvh, [u(hd), u(m.heads), u(m.kvh), eps, u(pos), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
 
   if m.idx_budget < m.max_pos && !skip_topk {
+    let qk_k = if m.kv_nvfp4 { m.k_qsa_qk_fp8 } else { m.k_qsa_qk }
+    let bk_k = if m.kv_nvfp4 { m.k_qsa_bk_fp8 } else { m.k_qsa_bk }
     m.lin8_1(ly.iqk, m.x, m.iqk_raw, (m.idx_nq + 1) * m.idx_hd, h)
-    let _iqk = kadd(m.k_qsa_qk, [m.iqk_raw, ly.iqn, ly.ikn, m.q_idx, ly.idx_k, ly.idx_bk], 32, m.idx_nq + 1, 32, [u(m.idx_hd), u(m.idx_nq), u(pos), u(m.max_pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
-    let _ibk = kadd(m.k_qsa_bk, [ly.idx_k, ly.ikn, ly.idx_bk], 32, 1, 32, [u(m.idx_hd), u(pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
+    let _iqk = kadd(qk_k, [m.iqk_raw, ly.iqn, ly.ikn, m.q_idx, ly.idx_k, ly.idx_bk], 32, m.idx_nq + 1, 32, [u(m.idx_hd), u(m.idx_nq), u(pos), u(m.max_pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
+    let _ibk = kadd(bk_k, [ly.idx_k, ly.ikn, ly.idx_bk], 32, 1, 32, [u(m.idx_hd), u(pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
   }
   if pos + 1 <= m.idx_budget {
     let hpg = m.heads / m.kvh
     let sg = if pos < 6144 { 256 } else { 512 }
     let segs = pos / sg + 1
-    run_plain(m.k_toh, [m.qb, m.qh], qw / 4, none)
-    let _f = kadd(m.k_flseg, [m.qh, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 128 * segs, m.kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(m.max_pos * hd), u(segs)])
+    if m.kv_nvfp4 {
+      let _f = kadd(m.k_flseg_nvfp4, [m.qb, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 32 * hpg * segs, m.kvh, 32 * hpg, [u(hpg), u(hd), u(pos), u(sg), u(m.max_pos), u(segs)])
+    } else {
+      run_plain(m.k_toh, [m.qb, m.qh], qw / 4, none)
+      let _f = kadd(m.k_flseg, [m.qh, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 128 * segs, m.kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(m.max_pos * hd), u(segs)])
+    }
     run_plain(m.k_flmerge, [m.fpo, m.fpm, m.fps, m.att], qw / 4, [u(m.heads), u(hd), u(hpg), u(segs)])
   } else if !skip_topk {
     let nb = (pos + 1) / m.idx_cr
-    let _sc = kadd(m.k_qsa_score, [m.q_idx, ly.idx_bk, m.bscores], 32, nb, 32, [u(m.idx_hd), u(m.idx_nq), u(m.idx_cr)])
+    let sc_k = if m.kv_nvfp4 { m.k_qsa_score_fp8 } else { m.k_qsa_score }
+    let sa_k = if m.kv_nvfp4 { m.k_qsa_attend_nvfp4 } else { m.k_qsa_attend }
+    let _sc = kadd(sc_k, [m.q_idx, ly.idx_bk, m.bscores], 32, nb, 32, [u(m.idx_hd), u(m.idx_nq), u(m.idx_cr)])
     let _tp = kadd(m.k_qsa_top, [m.bscores, mtp.sel_blk], 1, 1, 1, [u(nb), u(m.idx_topk)])
-    let _sa = kadd(m.k_qsa_attend, [m.qb, ly.k16, ly.v16, mtp.sel_blk, m.att], 32, m.heads, 32, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(pos)])
+    let _sa = kadd(sa_k, [m.qb, ly.k16, ly.v16, mtp.sel_blk, m.att], 32, m.heads, 32, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(pos)])
   } else {
     // index_share_for_mtp_iteration: reuse step-0 top-k blocks + open-group tail up to pos!
-    let _sa = kadd(mtp.k_qsa_attend_sh, [m.qb, ly.k16, ly.v16, mtp.sel_blk, m.att], 32, m.heads, 32, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(pos), u(sel_pos)])
+    let sash_k = if m.kv_nvfp4 { mtp.k_qsa_attend_sh_nvfp4 } else { mtp.k_qsa_attend_sh }
+    let _sa = kadd(sash_k, [m.qb, ly.k16, ly.v16, mtp.sel_blk, m.att], 32, m.heads, 32, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(pos), u(sel_pos)])
   }
   run_plain(m.k_agate, [m.att, m.gatev], qw, none)
   let _oi = kadd(m.k_lin8_inject, [ly.o.w, ly.o.s, ly.o.b, m.att, m.inj, mtp.hbuf], 128, (h + 3) / 4, 128, [u(qw), u(h), u(hc)])
 
   // 5. mtp.layers.0: MLP HC mix -> 256-expert Top-8 MoE + shared expert -> MLP HC inject into mtp.hbuf!
   let _mn = kadd(m.k_grms, [mtp.hbuf, ly.mhc.norm, m.normed], 32, hc, 32, [u(h), u(hc), eps])
-  let _md = kadd(m.k_hc_down, [ly.mhc.down.w, ly.mhc.down.s, ly.mhc.down.b, m.normed, m.hc_low, m.inj], 128, (lr + hc + 3) / 4, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc)])
+  let _md = kadd(m.k_hc_down_mv, [ly.mhc.down.w, ly.mhc.down.s, ly.mhc.down.b, m.normed, m.hc_low, m.inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(1)])
   let _mu = kadd(m.k_hc_up_mix, [ly.mhc.up.w, ly.mhc.up.s, ly.mhc.up.b, m.hc_low, m.normed, m.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
 
-  let _rt = kadd(m.k_bflin, [ly.gate, m.x, m.rsc], 128, (m.experts + 3) / 4, 128, [u(h), u(m.experts)])
+  let _rt = kadd(m.k_bflin_mv, [ly.gate, m.x, m.rsc], 128, m.experts, 128, [u(h), u(m.experts), u(1)])
   let _rk = kadd(m.k_top8, [m.rsc, m.sel_i, m.sel_w], 32, 1, 32, [u(m.experts), u(m.top_k)])
   let _gu = kadd(m.k_moe_gu4, [ly.eg.w, ly.eg.s, ly.eg.b, ly.eu.w, ly.eu.s, ly.eu.b, m.sel_i, m.x, m.ff], 128, (m.top_k * m.inter + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(1)])
   let _sh = kadd(m.k_shmlp8, [ly.sgp.w, ly.sgp.s, ly.sgp.b, ly.sup.w, ly.sup.s, ly.sup.b, ly.sg.w, ly.sg.s, ly.sg.b, m.x, m.sff, m.sg1], 128, (m.sinter + 1 + 3) / 4, 128, [u(h), u(m.sinter), u(1)])
@@ -615,7 +629,7 @@ fn (m: Q4) mtp_enc(
   // 6. Final HC mixer -> shared lm_head -> GPU argmax into mtp.draft_ids[draft_out_idx]
   if want_tok {
     let _fn = kadd(m.k_grms, [mtp.hbuf, mtp.fhc.norm, m.normed], 32, hc, 32, [u(h), u(hc), eps])
-    let _fd = kadd(m.k_hc_down, [mtp.fhc.down.w, mtp.fhc.down.s, mtp.fhc.down.b, m.normed, m.hc_low, m.inj], 128, (lr + 3) / 4, 128, [u(hc_dim), u(lr), u(lr), u(hc)])
+    let _fd = kadd(m.k_hc_down_mv, [mtp.fhc.down.w, mtp.fhc.down.s, mtp.fhc.down.b, m.normed, m.hc_low, m.inj], 128, lr, 128, [u(hc_dim), u(lr), u(lr), u(hc), u(1)])
     let _fu = kadd(m.k_hc_up_mix, [mtp.fhc.up.w, mtp.fhc.up.s, mtp.fhc.up.b, m.hc_low, m.normed, m.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
     m.lin8_1(m.head, m.x, m.logits, m.vocab, h)
     let _ap = kadd(m.k_argp, [m.logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(64)])
@@ -758,6 +772,8 @@ fn q4_verify_init(m: Q4) -> Q4Verify ! Str {
     k_deltab_v: mk_kernel(src, "q35deltab_v")?,
     k_ple_conv_v: mk_kernel(src, "q4_ple_conv_v")?,
     k_ple_conv_replay: mk_kernel(src, "q4_ple_conv_replay")?,
+    k_qkv_batch_f32_nvfp4: mk_kernel(src, "q4_qkv_batch_f32_nvfp4")?,
+    k_flseg_batch_f32_nvfp4: mk_kernel(src, "q4_flseg_batch_f32_nvfp4")?,
     vqkv: vqkv,
     va: va,
     vb: vb,
@@ -827,8 +843,9 @@ fn (var m: Q4) step_verify_ex(ids: List[Int], pos: Int, temp: Float, top_p: Floa
     sg8.push(u(sgi))
     segs8.push(u(nsi))
   }
+  let fls_stride = if m.kv_nvfp4 { m.max_pos } else { m.max_pos * hd }
   let qkv_ps: List[UInt32] = [u(hd), u(m.heads), u(m.kvh), eps, fbits(m.theta), u(m.max_pos), inv_s, u(m.rot), u(nb), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7]]
-  let fls_ps: List[UInt32] = [u(hpg), u(hd), u(m.kvh), u(m.max_pos * hd), u(max_segs), u(m.heads), u(nb), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7], sg8[0], sg8[1], sg8[2], sg8[3], sg8[4], sg8[5], sg8[6], sg8[7], segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
+  let fls_ps: List[UInt32] = [u(hpg), u(hd), u(m.kvh), u(fls_stride), u(max_segs), u(m.heads), u(nb), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7], sg8[0], sg8[1], sg8[2], sg8[3], sg8[4], sg8[5], sg8[6], sg8[7], segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
   let flm_ps: List[UInt32] = [u(m.heads), u(hd), u(hpg), u(max_segs), u(nb), segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
 
   mg.xg_begin()
@@ -888,24 +905,34 @@ fn (var m: Q4) step_verify_ex(ids: List[Int], pos: Int, temp: Float, top_p: Floa
         m.lora(nb, m.b_x, h, ly.la_v, ly.lb_v, m.b_vraw, m.kvh * hd)
       }
       if m.idx_budget < m.max_pos {
+        let qk_k = if m.kv_nvfp4 { m.k_qsa_qk_fp8 } else { m.k_qsa_qk }
+        let bk_k = if m.kv_nvfp4 { m.k_qsa_bk_fp8 } else { m.k_qsa_bk }
         let _iqp = kadd(m.k_lin8_mv, [ly.iqk.w, ly.iqk.s, ly.iqk.b, m.b_x, m.b_iqk], 128, ((m.idx_nq + 1) * m.idx_hd + 3) / 4, 128, [u(h), u((m.idx_nq + 1) * m.idx_hd), u(nb)])
-        let _iqk = kadd(m.k_qsa_qk, [m.b_iqk, ly.iqn, ly.ikn, m.b_qidx, ly.idx_k, ly.idx_bk], 32, nb * (m.idx_nq + 1), 32, [u(m.idx_hd), u(m.idx_nq), u(pos), u(m.max_pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
-        let _ibk = kadd(m.k_qsa_bk, [ly.idx_k, ly.ikn, ly.idx_bk], 32, nb, 32, [u(m.idx_hd), u(pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
+        let _iqk = kadd(qk_k, [m.b_iqk, ly.iqn, ly.ikn, m.b_qidx, ly.idx_k, ly.idx_bk], 32, nb * (m.idx_nq + 1), 32, [u(m.idx_hd), u(m.idx_nq), u(pos), u(m.max_pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
+        let _ibk = kadd(bk_k, [ly.idx_k, ly.ikn, ly.idx_bk], 32, nb, 32, [u(m.idx_hd), u(pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
       }
       if pos + nb <= m.idx_budget {
-        // Bit-exact causal FlashAttention matching single-token step()'s q35flseg + qwflmerge!
+        // Bit-exact causal FlashAttention matching single-token step()'s flseg + flmerge (float Q for NVFP4, half Q for FP16)
         let k0 = ly.k16
         let v0 = ly.v16
-        run(m.k_qkv_batch, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qh_all, m.b_gate, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], nb * (m.heads + 2 * m.kvh), qkv_ps)
-        let _f = kadd(m.k_flseg_batch, [m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], 128 * max_segs, nb * m.kvh, 128, fls_ps)
+        if m.kv_nvfp4 {
+          run(v.k_qkv_batch_f32_nvfp4, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qb, m.b_gate, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], nb * (m.heads + 2 * m.kvh), qkv_ps)
+          let _f = kadd(v.k_flseg_batch_f32_nvfp4, [m.b_qb, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], 32 * hpg * max_segs, nb * m.kvh, 32 * hpg, fls_ps)
+        } else {
+          run(m.k_qkv_batch, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qh_all, m.b_gate, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], nb * (m.heads + 2 * m.kvh), qkv_ps)
+          let _f = kadd(m.k_flseg_batch, [m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], 128 * max_segs, nb * m.kvh, 128, fls_ps)
+        }
         run_plain(m.k_flmerge_batch, [m.b_fpo_all, m.b_fpm_all, m.b_fps_all, m.b_att], (nb * qw) / 4, flm_ps)
       } else {
         // Causal QSA sparse attention past idx_budget
-        run(m.k_qkvb, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qb, m.b_gate, ly.k16, ly.v16], nb * (m.heads + 2 * m.kvh), [u(hd), u(m.heads), u(m.kvh), eps, u(pos), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
+        let qkvb_k = if m.kv_nvfp4 { m.k_qkvb_nvfp4 } else { m.k_qkvb }
+        let scb_k = if m.kv_nvfp4 { m.k_qsa_score_b_fp8 } else { m.k_qsa_score_b }
+        let sab_k = if m.kv_nvfp4 { m.k_qsa_attend_b_nvfp4 } else { m.k_qsa_attend_b }
+        run(qkvb_k, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qb, m.b_gate, ly.k16, ly.v16], nb * (m.heads + 2 * m.kvh), [u(hd), u(m.heads), u(m.kvh), eps, u(pos), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
         let nb_max = (pos + nb) / m.idx_cr
-        let _sc = kadd(m.k_qsa_score_b, [m.b_qidx, ly.idx_bk, m.b_bscores], 32 * nb_max, nb, 32, [u(m.idx_hd), u(m.idx_nq), u(m.idx_cr), u(pos), u(nb_max)])
+        let _sc = kadd(scb_k, [m.b_qidx, ly.idx_bk, m.b_bscores], 32 * nb_max, nb, 32, [u(m.idx_hd), u(m.idx_nq), u(m.idx_cr), u(pos), u(nb_max)])
         run_plain(m.k_qsa_top_b, [m.b_bscores, m.b_sel_blk], nb, [u(pos), u(nb_max), u(m.idx_topk), u(m.idx_cr), u(m.idx_budget), u(nb)])
-        let _sa = kadd(m.k_qsa_attend_b, [m.b_qb, ly.k16, ly.v16, m.b_sel_blk, m.b_att], 32 * hpg, nb * m.kvh, 32 * hpg, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(pos), u(m.idx_budget)])
+        let _sa = kadd(sab_k, [m.b_qb, ly.k16, ly.v16, m.b_sel_blk, m.b_att], 32 * hpg, nb * m.kvh, 32 * hpg, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(pos), u(m.idx_budget)])
       }
       run_plain(m.k_agate, [m.b_att, m.b_gate], nb * qw, none)
       if has_lora && ly.la_o != 0 {
@@ -1239,11 +1266,10 @@ fn q4_mtp_bench(os: Os, dir: Str, mtp_arg: Str) -> () ! Str {
     mg.xg_conc_set(7)
   }
   let mp = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 8192
-  var m = load_q4(os.fs, dir, mp)?
+  let use_nvfp4 = q4_kv_nvfp4_from_env(os)?
+  let dense_fa = q4_dense_fa_from_env(os, mp)
+  var m = load_q4_opts(os.fs, dir, mp, use_nvfp4, dense_fa)?
   m.use_moe_dedup = os.env.get("XO_Q4_DEDUP").is_some()
-  if (os.env.get("XO_Q4_QSA") ?? "") != "1" && m.max_pos <= 65536 {
-    m.idx_budget = m.max_pos
-  }
   m.mtp_pos_shift = Int.parse(os.env.get("XO_Q4_MTP_SHIFT") ?? "") ?? 0
   let env_mtp = if mtp_arg != "" { mtp_arg } else { os.env.get("XO_Q4_MTP") ?? "1" }
   let mtp_path = q4_resolve_mtp_path(os.fs, dir, env_mtp)
@@ -1254,7 +1280,7 @@ fn q4_mtp_bench(os: Os, dir: Str, mtp_arg: Str) -> () ! Str {
   let mtp = load_q4_mtp(os.fs, m, mtp_path)?
   m.mtp.push(mtp)
   let mtp_mb = mtp.bytes / 1048576
-  os.stdio.println("q4mtp: model=${m.bytes / 1048576} MB, mtp=${mtp_mb} MB (${mtp_path}), max_pos=${mp}, dedup=${m.use_moe_dedup}, shift=${m.mtp_pos_shift}")
+  os.stdio.println("q4mtp: model=${m.bytes / 1048576} MB, mtp=${mtp_mb} MB (${mtp_path}), kv=${m.kv_mode_name()} (${m.kv_slot_bytes() / 1048576} MB/slot), max_pos=${mp}, dedup=${m.use_moe_dedup}, shift=${m.mtp_pos_shift}")
 
   let tk = chat.load_tokenizer(os.fs, dir)?
   let english_prompt = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nExplain how speculative decoding with multi-token prediction accelerates large language model inference while preserving exact output quality. Write a clear, detailed technical explanation.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
