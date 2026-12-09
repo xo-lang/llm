@@ -1,0 +1,123 @@
+// In-process HTTP router tests for build_daemon_router (daemon.xo).
+use std/http
+use std/json
+use std/path
+use std/testing
+
+fn daemon_req(method: Str, url: Str, body: Bytes) -> http.Request {
+  http.new_request(method, url, {"Content-Type": "application/json"}, body)
+}
+
+test "daemon router serves health, sessions, messages, inbox, approve, checkpoints, memories, mcp, and trajectory" uses (clock, env, fs, net.dial) {
+  let ts = os.clock.now().unix_millis()
+  let tmp = path.join(host_temp_dir(os.env), "xo_daemon_router_${ts}")
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup daemon router test") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let st = open_store(o.net, o.fs, tmp) ?? e => return Err(e)
+    defer { st.close() }
+    let cfg = AgentConfig{model: "mock-model", effort: "high"}
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let r = build_daemon_router(o, st, cfg, jobs)
+
+    let h = r.call(daemon_req("GET", "http://x/health", b""))
+    expect(h.status) == 200
+    let hv = json.parse_value(h.body.to_str_lossy()) ?? e => return Err("health json: ${e}")
+    expect(get_str(hv, "model")) == "mock-model"
+
+    let mcp_r = r.call(daemon_req("GET", "http://x/mcp", b""))
+    expect(mcp_r.status) == 200
+
+    let cr = r.call(daemon_req("POST", "http://x/sessions", jobj([("workspace", jstr(tmp)), ("role", jstr("worker")), ("read_only", jbool(true))]).encode().bytes()))
+    expect(cr.status) == 201
+    let cr_body = cr.body.to_str_lossy()
+    let cv = json.parse_value(cr_body) ?? e => return Err("create json: ${e}")
+    let sid = get_str(cv, "id")
+    expect(sid != "") == true
+    expect(get_str(cv, "role")) == "worker"
+    expect(cr_body.contains("\"read_only\":true")) == true
+
+    let bad = r.call(daemon_req("POST", "http://x/sessions", b"{not json"))
+    expect(bad.status) == 400
+
+    let ls = r.call(daemon_req("GET", "http://x/sessions", b""))
+    expect(ls.status) == 200
+    expect(ls.body.to_str_lossy().contains(sid)) == true
+
+    let one = r.call(daemon_req("GET", "http://x/sessions/${sid}", b""))
+    expect(one.status) == 200
+    let miss = r.call(daemon_req("GET", "http://x/sessions/nope", b""))
+    expect(miss.status) == 404
+
+    let cx = r.call(daemon_req("POST", "http://x/sessions/${sid}/cancel", b""))
+    expect(cx.status) == 200
+    let cx404 = r.call(daemon_req("POST", "http://x/sessions/nope/cancel", b""))
+    expect(cx404.status) == 404
+
+    let apr = st.request_approval(sid, "Bash", "run ls")
+    let apr404 = r.call(daemon_req("POST", "http://x/sessions/${sid}/approve", jobj([("id", jstr("nope")), ("allow", jbool(true))]).encode().bytes()))
+    expect(apr404.status) == 404
+    let apr403 = r.call(daemon_req("POST", "http://x/sessions/nope/approve", jobj([("id", jstr(apr.id)), ("allow", jbool(false))]).encode().bytes()))
+    expect(apr403.status) == 403
+    let apr400 = r.call(daemon_req("POST", "http://x/sessions/${sid}/approve", b"{"))
+    expect(apr400.status) == 400
+    let apr_ok = r.call(daemon_req("POST", "http://x/sessions/${sid}/approve", jobj([("id", jstr(apr.id)), ("allow", jbool(true))]).encode().bytes()))
+    expect(apr_ok.status) == 200
+
+    let ib = r.call(daemon_req("GET", "http://x/sessions/${sid}/inbox", b""))
+    expect(ib.status) == 200
+    let ib404 = r.call(daemon_req("GET", "http://x/sessions/nope/inbox", b""))
+    expect(ib404.status) == 404
+
+    let msg = r.call(daemon_req("POST", "http://x/sessions/${sid}/messages", jobj([("prompt", jstr("hello"))]).encode().bytes()))
+    expect(msg.status) == 202
+    let msg400 = r.call(daemon_req("POST", "http://x/sessions/${sid}/messages", jobj([("other", jstr("x"))]).encode().bytes()))
+    expect(msg400.status) == 400
+    let msgbad = r.call(daemon_req("POST", "http://x/sessions/${sid}/messages", b"{"))
+    expect(msgbad.status) == 400
+    let msg404 = r.call(daemon_req("POST", "http://x/sessions/nope/messages", jobj([("prompt", jstr("hi"))]).encode().bytes()))
+    expect(msg404.status) == 404
+
+    let tj = r.call(daemon_req("GET", "http://x/sessions/${sid}/trajectory", b""))
+    expect(tj.status) == 200
+    let tj404 = r.call(daemon_req("GET", "http://x/sessions/nope/trajectory", b""))
+    expect(tj404.status) == 404
+
+    let cps = r.call(daemon_req("GET", "http://x/sessions/${sid}/checkpoints", b""))
+    expect(cps.status) == 200
+
+    let mem = r.call(daemon_req("POST", "http://x/memories", jobj([("key", jstr("k1")), ("content", jstr("v1"))]).encode().bytes()))
+    expect(mem.status) == 201
+    let membad = r.call(daemon_req("POST", "http://x/memories", b"{"))
+    expect(membad.status) == 400
+    let memnokey = r.call(daemon_req("POST", "http://x/memories", jobj([("content", jstr("v"))]).encode().bytes()))
+    expect(memnokey.status) == 400
+    let memlist = r.call(daemon_req("GET", "http://x/memories", b""))
+    expect(memlist.status) == 200
+    expect(memlist.body.to_str_lossy().contains("k1")) == true
+
+    // Unknown routes fall through to 404.
+    let exp = r.call(daemon_req("GET", "http://x/sessions/${sid}/export", b""))
+    expect(exp.status) == 404
+    let del = r.call(daemon_req("DELETE", "http://x/memories/k1", b""))
+    expect(del.status) == 404
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "daemon router memories endpoints return empty or 500 without a database" uses (clock, fs, net.dial) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let st = new_store("")
+    let jobs: Chan[WorkJob] = Chan.new(4)
+    let r = build_daemon_router(o, st, AgentConfig{}, jobs)
+    let memlist = r.call(daemon_req("GET", "http://x/memories", b""))
+    expect(memlist.status) == 200
+    expect(memlist.body.to_str_lossy()) == "[]"
+    let mem = r.call(daemon_req("POST", "http://x/memories", jobj([("key", jstr("k")), ("content", jstr("v"))]).encode().bytes()))
+    expect(mem.status) == 500
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

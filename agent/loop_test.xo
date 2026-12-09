@@ -1,0 +1,215 @@
+// In-process agent loop tests for run_session_turn and pure loop helpers (loop.xo).
+use std/http
+use std/json
+use std/path
+use std/testing
+
+fn tb(name: Str, input: json.Value) -> Str {
+  jobj([("type", jstr("tool_use")), ("id", jstr(name)), ("name", jstr(name)), ("input", input)]).encode()
+}
+
+fn tx(text: Str) -> Str {
+  jobj([("type", jstr("text")), ("text", jstr(text))]).encode()
+}
+
+fn reply(blocks: Str, stop: Str) -> Str {
+  "{\"content\":${blocks},\"stop_reason\":\"${stop}\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}"
+}
+
+fn scripted_llm(replies: List[Str], counter: Atomic[Int]) -> http.Router {
+  var r = http.router()
+  r.handle("POST /v1/messages", fn(_req: http.Request) -> http.Response ! Str {
+    let i = counter.add(1) - 1
+    let body = replies.get(i) ?? replies[replies.len() - 1]
+    Ok(http.text(200, body))
+  })
+  r
+}
+
+fn run_turn(o: Os, st: Store, sid: Str, prompt: Str, replies: List[Str], cfg: AgentConfig) -> RunOutcome uses (clock, fs, net.dial, net.listen, proc) {
+  let counter = Atomic.new(0)
+  let r = scripted_llm(replies, counter)
+  let ln = o.net.listen("127.0.0.1:0") ?? e => fault("listen: ${e}")
+  let addr = ln.addr()
+  let stopper = http.stopper()
+  var out = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, canceled: false, error: "not run"}
+  scope sc {
+    sc.spawn(fn() {
+      let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock llm stop")
+    })
+    defer { stopper.stop() }
+    var c = cfg.clone_config()
+    c.llm_url = "http://${addr}/v1"
+    c.stream = false
+    c.max_turns = 6
+    c.sandbox_bash = false
+    st.apply_session_overrides(sid, c.llm_url, "", "", "", c.max_turns, "")
+    out = run_session_turn(o, st, sid, prompt, "", c)
+  }
+  out
+}
+
+fn has_event(snap: Session, kind: Str) -> Bool {
+  for ev in snap.events {
+    if ev.kind == kind { return true }
+  }
+  false
+}
+
+test "run_session_turn executes a parallel read-only batch then final text" uses (clock, env, fs, net.dial, net.listen, proc) {
+  let ws = path.join(host_temp_dir(os.env), "xo_loop_batch_${os.clock.now().unix_millis()}")
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup loop batch ws") }
+  os.fs.write("${ws}/a.xo", "fn main() {}\n".bytes())?
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let st = new_store("")
+    let sid = st.create_session(o.clock, ws, AgentConfig{}, "").id
+    let t1 = reply("[" + tb("Read", jobj([("file_path", jstr("a.xo"))])) + "," + tb("Grep", jobj([("pattern", jstr("main"))])) + "]", "tool_use")
+    let t2 = reply("[" + tx("all done") + "]", "end_turn")
+    let out = run_turn(o, st, sid, "inspect a.xo", [t1, t2], AgentConfig{})
+    expect(out.error) == ""
+    expect(out.tool_calls) == 2
+    expect(out.final_text) == "all done"
+    let snap = st.get_session(sid) ?? fault("session gone")
+    expect(has_event(snap, "tool_done")) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "run_session_turn runs Todo, Memory, and Checkpoint tools" uses (clock, env, fs, net.dial, net.listen, proc) {
+  let ws = path.join(host_temp_dir(os.env), "xo_loop_tools_${os.clock.now().unix_millis()}")
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup loop tools ws") }
+  os.fs.write("${ws}/a.xo", "fn main() {}\n".bytes())?
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let st = open_store(o.net, o.fs, ws) ?? e => return Err(e)
+    defer { st.close() }
+    let sid = st.create_session(o.clock, ws, AgentConfig{}, "").id
+    let todos = json.parse_value("[{\"title\":\"write tests\",\"status\":\"pending\"}]") ?? e => return Err("todos: ${e}")
+    let t1 = reply("[" + tb("Todo", jobj([("items", todos)])) + "," + tb("Memory", jobj([("action", jstr("save")), ("key", jstr("k1")), ("content", jstr("v1"))])) + "," + tb("Checkpoint", jobj([("action", jstr("save")), ("file_path", jstr("a.xo")), ("label", jstr("before"))])) + "]", "tool_use")
+    let t2 = reply("[" + tx("ok") + "]", "end_turn")
+    let out = run_turn(o, st, sid, "track work", [t1, t2], AgentConfig{})
+    expect(out.error) == ""
+    expect(out.tool_calls) == 3
+    let snap = st.get_session(sid) ?? fault("session gone")
+    expect(snap.todos.len()) == 1
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "run_session_turn emits policy_denied and approval_cached" uses (clock, env, fs, net.dial, net.listen, proc) {
+  let ws = path.join(host_temp_dir(os.env), "xo_loop_policy_${os.clock.now().unix_millis()}")
+  os.fs.create_dir_all("${ws}/.xo-agent")?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup loop policy ws") }
+  os.fs.write("${ws}/.xo-agent/policy.json", "{\"tools\":{\"Bash\":\"deny\"}}".bytes())?
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let st = new_store("")
+    let sid = st.create_session(o.clock, ws, AgentConfig{}, "").id
+    let t1 = reply("[" + tb("Bash", jobj([("command", jstr("ls"))])) + "]", "tool_use")
+    let t2 = reply("[" + tx("denied") + "]", "end_turn")
+    let out = run_turn(o, st, sid, "run ls", [t1, t2], AgentConfig{})
+    expect(out.error) == ""
+    let snap = st.get_session(sid) ?? fault("session gone")
+    expect(has_event(snap, "policy_denied")) == true
+
+    o.fs.write("${ws}/.xo-agent/policy.json", "{\"tools\":{\"Bash\":\"ask\"}}".bytes())?
+    let sid2 = st.create_session(o.clock, ws, AgentConfig{}, "").id
+    st.approve_tool_for_session(sid2, "Bash")
+    let out2 = run_turn(o, st, sid2, "run ls again", [t1, t2], AgentConfig{})
+    expect(out2.error) == ""
+    let snap2 = st.get_session(sid2) ?? fault("session 2 gone")
+    expect(has_event(snap2, "approval_cached")) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "run_session_turn nudges verification after Write and recovers from max_tokens truncation" uses (clock, env, fs, net.dial, net.listen, proc) {
+  let ws = path.join(host_temp_dir(os.env), "xo_loop_nudge_${os.clock.now().unix_millis()}")
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup loop nudge ws") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let st = new_store("")
+    let sid = st.create_session(o.clock, ws, AgentConfig{}, "").id
+    let w = reply("[" + tb("Write", jobj([("file_path", jstr("out.txt")), ("content", jstr("hello"))])) + "]", "tool_use")
+    let t1 = reply("[" + tx("thinking hard") + "]", "max_tokens")
+    let t2 = reply("[" + tx("recovered") + "]", "end_turn")
+    var cfg = AgentConfig{}
+    cfg.verify_xo = false
+    let out = run_turn(o, st, sid, "write then think", [w, t1, t2], cfg)
+    expect(out.error) == ""
+    expect(out.final_text) == "recovered"
+    let snap = st.get_session(sid) ?? fault("session gone")
+    expect(has_event(snap, "verify_nudge")) == true
+    expect(has_event(snap, "thinking_truncated")) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "run_session_turn denies Write in read_only plan mode" uses (clock, env, fs, net.dial, net.listen, proc) {
+  let ws = path.join(host_temp_dir(os.env), "xo_loop_ro_${os.clock.now().unix_millis()}")
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup loop ro ws") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let st = new_store("")
+    let sid = st.create_child_session(o.clock, ws, AgentConfig{}, "", "", "planner", true).id
+    let w = reply("[" + tb("Write", jobj([("file_path", jstr("out.txt")), ("content", jstr("x"))])) + "]", "tool_use")
+    let t = reply("[" + tx("plan only") + "]", "end_turn")
+    let out = run_turn(o, st, sid, "plan", [w, t], AgentConfig{})
+    expect(out.error) == ""
+    let snap = st.get_session(sid) ?? fault("session gone")
+    expect(has_event(snap, "policy_denied")) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "LoopGuard warns on duplicate calls and pure loop helpers behave" uses fs.read {
+  var g = LoopGuard{}
+  let r1 = jobj([("file_path", jstr("a.xo"))])
+  let w1 = g.observe_result("Read", r1, true)
+  expect(w1) == ""
+  let w2 = g.observe_result("Read", r1, true)
+  expect(w2.contains("HARNESS WARNING")) == true
+  expect(g.consecutive_dups >= 1) == true
+
+  let pol = load_policy(os.fs, ".", ".xo-agent")
+  let ro = [ToolUse{id: "a", name: "Read", input: r1}, ToolUse{id: "b", name: "Grep", input: jobj([("pattern", jstr("x"))])}]
+  expect(is_parallel_readonly_batch(ro, pol, false)) == true
+  let rw = [ToolUse{id: "a", name: "Read", input: r1}, ToolUse{id: "b", name: "Write", input: r1}]
+  expect(is_parallel_readonly_batch(rw, pol, false)) == false
+
+  let trunc = LlmReply{thinking: "", text: "partial", calls: [], input_tokens: 1, output_tokens: 2, stop_reason: "max_tokens"}
+  expect(is_runaway_truncation(trunc)) == true
+  let done = LlmReply{thinking: "", text: "done", calls: [], input_tokens: 1, output_tokens: 2, stop_reason: "end_turn"}
+  expect(is_runaway_truncation(done)) == false
+
+  expect(is_tool_error_output("Bash", "error: no such file")) == true
+  expect(is_tool_error_output("Bash", "ok")) == false
+
+  let todos = [TodoItem{title: "a", status: "pending"}, TodoItem{title: "b", status: "completed"}]
+  expect(has_incomplete_todos(todos).len()) == 1
+  expect(format_todos(todos).contains("a")) == true
+
+  let blk = make_tool_result_block("x", "result text", false)
+  expect(get_str(blk, "tool_use_id")) == "x"
+  var results: List[json.Value] = []
+  fill_missing_tool_results([ToolUse{id: "x", name: "Read", input: r1}], results, "canceled")
+  expect(results.len()) == 1
+
+  var sess = Session{id: "s", workspace: ".", llm_url: "", model: "m", effort: "high", system_extra: "", max_turns: 4, status: "active", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, created_ms: 0, updated_ms: 0, scratchpad: Scratchpad{}, todos: [], loop_guard: LoopGuard{}, messages: [], events: [], cancel_flag: Atomic.new(false)}
+  apply_semantic_compaction(sess, "keep this")
+  expect(sess.messages.len()) == 2
+  expect(sess.messages[0].content.encode().contains("keep this")) == true
+  expect(format_turn_meter(3, 100, 50, 200).contains("3")) == true
+  expect(api_guard_warning("Edit", "a_test.xo", true).contains("API GUARD")) == true
+  expect(impl_edit_broke_existing_tests("a.xo", "xo check FAILED in a_test.xo")) == true
+}
