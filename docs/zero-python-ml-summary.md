@@ -1,18 +1,6 @@
-# Zero-Python ML: Training a 35B MoE LLM 4.6× Faster Than `mlx_lm` in a Language Built for AI
+# Zero-Python ML: Training & Serving a 35B MoE LLM End-to-End in a Compiled Language Built for AI
 
-> **Companion Post (v1.1 — Draft for Launch)** — Designed for **Hacker News (`Show HN`)**, **Lobsters**, and an engineering blog post linking to the full technical white paper ([zero-python-ml-xo.md](zero-python-ml-xo.md)). All code and receipts live in `xo-lang/llm` (standalone release archive `xo-lang/research-zero-python-ml` planned at launch). Updated with Phase 6 (`p6-moe-unified`, public `xo-lang/x` monorepo, `SWE-20` thinking-effort A/B + Bo4) and Metal 4 engine receipts.
-
----
-
-## Suggested Titles (Pick One — Plain, Factual, Verifiable)
-
-- **Show HN (Best):** `Show HN: Training a 35B MoE LLM 4.6× faster than mlx_lm with zero Python`
-- **Blog / Lobsters:** `One Language, Zero Python: What Happens When You Build an Entire LLM Stack in an AI-Native Compiled Language`
-- **X / Twitter Thread Hook:** `We deleted Python from our entire 35B MoE LLM stack (inference, autograd, LoRA, RL, fusion, coding agent). Result on Apple Silicon: 4.6× faster SFT, 1.71× less peak GPU RAM on 35B GRPO (22.7 vs 38.8 GB), 0.42% gradient parity across 504 tensors, and 0 .py files.`
-
----
-
-## Draft Post
+> **Research Summary (v1.2)** — Concise overview of our zero-Python ML research in `xo-lang/llm`, linking to the full technical report ([zero-python-ml-xo.md](zero-python-ml-xo.md)) and receipts in `bench/results/`.
 
 Most ML engineering still lives in a two-language split: Python on top for training loops, data pipelines, tokenizers, HTTP servers, and agent harnesses; C++/CUDA/Metal hidden underneath.
 
@@ -24,16 +12,16 @@ Historically, building a single-language compiled ML stack was unrealistic for a
 
 Over the last few months, we built [xo-lang/llm](https://github.com/xo-lang/llm)—an end-to-end LLM stack with **zero Python (`0` `.py` files, no PyTorch, no MLX Python runtime, no venvs)**—written in **[Xo](https://github.com/xo-lang/xo)**, a statically typed, effect-tracked compiled systems language co-built with frontier AI.
 
-### The Numbers (Apple Silicon M5 Ultra, `Qwen4-35B-A3B-MLX-4bit`, `r=32`, 40 layers, 256 experts)
+### The Numbers (Apple Silicon M5 Ultra, `Qwen4-35B-A3B-MLX-4bit`, `r=32`, 40 layers, 256 experts, 3-Round Paired Benchmark)
 
-| Benchmark | Python `mlx_lm` *(chunkwise WY)* | Pure-Xo Native Metal (`bin/metal`) | Delta |
+| Benchmark (504 LoRA tensors = `38.8M` params) | `mlx==0.32.5` + `mlx_lm` *(BF16 acts, custom chunkwise WY)* | Pure-Xo Native Metal (`bin/metal`, *FP32 acts, `--bf16-ckpt 1`*) | Comparison |
 | --- | --- | --- | --- |
-| Warm SFT step (`T=512`) | `10.04s` | **`2.19s`** | **`4.6×` faster** |
-| Peak GPU memory (35B GRPO / `T=2048` CPT) | `38.8 GB` (GRPO) / `36.01 GB` (`T=512` SFT) | **`22.7 GB`** (GRPO) / **`23.4 GB`** (`T=2048` `--bf16-ckpt 1`) | **`1.71×` less peak RAM** (GRPO) |
-| Gradient parity (504 LoRA tensors) | `gnorm=5.7765` (BF16) | **`gnorm=5.801` (F32)** | **`0.42%` parity** |
-| 35B GRPO run (`8–10` steps, 2 epochs) | `12.3 min` (`8` st, `38.8 GB`) | **`70.4s` (`10` st, `22.7 GB`)** | **`~10×` shorter wall time** *(archived Dec 4–5)* |
+| 504-tensor gradient parity (`T=128` / `T=512`) | `gnorm=1.5866` / `0.8152` (BF16) | **`gnorm=1.599` / `0.803` (FP32)** | **`0.78%` / `1.50%` parity** |
+| Warm SFT step (`T=2048` / `~1,850` tok, 3-rd median) | **`2.98s`** (`2.84–3.15s`; cold st-1: `10.8–16.9s`) | **`3.86s`** (warm R3: `3.67–3.90s`) | **Within `1.29×`** in exact FP32 *(at `T=512`: `1.24s` vs `0.76s`)* |
+| Process dirty footprint (`T=512` / `T=2048`) | `38.75 GB` / `44.45 GB` *(MLX peak: `34.1` / `36.2 GB`)* | **`3.10 GB` / `7.41 GB`** *(above `21.4 GB` mmap; `22.5–23.4 GB` wired CPT)* | **`~1.5×–1.6×` less total peak RAM** (`6×–12.5×` smaller dirty footprint) |
+| 35B 7-shard LoRA fuse (`252` Q8 tensors) | **`58.0s`** (`36.27 GB` footprint, unaligned) | **`63.7s`** (single pass, **64-byte aligned**) | **Parity (`1.10×`)**, incl. 64B align + 3D Q5 MoE |
 
-*(Archived single-run head-to-head `mlx_lm` receipt recorded before retiring the Python venv: `bench/results/qwen4-35b-train-vs-mlx-lm-2026-12-05.md`; single-pass 64B-aligned GPU LoRA fuse in `bin/metal` takes `65–94s` across 7 shards.)*
+*(Full 3-round alternating receipt: `bench/results/qwen4-35b-train-vs-mlx-lm-2026-12-08.md`. Apple's `mlx 0.32.5` M5 NAX release is impressively fast in BF16—our zero-Python FP32 stack sits within `1.29×` at `T=2048` while using `~1.5×–1.6×` less total peak RAM and shipping native GRPO/SAPO RL, MoE-Sieve 3D routed LoRA, MTP+NVFP4 serving, and a coding agent out of the box.)*
 
 And for our pure-Xo Metal 4 serving & training engine (`bin/metal`, Apple Silicon M5 Ultra):
 - **Prefill & continuous batching:** M5 NAX `matmul2d` prefill hits **`3,141–3,229 tok/s`** (`pp512`); continuous batched decode scales **`136.3 → 355.6 → 418.5 agg tok/s`** (`B=1 → 4 → 8`, **`3.07×`**), cutting the full 98-task eval + SWE-20 from `34.3 min` (`S=1`) to **`11.8 min`** (`S=4`, **`2.90×`**).
@@ -77,21 +65,11 @@ sh engine/chat/build.sh && sh engine/metal/build.sh
 ANTHROPIC_BASE_URL=http://127.0.0.1:8089 ANTHROPIC_AUTH_TOKEN=local claude --model local
 ```
 
-Full technical report & methodology: [docs/whitepaper/zero-python-ml-xo.md](zero-python-ml-xo.md)
+Full technical report & methodology: [docs/zero-python-ml-xo.md](zero-python-ml-xo.md)
 
----
+### Supporting Receipts (`bench/results/`)
 
-## Pre-Launch & Distribution Checklist (Planned Repo: `xo-lang/research-zero-python-ml`)
-
-1. **Numbers & receipts audited:** All Phases 2–6 (`p4-moe-soup` `12/20` strictly-blind SWE-20, `p6-moe-unified` `14/20` blind Xo Pass@1 with zero Phase 6 blind leakage, `14/20` non-blind full-stdlib SWE-20, `none`/`high`/`xhigh` effort A/B, Bo4 `100%` TDD selector precision) and all 6 Metal 4 engine upgrades are backed by committed receipts in `bench/results/` (including archived `bench/results/qwen4-35b-train-vs-mlx-lm-2026-12-05.md`; optional pre-launch item: 3-round re-benchmark against current `mlx_lm` in a throwaway env).
-2. **Create & package reproducibility repo (`xo-lang/research-zero-python-ml`, owner's call):**
-   - Structure: `README.md`, `paper/` (Markdown + Typst/LaTeX + `zero-python-ml-xo.pdf`), `blog/` (`hn-blog-post.md`), `figures/` (SVG/PNG charts), `results/` (frozen raw eval JSONs + `mlx_lm` parity logs), `suites/` (frozen eval suites), `scripts/reproduce.sh` (pinned to exact `xo-lang/xo` and `xo-lang/llm` tags/SHAs), and `CITATION.bib`.
-   - Generate 2–3 crisp SVG/PNG charts (1: `mlx_lm` vs Pure-Xo speed/RAM bar chart; 2: Base → R8 → Phase 2 → Phase 3 SWE-20/repair/holdout progression; 3: `XoLookup` A/B lift).
-   - Compile `zero-python-ml-xo.md` into an arXiv-ready PDF (Typst or LaTeX) and submit to **arXiv (`cs.SE`, cross-list `cs.LG`, `cs.PL`)** so it lands on **Hugging Face Daily Papers** and **AlphaXiv**.
-   - Ensure the linked GitHub repo has a public release / prebuilt macOS binary or 3-command build so readers can verify `bin/metal kcheck` and `q4bench` immediately.
-3. **Posting order (Tue–Thu, 9:00 AM ET):**
-   1. **arXiv** live + **Web blog post** published with interactive tables & PDF link.
-   2. **Hacker News (`Show HN`)** linking directly to the blog post; stay active answering technical questions on Metal kernels, gradient parity, and compiler design.
-   3. **Lobsters (`lobste.rs`)** tagged `compilers`, `ml`, `performance`.
-   4. **X / Twitter** 5-post technical thread leading with the `4.6× SFT / 1.71× peak RAM / 0 Python` chart + real `xo explain` / `q4_dot8_mv` snippets.
-   5. **r/LocalLLaMA** *only* framed around the reproducible Apple Silicon Metal benchmark + Claude Code local server (never as a "try my language" pitch).
+- `qwen4-35b-train-vs-mlx-lm-2026-12-08.md` — 3-round alternating paired `bin/metal` vs. `mlx==0.32.5` + `mlx-lm==0.32.3.dev26` (`T=128`/`T=512` gradient parity, `T=512`/`T=2048` warm SFT latency & peak footprint, and 7-shard LoRA fuse timing).
+- `derived_vs_handwritten_m5.txt` & `train_q4_m5_nax.txt` — side-by-side compiler-derived vs. hand-written MSL parity/speed (`32/32` PASS) and full 35B `train-q4-lora` profiles.
+- `qwen4-35b-mtp-2026-12-08.md`, `qwen4-35b-nvfp4-kv-2026-12-08.md`, `qwen4-35b-mtp-nvfp4-2026-12-08.md`, `qwen4-35b-gpu-sampling-2026-12-08.md`, `qwen4-35b-rl-parity-2026-12-08.md`, `qwen4-35b-train-nax-speedup-2026-12-08.md` — Metal 4 engine receipts.
+- `qwen4-35b-blind-go-vs-xo-2026-12-07.md` & `qwen4-35b-p6-2026-12-08.md` — strictly-blind Go-vs-Xo twin benchmarks, Phase 6 (`p6-moe-unified`), `SWE-20` thinking-effort A/B, and Best-of-4 results.
