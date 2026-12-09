@@ -11,8 +11,8 @@ The end-to-end pure-[Xo](https://github.com/xo-lang/xo) LLM stack (**zero Python
 2. **Coding-Agent Harness & Daemon (`agent/`)**
    - A standalone, model-agnostic coding-agent CLI and background daemon (`bin/agent`, see [agent/README.md](agent/README.md)) with workspace-confined tools (`Read`, `Grep`, `Glob`, `Edit` with auto `xo check`/`xo test`, `Write`, `Bash`, `Checkpoint`, `Scratchpad`, `Memory`, `MCP`, subagents).
    - **Why it lives in `xo-lang/llm`:** it runs against `bin/metal serve`, `bin/vulkan serve`, or any OpenAI/Anthropic server (`llama-server`, Ollama, vLLM), and doubles as the SWE-bench evaluation & multi-turn GRPO trajectory harness (`bin/agent bench-swe`) for training Xo coding models in one zero-Python loop. It has no dependency on `engine/` or `serve/` and can be built and used independently.
-3. **Evaluation, Rollout Collection & SWE Mining (`train/`, `training/`)**
-   - Pure-Xo benchmark runners (`eval`, `eval-agent`), parallel `G=4` GRPO rollout collector (`collect-grpo`), FAIL-TO-PASS SWE commit miner (`mine-swe`), verified Xo drill/eval suites (`train/testdata/`), 5-suite eval scripts (`training/run_q4_5suite.sh`), and experiment logs ([training/blog_notes.md](training/blog_notes.md)).
+3. **Evaluation, Rollout Collection & SWE Mining (`train/`)**
+   - Pure-Xo benchmark runners (`eval`, `eval-agent`), parallel `G=4` GRPO rollout collector (`collect-grpo`), FAIL-TO-PASS SWE commit miner (`mine-swe`), and verified Xo drill/eval suites (`train/testdata/`).
 4. **Benchmarks & Playbook (`bench/`, `docs/`)**
    - Throughput/precision benchmarks and dated results (`bench/`), plus our distilled training, Metal, and agent-harness learnings ([docs/training-and-harness-playbook.md](docs/training-and-harness-playbook.md)).
 
@@ -279,7 +279,6 @@ and zero `mlx_lm` required.
 | `train/` | pure-Xo evaluation suites (`eval`, `eval-agent`), G=4 GRPO rollout collector (`collect-grpo`), FAIL-TO-PASS SWE miner (`mine-swe`), SFT data builder, and benchmark scorers (`bin/train`) | `github.com/xo-lang/llm/train` |
 | `serve/` | `proxy/`: the Anthropic endpoint in front of llama.cpp's server | `github.com/xo-lang/llm/serve` |
 | `agent/` | native coding agent daemon & CLI supporting Anthropic and OpenAI APIs on macOS, Linux, and Windows ([agent/README.md](agent/README.md)) | `github.com/xo-lang/llm/agent` |
-| `training/` | pure-Xo 5-suite eval & GRPO round driver scripts (`run_q4_5suite.sh`, `run_q4_grpo_round.sh`), workflow guide ([training/README.md](training/README.md)), and chronological experiment log ([blog_notes.md](training/blog_notes.md)) | |
 | `bench/` | benchmark scripts and dated results files | |
 | `docs/` | distilled training, Metal & harness playbook ([training-and-harness-playbook.md](docs/training-and-harness-playbook.md)) and engine notes | |
 
