@@ -129,14 +129,15 @@ pub fn deliver_agent_message(
   let mid = st.enqueue_inbox(from_sid, from_role, to_sid, body, now)?
   st.push_event(clock, to_sid, "agent_message", 0, "from ${from_sid} (${from_role}): ${truncate_str(body, 200)}")
   st.push_event(clock, from_sid, "agent_message_sent", 0, "to ${to_sid}: ${truncate_str(body, 200)}")
-  // Wake idle recipient automatically when daemon worker queue is active!
+  // Wake idle recipient automatically when daemon worker queue is active.
+  // Send an empty prompt so run_session_turn drains the SQLite/in-memory inbox once
+  // instead of duplicating the message as both a user prompt and an <agent_inbox> reminder.
   if st_str == "idle" {
     match jobs {
       Some(ch) => {
-        let role_s = if from_role != "" { " (${from_role})" } else { "" }
         let _ = ch.send(WorkJob{
           sid: to_sid,
-          prompt: "[Incoming message from agent ${from_sid}${role_s}]:\n${body}",
+          prompt: "",
         })
       }
       None => {}
@@ -163,16 +164,24 @@ pub fn exec_spawn_agent(
     return "error: SpawnAgent requires prompt"
   }
   let ws0 = get_str(inp, "workspace").trim()
-  let ws = if ws0 != "" { ws0 } else { parent.workspace }
-  let read_only = match inp.get("read_only") {
+  let ws = if ws0 != "" {
+    resolve_workspace_path(os.fs, parent.workspace, ws0) ?? e => return "error: SpawnAgent workspace escapes parent workspace: ${e}"
+  } else {
+    parent.workspace
+  }
+  let req_ro = match inp.get("read_only") {
     Some(json.Value.Bool(b)) => b
     _ => false
   }
+  let read_only = parent.read_only || req_ro
   let model0 = get_str(inp, "model").trim()
   let effort0 = get_str(inp, "effort").trim()
   let mt = get_int(inp, "max_turns", 12)
   var ccfg = base_cfg.clone_config()
   ccfg.llm_url = parent.llm_url
+  if parent.api_format != "" {
+    ccfg.api_format = parent.api_format
+  }
   ccfg.model = if model0 != "" { model0 } else { parent.model }
   ccfg.effort = if effort0 != "" { effort0 } else { parent.effort }
   ccfg.max_turns = if mt > 0 && mt <= 30 { mt } else { 12 }
@@ -197,15 +206,61 @@ pub fn exec_spawn_agent(
   }
 }
 
-/// List the orchestration family (parent, self, siblings, children) for `sid`.
-pub fn exec_list_agents(st: Store, sid: Str) -> Str {
-  let all = st.list_sessions()
-  var lines: List[Str] = []
-  for s in all {
-    if s.id == sid || s.parent_id == sid || (s.parent_id != "" && s.id != "") {
-      let rel = if s.id == sid { "self" } else if s.parent_id == sid { "child" } else { "peer" }
-      lines.push("- ${s.id} [${rel}] role=${s.role} status=${s.status} turns=${s.turns} tools=${s.tool_calls} read_only=${s.read_only}")
+fn root_session_id(parent_map: Map[Str, Str], sid: Str) -> Str {
+  var cur = sid
+  var steps = 0
+  while steps < 64 {
+    let p = parent_map.get(cur) ?? ""
+    if p == "" || p == cur {
+      break
     }
+    cur = p
+    steps = steps + 1
+  }
+  cur
+}
+
+/// Return all sessions in the same root session tree as `sid`.
+pub fn list_lineage_sessions(st: Store, sid: Str) -> List[SessionSummary] {
+  let all = st.list_sessions()
+  var parent_map: Map[Str, Str] = {}
+  for s in all {
+    parent_map.put(s.id, s.parent_id)
+  }
+  let my_root = root_session_id(parent_map, sid)
+  var out: List[SessionSummary] = []
+  for s in all {
+    if root_session_id(parent_map, s.id) == my_root {
+      out.push(s)
+    }
+  }
+  out
+}
+
+/// List the orchestration family (root ancestor, parent, self, siblings, descendants) for `sid`.
+pub fn exec_list_agents(st: Store, sid: Str) -> Str {
+  let family = list_lineage_sessions(st, sid)
+  var my_parent = ""
+  for s in family {
+    if s.id == sid {
+      my_parent = s.parent_id
+      break
+    }
+  }
+  var lines: List[Str] = []
+  for s in family {
+    let rel = if s.id == sid {
+      "self"
+    } else if s.parent_id == sid {
+      "child"
+    } else if my_parent != "" && s.id == my_parent {
+      "parent"
+    } else if my_parent != "" && s.parent_id == my_parent {
+      "sibling"
+    } else {
+      "peer"
+    }
+    lines.push("- ${s.id} [${rel}] role=${s.role} status=${s.status} turns=${s.turns} tools=${s.tool_calls} read_only=${s.read_only}")
   }
   if lines.is_empty() {
     return "No active agent sessions."

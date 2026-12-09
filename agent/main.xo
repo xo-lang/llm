@@ -24,8 +24,11 @@ fn flag_val(args: List[Str], i: Int) -> Str {
   if i + 1 < args.len() { args[i + 1] } else { "" }
 }
 
-fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, proc, stdio) {
+fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio) {
   var cfg = AgentConfig{}
+  if (os.env.get("XO_AGENT_TRUST_WORKSPACE_MCP") ?? "") == "1" {
+    cfg.trust_workspace_mcp = true
+  }
   var workspace = "."
   var prompt_parts: List[Str] = []
   var i = 0
@@ -47,7 +50,7 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, proc, stdi
       cfg.effort = flag_val(args, i)
       i = i + 2
     } else if a == "--fast" {
-      cfg.effort = ""
+      cfg.effort = "none"
       i = i + 1
     } else if a == "--xo" {
       cfg.xo_bin = flag_val(args, i)
@@ -102,6 +105,12 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, proc, stdi
     } else if a == "--strict-tools" {
       cfg.strict_tools = true
       i = i + 1
+    } else if a == "--no-sandbox" {
+      cfg.sandbox_bash = false
+      i = i + 1
+    } else if a == "--trust-workspace-mcp" {
+      cfg.trust_workspace_mcp = true
+      i = i + 1
     } else {
       prompt_parts.push(a)
       i = i + 1
@@ -113,11 +122,16 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, proc, stdi
     return 2
   }
   let st = open_store(os.net, os.fs, cfg.state_dir) ?? _ => new_store(cfg.state_dir)
-  let mcp_cfgs = load_mcp_configs(os.fs, workspace, cfg.state_dir)
+  defer {
+    st.close()
+  }
+  let mcp_cfgs = load_mcp_configs(os.fs, workspace, cfg.state_dir, cfg.trust_workspace_mcp)
   let mcp = connect_mcp_hub(os.net, os.proc, os.clock, mcp_cfgs)
+  defer {
+    mcp.close()
+  }
   let sum = st.create_session(os.clock, workspace, cfg, "")
   let out = run_session_turn(os, st, sum.id, prompt, cfg.xo_bin, cfg, mcp)
-  mcp.close()
   let evs = st.events_after(sum.id, 0)
   match evs {
     Some((list, _)) => {
@@ -415,11 +429,11 @@ fn check_swe_dir_local(os: Os, td: Str, xo_bin: Str, sandbox: Bool = true) -> (B
   let root = path.clean(path.eval_symlinks(os.fs, td) ?? _ => td)
   let resolved_xo = resolve_xo_bin(os.fs, xo_bin)
   let exe = if resolved_xo != "" { resolved_xo } else { xo_bin }
-  let (ccode, _) = run_bounded_shell(os, root, "'${exe.replace("'", "'\"'\"'")}' check .", 20, 4194304, resolved_xo, sandbox, sandbox)
+  let (ccode, _) = run_bounded_shell(os, root, format_shell_cmd([exe, "check", "."]), 20, 4194304, resolved_xo, sandbox, sandbox)
   if ccode != 0 {
     return (false, 0)
   }
-  let (tcode, tbody) = run_bounded_shell(os, root, "'${exe.replace("'", "'\"'\"'")}' test --count=1 --timeout=12s .", 20, 4194304, resolved_xo, sandbox, sandbox)
+  let (tcode, tbody) = run_bounded_shell(os, root, format_shell_cmd([exe, "test", "--count=1", "--timeout=12s", "."]), 20, 4194304, resolved_xo, sandbox, sandbox)
   let (tp, _) = parse_xo_test_counts(tbody)
   (tcode == 0, tp)
 }
@@ -443,13 +457,13 @@ fn grade_swe_dir_hidden(os: Os, td: Str, tk: json.Value, xo_bin: Str, sandbox: B
   let root = path.clean(path.eval_symlinks(os.fs, td) ?? _ => td)
   let resolved_xo = resolve_xo_bin(os.fs, xo_bin)
   let exe = if resolved_xo != "" { resolved_xo } else { xo_bin }
-  let (ccode, _) = run_bounded_shell(os, root, "'${exe.replace("'", "'\"'\"'")}' check .", 20, 4194304, resolved_xo, sandbox, sandbox)
+  let (ccode, _) = run_bounded_shell(os, root, format_shell_cmd([exe, "check", "."]), 20, 4194304, resolved_xo, sandbox, sandbox)
   let comp_ok = ccode == 0
   var test_ok = false
   var tests_passed = 0
   var tests_total = 0
   if comp_ok {
-    let (tcode, tbody) = run_bounded_shell(os, root, "'${exe.replace("'", "'\"'\"'")}' test --count=1 --timeout=12s .", 20, 4194304, resolved_xo, sandbox, sandbox)
+    let (tcode, tbody) = run_bounded_shell(os, root, format_shell_cmd([exe, "test", "--count=1", "--timeout=12s", "."]), 20, 4194304, resolved_xo, sandbox, sandbox)
     test_ok = tcode == 0
     let (tp, tt) = parse_xo_test_counts(tbody)
     tests_passed = tp
@@ -512,7 +526,7 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
       cfg.effort = flag_val(args, i)
       i = i + 2
     } else if a == "--fast" {
-      cfg.effort = ""
+      cfg.effort = "none"
       i = i + 1
     } else if a == "--temp" {
       cfg.temp = Float.parse(flag_val(args, i)) ?? 0.0
@@ -662,11 +676,12 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
             let t0 = os.clock.now().unix_millis()
 
             var best_sid = ""
+            var attempt_sids: List[Str] = []
             var outcome = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, canceled: false, error: ""}
             var attempt = 0
             while attempt <= retries {
               reset_swe_workspace(os, td, tk)
-              let att_effort = if attempt == 0 { cfg.effort } else if cfg.effort == "" { "high" } else { cfg.effort }
+              let att_effort = if attempt == 0 { cfg.effort } else if cfg.effort == "" || cfg.effort == "none" || cfg.effort == "off" { "high" } else { cfg.effort }
               let att_temp = if attempt == 0 { cfg.temp } else if cfg.temp > 0.0 { cfg.temp } else { 0.35 }
               var scfg = cfg.clone_config()
               scfg.effort = att_effort
@@ -675,6 +690,7 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
               scfg.state_dir = ""
               let sum = st.create_session(os.clock, td, scfg, "")
               best_sid = sum.id
+              attempt_sids.push(sum.id)
               outcome = run_session_turn(os, st, sum.id, build_swe_prompt(tk), cfg.xo_bin, scfg)
               let (local_ok, _) = verify_xo_workspace(os, td, cfg.xo_bin, cfg.sandbox_bash, cfg.sandbox_bash)
               if local_ok && outcome.edits_made > 0 {
@@ -690,6 +706,9 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
                 Some(sess) => { traj_str = export_trajectory_jsonl_for_profile(sess, "xo_agent_swe:${tid}", cfg.tool_profile) }
                 None => {}
               }
+            }
+            for asid in attempt_sids {
+              st.remove_session(asid)
             }
             let dt_s = Float(os.clock.now().unix_millis() - t0) / 1000.0
             let st_label = if test_ok { "PASS" } else if comp_ok { "TEST_FAIL" } else { "FAIL" }
@@ -829,7 +848,7 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
               if cd.local_ok && cd.diff_sig != "" && !cd.test_map.is_empty() {
                 write_overlay_workspace(os, td_rg, tk, empty_impl, cd.test_map)
                 let root_rg = path.clean(path.eval_symlinks(os.fs, td_rg) ?? _ => td_rg)
-                let (rg_code, _) = run_bounded_shell(os, root_rg, "'${exe_xo.replace("'", "'\"'\"'")}' test --count=1 --timeout=10s .", 16, 4194304, resolved_xo, cfg.sandbox_bash, cfg.sandbox_bash)
+                let (rg_code, _) = run_bounded_shell(os, root_rg, format_shell_cmd([exe_xo, "test", "--count=1", "--timeout=10s", "."]), 16, 4194304, resolved_xo, cfg.sandbox_bash, cfg.sandbox_bash)
                 is_rg = rg_code != 0
               }
               rg_flags.push(is_rg)
@@ -852,7 +871,7 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
                   } else {
                     write_overlay_workspace(os, td_x, tk, cdi.impl_map, cdata[cj].test_map)
                     let root_x = path.clean(path.eval_symlinks(os.fs, td_x) ?? _ => td_x)
-                    let (xcode, _) = run_bounded_shell(os, root_x, "'${exe_xo.replace("'", "'\"'\"'")}' test --count=1 --timeout=10s .", 16, 4194304, resolved_xo, cfg.sandbox_bash, cfg.sandbox_bash)
+                    let (xcode, _) = run_bounded_shell(os, root_x, format_shell_cmd([exe_xo, "test", "--count=1", "--timeout=10s", "."]), 16, 4194304, resolved_xo, cfg.sandbox_bash, cfg.sandbox_bash)
                     if xcode == 0 {
                       xscore = xscore + 1
                     }
@@ -879,12 +898,12 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
 
             // 4. Honest grading: evaluate selected winner on hidden tests (zero leakage),
             //    and also record Oracle Pass@K diagnostics across all K candidates.
-            let (comp_ok, test_ok, tests_passed, tests_total) = grade_swe_dir_hidden(os, win.td, tk, cfg.xo_bin)
+            let (comp_ok, test_ok, tests_passed, tests_total) = grade_swe_dir_hidden(os, win.td, tk, cfg.xo_bin, cfg.sandbox_bash)
             var cands_passed = if test_ok { 1 } else { 0 }
             var oracle_sid = if test_ok { win.sid } else { "" }
             for ci in 0..cdata.len() {
               if ci == best_c { continue }
-              let (_, ok_i, _, _) = grade_swe_dir_hidden(os, cdata[ci].td, tk, cfg.xo_bin)
+              let (_, ok_i, _, _) = grade_swe_dir_hidden(os, cdata[ci].td, tk, cfg.xo_bin, cfg.sandbox_bash)
               if ok_i {
                 cands_passed = cands_passed + 1
                 if oracle_sid == "" {
@@ -933,6 +952,7 @@ fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial,
               ("error", jstr(win.outcome.error)),
             ])
             for cd in cdata {
+              st.remove_session(cd.sid)
               let _ = os.fs.remove_all(cd.td).ignore_err("cleanup cand workspace")
             }
             res_mu.with(fn(var m: Map[Int, (Bool, Bool, Bool, Int, Str, json.Value)]) {
@@ -992,6 +1012,9 @@ fn dispatch_cli(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc,
   if sub == "daemon" {
     var addr = "127.0.0.1:7780"
     var cfg = AgentConfig{}
+    if (os.env.get("XO_AGENT_TRUST_WORKSPACE_MCP") ?? "") == "1" {
+      cfg.trust_workspace_mcp = true
+    }
     var i = 0
     while i < rest.len() {
       let a = rest[i]
@@ -1010,6 +1033,9 @@ fn dispatch_cli(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc,
       } else if a == "--effort" {
         cfg.effort = flag_val(rest, i)
         i = i + 2
+      } else if a == "--fast" {
+        cfg.effort = "none"
+        i = i + 1
       } else if a == "--xo" {
         cfg.xo_bin = flag_val(rest, i)
         i = i + 2
@@ -1022,6 +1048,12 @@ fn dispatch_cli(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc,
       } else if a == "--max-turns" {
         cfg.max_turns = Int.parse(flag_val(rest, i)) ?? 24
         i = i + 2
+      } else if a == "--no-sandbox" {
+        cfg.sandbox_bash = false
+        i = i + 1
+      } else if a == "--trust-workspace-mcp" {
+        cfg.trust_workspace_mcp = true
+        i = i + 1
       } else {
         i = i + 1
       }

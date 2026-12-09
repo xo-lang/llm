@@ -55,7 +55,6 @@ struct GrpoCollectState {
   total_rollouts: Int = 0
   done_tasks: Int = 0
   target_announced: Bool = false
-  out_lines: List[Str] = []
 }
 
 pub struct PoolCTask {
@@ -251,62 +250,54 @@ fn load_pool_b(fs: Fs, cfg: GrpoCollectConfig, seed: Int) -> List[json.Value] us
   shuffled
 }
 
-fn load_pool_c(fs: Fs, cfg: GrpoCollectConfig, seed: Int) -> List[PoolCTask] uses fs.read {
+fn parse_pool_c_rows(rows: List[json.Value], prefix: Str, var tasks: List[PoolCTask]) {
+  var idx = 0
+  for r in rows {
+    var sys_p = get_str(r, "system")
+    var usr_p = get_str(r, "prompt")
+    if usr_p == "" {
+      for m in get_list(r, "messages") {
+        let role = get_str(m, "role")
+        if role == "system" && sys_p == "" { sys_p = get_str(m, "content") } else if role == "user" && usr_p == "" { usr_p = get_str(m, "content") }
+      }
+    }
+    if usr_p != "" {
+      let tid = get_str(r, "id")
+      let tc = get_str(r, "test_code")
+      let rc = get_str(r, "ref_code")
+      tasks.push(PoolCTask{
+        id: if tid != "" { tid } else { "${prefix}_${idx}" },
+        system: sys_p,
+        prompt: usr_p,
+        test_code: if tc != "" { tc } else { get_str(r, "test") },
+        ref_code: if rc != "" { rc } else { get_str(r, "code") },
+        ref_think: get_str(r, "think"),
+      })
+    }
+    idx += 1
+  }
+}
+
+pub fn load_pool_c(fs: Fs, cfg: GrpoCollectConfig, seed: Int) -> List[PoolCTask] uses fs.read {
   var tasks: List[PoolCTask] = []
   if cfg.pool_c_file != "" {
     let rows = read_jsonl_values(fs, cfg.pool_c_file)
-    var idx = 0
-    for r in rows {
-      var sys_p = get_str(r, "system")
-      var usr_p = get_str(r, "prompt")
-      if usr_p == "" {
-        for m in get_list(r, "messages") {
-          let role = get_str(m, "role")
-          if role == "system" && sys_p == "" { sys_p = get_str(m, "content") } else if role == "user" && usr_p == "" { usr_p = get_str(m, "content") }
-        }
-      }
-      if usr_p != "" {
-        let tid = get_str(r, "id")
-        let tc = get_str(r, "test_code")
-        let rc = get_str(r, "ref_code")
-        tasks.push(PoolCTask{
-          id: if tid != "" { tid } else { "c_${idx}" },
-          system: sys_p,
-          prompt: usr_p,
-          test_code: if tc != "" { tc } else { get_str(r, "test") },
-          ref_code: if rc != "" { rc } else { get_str(r, "code") },
-          ref_think: get_str(r, "think"),
-        })
-      }
-      idx += 1
-    }
+    parse_pool_c_rows(rows, "c", tasks)
   } else if cfg.data_dir != "" {
-    let sources = [("drill", "v2_drills.jsonl"), ("stdm", "v3_stdlib_mined.jsonl"), ("targ", "v2_targeted.jsonl")]
+    let sources = [
+      ("sft", "sft_drills_058.jsonl"),
+      ("div", "drills_diverse_058.jsonl"),
+      ("div2", "drills_diverse2_058.jsonl"),
+      ("div3", "drills_diverse3_058.jsonl"),
+      ("div4", "drills_diverse4_058.jsonl"),
+      ("div5", "drills_diverse5_058.jsonl"),
+      ("drill", "v2_drills.jsonl"),
+      ("stdm", "v3_stdlib_mined.jsonl"),
+      ("targ", "v2_targeted.jsonl"),
+    ]
     for src in sources {
       let rows = read_jsonl_values(fs, path.join(cfg.data_dir, src.1))
-      var idx = 0
-      for r in rows {
-        let msgs = get_list(r, "messages")
-        var sys_p = ""
-        var usr_p = ""
-        for m in msgs {
-          let role = get_str(m, "role")
-          if role == "system" && sys_p == "" {
-            sys_p = get_str(m, "content")
-          } else if role == "user" && usr_p == "" {
-            usr_p = get_str(m, "content")
-          }
-        }
-        if usr_p != "" {
-          tasks.push(PoolCTask{
-            id: "${src.0}_${idx}",
-            system: sys_p,
-            prompt: usr_p,
-            test_code: get_str(r, "test_code"),
-          })
-        }
-        idx += 1
-      }
+      parse_pool_c_rows(rows, src.0, tasks)
     }
   }
   let order = shuffled_indices(tasks.len(), seed ^ 0x9E3779B9)
@@ -459,17 +450,23 @@ fn run_pool_c_think(os: Os, cfg: GrpoCollectConfig, task: PoolCTask, temp: Float
   defer {
     let _ = os.fs.remove_all(td).ignore_err("cleanup pool c temp dir")
   }
-  let _ = os.fs.write(path.join(td, "xo.mod"), "module example.com/grpo_c\n".bytes()).ignore_err("write xo.mod")
-  let _ = os.fs.write(path.join(td, "solution.xo"), (code + "\n").bytes()).ignore_err("write solution.xo")
+  let real_td = path.clean(path.eval_symlinks(os.fs, td) ?? _ => td)
+  let xo_tmp = path.join(real_td, ".tmp")
+  let xo_cache = path.join(real_td, ".xo_cache")
+  let _ = os.fs.create_dir_all(xo_tmp).ignore_err("create pool c tmp")
+  let _ = os.fs.create_dir_all(xo_cache).ignore_err("create pool c cache")
+  let _ = os.fs.write(path.join(real_td, "xo.mod"), "module example.com/grpo_c\n".bytes()).ignore_err("write xo.mod")
+  let _ = os.fs.write(path.join(real_td, "solution.xo"), (code + "\n").bytes()).ignore_err("write solution.xo")
   var has_test = false
   if task.test_code != "" {
-    let _ = os.fs.write(path.join(td, "solution_test.xo"), (task.test_code + "\n").bytes()).ignore_err("write solution_test.xo")
+    let _ = os.fs.write(path.join(real_td, "solution_test.xo"), (task.test_code + "\n").bytes()).ignore_err("write solution_test.xo")
     has_test = true
   } else if code.contains("test \"") || code.contains("test '") {
     has_test = true
   }
+  let envs = [("XO_TEST_CACHE", "off"), ("XO_TEST_JOBS", "2"), ("XO_MAX_MEM", "1536M"), ("TMPDIR", xo_tmp), ("XO_CACHE_HOME", xo_cache)]
 
-  let chk = os.proc.cmd(cfg.xo_bin, ["check", "."]).dir(td).merge_stderr().output()
+  let chk = run_sandboxed_eval_cmd(os, real_td, cfg.xo_bin, ["check", "."], envs)
   let comp_ok = match chk {
     Ok(o) => o.code == 0
     Err(_) => false
@@ -477,7 +474,7 @@ fn run_pool_c_think(os: Os, cfg: GrpoCollectConfig, task: PoolCTask, temp: Float
   var test_ok = false
   if comp_ok {
     if has_test {
-      let tst = os.proc.cmd(cfg.xo_bin, ["test", "."]).dir(td).merge_stderr().output()
+      let tst = run_sandboxed_eval_cmd(os, real_td, cfg.xo_bin, ["test", "--count=1", "--timeout=15s", "."], envs)
       test_ok = match tst {
         Ok(o) => o.code == 0
         Err(_) => false
@@ -855,7 +852,7 @@ pub fn run_flat_grpo_pool[fx: Effects](
           if keep {
             let _ = file_sem.recv()
           }
-          let (snap, log_msg, announce_target) = st_mu.with(fn(var st: GrpoCollectState) -> (Str, Str, Bool) {
+          let (append_chunk, log_msg, announce_target) = st_mu.with(fn(var st: GrpoCollectState) -> (Str, Str, Bool) {
             st.done_tasks += 1
             st.total_rollouts += g_sz
             st.pass_rollouts += n_pass
@@ -864,21 +861,19 @@ pub fn run_flat_grpo_pool[fx: Effects](
               if pool == "B" { st.kept_b += 1 } else { st.kept_c += 1 }
               let saved_here = new_lines.len()
               st.total_turns_saved += saved_here
-              for ln in new_lines {
-                st.out_lines.push(ln)
-              }
               let hit = cfg.target_groups > 0 && st.groups_kept >= cfg.target_groups && !st.target_announced
               if hit {
                 st.target_announced = true
               }
               let msg = "[${st.done_tasks}/${n_tasks}] KEEP (${pool}:${tid}) pass=${n_pass}/${g_sz} +${saved_here}t | kept=${st.groups_kept} (B=${st.kept_b}, C=${st.kept_c}) total_t=${st.total_turns_saved}"
-              return (st.out_lines.join("\n") + "\n", msg, hit)
+              let chunk = if new_lines.is_empty() { "" } else { new_lines.join("\n") + "\n" }
+              return (chunk, msg, hit)
             }
             ("", "[${st.done_tasks}/${n_tasks}] skip (${pool}:${tid}) pass=${n_pass}/${g_sz}", false)
           })
           if keep {
-            if cfg.out_path != "" {
-              let _ = fs.write(cfg.out_path, snap.bytes()).ignore_err("flush grpo jsonl")
+            if cfg.out_path != "" && append_chunk != "" {
+              let _ = fs.append(cfg.out_path, append_chunk.bytes()).ignore_err("append grpo jsonl")
             }
             if announce_target {
               stop_flag.set(true)

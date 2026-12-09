@@ -35,14 +35,6 @@ pub fn api_guard_warning(tool_name: Str, edited_path: Str, impl_broke_tests: Boo
   "\n\n[HARNESS API GUARD: Your previous implementation edit broke compilation in existing *_test.xo code. Do NOT alter existing public struct fields/signatures or rewrite existing test assertions to mask a compile error — hidden evaluation tests compile against the original public API! Use Checkpoint restore on this test file if you altered existing assertions, and fix the implementation file instead.]"
 }
 
-fn estimate_messages_chars(msgs: List[ChatMsg]) -> Int {
-  var n = 0
-  for m in msgs {
-    n = n + m.content.encode().len()
-  }
-  n
-}
-
 /// Lightweight Freehand-style 1-line turn/budget meter appended only to the latest
 /// user turn (preserves 100% KV-cache prefix stability across prior turns).
 pub fn format_turn_meter(turn_i: Int, max_turns: Int, msg_chars: Int, edits_made: Int) -> Str {
@@ -109,13 +101,30 @@ pub fn run_session_turn(
   mcp: McpHub = empty_mcp_hub(),
   jobs: Chan[WorkJob]? = None,
 ) -> RunOutcome uses (clock, fs, net.dial, proc) {
+  let turn_sem = st.session_turn_lock(sid)
+  let _ = turn_sem.recv()
+  defer {
+    let _ = turn_sem.send(1)
+  }
+
+  var effective_prompt = user_prompt
+  var wake_inbox_count = 0
+  if effective_prompt.trim() == "" {
+    let wake_msgs = st.take_unread_inbox(sid)
+    if wake_msgs.is_empty() {
+      return RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, canceled: false, error: ""}
+    }
+    wake_inbox_count = wake_msgs.len()
+    effective_prompt = format_agent_inbox(wake_msgs)
+  }
+
   let maybe_s = st.sessions.with(fn(var m) {
     match m.get(sid) {
       Some(s0) => {
         var s = s0
         s.status = "running"
         s.cancel_flag.set(false)
-        s.messages.push(ChatMsg{role: "user", content: jstr(user_prompt)})
+        s.messages.push(ChatMsg{role: "user", content: jstr(effective_prompt)})
         m.put(sid, s)
         Some(s)
       }
@@ -127,36 +136,16 @@ pub fn run_session_turn(
     None => return RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, canceled: false, error: "session not found: ${sid}"}
   }
   var s = mut_s
-  let cfg = AgentConfig{
-    llm_url: s.llm_url,
-    api_format: base_cfg.api_format,
-    model: s.model,
-    effort: s.effort,
-    xo_bin: xo_bin,
-    max_turns: s.max_turns,
-    max_tokens: base_cfg.max_tokens,
-    temp: base_cfg.temp,
-    seed: base_cfg.seed,
-    state_dir: st.state_dir,
-    skills_dir: base_cfg.skills_dir,
-    tool_profile: base_cfg.tool_profile,
-    verify_xo: base_cfg.verify_xo,
-    require_edit: base_cfg.require_edit,
-    require_test_edit: base_cfg.require_test_edit,
-    inject_symbol_map: base_cfg.inject_symbol_map,
-    escalate_thinking: base_cfg.escalate_thinking,
-    compact_budget_chars: base_cfg.compact_budget_chars,
-    roll_max_msgs: base_cfg.roll_max_msgs,
-    read_max_lines: base_cfg.read_max_lines,
-    read_max_bytes: base_cfg.read_max_bytes,
-    grep_max_bytes: base_cfg.grep_max_bytes,
-    bash_max_bytes: base_cfg.bash_max_bytes,
-    thinking_budget: base_cfg.thinking_budget,
-    repeat_breaker: base_cfg.repeat_breaker,
-    xo_syntax_guard: base_cfg.xo_syntax_guard,
-    verbatim_edit: base_cfg.verbatim_edit,
-    strict_tools: base_cfg.strict_tools,
+  var cfg = base_cfg.clone_config()
+  cfg.llm_url = s.llm_url
+  if s.api_format != "" {
+    cfg.api_format = s.api_format
   }
+  cfg.model = s.model
+  cfg.effort = s.effort
+  cfg.xo_bin = xo_bin
+  cfg.max_turns = s.max_turns
+  cfg.state_dir = st.state_dir
   let pol = load_policy(os.fs, s.workspace, st.state_dir)
   let sb_deny_net = cfg.sandbox_bash && !pol.allow_net
   let sb_confine_w = cfg.sandbox_bash && !pol.allow_external_writes
@@ -200,7 +189,10 @@ pub fn run_session_turn(
     }
   }
 
-  st.push_event(os.clock, sid, "user", s.turns, truncate_str(user_prompt, 400))
+  if wake_inbox_count > 0 {
+    st.push_event(os.clock, sid, "inbox_delivered", s.turns, "Delivered ${wake_inbox_count} inter-agent message(s)")
+  }
+  st.push_event(os.clock, sid, "user", s.turns, truncate_str(effective_prompt, 400))
 
   var final_text = ""
   var run_err = ""
@@ -240,15 +232,24 @@ pub fn run_session_turn(
     //    compaction pass frees plenty of headroom and keeps KV-cache prefixes hot.
     // 2. Roll-compact only very long sessions (default 60+ messages = turn 30+)
     //    so 24-turn coding runs never suffer mid-task amnesia.
-    let (compacted_msgs, n_comp) = compact_messages_if_needed(s.messages, cfg.compact_budget_chars, 3, 600)
-    if n_comp > 0 {
-      s.messages = compacted_msgs
-      st.push_event(os.clock, sid, "compacted", s.turns, "Compacted ${n_comp} older tool outputs")
+    var cur_msg_chars = messages_char_len(s.messages)
+    var msgs_changed = false
+    if cur_msg_chars > cfg.compact_budget_chars {
+      let (compacted_msgs, n_comp) = compact_messages(s.messages, 3, 600)
+      if n_comp > 0 {
+        s.messages = compacted_msgs
+        msgs_changed = true
+        st.push_event(os.clock, sid, "compacted", s.turns, "Compacted ${n_comp} older tool outputs")
+      }
     }
     let (rolled_msgs, did_roll) = roll_compact_history(s.messages, s.scratchpad, s.todos, cfg.roll_max_msgs)
     if did_roll {
       s.messages = rolled_msgs
+      msgs_changed = true
       st.push_event(os.clock, sid, "rolled_history", s.turns, "Rolled earlier turns into session handoff summary")
+    }
+    if msgs_changed {
+      cur_msg_chars = messages_char_len(s.messages)
     }
 
     // Drain any incoming inter-agent messages delivered to this session's inbox.
@@ -257,17 +258,17 @@ pub fn run_session_turn(
       st.push_event(os.clock, sid, "inbox_delivered", s.turns, "Delivered ${unread_inbox.len()} inter-agent message(s)")
     }
     let mem_once = if turn_i == 1 { recalled_mems } else { "" }
-    let meter = format_turn_meter(turn_i, cfg.max_turns, estimate_messages_chars(s.messages), edits_made)
+    let meter = format_turn_meter(turn_i, cfg.max_turns, cur_msg_chars, edits_made)
     let reminder = build_turn_reminder(mem_once, s.scratchpad, s.todos, unread_inbox, meter)
 
     // Optionally switch effort for one turn:
-    // - After a runaway max_tokens thinking loop, force fast mode (`effort=""`) to emit a concrete tool call.
+    // - After a runaway max_tokens thinking loop, force fast mode (`effort="none"`) to emit a concrete tool call.
     // - After repeated LoopGuard hits or verify failure in fast mode, escalate to thinking (`effort="high"`).
     var turn_effort = cfg.effort
     if force_fast_next {
-      turn_effort = ""
+      turn_effort = "none"
       force_fast_next = false
-    } else if escalated_next && cfg.escalate_thinking && cfg.effort == "" {
+    } else if escalated_next && cfg.escalate_thinking && (cfg.effort == "" || cfg.effort == "none" || cfg.effort == "off") {
       turn_effort = "high"
       escalated_next = false
     }

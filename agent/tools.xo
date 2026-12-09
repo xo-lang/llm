@@ -350,20 +350,37 @@ fn skip_dir(name: Str) -> Bool {
   name == ".git" || name == ".xo-agent" || name == "node_modules" || name == "target" || name == ".venv"
 }
 
-fn walk_files(fs: Fs, root: Str, dir: Str, max_files: Int, var out: List[Str]) uses fs.read {
+fn walk_files_checked(
+  fs: Fs,
+  root: Str,
+  dir: Str,
+  max_files: Int,
+  var out: List[Str],
+  var visited_dirs: Map[Str, Bool],
+) uses fs.read {
   if out.len() >= max_files {
     return
   }
-  let entries = fs.read_dir(dir) ?? _ => return
+  let real_dir = resolve_workspace_path(fs, root, dir) ?? _ => return
+  if visited_dirs.get(real_dir) ?? false {
+    return
+  }
+  visited_dirs.put(real_dir, true)
+  let entries = fs.read_dir(real_dir) ?? _ => return
   var dirs: List[Str] = []
   var files: List[Str] = []
   for e in entries {
+    let cand = path.join(dir, e.name)
     if e.is_dir {
       if !skip_dir(e.name) {
-        dirs.push(path.join(dir, e.name))
+        if resolve_workspace_path(fs, root, cand).is_ok() {
+          dirs.push(cand)
+        }
       }
     } else {
-      files.push(path.join(dir, e.name))
+      if resolve_workspace_path(fs, root, cand).is_ok() {
+        files.push(cand)
+      }
     }
   }
   let s_files = files.sort()
@@ -375,8 +392,14 @@ fn walk_files(fs: Fs, root: Str, dir: Str, max_files: Int, var out: List[Str]) u
   }
   let s_dirs = dirs.sort()
   for d in s_dirs {
-    walk_files(fs, root, d, max_files, out)
+    walk_files_checked(fs, root, d, max_files, out, visited_dirs)
   }
+}
+
+fn walk_files(fs: Fs, root: Str, dir: Str, max_files: Int, var out: List[Str]) uses fs.read {
+  let canon_root = canonicalize_path_with_ancestors(fs, root)
+  var visited: Map[Str, Bool] = {}
+  walk_files_checked(fs, canon_root, dir, max_files, out, visited)
 }
 
 /// Extract `std/<mod>` targets mentioned in Xo compiler diagnostics so Edit/Write
@@ -436,12 +459,81 @@ fn shell_sq(s: Str) -> Str {
   "'" + s.replace("'", "'\"'\"'") + "'"
 }
 
-fn format_shell_cmd(argv: List[Str]) -> Str {
+/// Quote an argument safely for Windows `cmd.exe /S /C`.
+fn shell_win_arg(s: Str) -> Str {
+  if s == "" {
+    return "\"\""
+  }
+  var needs_q = false
+  for b in s.bytes() {
+    let c = Int(b)
+    if c <= 32 || c == 34 || c == 38 || c == 124 || c == 60 || c == 62 || c == 94 || c == 40 || c == 41 || c == 37 || c == 33 || c == 59 || c == 44 || c == 61 {
+      needs_q = true
+      break
+    }
+  }
+  if !needs_q {
+    return s
+  }
+  var sb = StrBuilder.new()
+  sb.write("\"")
+  let bs = s.bytes()
+  var bs_run = 0
+  var chunk_start = 0
+  var i = 0
+  while i < bs.len() {
+    let c = Int(bs[i])
+    if c == 92 {
+      if i > chunk_start {
+        sb.write(s[chunk_start..i])
+      }
+      bs_run = bs_run + 1
+      chunk_start = i + 1
+    } else if c == 34 {
+      if i > chunk_start {
+        sb.write(s[chunk_start..i])
+      }
+      for _ in 0..(bs_run * 2 + 1) {
+        sb.write("\\")
+      }
+      sb.write("\"")
+      bs_run = 0
+      chunk_start = i + 1
+    } else {
+      if bs_run > 0 {
+        for _ in 0..bs_run {
+          sb.write("\\")
+        }
+        bs_run = 0
+      }
+    }
+    i = i + 1
+  }
+  if bs.len() > chunk_start {
+    sb.write(s[chunk_start..bs.len()])
+  }
+  for _ in 0..(bs_run * 2) {
+    sb.write("\\")
+  }
+  sb.write("\"")
+  sb.freeze()
+}
+
+/// Format an argv list into a shell command string for either POSIX `/bin/sh` or Windows `cmd.exe`.
+pub fn format_shell_cmd_for_os(argv: List[Str], is_windows: Bool) -> Str {
   var parts: List[Str] = []
   for a in argv {
-    parts.push(shell_sq(a))
+    if is_windows {
+      parts.push(shell_win_arg(a))
+    } else {
+      parts.push(shell_sq(a))
+    }
   }
   parts.join(" ")
+}
+
+fn format_shell_cmd(argv: List[Str]) -> Str {
+  format_shell_cmd_for_os(argv, target.os == Windows)
 }
 
 /// Run the Xo compiler's built-in semantic query tools (`doc`, `explain`, `def`, `refs`,
@@ -647,6 +739,8 @@ pub fn run_bounded_shell(
 ) -> (Int, Str) uses proc {
   let res = match target.os {
     Windows => {
+      // Note: std/prelude `Cmd` has no native process timeout/JobObject RSS wrapper;
+      // use `cmd.exe /S /C "..."` so inner double quotes from `format_shell_cmd` are preserved.
       let win_cmd = if xo_bin != "" && (xo_bin.contains("/") || xo_bin.contains("\\")) {
         let xo_dir = path.dir(xo_bin)
         if xo_dir != "" && xo_dir != "." {
@@ -657,7 +751,7 @@ pub fn run_bounded_shell(
       } else {
         cmd_str
       }
-      os.proc.cmd("cmd.exe", ["/C", win_cmd])
+      os.proc.cmd("cmd.exe", ["/S", "/C", "\"${win_cmd}\""])
         .dir(root)
         .set_env("XO_TEST_CACHE", "off")
         .set_env("XO_TEST_JOBS", "2")
@@ -802,7 +896,7 @@ pub fn exec_read(fs: Fs, workspace: Str, inp: json.Value, max_lines: Int = 240, 
 
 pub fn exec_glob(fs: Fs, workspace: Str, inp: json.Value) -> Str uses fs.read {
   let pat = get_str(inp, "pattern").trim()
-  let root = path.clean(path.eval_symlinks(fs, workspace) ?? _ => workspace)
+  let root = canonicalize_path_with_ancestors(fs, workspace)
   var all: List[Str] = []
   walk_files(fs, root, root, 400, all)
   var hits: List[Str] = []
@@ -836,7 +930,7 @@ pub fn exec_grep(fs: Fs, workspace: Str, inp: json.Value, max_bytes: Int = 16000
   }
   let max_r = get_int(inp, "max_results", 40)
   let cap = if max_r < 1 { 1 } else if max_r > 80 { 80 } else { max_r }
-  let root = path.clean(path.eval_symlinks(fs, workspace) ?? _ => workspace)
+  let root = canonicalize_path_with_ancestors(fs, workspace)
   let raw_p = get_str(inp, "file_path").trim()
   var files: List[Str] = []
   if raw_p != "" {
@@ -851,7 +945,8 @@ pub fn exec_grep(fs: Fs, workspace: Str, inp: json.Value, max_bytes: Int = 16000
     if hits.len() >= cap {
       break
     }
-    let txt = fs.read_text(f) ?? _ => continue
+    let safe_f = resolve_workspace_path(fs, root, f) ?? _ => continue
+    let txt = fs.read_text(safe_f) ?? _ => continue
     let rel = rel_display(root, f)
     let lines = txt.split("\n")
     for (i, ln) in lines.indexed() {

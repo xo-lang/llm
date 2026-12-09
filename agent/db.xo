@@ -26,7 +26,7 @@ pub fn open_agent_db(net: Net, fs: Fs, state_dir: Str) -> AgentDb ! Str uses (fs
 
 fn init_schema(db: sql.Db[fs]) -> () ! Str uses (fs, net.dial) {
   let stmts = [
-    "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'agent', read_only INTEGER NOT NULL DEFAULT 0, workspace TEXT NOT NULL, llm_url TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL, system_extra TEXT NOT NULL, max_turns INTEGER NOT NULL, status TEXT NOT NULL, turns INTEGER NOT NULL DEFAULT 0, tool_calls INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, scratchpad_json TEXT NOT NULL DEFAULT '{}', todos_json TEXT NOT NULL DEFAULT '[]', created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'agent', read_only INTEGER NOT NULL DEFAULT 0, workspace TEXT NOT NULL, llm_url TEXT NOT NULL, api_format TEXT NOT NULL DEFAULT '', model TEXT NOT NULL, effort TEXT NOT NULL, system_extra TEXT NOT NULL, max_turns INTEGER NOT NULL, status TEXT NOT NULL, turns INTEGER NOT NULL DEFAULT 0, tool_calls INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, scratchpad_json TEXT NOT NULL DEFAULT '{}', todos_json TEXT NOT NULL DEFAULT '[]', created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS messages (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, idx INTEGER NOT NULL, role TEXT NOT NULL, content_json TEXT NOT NULL, PRIMARY KEY (session_id, idx))",
     "CREATE TABLE IF NOT EXISTS events (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, seq INTEGER NOT NULL, kind TEXT NOT NULL, turn INTEGER NOT NULL, message TEXT NOT NULL, ts_ms INTEGER NOT NULL, PRIMARY KEY (session_id, seq))",
     "CREATE TABLE IF NOT EXISTS trajectories (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, tag TEXT NOT NULL, passed INTEGER NOT NULL DEFAULT 1, reward REAL NOT NULL DEFAULT 1.0, jsonl TEXT NOT NULL, created_ms INTEGER NOT NULL)",
@@ -47,6 +47,7 @@ fn init_schema(db: sql.Db[fs]) -> () ! Str uses (fs, net.dial) {
     "ALTER TABLE sessions ADD COLUMN role TEXT NOT NULL DEFAULT 'agent'",
     "ALTER TABLE sessions ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE sessions ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE sessions ADD COLUMN api_format TEXT NOT NULL DEFAULT ''",
   ]
   for a in alters {
     let _ = db.exec(a).ignore_err("column may already exist")
@@ -58,7 +59,7 @@ pub fn (adb: AgentDb) upsert_session(s: Session) -> () ! Str uses (fs, net.dial)
   let sp_json = json.encode_str(s.scratchpad)
   let todos_json = json.encode_str(s.todos)
   let _ = adb.db.exec(
-    "INSERT INTO sessions (id, parent_id, role, read_only, workspace, llm_url, model, effort, system_extra, max_turns, status, turns, tool_calls, input_tokens, output_tokens, scratchpad_json, todos_json, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET status=excluded.status, turns=excluded.turns, tool_calls=excluded.tool_calls, input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens, scratchpad_json=excluded.scratchpad_json, todos_json=excluded.todos_json, updated_ms=excluded.updated_ms",
+    "INSERT INTO sessions (id, parent_id, role, read_only, workspace, llm_url, api_format, model, effort, system_extra, max_turns, status, turns, tool_calls, input_tokens, output_tokens, scratchpad_json, todos_json, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET api_format=excluded.api_format, status=excluded.status, turns=excluded.turns, tool_calls=excluded.tool_calls, input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens, scratchpad_json=excluded.scratchpad_json, todos_json=excluded.todos_json, updated_ms=excluded.updated_ms",
     [
       sql.str(s.id),
       sql.str(s.parent_id),
@@ -66,6 +67,7 @@ pub fn (adb: AgentDb) upsert_session(s: Session) -> () ! Str uses (fs, net.dial)
       sql.bool(s.read_only),
       sql.str(s.workspace),
       sql.str(s.llm_url),
+      sql.str(s.api_format),
       sql.str(s.model),
       sql.str(s.effort),
       sql.str(s.system_extra),
@@ -93,13 +95,22 @@ pub fn (adb: AgentDb) insert_event(sid: Str, ev: TurnEvent) -> () ! Str uses (fs
 }
 
 pub fn (adb: AgentDb) save_messages(sid: Str, msgs: List[ChatMsg]) -> () ! Str uses (fs, net.dial) {
-  let _ = adb.db.exec("DELETE FROM messages WHERE session_id = ?", [sql.str(sid)]) ?? e => return Err("delete msgs: ${e}")
+  let tx = adb.db.begin() ?? e => return Err("begin save_messages tx: ${e}")
+  var committed = false
+  defer {
+    if !committed {
+      let _ = tx.rollback().ignore_err("rollback save_messages")
+    }
+  }
+  let _ = tx.exec("DELETE FROM messages WHERE session_id = ?", [sql.str(sid)]) ?? e => return Err("delete msgs: ${e}")
   for (i, m) in msgs.indexed() {
-    let _ = adb.db.exec(
+    let _ = tx.exec(
       "INSERT INTO messages (session_id, idx, role, content_json) VALUES (?, ?, ?, ?)",
       [sql.str(sid), sql.int(i), sql.str(m.role), sql.str(m.content.encode())],
     ) ?? e => return Err("insert msg: ${e}")
   }
+  let _ = tx.commit() ?? e => return Err("commit save_messages tx: ${e}")
+  committed = true
   Ok(())
 }
 
@@ -254,8 +265,12 @@ pub fn (adb: AgentDb) take_unread_agent_messages(to_sid: Str) -> List[AgentMsg] 
     [sql.str(to_sid)],
   ) ?? e => return Err("read agent inbox: ${e}")
   var out: List[AgentMsg] = []
+  var max_id = 0
   for r in rows {
     let mid = r.int("id") ?? _ => 0
+    if mid > max_id {
+      max_id = mid
+    }
     out.push(AgentMsg{
       id: mid,
       from_session: r.str("from_session") ?? _ => "",
@@ -267,7 +282,10 @@ pub fn (adb: AgentDb) take_unread_agent_messages(to_sid: Str) -> List[AgentMsg] 
     })
   }
   if !out.is_empty() {
-    let _ = adb.db.exec("UPDATE agent_messages SET read_flag = 1 WHERE to_session = ? AND read_flag = 0", [sql.str(to_sid)]).ignore_err("mark inbox read")
+    let _ = adb.db.exec(
+      "UPDATE agent_messages SET read_flag = 1 WHERE to_session = ? AND read_flag = 0 AND id <= ?",
+      [sql.str(to_sid), sql.int(max_id)],
+    ).ignore_err("mark inbox read")
   }
   Ok(out)
 }
@@ -295,7 +313,7 @@ pub fn (adb: AgentDb) list_inbox_messages(to_sid: Str) -> List[AgentMsg] ! Str u
 /// Reload all persisted sessions, messages, scratchpads, todos, and events from SQLite.
 pub fn (adb: AgentDb) load_all_sessions() -> List[Session] ! Str uses (fs, net.dial) {
   let rows = adb.db.query(
-    "SELECT id, parent_id, role, read_only, workspace, llm_url, model, effort, system_extra, max_turns, status, turns, tool_calls, input_tokens, output_tokens, scratchpad_json, todos_json, created_ms, updated_ms FROM sessions ORDER BY created_ms ASC",
+    "SELECT id, parent_id, role, read_only, workspace, llm_url, api_format, model, effort, system_extra, max_turns, status, turns, tool_calls, input_tokens, output_tokens, scratchpad_json, todos_json, created_ms, updated_ms FROM sessions ORDER BY created_ms ASC",
   ) ?? e => return Err("load sessions: ${e}")
   var out: List[Session] = []
   for r in rows {
@@ -335,6 +353,7 @@ pub fn (adb: AgentDb) load_all_sessions() -> List[Session] ! Str uses (fs, net.d
       read_only: (r.int("read_only") ?? _ => 0) != 0,
       workspace: r.str("workspace") ?? _ => ".",
       llm_url: r.str("llm_url") ?? _ => "http://127.0.0.1:18789/v1",
+      api_format: r.str("api_format") ?? _ => "",
       model: r.str("model") ?? _ => "qwen3",
       effort: r.str("effort") ?? _ => "",
       system_extra: r.str("system_extra") ?? _ => "",

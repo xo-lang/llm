@@ -814,6 +814,7 @@ static struct {
   // Batch state
   int in_batch;
   int batch_dispatches;
+  int batch_dirty_transfer;
   int64_t batch_t0;
   int64_t last_encode_us;
   int64_t last_gpu_us;
@@ -1688,7 +1689,11 @@ int64_t xv_peak_footprint(void) {
 #else
   struct rusage ru;
   if (getrusage(RUSAGE_SELF, &ru) == 0) {
+#if defined(__APPLE__)
+    int64_t rss = (int64_t)ru.ru_maxrss;
+#else
     int64_t rss = (int64_t)ru.ru_maxrss * 1024LL;
+#endif
     return rss > G.peak_gpu_bytes ? rss : G.peak_gpu_bytes;
   }
   return G.peak_gpu_bytes;
@@ -1952,7 +1957,7 @@ static int create_vk_buffer_slab(int64_t byte_size, VkFlags usage,
   return 1;
 }
 
-static int64_t alloc_gpu_buf(int64_t n, int zero_it) {
+static int64_t alloc_gpu_buf(int64_t n, int zero_it, int dedicated) {
   if (!xv_init()) return 0;
   if (n < 0) {
     set_err("negative buffer size %lld", (long long)n);
@@ -1973,8 +1978,16 @@ static int64_t alloc_gpu_buf(int64_t n, int zero_it) {
   void *mapped = NULL;
   int slab_idx = -1;
 
-  // Prefer slab-suballocated DEVICE_LOCAL (256 MiB huge-page slabs).
-  if (!create_vk_buffer_slab(alloc_len, usage, &buf, &mem, &slab_idx)) {
+  // Prefer slab-suballocated DEVICE_LOCAL for long-lived model buffers, or dedicated
+  // DEVICE_LOCAL for transient / hot-swappable LoRA buffers so xv_free immediately
+  // reclaims VRAM without fragmenting slabs.
+  int got_dev_local = 0;
+  if (dedicated) {
+    got_dev_local = create_vk_buffer(alloc_len, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &buf, &mem);
+  } else {
+    got_dev_local = create_vk_buffer_slab(alloc_len, usage, &buf, &mem, &slab_idx);
+  }
+  if (!got_dev_local) {
     // Fallback to HOST_VISIBLE | HOST_COHERENT.
     if (!create_vk_buffer(alloc_len, usage,
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -2032,11 +2045,28 @@ static int64_t alloc_gpu_buf(int64_t n, int zero_it) {
 }
 
 int64_t xv_alloc(int64_t n) {
-  return alloc_gpu_buf(n, 1);
+  return alloc_gpu_buf(n, 1, 0);
+}
+
+int64_t xv_alloc_dedicated(int64_t n) {
+  return alloc_gpu_buf(n, 1, 1);
 }
 
 int64_t xv_buffer(const unsigned char *data, int64_t n) {
-  int64_t h = alloc_gpu_buf(n, 0);
+  int64_t h = alloc_gpu_buf(n, 0, 0);
+  if (h == 0) return 0;
+  if (data && n > 0) {
+    xv_write_at(h, 0, data, n);
+    if (G.err[0] != '\0') {
+      xv_free(h);
+      return 0;
+    }
+  }
+  return h;
+}
+
+int64_t xv_buffer_dedicated(const unsigned char *data, int64_t n) {
+  int64_t h = alloc_gpu_buf(n, 0, 1);
   if (h == 0) return 0;
   if (data && n > 0) {
     xv_write_at(h, 0, data, n);
@@ -2121,10 +2151,21 @@ static int64_t read_cached_exact(int64_t offset, unsigned char *dst, int64_t n) 
 #endif
 }
 
+#define XV_READ_SCRATCH_KEEP (64LL * 1024LL * 1024LL)
+
+static void maybe_shrink_read_scratch(int64_t next_n) {
+  if (G.read_scratch && G.read_scratch_cap > XV_READ_SCRATCH_KEEP && next_n <= XV_READ_SCRATCH_KEEP) {
+    free(G.read_scratch);
+    G.read_scratch = NULL;
+    G.read_scratch_cap = 0;
+  }
+}
+
 xv_bytes xv_file_read(const char *path, int64_t file_offset, int64_t n) {
   xv_bytes empty = {NULL, 0};
   if (n <= 0 || file_offset < 0) return empty;
   if (!ensure_cached_file(path)) return empty;
+  maybe_shrink_read_scratch(n);
   if (n > G.read_scratch_cap) {
     unsigned char *nb = (unsigned char *)realloc(G.read_scratch, (size_t)n);
     if (!nb) {
@@ -2150,7 +2191,7 @@ int64_t xv_buffer_from_file(const char *path, int64_t file_offset, int64_t n) {
   }
   if (!ensure_cached_file(path)) return 0;
 
-  int64_t h = alloc_gpu_buf(n, 0);
+  int64_t h = alloc_gpu_buf(n, 0, 0);
   if (h == 0) return 0;
   XvSlot *s = get_slot(h);
   if (!s) return 0;
@@ -2289,6 +2330,7 @@ xv_bytes xv_read_at(int64_t buffer, int64_t offset, int64_t n) {
   }
 
   // Fast path: fits directly in persistently mapped staging buffer.
+  maybe_shrink_read_scratch(n);
   if (n <= G.staging_len) {
     if (!run_xfer_begin()) return empty;
     VkBufferCopy region;
@@ -2340,6 +2382,29 @@ xv_bytes xv_read(int64_t buffer) {
   return xv_read_at(buffer, 0, len);
 }
 
+static void emit_pre_transfer_barrier(void) {
+  if (!G.in_batch) return;
+  if (G.batch_dispatches > 0 || G.batch_dirty_transfer) {
+    VkMemoryBarrier mb;
+    memset(&mb, 0, sizeof(mb));
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    VkFlags src_stage = 0;
+    if (G.batch_dispatches > 0) {
+      src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      mb.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    if (G.batch_dirty_transfer) {
+      src_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+      mb.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    }
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    G.vkCmdPipelineBarrier(G.batch_cmd,
+                           src_stage,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           0, 1, &mb, 0, NULL, 0, NULL);
+  }
+}
+
 void xv_copy_at(int64_t dst, int64_t doff, int64_t src, int64_t soff, int64_t n) {
   if (!xv_init() || n <= 0) return;
   int64_t db = 0, sb = 0;
@@ -2349,12 +2414,22 @@ void xv_copy_at(int64_t dst, int64_t doff, int64_t src, int64_t soff, int64_t n)
     set_err("xv_copy_at: invalid buffer handle");
     return;
   }
+  int64_t src_off = sb + soff;
+  int64_t dst_off = db + doff;
+  if (src_off < 0 || dst_off < 0 || src_off + n > ss->alloc_len || dst_off + n > ds->alloc_len) {
+    set_err("xv_copy_at: range out of bounds (src [%lld..%lld)/%lld, dst [%lld..%lld)/%lld)",
+            (long long)src_off, (long long)(src_off + n), (long long)ss->alloc_len,
+            (long long)dst_off, (long long)(dst_off + n), (long long)ds->alloc_len);
+    return;
+  }
   VkBufferCopy region;
-  region.srcOffset = (VkDeviceSize)(sb + soff);
-  region.dstOffset = (VkDeviceSize)(db + doff);
+  region.srcOffset = (VkDeviceSize)src_off;
+  region.dstOffset = (VkDeviceSize)dst_off;
   region.size = (VkDeviceSize)n;
   if (G.in_batch) {
+    emit_pre_transfer_barrier();
     G.vkCmdCopyBuffer(G.batch_cmd, ss->buf, ds->buf, 1, &region);
+    G.batch_dirty_transfer = 1;
     clear_err();
     return;
   }
@@ -2380,7 +2455,9 @@ void xv_zero(int64_t buffer) {
     return;
   }
   if (G.in_batch) {
+    emit_pre_transfer_barrier();
     G.vkCmdFillBuffer(G.batch_cmd, s->buf, (VkDeviceSize)off, (VkDeviceSize)size, 0);
+    G.batch_dirty_transfer = 1;
     return;
   }
   if (!run_xfer_begin()) return;
@@ -2442,8 +2519,19 @@ int64_t xv_begin(void) {
   }
   G.in_batch = 1;
   G.batch_dispatches = 0;
+  G.batch_dirty_transfer = 0;
   clear_err();
   return 0;
+}
+
+void xv_abort(void) {
+  if (!G.in_batch) return;
+  G.in_batch = 0;
+  G.batch_dispatches = 0;
+  G.batch_dirty_transfer = 0;
+  if (G.batch_cmd) {
+    G.vkResetCommandBuffer(G.batch_cmd, 0);
+  }
 }
 
 static VkDescriptorSet alloc_desc_set(VkDescriptorSetLayout dsl) {
@@ -2499,17 +2587,26 @@ static int64_t xv_dispatch_impl(int64_t pipeline, const int64_t *bufs, int64_t b
     return 0;
   }
 
-  // Memory barrier between consecutive compute dispatches when requested.
-  if (with_barrier && G.batch_dispatches > 0) {
+  // Memory barrier after in-batch transfer ops and between consecutive compute dispatches.
+  if (G.batch_dirty_transfer || (with_barrier && G.batch_dispatches > 0)) {
     VkMemoryBarrier mb;
     memset(&mb, 0, sizeof(mb));
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    VkFlags src_stage = 0;
+    if (with_barrier && G.batch_dispatches > 0) {
+      src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      mb.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    if (G.batch_dirty_transfer) {
+      src_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+      mb.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    }
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     G.vkCmdPipelineBarrier(G.batch_cmd,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           src_stage,
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            0, 1, &mb, 0, NULL, 0, NULL);
+    G.batch_dirty_transfer = 0;
   }
 
   VkDescriptorSet ds = alloc_desc_set(p->dsl);
@@ -2579,6 +2676,8 @@ int64_t xv_commit(void) {
     return -1;
   }
   G.in_batch = 0;
+  G.batch_dispatches = 0;
+  G.batch_dirty_transfer = 0;
 
   VkResult r = G.vkEndCommandBuffer(G.batch_cmd);
   if (r != VK_SUCCESS) {
@@ -2615,7 +2714,7 @@ int64_t xv_run(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
                const uint32_t *params, int64_t count) {
   if (xv_begin() < 0) return -1;
   if (xv_dispatch(pipeline, bufs, buf_count, gx, gy, gz, params, count) < 0) {
-    G.in_batch = 0;
+    xv_abort();
     return -1;
   }
   return xv_commit();

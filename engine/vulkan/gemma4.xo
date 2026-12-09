@@ -297,6 +297,12 @@ fn g4_step_lora(m: G4Model, lora: G4Lora, ids: List[Int], pos: Int, want: Bool) 
   if vk.xv_begin() < 0 {
     return (-1, 0)
   }
+  var batch_open = true
+  defer {
+    if batch_open {
+      vk.xv_abort()
+    }
+  }
 
   // Embedding lookup scaled by sqrt(hidden_size)
   if dispatch_embed(c, m.emb, m.ids_buf, m.x, n, m.emb_scale) < 0 {
@@ -373,6 +379,7 @@ fn g4_step_lora(m: G4Model, lora: G4Lora, ids: List[Int], pos: Int, want: Bool) 
 
     // TDR-safe periodic flush on Windows WDDM
     if (li + 1) % flush_every == 0 && (li + 1) < m.layers.len() {
+      batch_open = false
       let chunk_us = vk.xv_commit()
       if chunk_us < 0 {
         return (-1, 0)
@@ -381,19 +388,24 @@ fn g4_step_lora(m: G4Model, lora: G4Lora, ids: List[Int], pos: Int, want: Bool) 
       if vk.xv_begin() < 0 {
         return (-1, 0)
       }
+      batch_open = true
     }
   }
 
   var last_i = m.ai
   if want {
-    if n == 1 && !has_lora && has_dp4a_weight(c, m.head, 1) {
+    // Copy last row into row 0 when n > 1 so final RMSNorm runs on 1 row only.
+    if n > 1 {
+      vk.xv_copy_at(m.x, 0, m.x, (n - 1) * m.hidden * 4, m.hidden * 4)
+    }
+    if !has_lora && has_dp4a_weight(c, m.head, 1) {
       let pq_h = dispatch_rmsnorm_q8(c, m.x, m.out_norm, m.h, m.hidden, eps, 1, true)
       let _rh = dispatch_linear_q8(c, m.head, m.h, m.logits, 1, 0, 0, false, true, pq_h)
     } else {
-      let _rn = dispatch(c.rmsnorm, [m.x, m.out_norm, m.h], 1, n, 1, [u32(m.hidden), eps, u32(n)])
-      let _rh = dispatch_linear(c, m.head, m.h, m.logits, 1, (n - 1) * m.hidden, 0, false)
+      let _rn = dispatch(c.rmsnorm, [m.x, m.out_norm, m.h], 1, 1, 1, [u32(m.hidden), eps, u32(1)])
+      let _rh = dispatch_linear(c, m.head, m.h, m.logits, 1, 0, 0, false)
       if has_lora {
-        let _lh = dispatch_lora(c, m.h, (n - 1) * m.hidden, m.hidden, lora.head.a, lora.head.b, lora.tmp, m.logits, 0, m.vocab, 1, lora.rank, lora.scale)
+        let _lh = dispatch_lora(c, m.h, 0, m.hidden, lora.head.a, lora.head.b, lora.tmp, m.logits, 0, m.vocab, 1, lora.rank, lora.scale)
       }
     }
 
@@ -421,6 +433,7 @@ fn g4_step_lora(m: G4Model, lora: G4Lora, ids: List[Int], pos: Int, want: Bool) 
     }
   }
 
+  batch_open = false
   let us = vk.xv_commit()
   if us < 0 {
     return (-1, 0)

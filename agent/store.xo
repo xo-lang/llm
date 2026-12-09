@@ -18,6 +18,8 @@ pub struct SessionSummary {
   pub updated_ms: Int
 } derive Json
 
+pub const MAX_CACHED_SESSIONS: Int = 256
+
 pub struct Session {
   pub id: Str
   pub parent_id: Str = ""
@@ -25,6 +27,7 @@ pub struct Session {
   pub read_only: Bool = false
   pub workspace: Str
   pub llm_url: Str
+  pub api_format: Str = ""
   pub model: Str
   pub effort: Str
   pub system_extra: Str
@@ -59,9 +62,35 @@ pub struct Store {
   pub mem_msg_seq: Atomic[Int]
   pub mem_cp_seq: Atomic[Int]
   pub sessions: Mutex[Map[Str, Session]]
+  pub session_locks: Mutex[Map[Str, Chan[Int]]]
   pub approvals: Mutex[Map[Str, ApprovalRequest]]
   pub mem_inbox: Mutex[Map[Str, List[AgentMsg]]]
   pub mem_checkpoints: Mutex[Map[Str, List[MemCheckpoint]]]
+}
+
+fn evict_idle_sessions_locked(var m: Map[Str, Session], max_count: Int) -> List[Str] {
+  var evicted: List[Str] = []
+  while m.len() > max_count {
+    var oldest_id = ""
+    var oldest_ts = 0
+    var found = false
+    for (k, s) in m {
+      if s.status == "running" {
+        continue
+      }
+      if !found || s.updated_ms < oldest_ts {
+        oldest_id = k
+        oldest_ts = s.updated_ms
+        found = true
+      }
+    }
+    if !found {
+      break
+    }
+    let _ = m.remove(oldest_id)
+    evicted.push(oldest_id)
+  }
+  evicted
 }
 
 /// Open a SQLite-backed store (reloading all prior sessions from `<state_dir>/agent.db`),
@@ -73,6 +102,8 @@ pub fn open_store(net: Net, fs: Fs, state_dir: Str) -> Store ! Str uses (fs, net
   for s in loaded {
     init.put(s.id, s)
   }
+  let _ = evict_idle_sessions_locked(init, MAX_CACHED_SESSIONS)
+  var slocks: Map[Str, Chan[Int]] = {}
   var apps: Map[Str, ApprovalRequest] = {}
   var inbox: Map[Str, List[AgentMsg]] = {}
   var cps: Map[Str, List[MemCheckpoint]] = {}
@@ -83,6 +114,7 @@ pub fn open_store(net: Net, fs: Fs, state_dir: Str) -> Store ! Str uses (fs, net
     mem_msg_seq: Atomic.new(0),
     mem_cp_seq: Atomic.new(0),
     sessions: Mutex.new(init),
+    session_locks: Mutex.new(slocks),
     approvals: Mutex.new(apps),
     mem_inbox: Mutex.new(inbox),
     mem_checkpoints: Mutex.new(cps),
@@ -92,6 +124,7 @@ pub fn open_store(net: Net, fs: Fs, state_dir: Str) -> Store ! Str uses (fs, net
 /// Pure in-memory store (no DB) for lightweight unit tests and ephemeral benchmark runs.
 pub fn new_store(state_dir: Str) -> Store {
   var init: Map[Str, Session] = {}
+  var slocks: Map[Str, Chan[Int]] = {}
   var apps: Map[Str, ApprovalRequest] = {}
   var inbox: Map[Str, List[AgentMsg]] = {}
   var cps: Map[Str, List[MemCheckpoint]] = {}
@@ -102,10 +135,54 @@ pub fn new_store(state_dir: Str) -> Store {
     mem_msg_seq: Atomic.new(0),
     mem_cp_seq: Atomic.new(0),
     sessions: Mutex.new(init),
+    session_locks: Mutex.new(slocks),
     approvals: Mutex.new(apps),
     mem_inbox: Mutex.new(inbox),
     mem_checkpoints: Mutex.new(cps),
   }
+}
+
+/// Close underlying SQLite database handle if open.
+pub fn (st: Store) close() uses (fs, net.dial) {
+  match st.db {
+    Some(adb) => { let _ = adb.db.close().ignore_err("close agent sqlite db") }
+    None => {}
+  }
+}
+
+/// Acquire or create the per-session 1-permit semaphore used to serialize turns for `sid`.
+pub fn (st: Store) session_turn_lock(sid: Str) -> Chan[Int] {
+  st.session_locks.with(fn(var m) -> Chan[Int] {
+    match m.get(sid) {
+      Some(ch) => ch
+      None => {
+        let ch: Chan[Int] = Chan.new(1)
+        let _ = ch.send(1)
+        m.put(sid, ch)
+        ch
+      }
+    }
+  })
+}
+
+/// Drop a session from in-memory caches (e.g. after a completed benchmark candidate).
+pub fn (st: Store) remove_session(sid: Str) {
+  st.sessions.with(fn(var m) {
+    let _ = m.remove(sid)
+    0
+  })
+  st.session_locks.with(fn(var m) {
+    let _ = m.remove(sid)
+    0
+  })
+  st.mem_inbox.with(fn(var m) {
+    let _ = m.remove(sid)
+    0
+  })
+  st.mem_checkpoints.with(fn(var m) {
+    let _ = m.remove(sid)
+    0
+  })
 }
 
 pub fn (s: Session) summary() -> SessionSummary {
@@ -146,6 +223,7 @@ pub fn (st: Store) create_child_session(
     read_only: read_only,
     workspace: workspace,
     llm_url: cfg.llm_url,
+    api_format: cfg.api_format,
     model: cfg.model,
     effort: cfg.effort,
     system_extra: system_extra,
@@ -165,10 +243,18 @@ pub fn (st: Store) create_child_session(
     cancel_flag: Atomic.new(false),
   }
   let sum = sess.summary()
-  st.sessions.with(fn(var m) {
+  let evicted = st.sessions.with(fn(var m) -> List[Str] {
     m.put(sid, sess)
-    0
+    evict_idle_sessions_locked(m, MAX_CACHED_SESSIONS)
   })
+  if !evicted.is_empty() {
+    st.session_locks.with(fn(var lm) {
+      for eid in evicted {
+        let _ = lm.remove(eid)
+      }
+      0
+    })
+  }
   match st.db {
     Some(adb) => { let _ = adb.upsert_session(sess).ignore_err("sqlite persist create_session") }
     None => {}
@@ -276,24 +362,40 @@ pub fn (st: Store) request_approval(sid: Str, tool: Str, summary: Str) -> Approv
   req
 }
 
-/// Resolve a pending interactive approval request from `POST /sessions/{id}/approve`.
-pub fn (st: Store) resolve_approval(aid: Str, allow: Bool) -> Bool {
-  st.approvals.with(fn(var m) {
+/// Resolve a pending interactive approval request, verifying `sid` ownership when non-empty.
+/// Returns `"ok"`, `"not_found"`, or `"forbidden"`.
+pub fn (st: Store) resolve_approval_for_session(sid: Str, aid: Str, allow: Bool) -> Str {
+  st.approvals.with(fn(var m) -> Str {
     match m.get(aid) {
       Some(r0) => {
+        if sid != "" && r0.session_id != sid {
+          return "forbidden"
+        }
         var r = r0
         r.decided = true
         r.allowed = allow
         m.put(aid, r)
-        true
+        "ok"
       }
-      None => false
+      None => "not_found"
     }
   })
 }
 
+/// Resolve a pending interactive approval request by ID.
+pub fn (st: Store) resolve_approval(aid: Str, allow: Bool) -> Bool {
+  st.resolve_approval_for_session("", aid, allow) == "ok"
+}
+
 /// Wait up to `max_wait_ms` for a UI client to approve/reject `aid` (default: deny on timeout).
+/// Always removes `aid` from `st.approvals` once resolved or timed out to prevent unbounded growth.
 pub fn (st: Store) wait_approval(clock: Clock, aid: Str, max_wait_ms: Int) -> Bool uses clock {
+  defer {
+    st.approvals.with(fn(var m) {
+      let _ = m.remove(aid)
+      0
+    })
+  }
   var waited = 0
   while waited < max_wait_ms {
     let maybe = st.approvals.with(fn(m) { m.get(aid) })

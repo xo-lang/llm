@@ -124,7 +124,7 @@ fn lora_upload_tensor(raw_file: Bytes, data_off: Int, t: safetensors.Tensor, tra
   var vals: List[Float32] = []
   if t.dtype == "F32" {
     if !transpose {
-      let h = vk.xv_buffer(raw)
+      let h = vk.xv_buffer_dedicated(raw)
       if h == 0 {
         return Err("${t.name}: ${vk.xv_last_error()}")
       }
@@ -169,7 +169,7 @@ fn lora_upload_tensor(raw_file: Bytes, data_off: Int, t: safetensors.Tensor, tra
     vals = tr
   }
 
-  let h = vk.xv_buffer(view_of(vals).as_bytes())
+  let h = vk.xv_buffer_dedicated(view_of(vals).as_bytes())
   if h == 0 {
     return Err("${t.name}: ${vk.xv_last_error()}")
   }
@@ -184,6 +184,31 @@ fn lora_find_tensor(lf: safetensors.File, names: List[Str]) -> Option[safetensor
     }
   }
   None
+}
+
+/// Determine whether a 2D LoRA tensor must be transposed into MLX layout (`A=[K, R]`, `B=[R, M]`).
+/// Uses the tensor naming convention (`.lora_A.weight`/`.lora_B.weight` for PEFT vs `.lora_a`/`.lora_b`
+/// for MLX) so square matrices (e.g. `rank=32` on `in_proj_a`/`in_proj_b`) orient unambiguously.
+pub fn lora_needs_transpose(name: Str, shape: List[Int], rank: Int, is_b: Bool) -> Bool {
+  if shape.len() != 2 {
+    return false
+  }
+  if !is_b {
+    if name.ends_with(".lora_A.weight") {
+      return true
+    }
+    if name.ends_with(".lora_a") {
+      return false
+    }
+    return shape[0] == rank && shape[1] != rank
+  }
+  if name.ends_with(".lora_B.weight") {
+    return true
+  }
+  if name.ends_with(".lora_b") {
+    return false
+  }
+  shape[1] == rank && shape[0] != rank
 }
 
 // Loads one LoRA (A, B) pair into MLX layout: A=[in_dim, rank], B=[rank, out_dim].
@@ -204,9 +229,8 @@ fn lora_load_pair(raw_file: Bytes, data_off: Int, lf: safetensors.File, prefixes
   match (ta, tb) {
     (None, None) => Ok(empty_pair())
     (Some(a), Some(b)) => {
-      // Expected MLX layout: A=[K, R] (shape[1]==rank), B=[R, M] (shape[0]==rank).
-      let tr_a = a.shape.len() == 2 && a.shape[0] == rank && a.shape[1] != rank
-      let tr_b = b.shape.len() == 2 && b.shape[1] == rank && b.shape[0] != rank
+      let tr_a = lora_needs_transpose(a.name, a.shape, rank, false)
+      let tr_b = lora_needs_transpose(b.name, b.shape, rank, true)
       let ha = lora_upload_tensor(raw_file, data_off, a, tr_a)?
       let hb = match lora_upload_tensor(raw_file, data_off, b, tr_b) {
         Ok(h) => h
@@ -278,6 +302,16 @@ fn load_q35_lora(fs: Fs, dir: Str, layers: List[Q35Layer]) -> (Q35Lora, Int) ! S
   }
   let ol = open_lora_dir(fs, trimmed)?
   var out_layers: List[Q35LoraLayer] = []
+  var partial_pairs: List[LoraPair] = []
+  var ok = false
+  defer {
+    if !ok {
+      for p in partial_pairs {
+        free_pair(p)
+      }
+      free_q35_lora(Q35Lora{rank: ol.rank, scale: ol.scale, dir: trimmed, tmp: 0, layers: out_layers, head: empty_pair()})
+    }
+  }
   var loaded = 0
   for (il, ly) in layers.indexed() {
     let prefs = ["language_model.model.layers.${il}.", "model.layers.${il}."]
@@ -292,10 +326,15 @@ fn load_q35_lora(fs: Fs, dir: Str, layers: List[Q35Layer]) -> (Q35Lora, Int) ! S
     var o = empty_pair()
     if ly.linear {
       qkv = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "linear_attn.in_proj_qkv", ol.rank)?
+      partial_pairs.push(qkv)
       z = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "linear_attn.in_proj_z", ol.rank)?
+      partial_pairs.push(z)
       a = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "linear_attn.in_proj_a", ol.rank)?
+      partial_pairs.push(a)
       b = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "linear_attn.in_proj_b", ol.rank)?
+      partial_pairs.push(b)
       outp = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "linear_attn.out_proj", ol.rank)?
+      partial_pairs.push(outp)
       if qkv.a != 0 { loaded += 1 }
       if z.a != 0 { loaded += 1 }
       if a.a != 0 { loaded += 1 }
@@ -303,35 +342,41 @@ fn load_q35_lora(fs: Fs, dir: Str, layers: List[Q35Layer]) -> (Q35Lora, Int) ! S
       if outp.a != 0 { loaded += 1 }
     } else {
       q = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.q_proj", ol.rank)?
+      partial_pairs.push(q)
       k = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.k_proj", ol.rank)?
+      partial_pairs.push(k)
       v = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.v_proj", ol.rank)?
+      partial_pairs.push(v)
       o = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.o_proj", ol.rank)?
+      partial_pairs.push(o)
       if q.a != 0 { loaded += 1 }
       if k.a != 0 { loaded += 1 }
       if v.a != 0 { loaded += 1 }
       if o.a != 0 { loaded += 1 }
     }
     let gate = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "mlp.gate_proj", ol.rank)?
+    partial_pairs.push(gate)
     let up = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "mlp.up_proj", ol.rank)?
+    partial_pairs.push(up)
     let down = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "mlp.down_proj", ol.rank)?
     if gate.a != 0 { loaded += 1 }
     if up.a != 0 { loaded += 1 }
     if down.a != 0 { loaded += 1 }
+    partial_pairs = []
     out_layers.push(Q35LoraLayer{qkv: qkv, z: z, a: a, b: b, outp: outp, q: q, k: k, v: v, o: o, gate: gate, up: up, down: down})
   }
   let head = lora_load_pair(ol.raw, ol.data_off, ol.lf, ["language_model.", ""], "lm_head", ol.rank)?
+  partial_pairs.push(head)
   if head.a != 0 { loaded += 1 }
 
-  let res = Q35Lora{rank: ol.rank, scale: ol.scale, dir: trimmed, tmp: 0, layers: out_layers, head: head}
   if loaded == 0 {
-    free_q35_lora(res)
     return Err("no matching Qwen3.5 LoRA tensors found in ${trimmed}")
   }
-  let tmp = vk.xv_alloc(Q35_CHUNK * ol.rank * 4)
+  let tmp = vk.xv_alloc_dedicated(Q35_CHUNK * ol.rank * 4)
   if tmp == 0 {
-    free_q35_lora(res)
     return Err("lora scratch alloc: ${vk.xv_last_error()}")
   }
+  ok = true
   Ok((Q35Lora{rank: ol.rank, scale: ol.scale, dir: trimmed, tmp: tmp, layers: out_layers, head: head}, loaded))
 }
 
@@ -342,15 +387,31 @@ fn load_g4_lora(fs: Fs, dir: Str, n_layers: Int) -> (G4Lora, Int) ! Str uses (ff
   }
   let ol = open_lora_dir(fs, trimmed)?
   var out_layers: List[G4LoraLayer] = []
+  var partial_pairs: List[LoraPair] = []
+  var ok = false
+  defer {
+    if !ok {
+      for p in partial_pairs {
+        free_pair(p)
+      }
+      free_g4_lora(G4Lora{rank: ol.rank, scale: ol.scale, dir: trimmed, tmp: 0, layers: out_layers, head: empty_pair()})
+    }
+  }
   var loaded = 0
   for il in 0..n_layers {
     let prefs = ["language_model.model.layers.${il}.", "model.layers.${il}."]
     let q = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.q_proj", ol.rank)?
+    partial_pairs.push(q)
     let k = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.k_proj", ol.rank)?
+    partial_pairs.push(k)
     let v = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.v_proj", ol.rank)?
+    partial_pairs.push(v)
     let o = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "self_attn.o_proj", ol.rank)?
+    partial_pairs.push(o)
     let gate = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "mlp.gate_proj", ol.rank)?
+    partial_pairs.push(gate)
     let up = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "mlp.up_proj", ol.rank)?
+    partial_pairs.push(up)
     let down = lora_load_pair(ol.raw, ol.data_off, ol.lf, prefs, "mlp.down_proj", ol.rank)?
     if q.a != 0 { loaded += 1 }
     if k.a != 0 { loaded += 1 }
@@ -359,20 +420,20 @@ fn load_g4_lora(fs: Fs, dir: Str, n_layers: Int) -> (G4Lora, Int) ! Str uses (ff
     if gate.a != 0 { loaded += 1 }
     if up.a != 0 { loaded += 1 }
     if down.a != 0 { loaded += 1 }
+    partial_pairs = []
     out_layers.push(G4LoraLayer{q: q, k: k, v: v, o: o, gate: gate, up: up, down: down})
   }
   let head = lora_load_pair(ol.raw, ol.data_off, ol.lf, ["language_model.", ""], "lm_head", ol.rank)?
+  partial_pairs.push(head)
   if head.a != 0 { loaded += 1 }
 
-  let res = G4Lora{rank: ol.rank, scale: ol.scale, dir: trimmed, tmp: 0, layers: out_layers, head: head}
   if loaded == 0 {
-    free_g4_lora(res)
     return Err("no matching Gemma4 LoRA tensors found in ${trimmed}")
   }
-  let tmp = vk.xv_alloc(G4_CHUNK * ol.rank * 4)
+  let tmp = vk.xv_alloc_dedicated(G4_CHUNK * ol.rank * 4)
   if tmp == 0 {
-    free_g4_lora(res)
     return Err("lora scratch alloc: ${vk.xv_last_error()}")
   }
+  ok = true
   Ok((G4Lora{rank: ol.rank, scale: ol.scale, dir: trimmed, tmp: tmp, layers: out_layers, head: head}, loaded))
 }

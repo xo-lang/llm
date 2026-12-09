@@ -247,6 +247,12 @@ fn llama_step(m: LlamaModel, ids: List[Int], pos: Int, want: Bool) -> (Int, Int)
   if vk.xv_begin() < 0 {
     return (-1, 0)
   }
+  var batch_open = true
+  defer {
+    if batch_open {
+      vk.xv_abort()
+    }
+  }
 
   // Embedding lookup
   if dispatch(ks.embed_bf16, [m.emb, m.ids_buf, m.x], div_ceil(n * h, 64), 1, 1, [u32(h), u32(n)]) < 0 {
@@ -282,9 +288,12 @@ fn llama_step(m: LlamaModel, ids: List[Int], pos: Int, want: Bool) -> (Int, Int)
 
   var last_i = m.ai
   if want {
-    // Final RMSNorm (all n rows; lm_head reads the last token row at offset (n-1)*h)
-    let _rf = dispatch(ks.rmsnorm_bf16, [m.x, m.norm, m.h], 1, n, 1, [u32(h), eps, u32(n)])
-    let _rh = dispatch(ks.matvec_bf16, [m.emb, m.h, m.logits], c.vocab, 1, 1, [u32(c.vocab), u32(h), u32((n - 1) * h), u32(0), u32(0)])
+    // Copy last row into row 0 when n > 1 so final RMSNorm runs on 1 row only.
+    if n > 1 {
+      vk.xv_copy_at(m.x, 0, m.x, (n - 1) * h * 4, h * 4)
+    }
+    let _rf = dispatch(ks.rmsnorm_bf16, [m.x, m.norm, m.h], 1, 1, 1, [u32(h), eps, u32(1)])
+    let _rh = dispatch(ks.matvec_bf16, [m.emb, m.h, m.logits], c.vocab, 1, 1, [u32(c.vocab), u32(h), u32(0), u32(0), u32(0)])
 
     // Parallel GPU argmax reduction (64 -> 1 per round)
     var cnt = c.vocab
@@ -311,6 +320,7 @@ fn llama_step(m: LlamaModel, ids: List[Int], pos: Int, want: Bool) -> (Int, Int)
     }
   }
 
+  batch_open = false
   let us = vk.xv_commit()
   if us < 0 {
     return (-1, 0)

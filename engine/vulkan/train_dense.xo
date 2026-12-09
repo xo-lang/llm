@@ -322,17 +322,60 @@ fn load_vk_dense_checkpoint(
   var cfg = parse_vk_train_config(cfg_json, max_len, rank, alpha)?
   let (files, wmap) = open_vk_safetensors_shards(fs, model_dir)?
 
+  var cleanup_bufs: List[Int] = []
+  var cleanup_loras: List[VkLoraParam] = []
+  var cleanup_layers: List[VkDenseTrainLayer] = []
+  var cleanup_tk: Option[VkTrainKernels] = None
+  var ok = false
+  defer {
+    if !ok {
+      for h in cleanup_bufs {
+        if h != 0 { vk.xv_free(h) }
+      }
+      for p in cleanup_loras {
+        vk_lora_param_free(p)
+      }
+      for ly in cleanup_layers {
+        vk.xv_free(ly.q.handle)
+        vk.xv_free(ly.k.handle)
+        vk.xv_free(ly.v.handle)
+        vk.xv_free(ly.o.handle)
+        vk.xv_free(ly.gate.handle)
+        vk.xv_free(ly.up.handle)
+        vk.xv_free(ly.down.handle)
+        vk.xv_free(ly.norm1)
+        vk.xv_free(ly.norm2)
+        vk_lora_param_free(ly.lq.p)
+        vk_lora_param_free(ly.lk.p)
+        vk_lora_param_free(ly.lv.p)
+        vk_lora_param_free(ly.lo.p)
+        vk_lora_param_free(ly.lgate.p)
+        vk_lora_param_free(ly.lup.p)
+        vk_lora_param_free(ly.ldown.p)
+      }
+      match cleanup_tk {
+        Some(t) => free_vk_train_kernels(t)
+        None => {}
+      }
+    }
+  }
+
   let emb = upload_vk_base_weight(fs, files, wmap, "model.embed_tokens.weight")?
+  cleanup_bufs.push(emb.handle)
   let has_head = find_vk_tensor(files, wmap, "lm_head.weight").is_some()
   let lm_head = if has_head {
     cfg.tie_emb = false
-    upload_vk_base_weight(fs, files, wmap, "lm_head.weight")?
+    let lh = upload_vk_base_weight(fs, files, wmap, "lm_head.weight")?
+    cleanup_bufs.push(lh.handle)
+    lh
   } else {
     cfg.tie_emb = true
     emb
   }
   let final_norm = upload_vk_norm_f32(files, wmap, "model.norm.weight")?
+  cleanup_bufs.push(final_norm)
   let tk = load_vk_train_kernels()?
+  cleanup_tk = Some(tk)
 
   let h = cfg.hidden
   let q_dim = cfg.heads * cfg.head_dim
@@ -348,40 +391,119 @@ fn load_vk_dense_checkpoint(
       return Err("${pfx}self_attn.q_proj.bias is present; vulkan train-lora supports bias-free Llama/Mistral attention layers")
     }
     cur_seed += 31
+    let buf_mark = cleanup_bufs.len()
+    let lora_mark = cleanup_loras.len()
+    let wq = upload_vk_base_weight(fs, files, wmap, pfx + "self_attn.q_proj.weight")?
+    cleanup_bufs.push(wq.handle)
+    let wk = upload_vk_base_weight(fs, files, wmap, pfx + "self_attn.k_proj.weight")?
+    cleanup_bufs.push(wk.handle)
+    let wv = upload_vk_base_weight(fs, files, wmap, pfx + "self_attn.v_proj.weight")?
+    cleanup_bufs.push(wv.handle)
+    let wo = upload_vk_base_weight(fs, files, wmap, pfx + "self_attn.o_proj.weight")?
+    cleanup_bufs.push(wo.handle)
+    let wgate = upload_vk_base_weight(fs, files, wmap, pfx + "mlp.gate_proj.weight")?
+    cleanup_bufs.push(wgate.handle)
+    let wup = upload_vk_base_weight(fs, files, wmap, pfx + "mlp.up_proj.weight")?
+    cleanup_bufs.push(wup.handle)
+    let wdown = upload_vk_base_weight(fs, files, wmap, pfx + "mlp.down_proj.weight")?
+    cleanup_bufs.push(wdown.handle)
+    let n1 = upload_vk_norm_f32(files, wmap, pfx + "input_layernorm.weight")?
+    cleanup_bufs.push(n1)
+    let n2 = upload_vk_norm_f32(files, wmap, pfx + "post_attention_layernorm.weight")?
+    cleanup_bufs.push(n2)
+    let lq = new_vk_named_lora(pfx + "self_attn.q_proj", h, q_dim, rank, cfg.scale, max_len, cur_seed + 1)?
+    cleanup_loras.push(lq.p)
+    let lk = new_vk_named_lora(pfx + "self_attn.k_proj", h, kv_dim, rank, cfg.scale, max_len, cur_seed + 2)?
+    cleanup_loras.push(lk.p)
+    let lv = new_vk_named_lora(pfx + "self_attn.v_proj", h, kv_dim, rank, cfg.scale, max_len, cur_seed + 3)?
+    cleanup_loras.push(lv.p)
+    let lo = new_vk_named_lora(pfx + "self_attn.o_proj", q_dim, h, rank, cfg.scale, max_len, cur_seed + 4)?
+    cleanup_loras.push(lo.p)
+    let lgate = new_vk_named_lora(pfx + "mlp.gate_proj", h, inter, rank, cfg.scale, max_len, cur_seed + 5)?
+    cleanup_loras.push(lgate.p)
+    let lup = new_vk_named_lora(pfx + "mlp.up_proj", h, inter, rank, cfg.scale, max_len, cur_seed + 6)?
+    cleanup_loras.push(lup.p)
+    let ldown = new_vk_named_lora(pfx + "mlp.down_proj", inter, h, rank, cfg.scale, max_len, cur_seed + 7)?
     let ly = VkDenseTrainLayer{
-      q: upload_vk_base_weight(fs, files, wmap, pfx + "self_attn.q_proj.weight")?,
-      k: upload_vk_base_weight(fs, files, wmap, pfx + "self_attn.k_proj.weight")?,
-      v: upload_vk_base_weight(fs, files, wmap, pfx + "self_attn.v_proj.weight")?,
-      o: upload_vk_base_weight(fs, files, wmap, pfx + "self_attn.o_proj.weight")?,
-      gate: upload_vk_base_weight(fs, files, wmap, pfx + "mlp.gate_proj.weight")?,
-      up: upload_vk_base_weight(fs, files, wmap, pfx + "mlp.up_proj.weight")?,
-      down: upload_vk_base_weight(fs, files, wmap, pfx + "mlp.down_proj.weight")?,
-      norm1: upload_vk_norm_f32(files, wmap, pfx + "input_layernorm.weight")?,
-      norm2: upload_vk_norm_f32(files, wmap, pfx + "post_attention_layernorm.weight")?,
-      lq: new_vk_named_lora(pfx + "self_attn.q_proj", h, q_dim, rank, cfg.scale, max_len, cur_seed + 1)?,
-      lk: new_vk_named_lora(pfx + "self_attn.k_proj", h, kv_dim, rank, cfg.scale, max_len, cur_seed + 2)?,
-      lv: new_vk_named_lora(pfx + "self_attn.v_proj", h, kv_dim, rank, cfg.scale, max_len, cur_seed + 3)?,
-      lo: new_vk_named_lora(pfx + "self_attn.o_proj", q_dim, h, rank, cfg.scale, max_len, cur_seed + 4)?,
-      lgate: new_vk_named_lora(pfx + "mlp.gate_proj", h, inter, rank, cfg.scale, max_len, cur_seed + 5)?,
-      lup: new_vk_named_lora(pfx + "mlp.up_proj", h, inter, rank, cfg.scale, max_len, cur_seed + 6)?,
-      ldown: new_vk_named_lora(pfx + "mlp.down_proj", inter, h, rank, cfg.scale, max_len, cur_seed + 7)?,
+      q: wq,
+      k: wk,
+      v: wv,
+      o: wo,
+      gate: wgate,
+      up: wup,
+      down: wdown,
+      norm1: n1,
+      norm2: n2,
+      lq: lq,
+      lk: lk,
+      lv: lv,
+      lo: lo,
+      lgate: lgate,
+      lup: lup,
+      ldown: ldown,
     }
+    cleanup_bufs = cleanup_bufs[0..buf_mark]
+    cleanup_loras = cleanup_loras[0..lora_mark]
     layers.push(ly)
-    layer_x_in.push(alloc_f32(max_len * h)?)
+    cleanup_layers.push(ly)
+    let xb = alloc_f32(max_len * h)?
+    cleanup_bufs.push(xb)
+    layer_x_in.push(xb)
   }
 
   let lm_chunk = if max_len < VK_LM_CHUNK { max_len } else { VK_LM_CHUNK }
   let n_lora_tensors = cfg.layers * 7 * 2
 
   let al_norm = vk.xv_alias()
+  if al_norm != 0 { cleanup_bufs.push(al_norm) }
   let al_bn = vk.xv_alias()
+  if al_bn != 0 { cleanup_bufs.push(al_bn) }
   let al_tgt = vk.xv_alias()
+  if al_tgt != 0 { cleanup_bufs.push(al_tgt) }
   let al_mask = vk.xv_alias()
+  if al_mask != 0 { cleanup_bufs.push(al_mask) }
   let al_loss = vk.xv_alias()
+  if al_loss != 0 { cleanup_bufs.push(al_loss) }
   if al_norm == 0 || al_bn == 0 || al_tgt == 0 || al_mask == 0 || al_loss == 0 {
     return Err("xv_alias failed: ${vk.xv_last_error()}")
   }
 
+  let last_x_in = alloc_f32(max_len * h)?; cleanup_bufs.push(last_x_in)
+  let ids_buf = alloc_f32(max_len)?; cleanup_bufs.push(ids_buf)
+  let targets_buf = alloc_f32(max_len)?; cleanup_bufs.push(targets_buf)
+  let mask_buf = alloc_f32(max_len)?; cleanup_bufs.push(mask_buf)
+  let losses_buf = alloc_f32(max_len)?; cleanup_bufs.push(losses_buf)
+  let s_n1 = alloc_f32(max_len * h)?; cleanup_bufs.push(s_n1)
+  let s_q = alloc_f32(max_len * q_dim)?; cleanup_bufs.push(s_q)
+  let s_k = alloc_f32(max_len * kv_dim)?; cleanup_bufs.push(s_k)
+  let s_v = alloc_f32(max_len * kv_dim)?; cleanup_bufs.push(s_v)
+  let s_att = alloc_f32(max_len * q_dim)?; cleanup_bufs.push(s_att)
+  let s_o = alloc_f32(max_len * h)?; cleanup_bufs.push(s_o)
+  let s_h = alloc_f32(max_len * h)?; cleanup_bufs.push(s_h)
+  let s_n2 = alloc_f32(max_len * h)?; cleanup_bufs.push(s_n2)
+  let s_g = alloc_f32(max_len * inter)?; cleanup_bufs.push(s_g)
+  let s_u = alloc_f32(max_len * inter)?; cleanup_bufs.push(s_u)
+  let s_m = alloc_f32(max_len * inter)?; cleanup_bufs.push(s_m)
+  let s_final_norm = alloc_f32(max_len * h)?; cleanup_bufs.push(s_final_norm)
+  let s_logits = alloc_f32(lm_chunk * cfg.vocab)?; cleanup_bufs.push(s_logits)
+  let b_dx = alloc_f32(max_len * h)?; cleanup_bufs.push(b_dx)
+  let b_dh = alloc_f32(max_len * h)?; cleanup_bufs.push(b_dh)
+  let b_dn = alloc_f32(max_len * h)?; cleanup_bufs.push(b_dn)
+  let b_dq = alloc_f32(max_len * q_dim)?; cleanup_bufs.push(b_dq)
+  let b_dq_rot = alloc_f32(max_len * q_dim)?; cleanup_bufs.push(b_dq_rot)
+  let b_dk = alloc_f32(max_len * kv_dim)?; cleanup_bufs.push(b_dk)
+  let b_dk_rot = alloc_f32(max_len * kv_dim)?; cleanup_bufs.push(b_dk_rot)
+  let b_dv = alloc_f32(max_len * kv_dim)?; cleanup_bufs.push(b_dv)
+  let b_datt = alloc_f32(max_len * q_dim)?; cleanup_bufs.push(b_datt)
+  let b_dg = alloc_f32(max_len * inter)?; cleanup_bufs.push(b_dg)
+  let b_du = alloc_f32(max_len * inter)?; cleanup_bufs.push(b_du)
+  let b_dm = alloc_f32(max_len * inter)?; cleanup_bufs.push(b_dm)
+  let b_dvec = alloc_f32(max_len * cfg.heads)?; cleanup_bufs.push(b_dvec)
+  let b_lse = alloc_f32(max_len * cfg.heads)?; cleanup_bufs.push(b_lse)
+  let b_dlogits = alloc_f32(lm_chunk * cfg.vocab)?; cleanup_bufs.push(b_dlogits)
+  let b_sq_norms = alloc_f32(if n_lora_tensors > 0 { n_lora_tensors } else { 1 })?; cleanup_bufs.push(b_sq_norms)
+
+  ok = true
   Ok(VkDenseTrainModel{
     cfg: cfg,
     tk: tk,
@@ -390,40 +512,40 @@ fn load_vk_dense_checkpoint(
     final_norm: final_norm,
     layers: layers,
     layer_x_in: layer_x_in,
-    last_x_in: alloc_f32(max_len * h)?,
-    ids_buf: alloc_f32(max_len)?,
-    targets_buf: alloc_f32(max_len)?,
-    mask_buf: alloc_f32(max_len)?,
-    losses_buf: alloc_f32(max_len)?,
-    s_n1: alloc_f32(max_len * h)?,
-    s_q: alloc_f32(max_len * q_dim)?,
-    s_k: alloc_f32(max_len * kv_dim)?,
-    s_v: alloc_f32(max_len * kv_dim)?,
-    s_att: alloc_f32(max_len * q_dim)?,
-    s_o: alloc_f32(max_len * h)?,
-    s_h: alloc_f32(max_len * h)?,
-    s_n2: alloc_f32(max_len * h)?,
-    s_g: alloc_f32(max_len * inter)?,
-    s_u: alloc_f32(max_len * inter)?,
-    s_m: alloc_f32(max_len * inter)?,
-    s_final_norm: alloc_f32(max_len * h)?,
-    s_logits: alloc_f32(lm_chunk * cfg.vocab)?,
-    b_dx: alloc_f32(max_len * h)?,
-    b_dh: alloc_f32(max_len * h)?,
-    b_dn: alloc_f32(max_len * h)?,
-    b_dq: alloc_f32(max_len * q_dim)?,
-    b_dq_rot: alloc_f32(max_len * q_dim)?,
-    b_dk: alloc_f32(max_len * kv_dim)?,
-    b_dk_rot: alloc_f32(max_len * kv_dim)?,
-    b_dv: alloc_f32(max_len * kv_dim)?,
-    b_datt: alloc_f32(max_len * q_dim)?,
-    b_dg: alloc_f32(max_len * inter)?,
-    b_du: alloc_f32(max_len * inter)?,
-    b_dm: alloc_f32(max_len * inter)?,
-    b_dvec: alloc_f32(max_len * cfg.heads)?,
-    b_lse: alloc_f32(max_len * cfg.heads)?,
-    b_dlogits: alloc_f32(lm_chunk * cfg.vocab)?,
-    b_sq_norms: alloc_f32(if n_lora_tensors > 0 { n_lora_tensors } else { 1 })?,
+    last_x_in: last_x_in,
+    ids_buf: ids_buf,
+    targets_buf: targets_buf,
+    mask_buf: mask_buf,
+    losses_buf: losses_buf,
+    s_n1: s_n1,
+    s_q: s_q,
+    s_k: s_k,
+    s_v: s_v,
+    s_att: s_att,
+    s_o: s_o,
+    s_h: s_h,
+    s_n2: s_n2,
+    s_g: s_g,
+    s_u: s_u,
+    s_m: s_m,
+    s_final_norm: s_final_norm,
+    s_logits: s_logits,
+    b_dx: b_dx,
+    b_dh: b_dh,
+    b_dn: b_dn,
+    b_dq: b_dq,
+    b_dq_rot: b_dq_rot,
+    b_dk: b_dk,
+    b_dk_rot: b_dk_rot,
+    b_dv: b_dv,
+    b_datt: b_datt,
+    b_dg: b_dg,
+    b_du: b_du,
+    b_dm: b_dm,
+    b_dvec: b_dvec,
+    b_lse: b_lse,
+    b_dlogits: b_dlogits,
+    b_sq_norms: b_sq_norms,
     al_norm: al_norm,
     al_bn: al_bn,
     al_tgt: al_tgt,
@@ -573,12 +695,13 @@ fn dispatch_vk_proj_bwd(
   dx: Int,
   t_len: Int,
   accum_dx: Bool,
+  recompute_h: Bool,
 ) -> Int uses ffi {
   let r1 = dispatch_vk_linear_bwd_dx(tk, w, dy, dx, t_len, lp.d_out, lp.d_in, accum_dx)
   if r1 < 0 {
     return r1
   }
-  dispatch_vk_lora_bwd(tk, x, lp.a, lp.b, lp.h, dy, lp.dh, lp.da, lp.db, dx, t_len, lp.d_in, lp.d_out, lp.rank, lp.scale, true, true)
+  dispatch_vk_lora_bwd(tk, x, lp.a, lp.b, lp.h, dy, lp.dh, lp.da, lp.db, dx, t_len, lp.d_in, lp.d_out, lp.rank, lp.scale, recompute_h, true)
 }
 
 fn vk_run_layer_bwd(m: VkDenseTrainModel, ly: VkDenseTrainLayer, x_in: Int, t_len: Int) -> Int uses ffi {
@@ -587,27 +710,28 @@ fn vk_run_layer_bwd(m: VkDenseTrainModel, ly: VkDenseTrainLayer, x_in: Int, t_le
   let h = c.hidden
   let attn_scale = 1.0 / Float(c.head_dim).sqrt()
 
-  // Recompute layer activations into scratch from saved x_in.
+  // Recompute layer activations into scratch from saved x_in (fills lp.h for q/k/v/o/gate/up;
+  // write_out=false skips down_proj, so only down_proj needs recompute_h=true below).
   if vk_run_layer_fwd(m, ly, x_in, x_in, t_len, false) < 0 { return -1 }
 
   // MLP backward: down_proj -> SwiGLU -> gate/up -> norm2 residual
-  if dispatch_vk_proj_bwd(tk, ly.down, ly.ldown.p, m.s_m, m.b_dx, m.b_dm, t_len, false) < 0 { return -1 }
+  if dispatch_vk_proj_bwd(tk, ly.down, ly.ldown.p, m.s_m, m.b_dx, m.b_dm, t_len, false, true) < 0 { return -1 }
   if dispatch_vk_bwd_swiglu(tk, m.s_g, m.s_u, m.b_dm, m.b_dg, m.b_du, t_len * c.inter) < 0 { return -1 }
-  if dispatch_vk_proj_bwd(tk, ly.gate, ly.lgate.p, m.s_n2, m.b_dg, m.b_dn, t_len, false) < 0 { return -1 }
-  if dispatch_vk_proj_bwd(tk, ly.up, ly.lup.p, m.s_n2, m.b_du, m.b_dn, t_len, true) < 0 { return -1 }
+  if dispatch_vk_proj_bwd(tk, ly.gate, ly.lgate.p, m.s_n2, m.b_dg, m.b_dn, t_len, false, false) < 0 { return -1 }
+  if dispatch_vk_proj_bwd(tk, ly.up, ly.lup.p, m.s_n2, m.b_du, m.b_dn, t_len, true, false) < 0 { return -1 }
   if dispatch_vk_bwd_rmsnorm(tk, m.s_h, ly.norm2, m.b_dn, m.b_dh, t_len, h, c.eps, false) < 0 { return -1 }
   if dispatch_vk_add(tk, m.b_dx, m.b_dh, t_len * h) < 0 { return -1 }
 
   // Attention backward: o_proj -> causal GQA -> RoPE -> q/k/v -> norm1 residual
-  if dispatch_vk_proj_bwd(tk, ly.o, ly.lo.p, m.s_att, m.b_dx, m.b_datt, t_len, false) < 0 { return -1 }
+  if dispatch_vk_proj_bwd(tk, ly.o, ly.lo.p, m.s_att, m.b_dx, m.b_datt, t_len, false, false) < 0 { return -1 }
   if dispatch_vk_bwd_attn(tk, m.s_q, m.s_k, m.s_v, m.s_att, m.b_datt, m.b_dq_rot, m.b_dk_rot, m.b_dv, m.b_dvec, m.b_lse, t_len, c.heads, c.kv_heads, c.head_dim, attn_scale) < 0 {
     return -1
   }
   if dispatch_vk_bwd_rope(tk, m.b_dq_rot, m.b_dq, t_len, c.heads, c.head_dim, c.head_dim, c.theta, 0) < 0 { return -1 }
   if dispatch_vk_bwd_rope(tk, m.b_dk_rot, m.b_dk, t_len, c.kv_heads, c.head_dim, c.head_dim, c.theta, 0) < 0 { return -1 }
-  if dispatch_vk_proj_bwd(tk, ly.q, ly.lq.p, m.s_n1, m.b_dq, m.b_dn, t_len, false) < 0 { return -1 }
-  if dispatch_vk_proj_bwd(tk, ly.k, ly.lk.p, m.s_n1, m.b_dk, m.b_dn, t_len, true) < 0 { return -1 }
-  if dispatch_vk_proj_bwd(tk, ly.v, ly.lv.p, m.s_n1, m.b_dv, m.b_dn, t_len, true) < 0 { return -1 }
+  if dispatch_vk_proj_bwd(tk, ly.q, ly.lq.p, m.s_n1, m.b_dq, m.b_dn, t_len, false, false) < 0 { return -1 }
+  if dispatch_vk_proj_bwd(tk, ly.k, ly.lk.p, m.s_n1, m.b_dk, m.b_dn, t_len, true, false) < 0 { return -1 }
+  if dispatch_vk_proj_bwd(tk, ly.v, ly.lv.p, m.s_n1, m.b_dv, m.b_dn, t_len, true, false) < 0 { return -1 }
   if dispatch_vk_bwd_rmsnorm(tk, x_in, ly.norm1, m.b_dn, m.b_dh, t_len, h, c.eps, false) < 0 { return -1 }
   dispatch_vk_add(tk, m.b_dx, m.b_dh, t_len * h)
 }
@@ -679,6 +803,12 @@ fn vk_run_forward_and_loss(
   if vk.xv_begin() < 0 {
     return Err("xv_begin: ${vk.xv_last_error()}")
   }
+  var batch_open = true
+  defer {
+    if batch_open {
+      vk.xv_abort()
+    }
+  }
   if dispatch_vk_embed(tk, m.emb, m.ids_buf, m.layer_x_in[0], t_len, c.hidden) < 0 {
     return Err("embed: ${vk.xv_last_error()}")
   }
@@ -720,6 +850,7 @@ fn vk_run_forward_and_loss(
       return Err("bwd final norm: ${vk.xv_last_error()}")
     }
   }
+  batch_open = false
   if vk.xv_commit() < 0 {
     return Err("xv_commit fwd: ${vk.xv_last_error()}")
   }
@@ -761,25 +892,41 @@ fn vk_dense_backward_sft(
     return Ok(loss)
   }
   let t_len = ids.len()
+  let bwd_chunk = 4
   var l = m.layers.len() - 1
   while l >= 0 {
     if vk.xv_begin() < 0 {
       return Err("xv_begin bwd layer ${l}: ${vk.xv_last_error()}")
     }
-    if vk_run_layer_bwd(m, m.layers[l], m.layer_x_in[l], t_len) < 0 {
-      return Err("backward layer ${l}: ${vk.xv_last_error()}")
+    var batch_open = true
+    defer {
+      if batch_open {
+        vk.xv_abort()
+      }
     }
+    var in_chunk = 0
+    while l >= 0 && in_chunk < bwd_chunk {
+      if vk_run_layer_bwd(m, m.layers[l], m.layer_x_in[l], t_len) < 0 {
+        return Err("backward layer ${l}: ${vk.xv_last_error()}")
+      }
+      l -= 1
+      in_chunk += 1
+    }
+    batch_open = false
     if vk.xv_commit() < 0 {
-      return Err("xv_commit bwd layer ${l}: ${vk.xv_last_error()}")
+      return Err("xv_commit bwd chunk ending at ${l + 1}: ${vk.xv_last_error()}")
     }
-    l -= 1
   }
   Ok(loss)
 }
 
 fn vk_dense_zero_grads(m: VkDenseTrainModel) uses ffi {
+  let batched = vk.xv_begin() >= 0
   for nl in m.all_named_loras() {
     vk_lora_param_zero_grad(nl.p)
+  }
+  if batched {
+    let _ = vk.xv_commit()
   }
 }
 
@@ -799,6 +946,12 @@ fn vk_dense_optimizer_step(
   if vk.xv_begin() < 0 {
     return Err("xv_begin gnorm: ${vk.xv_last_error()}")
   }
+  var batch_open = true
+  defer {
+    if batch_open {
+      vk.xv_abort()
+    }
+  }
   for (i, nl) in loras.indexed() {
     let p = nl.p
     if dispatch_vk_vec_sq_sum(m.tk, p.da, m.b_sq_norms, p.d_in * p.rank, i * 2) < 0 {
@@ -808,6 +961,7 @@ fn vk_dense_optimizer_step(
       return Err("vec_sq_sum db: ${vk.xv_last_error()}")
     }
   }
+  batch_open = false
   if vk.xv_commit() < 0 {
     return Err("xv_commit gnorm: ${vk.xv_last_error()}")
   }
@@ -829,11 +983,13 @@ fn vk_dense_optimizer_step(
   if vk.xv_begin() < 0 {
     return Err("xv_begin adamw: ${vk.xv_last_error()}")
   }
+  batch_open = true
   for nl in loras {
     if vk_lora_param_step_zero(m.tk, nl.p, cfg, lr_b, step, grad_scale) < 0 {
       return Err("adamw ${nl.name}: ${vk.xv_last_error()}")
     }
   }
+  batch_open = false
   if vk.xv_commit() < 0 {
     return Err("xv_commit adamw: ${vk.xv_last_error()}")
   }

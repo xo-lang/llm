@@ -382,6 +382,33 @@ fn (n: Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[Boo
   chat.default_multi_sample(n, toks, caches, has_opts, opts)
 }
 
+fn sample_top_p_sorted(ids: List[Int], ps: List[Float], total: Float, top_p: Float, u: Float) -> Int {
+  var idxs: List[Int] = List.with_capacity(ps.len())
+  for j in 0..ps.len() {
+    idxs.push(j)
+  }
+  let order = idxs.sort_by(fn(j: Int) -> Float { -ps[j] })
+  var mass = 0.0
+  var cutoff = 0
+  let want = if top_p <= 0.0 || top_p > 1.0 { 1.0 } else { top_p }
+  while cutoff < order.len() && mass < want * total {
+    mass = mass + ps[order[cutoff]]
+    cutoff += 1
+  }
+  if cutoff == 0 {
+    cutoff = 1
+  }
+  var r = u * mass
+  for k in 0..cutoff {
+    let j = order[k]
+    r = r - ps[j]
+    if r <= 0.0 {
+      return ids[j]
+    }
+  }
+  ids[order[cutoff - 1]]
+}
+
 // Temperature + top-p + banned/allowed/bitmask sampling over the last step's logits buffer.
 fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses ffi {
   let temp = opts.temp
@@ -391,6 +418,10 @@ fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses
   let allow_mask = opts.allow_mask
   let u = Float(opts.seed) / 2147483648.0
   let has_ban = !banned.is_empty()
+  var banned_set: Set[Int] = #{}
+  for b in banned {
+    banned_set.add(b)
+  }
   let has_allow = !allowed.is_empty()
   let has_mask = allow_mask.len() > 0
   if temp <= 0.0 && !has_ban && !has_allow && !has_mask {
@@ -405,7 +436,7 @@ fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses
       var best_id = -1
       var best_v = Float32(-1000000000.0)
       for id in allowed {
-        if id >= 0 && id < vocab && (!has_ban || !banned.contains(id)) && (!has_mask || chat.mask_allows(allow_mask, id)) {
+        if id >= 0 && id < vocab && (!has_ban || !banned_set.contains(id)) && (!has_mask || chat.mask_allows(allow_mask, id)) {
           let v = lv[id]
           if best_id < 0 || v > best_v {
             best_id = id
@@ -420,7 +451,7 @@ fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses
     var ids: List[Int] = []
     var ps: List[Float] = []
     for id in allowed {
-      if id >= 0 && id < vocab && (!has_ban || !banned.contains(id)) && (!has_mask || chat.mask_allows(allow_mask, id)) {
+      if id >= 0 && id < vocab && (!has_ban || !banned_set.contains(id)) && (!has_mask || chat.mask_allows(allow_mask, id)) {
         let v = lv[id]
         if !has_top || v > top32 {
           top32 = v
@@ -442,32 +473,7 @@ fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses
       ps[j] = p
       total = total + p
     }
-    var order: List[Int] = []
-    var used: List[Bool] = []
-    for _ in ps {
-      used.push(false)
-    }
-    var mass = 0.0
-    let want = if top_p <= 0.0 || top_p > 1.0 { 1.0 } else { top_p }
-    while order.len() < ps.len() && mass < want * total {
-      var best = -1
-      for (j, p) in ps.indexed() {
-        if !used[j] && (best < 0 || p > ps[best]) {
-          best = j
-        }
-      }
-      used[best] = true
-      order.push(best)
-      mass = mass + ps[best]
-    }
-    var r = u * mass
-    for j in order {
-      r = r - ps[j]
-      if r <= 0.0 {
-        return ids[j]
-      }
-    }
-    return ids[order[order.len() - 1]]
+    return sample_top_p_sorted(ids, ps, total, top_p, u)
   }
   if temp <= 0.0 {
     var best_id = -1
@@ -483,7 +489,7 @@ fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses
           while bit < 8 {
             if (mb & (1 << bit)) != 0 {
               let id = base + bit
-              if id < vocab && (!has_ban || !banned.contains(id)) {
+              if id < vocab && (!has_ban || !banned_set.contains(id)) {
                 let v = lv[id]
                 if best_id < 0 || v > best_v {
                   best_id = id
@@ -500,7 +506,7 @@ fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses
     }
     var i = 0
     while i < vocab {
-      if !banned.contains(i) {
+      if !banned_set.contains(i) {
         let v = lv[i]
         if best_id < 0 || v > best_v {
           best_id = i
@@ -524,7 +530,7 @@ fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses
         while bit < 8 {
           if (mb & (1 << bit)) != 0 {
             let id = base + bit
-            if id < vocab && (!has_ban || !banned.contains(id)) {
+            if id < vocab && (!has_ban || !banned_set.contains(id)) {
               let v = lv[id]
               if !has_top || v > top32 {
                 top32 = v
@@ -540,7 +546,7 @@ fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses
   } else {
     var i = 0
     while i < vocab {
-      if !has_ban || !banned.contains(i) {
+      if !has_ban || !banned_set.contains(i) {
         let v = lv[i]
         if !has_top || v > top32 {
           top32 = v
@@ -572,7 +578,7 @@ fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses
           while bit < 8 {
             if (mb & (1 << bit)) != 0 {
               let id = base + bit
-              if id < vocab && (!has_ban || !banned.contains(id)) {
+              if id < vocab && (!has_ban || !banned_set.contains(id)) {
                 let x = lv[id]
                 if x >= low {
                   ids.push(id)
@@ -588,7 +594,7 @@ fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses
     } else {
       var i = 0
       while i < vocab {
-        if !has_ban || !banned.contains(i) {
+        if !has_ban || !banned_set.contains(i) {
           let x = lv[i]
           if x >= low {
             ids.push(i)
@@ -611,32 +617,7 @@ fn sample_logits(buf: Int, vocab: Int, cap: Float, opts: SampleOpts) -> Int uses
     ps[j] = p
     total = total + p
   }
-  var order: List[Int] = []
-  var used: List[Bool] = []
-  for _ in ps {
-    used.push(false)
-  }
-  var mass = 0.0
-  let want = if top_p <= 0.0 || top_p > 1.0 { 1.0 } else { top_p }
-  while order.len() < ps.len() && mass < want * total {
-    var best = -1
-    for (j, p) in ps.indexed() {
-      if !used[j] && (best < 0 || p > ps[best]) {
-        best = j
-      }
-    }
-    used[best] = true
-    order.push(best)
-    mass = mass + ps[best]
-  }
-  var r = u * mass
-  for j in order {
-    r = r - ps[j]
-    if r <= 0.0 {
-      return ids[j]
-    }
-  }
-  ids[order[order.len() - 1]]
+  sample_top_p_sorted(ids, ps, total, top_p, u)
 }
 
 fn (n: Lm) sample_last(opts: SampleOpts) -> Int uses ffi {

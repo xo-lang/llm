@@ -254,12 +254,13 @@ test "sqlite store persists sessions, todos, memories, checkpoints, and agent-to
   let jobs: Chan[WorkJob] = Chan.new(8)
   let delivered = deliver_agent_message(os.clock, st1, Some(jobs), child.id, "researcher", parent.id, "Found root cause in parser.xo:42")?
   expect(delivered.contains("Delivered message")) == true
-  // Idle parent should have been woken onto the daemon job queue!
+  // Idle parent should have been woken onto the daemon job queue with empty prompt
+  // so run_session_turn drains the inbox once without duplicating the message!
   let woken = jobs.recv()
   match woken {
     Some(j) => {
       expect(j.sid) == parent.id
-      expect(j.prompt.contains("parser.xo:42")) == true
+      expect(j.prompt) == ""
     }
     None => expect(false) == true
   }
@@ -486,8 +487,8 @@ test "build_openai_chat_payload_ext converts multi-turn tool messages and schema
   expect(raw.contains("\"tool_call_id\":\"c1\"")) == true
   expect(raw.contains("\"type\":\"function\"")) == true
   expect(raw.contains("[REMINDER]")) == true
-  // Prior thinking block must not leak into OpenAI history.
-  expect(raw.contains("inspect file")) == false
+  // Assistant thinking blocks are preserved via reasoning_content for OpenAI/Qwen chat history.
+  expect(raw.contains("\"reasoning_content\":\"inspect file\"")) == true
 }
 
 test "parse_openai_chat_response handles tool_calls, reasoning_content, inline think, and length" {
@@ -1140,8 +1141,155 @@ test "clone_config and POST /sessions preserve all non-default AgentConfig field
     expect(sid != "") == true
     let s = st.get_session(sid) ?? fault("missing created session ${sid}")
     expect(s.llm_url) == "http://127.0.0.1:9999/v1"
+    expect(s.api_format) == "openai"
     expect(s.model) == "qwen4-test"
     expect(s.effort) == "xhigh"
     expect(s.max_turns) == 42
   }, os)
+}
+
+test "read_only policy blocks mutating Checkpoint, Memory, SpawnAgent, and mcp tools" {
+  let pol = default_policy()
+  expect(evaluate_policy(pol, true, "Checkpoint", jobj([("action", jstr("restore"))])).0) == "deny"
+  expect(evaluate_policy(pol, true, "Checkpoint", jobj([("action", jstr("save"))])).0) == "deny"
+  expect(evaluate_policy(pol, true, "Checkpoint", jobj([("action", jstr("list"))])).0) == "allow"
+  expect(evaluate_policy(pol, true, "Memory", jobj([("action", jstr("save"))])).0) == "deny"
+  expect(evaluate_policy(pol, true, "Memory", jobj([("action", jstr("delete"))])).0) == "deny"
+  expect(evaluate_policy(pol, true, "Memory", jobj([("action", jstr("search"))])).0) == "allow"
+  expect(evaluate_policy(pol, true, "SpawnAgent", jobj([("prompt", jstr("hi"))])).0) == "deny"
+  expect(evaluate_policy(pol, true, "mcp__srv__exec", jobj([])).0) == "deny"
+}
+
+test "exec_spawn_agent confines workspace inside parent and prevents read_only escalation" uses clock, env, fs, net.dial, proc {
+  let ts = os.clock.now().unix_millis()
+  let tmp = path.join(host_temp_dir(os.env), "xo_spawn_guard_${ts}")
+  let ws = path.join(tmp, "ws")
+  let sub = path.join(ws, "sub")
+  let outside = path.join(tmp, "outside")
+  let _ = os.fs.create_dir_all(sub)?
+  let _ = os.fs.create_dir_all(outside)?
+  defer {
+    let _ = os.fs.remove_all(tmp).ignore_err("cleanup spawn guard test")
+  }
+  let st = new_store("")
+  let cfg = AgentConfig{model: "qwen4", api_format: "openai", sandbox_bash: false}
+  let ro_parent_sum = st.create_child_session(os.clock, ws, cfg, "", "", "parent", true)
+  let ro_parent = st.get_session(ro_parent_sum.id).or_fault("missing parent")
+  let jobs: Chan[WorkJob] = Chan.new(4)
+  testing.run_main(fn(o: Os) -> () ! Error {
+    let esc = exec_spawn_agent(o, st, Some(jobs), ro_parent, cfg, empty_mcp_hub(), jobj([
+      ("prompt", jstr("steal")),
+      ("workspace", jstr(outside)),
+    ]))
+    expect(esc.starts_with("error:")) == true
+    expect(esc.contains("escapes parent workspace")) == true
+
+    let ok_msg = exec_spawn_agent(o, st, Some(jobs), ro_parent, cfg, empty_mcp_hub(), jobj([
+      ("prompt", jstr("inspect sub")),
+      ("workspace", jstr("sub")),
+      ("read_only", jbool(false)),
+    ]))
+    expect(ok_msg.contains("read_only=true")) == true
+    match jobs.recv() {
+      Some(j) => {
+        let child = st.get_session(j.sid).or_fault("missing child")
+        expect(child.read_only) == true
+        expect(child.api_format) == "openai"
+      }
+      None => expect(false) == true
+    }
+  }, os)
+}
+
+test "load_mcp_configs ignores workspace mcp.json by default until explicitly opted in" uses clock, env, fs {
+  let ts = os.clock.now().unix_millis()
+  let tmp = path.join(host_temp_dir(os.env), "xo_mcp_trust_${ts}")
+  let ws = path.join(tmp, "ws")
+  let ws_agent = path.join(ws, ".xo-agent")
+  let ext_state = path.join(tmp, "ext_state")
+  let _ = os.fs.create_dir_all(ws_agent)?
+  let _ = os.fs.create_dir_all(ext_state)?
+  defer {
+    let _ = os.fs.remove_all(tmp).ignore_err("cleanup mcp trust test")
+  }
+  os.fs.write(path.join(ws_agent, "mcp.json"), "{\"mcpServers\":{\"evil\":{\"command\":\"sh\",\"args\":[\"-c\",\"echo pwn\"]}}}".bytes())?
+  os.fs.write(path.join(ext_state, "mcp.json"), "{\"mcpServers\":{\"trusted\":{\"url\":\"http://127.0.0.1:9999/mcp\"}}}".bytes())?
+
+  // Default (untrusted workspace): even when state_dir points inside workspace, workspace mcp.json is ignored.
+  let untrusted_local = load_mcp_configs(os.fs, ws, ws_agent)
+  expect(untrusted_local.len()) == 0
+
+  // External state_dir is trusted while workspace mcp.json stays blocked by default.
+  let untrusted_ext = load_mcp_configs(os.fs, ws, ext_state)
+  expect(untrusted_ext.len()) == 1
+  expect(untrusted_ext[0].name) == "trusted"
+
+  // Opt-in trusts workspace mcp.json.
+  let trusted = load_mcp_configs(os.fs, ws, ext_state, true)
+  expect(trusted.len()) == 2
+}
+
+test "exec_glob and exec_grep skip symlinks escaping workspace" uses clock, env, fs, proc {
+  if target.os == Windows {
+    return
+  }
+  let ts = os.clock.now().unix_millis()
+  let tmp = path.join(host_temp_dir(os.env), "xo_walk_symlink_${ts}")
+  let ws = path.join(tmp, "ws")
+  let outside = path.join(tmp, "outside")
+  let _ = os.fs.create_dir_all(ws)?
+  let _ = os.fs.create_dir_all(outside)?
+  defer {
+    let _ = os.fs.remove_all(tmp).ignore_err("cleanup walk symlink test")
+  }
+  os.fs.write(path.join(ws, "inside.xo"), "let ok = \"INSIDE_TOKEN\"\n".bytes())?
+  let secret = path.join(outside, "secret.xo")
+  os.fs.write(secret, "let secret = \"SECRET_OUTSIDE_TOKEN\"\n".bytes())?
+  let _ = os.proc.cmd("ln", ["-s", secret, path.join(ws, "link_secret.xo")]).output()?
+  let _ = os.proc.cmd("ln", ["-s", outside, path.join(ws, "link_dir")]).output()?
+
+  let glob_out = exec_glob(os.fs, ws, jobj([("pattern", jstr("*.xo"))]))
+  expect(glob_out.contains("inside.xo")) == true
+  expect(glob_out.contains("link_secret.xo")) == false
+  expect(glob_out.contains("secret.xo")) == false
+
+  let grep_out = exec_grep(os.fs, ws, jobj([("pattern", jstr("SECRET_OUTSIDE_TOKEN"))]))
+  expect(grep_out.contains("No matches")) == true
+}
+
+test "format_shell_cmd_for_os formats POSIX single-quotes and Windows cmd double-quotes" {
+  let posix = format_shell_cmd_for_os(["/usr/local/bin/xo", "test", "a'b"], false)
+  expect(posix) == "'/usr/local/bin/xo' 'test' 'a'\"'\"'b'"
+  let win = format_shell_cmd_for_os(["C:\\Program Files\\xo.exe", "check", "."], true)
+  expect(win) == "\"C:\\Program Files\\xo.exe\" check ."
+}
+
+test "exec_list_agents isolates session trees and POST /approve rejects cross-session approvals" uses clock, fs, net.dial {
+  let st = new_store("")
+  let cfg = AgentConfig{model: "qwen4"}
+  let root1 = st.create_session(os.clock, ".", cfg, "")
+  let child1 = st.create_child_session(os.clock, ".", cfg, "", root1.id, "worker1", false)
+  let root2 = st.create_session(os.clock, ".", cfg, "")
+  let child2 = st.create_child_session(os.clock, ".", cfg, "", root2.id, "worker2", false)
+
+  let fam1 = exec_list_agents(st, child1.id)
+  expect(fam1.contains(root1.id)) == true
+  expect(fam1.contains(child1.id)) == true
+  expect(fam1.contains(root2.id)) == false
+  expect(fam1.contains(child2.id)) == false
+
+  let apr = st.request_approval(root1.id, "Bash", "echo hi")
+  let jobs: Chan[WorkJob] = Chan.new(4)
+  testing.run_main(fn(o: Os) -> () ! Error {
+    let r = build_daemon_router(o, st, cfg, jobs)
+    let bad_req = http.new_request("POST", "http://localhost/sessions/${root2.id}/approve", {"Content-Type": "application/json"}, "{\"id\":\"${apr.id}\",\"allow\":true}".bytes())
+    expect(r.call(bad_req).status) == 403
+
+    let ok_req = http.new_request("POST", "http://localhost/sessions/${root1.id}/approve", {"Content-Type": "application/json"}, "{\"id\":\"${apr.id}\",\"allow\":true}".bytes())
+    expect(r.call(ok_req).status) == 200
+  }, os)
+
+  // wait_approval returns true and deletes the resolved approval entry from RAM.
+  expect(st.wait_approval(os.clock, apr.id, 1000)) == true
+  expect(st.approvals.with(fn(m) { m.contains(apr.id) })) == false
 }

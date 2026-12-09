@@ -52,11 +52,64 @@ fn agent_eval_tools() -> json.Value {
   ])
 }
 
+const EVAL_BOUNDED_SH_WRAPPER = "kill_tree(){ for c in $(pgrep -P \"$1\" 2>/dev/null); do kill_tree \"$c\"; done; kill -9 \"$1\" 2>/dev/null || true; }; if [ -n \"$3\" ]; then d=$(dirname \"$3\"); case \"$d\" in \"\"|\".\") ;; *) PATH=\"$d:$PATH\"; export PATH ;; esac; fi; XO_TEST_CACHE=off XO_TEST_JOBS=2 XO_MAX_MEM=768M /bin/sh -c \"$1\" & P=$!; i=0; lim=$(($2*20)); while [ \"$i\" -lt \"$lim\" ]; do kill -0 \"$P\" 2>/dev/null || break; sleep 0.05; i=$((i+1)); done; if kill -0 \"$P\" 2>/dev/null; then kill_tree \"$P\"; wait \"$P\" 2>/dev/null || true; echo \"[killed: command exceeded $2s timeout]\" >&2; exit 124; fi; wait \"$P\""
+
+fn canonicalize_eval_path(fs: Fs, target_path: Str) -> Str uses fs.read {
+  let abs_p = path.clean(path.abs(fs, target_path) ?? _ => path.clean(target_path))
+  match path.eval_symlinks(fs, abs_p) {
+    Ok(real_p) => return path.clean(real_p)
+    Err(_) => {}
+  }
+  var cur = abs_p
+  var suffix: List[Str] = []
+  while cur != "" && cur != "/" && cur != "." {
+    let parent = path.dir(cur)
+    if parent == cur {
+      break
+    }
+    suffix.push(path.base(cur))
+    cur = parent
+    match path.eval_symlinks(fs, cur) {
+      Ok(real_anc) => {
+        var rebuilt = path.clean(real_anc)
+        var i = suffix.len() - 1
+        while i >= 0 {
+          rebuilt = path.join(rebuilt, suffix[i])
+          i = i - 1
+        }
+        return path.clean(rebuilt)
+      }
+      Err(_) => {}
+    }
+  }
+  abs_p
+}
+
+/// Resolve `raw` strictly inside `workspace` (rejecting `..`, absolute escapes, and symlink escapes).
+pub fn resolve_eval_workspace_path(fs: Fs, workspace: Str, raw: Str) -> Str ! Str uses fs.read {
+  let root = canonicalize_eval_path(fs, workspace)
+  let trimmed = raw.trim()
+  if trimmed == "" || trimmed == "." {
+    return Ok(root)
+  }
+  let joined = if path.is_abs(trimmed) {
+    path.clean(trimmed)
+  } else {
+    path.clean(path.join(root, trimmed))
+  }
+  let cand = canonicalize_eval_path(fs, joined)
+  let root_slash = if root.ends_with("/") { root } else { root + "/" }
+  if cand == root || cand.starts_with(root_slash) {
+    return Ok(cand)
+  }
+  Err("path escapes workspace: ${raw}")
+}
+
 fn eval_agent_exec_tool(os: Os, td: Str, xo_bin: Str, name: Str, inp: json.Value) -> (Str, Bool, Bool) uses (fs, proc) {
   if name == "Read" {
     let rel = get_str(inp, "file_path").trim()
     if rel == "" { return ("error: Read requires file_path", false, false) }
-    let fp = path.join(td, rel)
+    let fp = resolve_eval_workspace_path(os.fs, td, rel) ?? e => return ("error: ${e}", false, false)
     match os.fs.read_text(fp) {
       Ok(txt) => (truncate_str(txt, 8000), false, false)
       Err(e) => ("error reading ${rel}: ${e}", false, false)
@@ -65,7 +118,7 @@ fn eval_agent_exec_tool(os: Os, td: Str, xo_bin: Str, name: Str, inp: json.Value
     let rel = get_str(inp, "file_path").trim()
     let content = get_str(inp, "content")
     if rel == "" { return ("error: Write requires file_path", false, false) }
-    let fp = path.join(td, rel)
+    let fp = resolve_eval_workspace_path(os.fs, td, rel) ?? e => return ("error: ${e}", false, false)
     let _ = os.fs.create_dir_all(path.dir(fp)).ignore_err("mkdir parent")
     match os.fs.write(fp, content.bytes()) {
       Ok(_) => ("Wrote ${rel} (${content.len()} bytes)", false, false)
@@ -76,7 +129,7 @@ fn eval_agent_exec_tool(os: Os, td: Str, xo_bin: Str, name: Str, inp: json.Value
     let old_s = get_str(inp, "old_string")
     let new_s = get_str(inp, "new_string")
     if rel == "" || old_s == "" { return ("error: Edit requires file_path and old_string", false, false) }
-    let fp = path.join(td, rel)
+    let fp = resolve_eval_workspace_path(os.fs, td, rel) ?? e => return ("error: ${e}", false, false)
     let txt = os.fs.read_text(fp) ?? e => return ("error reading ${rel}: ${e}", false, false)
     if !txt.contains(old_s) {
       return ("error: old_string not found in ${rel}", false, false)
@@ -96,8 +149,14 @@ fn eval_agent_exec_tool(os: Os, td: Str, xo_bin: Str, name: Str, inp: json.Value
     } else {
       ""
     }
-    let wrapper = "if [ -n \"$2\" ]; then d=$(dirname \"$2\"); case \"$d\" in \"\"|\".\") ;; *) PATH=\"$d:$PATH\"; export PATH ;; esac; fi; /bin/sh -c \"$1\""
-    match os.proc.cmd("/bin/sh", ["-c", wrapper, "_", cmd, abs_xo]).dir(td).merge_stderr().output() {
+    let real_td = canonicalize_eval_path(os.fs, td)
+    let xo_tmp = path.join(real_td, ".tmp")
+    let xo_cache = path.join(real_td, ".xo_cache")
+    let _ = os.fs.create_dir_all(xo_tmp).ignore_err("create sandboxed tmp")
+    let _ = os.fs.create_dir_all(xo_cache).ignore_err("create sandboxed cache")
+    let envs = [("TMPDIR", xo_tmp), ("XO_CACHE_HOME", xo_cache), ("GOCACHE", xo_cache), ("GOTMPDIR", xo_tmp)]
+    let sh_argv = ["-c", EVAL_BOUNDED_SH_WRAPPER, "_", cmd, "25", abs_xo]
+    match run_sandboxed_eval_cmd(os, real_td, "/bin/sh", sh_argv, envs) {
       Ok(o) => {
         let body = truncate_str(o.stdout.to_str_lossy().trim(), 6000)
         if o.code == 0 {
