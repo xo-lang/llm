@@ -14,7 +14,7 @@ The end-to-end pure-[Xo](https://github.com/xo-lang/xo) LLM stack (**zero Python
 3. **Evaluation, Rollout Collection & SWE Mining (`train/`)**
    - Pure-Xo benchmark runners (`eval`, `eval-agent`), parallel `G=4` GRPO rollout collector (`collect-grpo`), FAIL-TO-PASS SWE commit miner (`mine-swe`), and verified Xo drill/eval suites (`train/testdata/`).
 4. **Benchmarks & Playbook (`bench/`, `docs/`)**
-   - Throughput/precision benchmarks and dated results (`bench/`), plus our distilled training, Metal, and agent-harness learnings ([docs/training-and-harness-playbook.md](docs/training-and-harness-playbook.md)).
+   - Throughput/precision benchmarks and dated results (`bench/`), our distilled training, Metal, and agent-harness learnings ([docs/training-and-harness-playbook.md](docs/training-and-harness-playbook.md)), and the Qwen4-35B-A3B Metal 4 serving & tuning guide ([docs/qwen4-serving-and-tuning.md](docs/qwen4-serving-and-tuning.md)).
 
 ## Requirements
 
@@ -280,7 +280,7 @@ and zero `mlx_lm` required.
 | `serve/` | `proxy/`: the Anthropic endpoint in front of llama.cpp's server | `github.com/xo-lang/llm/serve` |
 | `agent/` | native coding agent daemon & CLI supporting Anthropic and OpenAI APIs on macOS, Linux, and Windows ([agent/README.md](agent/README.md)) | `github.com/xo-lang/llm/agent` |
 | `bench/` | benchmark scripts and dated results files | |
-| `docs/` | distilled training, Metal & harness playbook ([training-and-harness-playbook.md](docs/training-and-harness-playbook.md)) and engine notes | |
+| `docs/` | distilled training, Metal & harness playbook ([training-and-harness-playbook.md](docs/training-and-harness-playbook.md)), Qwen4 serving & tuning guide ([qwen4-serving-and-tuning.md](docs/qwen4-serving-and-tuning.md)), and engine notes | |
 
 `serve` imports `engine`'s chat package (never the reverse), `train` imports
 `engine/chat` for native tokenization, and `agent` needs neither. The committed
