@@ -1,0 +1,482 @@
+// Claude Code-style inline CLI TUI (`ui.cli.tui`) using normal terminal
+// scrollback + ANSI DECSTBM scroll region (`\x1b[1;<rows-4>r`) so native
+// scrollback and mouse copy-paste keep working while the composer & status bar
+// stay pinned to the bottom of the terminal.
+use github.com/xo-lang/ambient
+
+/// Ambient plugin enabling the pinned-bottom CLI TUI (`ui:cli_tui`, priority 50).
+/// Disable via `/profile disable ui.cli.tui` or `--no-tui` to use the plain REPL.
+pub fn cli_tui_plugin() -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "ui.cli.tui",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.provide("ui:cli_tui", ambient.jobj([("enabled", ambient.jbool(true))]), 50)
+      Ok(())
+    },
+  }
+}
+
+/// Decoded terminal input key event.
+pub enum KeyEvent {
+  Char(s: Str)
+  Enter
+  Backspace
+  Delete
+  Left
+  Right
+  Up
+  Down
+  Home
+  End
+  CtrlA
+  CtrlC
+  CtrlD
+  CtrlE
+  CtrlK
+  CtrlU
+  CtrlW
+  Esc
+  Unknown
+}
+
+/// Decode a single raw read chunk (from `os.stdio.read_bytes`) into zero or more
+/// `KeyEvent`s, handling ANSI escape sequences (`\x1b[A/B/C/D/H/F/3~`) and UTF-8.
+pub fn decode_raw_keys(bs: Bytes) -> List[KeyEvent] {
+  var out: List[KeyEvent] = []
+  let n = bs.len()
+  var i = 0
+  while i < n {
+    let b = Int(bs[i])
+    if b == 13 || b == 10 {
+      out.push(KeyEvent.Enter)
+      i = i + 1
+    } else if b == 127 || b == 8 {
+      out.push(KeyEvent.Backspace)
+      i = i + 1
+    } else if b == 1 {
+      out.push(KeyEvent.CtrlA)
+      i = i + 1
+    } else if b == 3 {
+      out.push(KeyEvent.CtrlC)
+      i = i + 1
+    } else if b == 4 {
+      out.push(KeyEvent.CtrlD)
+      i = i + 1
+    } else if b == 5 {
+      out.push(KeyEvent.CtrlE)
+      i = i + 1
+    } else if b == 11 {
+      out.push(KeyEvent.CtrlK)
+      i = i + 1
+    } else if b == 21 {
+      out.push(KeyEvent.CtrlU)
+      i = i + 1
+    } else if b == 23 {
+      out.push(KeyEvent.CtrlW)
+      i = i + 1
+    } else if b == 27 {
+      if i + 2 < n && Int(bs[i + 1]) == 91 {
+        let code = Int(bs[i + 2])
+        if code == 65 {
+          out.push(KeyEvent.Up); i = i + 3; continue
+        } else if code == 66 {
+          out.push(KeyEvent.Down); i = i + 3; continue
+        } else if code == 67 {
+          out.push(KeyEvent.Right); i = i + 3; continue
+        } else if code == 68 {
+          out.push(KeyEvent.Left); i = i + 3; continue
+        } else if code == 72 {
+          out.push(KeyEvent.Home); i = i + 3; continue
+        } else if code == 70 {
+          out.push(KeyEvent.End); i = i + 3; continue
+        } else if code == 51 && i + 3 < n && Int(bs[i + 3]) == 126 {
+          out.push(KeyEvent.Delete); i = i + 4; continue
+        } else if (code == 49 || code == 55) && i + 3 < n && Int(bs[i + 3]) == 126 {
+          out.push(KeyEvent.Home); i = i + 4; continue
+        } else if (code == 52 || code == 56) && i + 3 < n && Int(bs[i + 3]) == 126 {
+          out.push(KeyEvent.End); i = i + 4; continue
+        }
+        // Skip unrecognized CSI sequence cleanly.
+        var j = i + 2
+        while j < n && !(Int(bs[j]) >= 64 && Int(bs[j]) <= 126) { j = j + 1 }
+        i = if j < n { j + 1 } else { n }
+      } else {
+        out.push(KeyEvent.Esc)
+        i = i + 1
+      }
+    } else if b >= 32 {
+      // UTF-8 sequence length
+      let seq_len = if b < 128 {
+        1
+      } else if (b & 0xE0) == 0xC0 {
+        2
+      } else if (b & 0xF0) == 0xE0 {
+        3
+      } else if (b & 0xF8) == 0xF0 {
+        4
+      } else {
+        1
+      }
+      let end_i = if i + seq_len <= n { i + seq_len } else { n }
+      let s = bs[i..end_i].to_str_lossy()
+      if s != "" {
+        out.push(KeyEvent.Char(s: s))
+      }
+      i = end_i
+    } else {
+      i = i + 1
+    }
+  }
+  out
+}
+
+/// Pure single-line interactive composer state (editing + Up/Down history).
+pub struct LineEditor {
+  pub buf: List[Str] = []
+  pub cursor: Int = 0
+  pub history: List[Str] = []
+  pub hist_idx: Int = -1
+  pub saved_draft: List[Str] = []
+}
+
+pub fn (ed: LineEditor) text() -> Str {
+  ed.buf.join("")
+}
+
+pub fn (var ed: LineEditor) set_text(s: Str) {
+  ed.buf = []
+  let bs = s.bytes()
+  var i = 0
+  while i < bs.len() {
+    let b = Int(bs[i])
+    let step = if b < 128 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+    let end_i = if i + step <= bs.len() { i + step } else { bs.len() }
+    ed.buf.push(bs[i..end_i].to_str_lossy())
+    i = end_i
+  }
+  ed.cursor = ed.buf.len()
+}
+
+pub fn (var ed: LineEditor) clear() {
+  ed.buf = []
+  ed.cursor = 0
+  ed.hist_idx = -1
+  ed.saved_draft = []
+}
+
+pub fn (var ed: LineEditor) push_history(line: Str) {
+  let tr = line.trim()
+  if tr == "" { return }
+  if ed.history.is_empty() || ed.history[ed.history.len() - 1] != tr {
+    ed.history.push(tr)
+  }
+  ed.hist_idx = -1
+  ed.saved_draft = []
+}
+
+/// Apply one `KeyEvent` to `LineEditor`. Returns `Some(submitted_line)` on Enter,
+/// or `None` while still editing.
+pub fn (var ed: LineEditor) handle_key(k: KeyEvent) -> Str? {
+  match k {
+    KeyEvent.Char(s: ch) => {
+      var next: List[Str] = []
+      var i = 0
+      while i < ed.cursor { next.push(ed.buf[i]); i = i + 1 }
+      next.push(ch)
+      while i < ed.buf.len() { next.push(ed.buf[i]); i = i + 1 }
+      ed.buf = next
+      ed.cursor = ed.cursor + 1
+      None
+    }
+    KeyEvent.Backspace => {
+      if ed.cursor > 0 {
+        var next: List[Str] = []
+        var i = 0
+        while i < ed.buf.len() {
+          if i != ed.cursor - 1 { next.push(ed.buf[i]) }
+          i = i + 1
+        }
+        ed.buf = next
+        ed.cursor = ed.cursor - 1
+      }
+      None
+    }
+    KeyEvent.Delete => {
+      if ed.cursor < ed.buf.len() {
+        var next: List[Str] = []
+        var i = 0
+        while i < ed.buf.len() {
+          if i != ed.cursor { next.push(ed.buf[i]) }
+          i = i + 1
+        }
+        ed.buf = next
+      }
+      None
+    }
+    KeyEvent.Left => {
+      if ed.cursor > 0 { ed.cursor = ed.cursor - 1 }
+      None
+    }
+    KeyEvent.Right => {
+      if ed.cursor < ed.buf.len() { ed.cursor = ed.cursor + 1 }
+      None
+    }
+    KeyEvent.Home | KeyEvent.CtrlA => {
+      ed.cursor = 0
+      None
+    }
+    KeyEvent.End | KeyEvent.CtrlE => {
+      ed.cursor = ed.buf.len()
+      None
+    }
+    KeyEvent.CtrlU => {
+      ed.buf = if ed.cursor < ed.buf.len() { ed.buf[ed.cursor..ed.buf.len()] } else { [] }
+      ed.cursor = 0
+      None
+    }
+    KeyEvent.CtrlK => {
+      ed.buf = if ed.cursor > 0 { ed.buf[0..ed.cursor] } else { [] }
+      None
+    }
+    KeyEvent.CtrlW => {
+      var c = ed.cursor
+      while c > 0 && ed.buf[c - 1] == " " { c = c - 1 }
+      while c > 0 && ed.buf[c - 1] != " " { c = c - 1 }
+      var next: List[Str] = []
+      var i = 0
+      while i < c { next.push(ed.buf[i]); i = i + 1 }
+      var j = ed.cursor
+      while j < ed.buf.len() { next.push(ed.buf[j]); j = j + 1 }
+      ed.buf = next
+      ed.cursor = c
+      None
+    }
+    KeyEvent.Up => {
+      if !ed.history.is_empty() {
+        if ed.hist_idx == -1 {
+          ed.saved_draft = ed.buf
+          ed.hist_idx = ed.history.len() - 1
+        } else if ed.hist_idx > 0 {
+          ed.hist_idx = ed.hist_idx - 1
+        }
+        ed.set_text(ed.history[ed.hist_idx])
+      }
+      None
+    }
+    KeyEvent.Down => {
+      if ed.hist_idx != -1 {
+        if ed.hist_idx + 1 < ed.history.len() {
+          ed.hist_idx = ed.hist_idx + 1
+          ed.set_text(ed.history[ed.hist_idx])
+        } else {
+          ed.hist_idx = -1
+          ed.buf = ed.saved_draft
+          ed.cursor = ed.buf.len()
+        }
+      }
+      None
+    }
+    KeyEvent.Enter => {
+      let line = ed.text()
+      ed.push_history(line)
+      ed.clear()
+      Some(line)
+    }
+    KeyEvent.CtrlC | KeyEvent.CtrlD | KeyEvent.Esc | KeyEvent.Unknown => None
+  }
+}
+
+/// Detect terminal `(rows, cols)` using `os.stdio.width()` + `stty size` fallback.
+pub fn detect_term_size(os: Os) -> (Int, Int) uses (proc, stdio) {
+  let w0 = os.stdio.width() ?? 80
+  var rows = 24
+  var cols = if w0 > 20 { w0 } else { 80 }
+  match os.proc.cmd("sh", ["-c", "stty size </dev/tty 2>/dev/null || true"]).output() {
+    Ok(res) => {
+      let parts = res.stdout.to_str_lossy().trim().split(" ")
+      if parts.len() >= 2 {
+        let r1 = Int.parse(parts[0].trim()) ?? 0
+        let c1 = Int.parse(parts[1].trim()) ?? 0
+        if r1 >= 10 { rows = r1 }
+        if c1 >= 20 { cols = c1 }
+      }
+    }
+    Err(_) => {}
+  }
+  (rows, cols)
+}
+
+fn repeat_str(s: Str, n: Int) -> Str {
+  var sb = StrBuilder.new()
+  var i = 0
+  while i < n {
+    sb.write(s)
+    i = i + 1
+  }
+  sb.freeze()
+}
+
+struct TuiState {
+  rows: Int
+  cols: Int
+  log_bottom: Int
+  status_line: Str
+  approval_prompt: Str
+  editor: LineEditor
+  active: Bool
+}
+
+/// Thread-safe pinned-bottom TUI renderer backed by an ANSI DECSTBM scroll
+/// region (`rows 1..log_bottom`) + static bottom composer & status footer.
+pub struct TuiScreen {
+  mu: Mutex[TuiState]
+}
+
+pub fn new_tui_screen(rows: Int, cols: Int, initial_status: Str) -> TuiScreen {
+  let r = if rows >= 10 { rows } else { 24 }
+  let c = if cols >= 30 { cols } else { 80 }
+  TuiScreen{
+    mu: Mutex.new(TuiState{
+      rows: r,
+      cols: c,
+      log_bottom: r - 3,
+      status_line: initial_status,
+      approval_prompt: "",
+      editor: LineEditor{},
+      active: false,
+    }),
+  }
+}
+
+/// Build the ANSI sequence that paints the bottom 3 pinned rows (separator,
+/// composer input or inline approval prompt, and status footer) and leaves the
+/// cursor right at the user's typing position.
+pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
+  let sep_row = st.log_bottom + 1
+  let inp_row = st.log_bottom + 2
+  let stat_row = st.log_bottom + 3
+  let rule = repeat_str("─", st.cols)
+  var sb = StrBuilder.new()
+  sb.write("\x1b[?25l")
+  // Row 1 of footer: subtle divider rule
+  sb.write("\x1b[${sep_row};1H\x1b[2K${pal.muted}${rule}${pal.reset}")
+  // Row 2 of footer: inline approval prompt OR pinned composer input
+  sb.write("\x1b[${inp_row};1H\x1b[2K")
+  var col = 1
+  if st.approval_prompt != "" {
+    let ap_txt = truncate_head_tail(st.approval_prompt, st.cols - 4)
+    sb.write("${pal.warn}${pal.bold}${ap_txt}${pal.reset}")
+    col = ap_txt.len() + 1
+  } else {
+    let prefix_vis_len = 10 // "✳ agentx> "
+    let max_vis = if st.cols > prefix_vis_len + 2 { st.cols - prefix_vis_len - 1 } else { 16 }
+    let cur = st.editor.cursor
+    let start = if cur >= max_vis { cur - max_vis + 1 } else { 0 }
+    let end_i = if start + max_vis <= st.editor.buf.len() { start + max_vis } else { st.editor.buf.len() }
+    var visible = ""
+    var i = start
+    while i < end_i {
+      visible = visible + st.editor.buf[i]
+      i = i + 1
+    }
+    sb.write("${pal.accent}${pal.bold}✳ agentx>${pal.reset} ${visible}")
+    col = prefix_vis_len + (cur - start) + 1
+  }
+  // Row 3 of footer: status bar
+  let stat_vis = if st.status_line.len() > st.cols - 1 { st.status_line[0..st.cols - 1] } else { st.status_line }
+  sb.write("\x1b[${stat_row};1H\x1b[2K${pal.muted}${stat_vis}${pal.reset}")
+  // Restore cursor to composer position and show it
+  sb.write("\x1b[${inp_row};${col}H\x1b[?25h")
+  sb.freeze()
+}
+
+pub fn (tui: TuiScreen) start(io: Stdio, pal: CliPalette) uses (stdio, sync) {
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    st.active = true
+    // Push 3 blank lines so existing shell lines scroll up cleanly, set scroll
+    // region to 1..log_bottom, move cursor into scroll region, and paint footer.
+    let init = "\n\n\n\x1b[1;${st.log_bottom}r\x1b[${st.log_bottom};1H"
+    init + build_footer_ansi(st, pal)
+  })
+  let _ = io.write(seq.bytes()).ignore_err("tui start")
+}
+
+pub fn (tui: TuiScreen) stop(io: Stdio) uses (stdio, sync) {
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    if !st.active { return "" }
+    st.active = false
+    // Reset scroll region, move to bottom row, clear footer lines, show cursor.
+    "\x1b[r\x1b[${st.rows};1H\n\x1b[?25h"
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui stop")
+  }
+}
+
+/// Print one or more lines into the upper scrolling conversation viewport while
+/// keeping the bottom composer and status bar pinned in place.
+pub fn (tui: TuiScreen) println(io: Stdio, pal: CliPalette, text: Str) uses (stdio, sync) {
+  let seq = tui.mu.with(fn(st: TuiState) -> Str {
+    if !st.active {
+      return text + "\n"
+    }
+    var sb = StrBuilder.new()
+    sb.write("\x1b[?25l")
+    for ln in text.split("\n") {
+      sb.write("\x1b[${st.log_bottom};1H\r\n\x1b[2K")
+      sb.write(ln)
+    }
+    sb.write(build_footer_ansi(st, pal))
+    sb.freeze()
+  })
+  let _ = io.write(seq.bytes()).ignore_err("tui println")
+}
+
+pub fn (tui: TuiScreen) set_status(io: Stdio, pal: CliPalette, status: Str) uses (stdio, sync) {
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    st.status_line = status
+    if !st.active { return "" }
+    build_footer_ansi(st, pal)
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui status")
+  }
+}
+
+pub fn (tui: TuiScreen) set_approval_prompt(io: Stdio, pal: CliPalette, prompt: Str) uses (stdio, sync) {
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    st.approval_prompt = prompt
+    if !st.active { return "" }
+    build_footer_ansi(st, pal)
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui approval")
+  }
+}
+
+pub fn (tui: TuiScreen) apply_key(io: Stdio, pal: CliPalette, k: KeyEvent) -> Str? uses (stdio, sync) {
+  let (submitted, seq) = tui.mu.with(fn(var st: TuiState) -> (Str?, Str) {
+    let sub = st.editor.handle_key(k)
+    let out = if st.active { build_footer_ansi(st, pal) } else { "" }
+    (sub, out)
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui key")
+  }
+  submitted
+}
+
+pub fn (tui: TuiScreen) editor_is_empty() -> Bool uses sync {
+  tui.mu.with(fn(st: TuiState) -> Bool { st.editor.buf.is_empty() })
+}
+
+pub fn (tui: TuiScreen) clear_editor(io: Stdio, pal: CliPalette) uses (stdio, sync) {
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    st.editor.clear()
+    if !st.active { return "" }
+    build_footer_ansi(st, pal)
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui clear")
+  }
+}

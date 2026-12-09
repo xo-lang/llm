@@ -12,7 +12,7 @@ use std/json
 fn usage(os: Os) uses stdio {
   os.stdio.println("xo-agentx: Ambient-native composable coding agent harness")
   os.stdio.println("Usage:")
-  os.stdio.println("  xo-agentx chat [--workspace DIR] [--profile FILE] [--session ID] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
+  os.stdio.println("  xo-agentx chat [--workspace DIR] [--profile FILE] [--session ID] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  xo-agentx run [--workspace DIR] [--profile FILE] [--session ID] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
   os.stdio.println("  xo-agentx daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD]")
   os.stdio.println("  xo-agentx plugins [--workspace DIR] [--profile FILE] [--mode edit|plan] [--mcp NAME=CMD] [--plugin NAME=CMD]")
@@ -70,6 +70,7 @@ struct CliParsed {
   set_stream: Bool = false
   set_stateful: Bool = false
   set_repeat: Bool = false
+  no_tui: Bool = false
 }
 
 fn parse_cli_flags(args: List[Str]) -> CliParsed {
@@ -145,6 +146,9 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
     } else if a == "--repeat-breaker" {
       p.cfg.repeat_breaker = true
       p.set_repeat = true
+      i = i + 1
+    } else if a == "--no-tui" {
+      p.no_tui = true
       i = i + 1
     } else if a == "--plugin" {
       match parse_cli_plugin_spec(flag_val(args, i), p.cfg.workspace) {
@@ -471,6 +475,346 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
   })
 }
 
+fn tui_plugin_enabled(rt: ambient.Ambient) -> Bool uses sync {
+  match rt.get_service("ui:cli_tui") {
+    Some(v) => ambient.get_bool(v, "enabled", false)
+    None => false
+  }
+}
+
+fn tui_status_text(rt: ambient.Ambient, st: SessionStore, sid: Str, cfg: AgentxConfig, activity: Str) -> Str uses sync {
+  let mode = rt.get_label("mode") ?? "edit"
+  let (turns, in_t, out_t) = match st.get_session(sid) {
+    Some(s) => (s.turns, s.input_tokens, s.output_tokens)
+    None => (0, 0, 0)
+  }
+  let act = if activity != "" { "${activity} · " } else { "" }
+  "${act}mode:${mode} · ${cfg.model} · ${sid} · t${turns} · ${in_t}in/${out_t}out · Ctrl-C stop"
+}
+
+fn format_plugins_lines(rt: ambient.Ambient) -> Str uses sync {
+  let tools = active_tool_defs(rt)
+  var tnames: List[Str] = []
+  for t in tools { tnames.push(t.name) }
+  var lines: List[Str] = ["[ambient] mode=${rt.get_label("mode") ?? "edit"} active_tools=[${tnames.join(", ")}]"]
+  for p in rt.status() {
+    lines.push("  #${p.id} ${p.name} state=${p.state} effects=${p.active_effects}")
+  }
+  lines.join("\n")
+}
+
+/// Claude Code-style pinned-bottom TUI REPL loop: normal scrollback above via
+/// DECSTBM scroll region + static bottom composer & live status footer.
+fn run_chat_tui(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  ctrl: ProfileController,
+  sid: Str,
+  cfg: AgentxConfig,
+  init_prompt: Str,
+  interactive_ap: Bool,
+) -> Int uses (clock, fs, net.dial, proc, stdio, sync) {
+  let (rows, cols) = detect_term_size(os)
+  let init_stat = tui_status_text(rt, st, sid, cfg, "ready")
+  let tui = new_tui_screen(rows, cols, init_stat)
+  let raw_ok = os.stdio.raw_input(true)
+  if !raw_ok {
+    return -1
+  }
+  let pal0 = active_cli_palette(rt)
+  tui.start(os.stdio, pal0)
+  tui.println(os.stdio, pal0, "${pal0.accent}${pal0.bold}✳ AgentX${pal0.reset} ${pal0.muted}session=${sid} model=${cfg.model} api=${cfg.api_format}${pal0.reset}")
+  tui.println(os.stdio, pal0, "${pal0.muted}commands: /plan, /edit, /rewind <turn>, /plugins, /profile [enable|disable <name>], /status, /quit${pal0.reset}")
+
+  let prompt_ch: Chan[Str] = Chan.new(16)
+  let busy = Atomic.new(false)
+  let pending_ap: Mutex[(Str, Str)?] = Mutex.new(None)
+  if init_prompt != "" {
+    let _ = prompt_ch.send(init_prompt)
+  }
+
+  scope sc {
+    // Worker task executes queued prompts & slash commands while streaming formatted Markdown above.
+    sc.spawn(fn() {
+      while true {
+        let maybe_p = prompt_ch.recv()
+        let raw_ln = match maybe_p {
+          Some(s) => s.trim()
+          None => break
+        }
+        if raw_ln == "" { continue }
+        let pal = active_cli_palette(rt)
+        if raw_ln == "/plan" || raw_ln == "/edit" {
+          let next_mode = if raw_ln == "/plan" { "plan" } else { "edit" }
+          rt.set_label("mode", next_mode)
+          match st.get_session(sid) {
+            Some(s0) => {
+              var s = s0
+              s.mode = next_mode
+              let _ = st.save_session_preserving_live(sid, s)
+            }
+            None => {}
+          }
+          tui.println(os.stdio, pal, format_plugins_lines(rt))
+          tui.set_status(os.stdio, pal, tui_status_text(rt, st, sid, cfg, "ready"))
+          continue
+        }
+        if raw_ln == "/plugins" {
+          tui.println(os.stdio, pal, format_plugins_lines(rt))
+          continue
+        }
+        if raw_ln == "/profile" || raw_ln.starts_with("/profile ") {
+          let arg = if raw_ln == "/profile" { "" } else { raw_ln["/profile ".len()..raw_ln.len()].trim() }
+          if arg == "" {
+            tui.println(os.stdio, pal, "[profile] ${ctrl.snapshot_json().encode()}")
+          } else if arg.starts_with("enable ") || arg.starts_with("disable ") {
+            let en = arg.starts_with("enable ")
+            let pname = arg[(if en { 7 } else { 8 })..arg.len()].trim()
+            match ctrl.apply_patch(rt, "repl", [ambient.PluginRow{name: pname, enabled: en}]) {
+              Ok(rep) => tui.println(os.stdio, active_cli_palette(rt), "[profile] ${json.encode_str(rep)}")
+              Err(e) => tui.println(os.stdio, pal, "${pal.err}[profile] error: ${e}${pal.reset}")
+            }
+          } else {
+            tui.println(os.stdio, pal, "[profile] usage: /profile | /profile enable <name> | /profile disable <name>")
+          }
+          tui.set_status(os.stdio, active_cli_palette(rt), tui_status_text(rt, st, sid, cfg, "ready"))
+          continue
+        }
+        if raw_ln.starts_with("/rewind") {
+          let arg = raw_ln["/rewind".len()..raw_ln.len()].trim()
+          let tgt = Int.parse(arg) ?? 1
+          match rt.call_service("rewind", ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("target_turn", ambient.jint(tgt)),
+            ("restore_files", ambient.jbool(true)),
+          ])) {
+            Ok(res) => {
+              let _ = st.persist_session_file(os.fs, sid).ignore_err("persist after rewind")
+              tui.println(os.stdio, pal, "[rewind] ${res.encode()}")
+            }
+            Err(e) => tui.println(os.stdio, pal, "${pal.err}[rewind] failed: ${e}${pal.reset}")
+          }
+          tui.set_status(os.stdio, pal, tui_status_text(rt, st, sid, cfg, "ready"))
+          continue
+        }
+        if raw_ln == "/status" {
+          match st.get_session(sid) {
+            Some(s) => tui.println(os.stdio, pal, "[status] session=${s.id} mode=${s.mode} turns=${s.turns} msgs=${s.messages.len()} snaps=${s.snapshots.len()} tools=${s.tool_calls}")
+            None => tui.println(os.stdio, pal, "[status] session not found")
+          }
+          continue
+        }
+
+        // Execute multi-turn agent loop while streaming events into the upper scroll viewport.
+        busy.set(true)
+        tui.set_status(os.stdio, pal, tui_status_text(rt, st, sid, cfg, "✳ thinking"))
+        var init_seq = 0
+        match st.events_after(sid, 0) {
+          Some((evs, _)) => {
+            for ev in evs { if ev.seq > init_seq { init_seq = ev.seq } }
+          }
+          None => {}
+        }
+        let turn_done = Atomic.new(false)
+        let turn_streamed = Atomic.new(false)
+        var out = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0}
+        scope tsc {
+          tsc.spawn(fn() {
+            var cur = init_seq
+            var md_buf = ""
+            var in_code = false
+            var saw_stream = false
+            while !turn_done.get() {
+              let p2 = active_cli_palette(rt)
+              match st.events_after(sid, cur) {
+                Some((evs, _)) => {
+                  for ev in evs {
+                    if ev.seq > cur { cur = ev.seq }
+                    if ev.kind == "text_delta" {
+                      saw_stream = true
+                      md_buf = md_buf + ev.message
+                      while true {
+                        match md_buf.find("\n") {
+                          Some(nl) => {
+                            let ln = md_buf[0..nl]
+                            md_buf = if nl + 1 < md_buf.len() { md_buf[nl + 1..md_buf.len()] } else { "" }
+                            tui.println(os.stdio, p2, render_cli_markdown_line(ln, p2, in_code))
+                          }
+                          None => break
+                        }
+                      }
+                    } else if ev.kind == "approval_required" {
+                      if md_buf != "" {
+                        tui.println(os.stdio, p2, render_cli_markdown_line(md_buf, p2, in_code))
+                        md_buf = ""
+                      }
+                      let av = json.parse_value(ev.message) ?? _ => ambient.jobj([])
+                      let aid = ambient.get_str(av, "id")
+                      let tool = ambient.get_str(av, "tool")
+                      let summary = ambient.get_str(av, "summary")
+                      tui.println(os.stdio, p2, "${p2.warn}${p2.bold}[approval required]${p2.reset} ${summary}")
+                      if interactive_ap {
+                        let _ = pending_ap.with(fn(var ap: (Str, Str)?) -> Int { ap = Some((aid, tool)); 0 })
+                        tui.set_approval_prompt(os.stdio, p2, "Allow '${tool}'? [y]es / [n]o / [a]lways: ")
+                      }
+                    } else if ev.kind == "tool_start" {
+                      if md_buf != "" {
+                        tui.println(os.stdio, p2, render_cli_markdown_line(md_buf, p2, in_code))
+                        md_buf = ""
+                      }
+                      tui.println(os.stdio, p2, "${p2.accent}⚙ [t${ev.turn}]${p2.reset} ${ev.message}")
+                      tui.set_status(os.stdio, p2, tui_status_text(rt, st, sid, cfg, "⚙ tool t${ev.turn}"))
+                    } else if ev.kind == "tool_done" {
+                      tui.println(os.stdio, p2, "${p2.ok}✓ [t${ev.turn}]${p2.reset} ${p2.muted}${ev.message}${p2.reset}")
+                      tui.set_status(os.stdio, p2, tui_status_text(rt, st, sid, cfg, "✳ thinking"))
+                    } else if ev.kind == "error" || ev.kind == "policy_denied" {
+                      if md_buf != "" {
+                        tui.println(os.stdio, p2, render_cli_markdown_line(md_buf, p2, in_code))
+                        md_buf = ""
+                      }
+                      tui.println(os.stdio, p2, "${p2.err}✕ [t${ev.turn} ${ev.kind}]${p2.reset} ${ev.message}")
+                    } else if ev.kind == "compacted" || ev.kind == "auto_continue" || ev.kind == "verify_nudge" {
+                      tui.println(os.stdio, p2, "${p2.muted}✳ [t${ev.turn} ${ev.kind}] ${ev.message}${p2.reset}")
+                    }
+                  }
+                }
+                None => {}
+              }
+              os.clock.sleep(25ms)
+            }
+            let p3 = active_cli_palette(rt)
+            match st.events_after(sid, cur) {
+              Some((evs, _)) => {
+                for ev in evs {
+                  if ev.seq > cur { cur = ev.seq }
+                  if ev.kind == "text_delta" {
+                    saw_stream = true
+                    md_buf = md_buf + ev.message
+                  }
+                }
+              }
+              None => {}
+            }
+            if md_buf != "" {
+              for ln in md_buf.split("\n") {
+                tui.println(os.stdio, p3, render_cli_markdown_line(ln, p3, in_code))
+              }
+            }
+            if saw_stream { turn_streamed.set(true) }
+          })
+          out = run_agentx_turn(os, rt, st, sid, raw_ln, cfg)
+          turn_done.set(true)
+        }
+        let p_end = active_cli_palette(rt)
+        if out.error != "" {
+          tui.println(os.stdio, p_end, "${p_end.err}error: ${out.error}${p_end.reset}")
+        } else if !turn_streamed.get() && out.final_text != "" {
+          tui.println(os.stdio, p_end, render_cli_markdown(out.final_text, p_end))
+        }
+        tui.println(os.stdio, p_end, "${p_end.muted}--- stopped=${out.stopped_by} turns=${out.turns} tools=${out.tool_calls} in=${out.input_tokens}t out=${out.output_tokens}t ---${p_end.reset}")
+        busy.set(false)
+        tui.set_status(os.stdio, p_end, tui_status_text(rt, st, sid, cfg, "ready"))
+      }
+    })
+
+    // Main keyboard loop reads raw bytes and updates the pinned composer live.
+    while true {
+      let maybe_bs = os.stdio.read_bytes(64) ?? _ => None
+      let bs = match maybe_bs {
+        Some(b) => if b.is_empty() { break } else { b }
+        None => break
+      }
+      let pal = active_cli_palette(rt)
+      var should_quit = false
+      for k in decode_raw_keys(bs) {
+        // Handle inline approval keystroke if an approval prompt is active.
+        let ap_opt = pending_ap.with(fn(ap: (Str, Str)?) -> (Str, Str)? { ap })
+        match ap_opt {
+          Some((aid, tool)) => {
+            var handled = false
+            var allow = false
+            var always = false
+            match k {
+              KeyEvent.Char(s: ch) => {
+                let lc = ch.to_lower()
+                if lc == "y" {
+                  handled = true; allow = true
+                } else if lc == "a" {
+                  handled = true; allow = true; always = true
+                } else if lc == "n" {
+                  handled = true; allow = false
+                }
+              }
+              KeyEvent.Esc | KeyEvent.CtrlC => { handled = true; allow = false }
+              _ => {}
+            }
+            if handled {
+              if always && tool != "" { st.approve_tool_for_session(sid, tool) }
+              let _ = st.resolve_approval(sid, aid, allow)
+              let _ = pending_ap.with(fn(var ap: (Str, Str)?) -> Int { ap = None; 0 })
+              tui.set_approval_prompt(os.stdio, pal, "")
+              tui.println(os.stdio, pal, "${pal.muted}[approval] ${if allow { if always { "allowed for session" } else { "allowed" } } else { "denied" }}${pal.reset}")
+            }
+            continue
+          }
+          None => {}
+        }
+        match k {
+          KeyEvent.CtrlC => {
+            if busy.get() {
+              let _ = st.cancel_session(sid)
+              tui.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
+            } else if !tui.editor_is_empty() {
+              tui.clear_editor(os.stdio, pal)
+            } else {
+              should_quit = true
+              break
+            }
+          }
+          KeyEvent.Esc => {
+            if busy.get() {
+              let _ = st.cancel_session(sid)
+              tui.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
+            }
+          }
+          KeyEvent.CtrlD => {
+            if tui.editor_is_empty() {
+              should_quit = true
+              break
+            }
+          }
+          _ => {
+            match tui.apply_key(os.stdio, pal, k) {
+              Some(line) => {
+                let tr = line.trim()
+                if tr == "/quit" || tr == "/exit" {
+                  should_quit = true
+                  break
+                }
+                if tr != "" {
+                  tui.println(os.stdio, pal, "")
+                  tui.println(os.stdio, pal, "${pal.accent}${pal.bold}you>${pal.reset} ${tr}")
+                  let _ = prompt_ch.send(tr)
+                }
+              }
+              None => {}
+            }
+          }
+        }
+      }
+      if should_quit { break }
+    }
+    let _ = st.cancel_session(sid)
+    prompt_ch.close()
+  }
+
+  tui.stop(os.stdio)
+  let _ = os.stdio.raw_input(false)
+  os.stdio.eprintln("[agentx] saved session ${sid} (resume with --session ${sid})")
+  0
+}
+
 fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
   let cli = parse_cli_flags(args)
   let (cfg0, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
@@ -502,6 +846,12 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
     }
 
     let init_prompt = rest.join(" ").trim()
+    if !cli.no_tui && os.stdio.stdin_is_tty() && os.stdio.stdout_is_tty() && tui_plugin_enabled(rt) {
+      let tui_rc = run_chat_tui(os, rt, st, ctrl, sid, cfg, init_prompt, interactive_ap)
+      if tui_rc >= 0 {
+        return tui_rc
+      }
+    }
     if init_prompt != "" {
       let (out0, str0) = run_turn_live(os, rt, st, sid, init_prompt, cfg, interactive_ap)
       if out0.error != "" {

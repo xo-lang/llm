@@ -190,6 +190,43 @@ function toolSummary(msg, prefix) {
   return `${prefix} ${esc(name)}${brief ? ` · <span style="font-weight:400;opacity:0.85;">${esc(brief)}</span>` : ''}`;
 }
 
+function renderEditDiff(msg) {
+  const s = String(msg || '').trim();
+  if (!s.startsWith('Edit ')) return null;
+  const rest = s.slice(5).trim();
+  if (!rest.startsWith('{')) return null;
+  try {
+    const o = JSON.parse(rest);
+    if (typeof o.old_string !== 'string' || typeof o.new_string !== 'string') return null;
+    const oldLines = o.old_string.split('\n');
+    const newLines = o.new_string.split('\n');
+    const html = [
+      ...oldLines.map((l) => `<div class="diff-line diff-del">- ${esc(l)}</div>`),
+      ...newLines.map((l) => `<div class="diff-line diff-add">+ ${esc(l)}</div>`),
+    ].join('');
+    return `<div class="diff-box">${html}</div>`;
+  } catch (_) {
+    return null;
+  }
+}
+
+function fmtTokens(n) {
+  const num = Number(n || 0);
+  if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`;
+  if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
+  return String(num);
+}
+
+function updateTokenPill(s) {
+  const tp = el('tok-pill');
+  if (!tp) return;
+  if (!s) {
+    tp.textContent = '0 in · 0 out tok';
+    return;
+  }
+  tp.textContent = `${fmtTokens(s.input_tokens)} in · ${fmtTokens(s.output_tokens)} out tok`;
+}
+
 function showThinking() {
   hideThinking();
   const d = document.createElement('div');
@@ -360,6 +397,42 @@ async function loadWorkspaceFiles() {
   rb.innerHTML = html;
 }
 
+let openFilePath = '';
+let openFileContent = '';
+
+function renderFilePreview(editing, note) {
+  const pv = el('file-preview');
+  if (!pv || !openFilePath) return;
+  const noteHtml = note ? `<span style="color:var(--ok);font-size:11px;">${esc(note)}</span>` : '';
+  if (editing) {
+    pv.innerHTML =
+      `<div class="file-actions">` +
+      `<span style="font-weight:600;font-size:11.5px;color:var(--accent);overflow:hidden;text-overflow:ellipsis;">${esc(openFilePath)}</span>` +
+      `<div style="display:flex;gap:4px;">` +
+      `<button class="btn btn-sm btn-accent" onclick="saveOpenFile()">Save</button>` +
+      `<button class="btn btn-sm" onclick="renderFilePreview(false)">Cancel</button>` +
+      `</div></div>` +
+      `<textarea id="file-editor-ta" class="file-edit"></textarea>`;
+    const ta = el('file-editor-ta');
+    if (ta) {
+      ta.value = openFileContent;
+      ta.addEventListener('keydown', (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          saveOpenFile();
+        }
+      });
+    }
+    return;
+  }
+  pv.innerHTML =
+    `<div class="file-actions">` +
+    `<span style="font-weight:600;font-size:11.5px;color:var(--accent);overflow:hidden;text-overflow:ellipsis;">${esc(openFilePath)}</span>` +
+    `<div style="display:flex;align-items:center;gap:6px;">${noteHtml}` +
+    `<button class="btn btn-sm" onclick="renderFilePreview(true)">Edit</button></div></div>` +
+    `<pre class="file-view">${esc(openFileContent)}</pre>`;
+}
+
 async function openWorkspaceFile(encPath) {
   const p = decodeURIComponent(encPath);
   const r = await api(`/workspace/file?path=${encPath}`);
@@ -369,9 +442,33 @@ async function openWorkspaceFile(encPath) {
     pv.innerHTML = `<div style="color:var(--err);margin-top:8px;">${esc((r.data && r.data.error) || 'Read failed')}</div>`;
     return;
   }
-  pv.innerHTML =
-    `<div style="margin-top:10px;font-weight:600;font-size:11.5px;color:var(--accent);">${esc(p)}</div>` +
-    `<pre class="file-view">${esc(r.data.content || '')}</pre>`;
+  openFilePath = p;
+  openFileContent = r.data.content || '';
+  renderFilePreview(false);
+}
+
+async function saveOpenFile() {
+  const ta = el('file-editor-ta');
+  if (!ta || !openFilePath) return;
+  const nextContent = ta.value;
+  const r = await api('/workspace/file', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: openFilePath, content: nextContent }),
+  });
+  if (!r.ok) {
+    const pv = el('file-preview');
+    if (pv) {
+      const err = document.createElement('div');
+      err.style.color = 'var(--err)';
+      err.style.marginTop = '6px';
+      err.textContent = (r.data && r.data.error) || 'Save failed';
+      pv.appendChild(err);
+    }
+    return;
+  }
+  openFileContent = nextContent;
+  renderFilePreview(false, 'Saved');
 }
 
 async function loadSessions() {
@@ -382,11 +479,27 @@ async function loadSessions() {
     .map(
       (s) =>
         `<div class="sess-item ${s.id === state.sid ? 'active' : ''}" onclick="selectSession('${esc(s.id)}', true)">` +
-        `<span>${esc(s.id)}</span>` +
-        `<span style="color:var(--muted);font-size:11px;">t${s.turns}</span></div>`
+        `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.id)}</span>` +
+        `<span style="display:flex;align-items:center;gap:4px;">` +
+        `<span style="color:var(--muted);font-size:11px;">t${s.turns}</span>` +
+        `<button class="sess-del" title="Delete session" onclick="deleteSession('${esc(s.id)}', event)">×</button>` +
+        `</span></div>`
     )
     .join('');
+  const cur = list.find((s) => s.id === state.sid);
+  if (cur) updateTokenPill(cur);
   return list;
+}
+
+async function deleteSession(sid, ev) {
+  if (ev) ev.stopPropagation();
+  const r = await api(`/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' });
+  if (!r.ok) return;
+  if (state.sid === sid) {
+    await newSession();
+  } else {
+    await loadSessions();
+  }
 }
 
 async function ensureSession(pushUrl) {
@@ -424,6 +537,7 @@ async function newSession() {
   hideThinking();
   el('chat').innerHTML = '';
   el('sess-pill').textContent = 'new chat';
+  updateTokenPill(null);
   el('prompt-input').value = '';
   syncUrl(null, true);
   await loadSessions();
@@ -547,7 +661,13 @@ function renderEvent(ev) {
     hideThinking();
     const det = document.createElement('details');
     det.className = 'card tool-card';
-    det.innerHTML = `<summary>${toolSummary(ev.message, '⚙')}</summary><pre>${esc(ev.message)}</pre>`;
+    const diffHtml = renderEditDiff(ev.message);
+    if (diffHtml) {
+      det.open = true;
+      det.innerHTML = `<summary>${toolSummary(ev.message, '✎')}</summary>${diffHtml}`;
+    } else {
+      det.innerHTML = `<summary>${toolSummary(ev.message, '⚙')}</summary><pre>${esc(ev.message)}</pre>`;
+    }
     chat.appendChild(det);
   } else if (ev.kind === 'tool_done') {
     const isErr = String(ev.message || '').includes('error:') || String(ev.message || '').includes('exit ');
