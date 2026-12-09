@@ -92,6 +92,16 @@ kernel void fuse_affine_q(
   float old_s = fl_read_sb(scales, goff, sb_dtype);
   float old_b = fl_read_sb(biases, goff, sb_dtype);
 
+  // Cache lora_b[:, o] once per SIMD group (shared across all gs elements in row o).
+  threadgroup float b_row[256];
+  bool use_shared_b = (R <= 256u);
+  if (use_shared_b) {
+    for (uint r = lane; r < R; r += 32u) {
+      b_row[r] = lora_b[ulong(r) * ulong(D_out) + ulong(o)];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
   // Supports gs up to 256 (max 8 elements per SIMD lane).
   float vals[8];
   uint n_it = (gs + 31u) >> 5;
@@ -106,8 +116,14 @@ kernel void fuse_affine_q(
       float w_old = float(fl_unpack_q(wrow, k, bits)) * old_s + old_b;
       float dot = 0.0f;
       ulong a_off = ulong(k) * ulong(R);
-      for (uint r = 0u; r < R; r++) {
-        dot += lora_b[ulong(r) * ulong(D_out) + ulong(o)] * lora_a[a_off + ulong(r)];
+      if (use_shared_b) {
+        for (uint r = 0u; r < R; r++) {
+          dot += b_row[r] * lora_a[a_off + ulong(r)];
+        }
+      } else {
+        for (uint r = 0u; r < R; r++) {
+          dot += lora_b[ulong(r) * ulong(D_out) + ulong(o)] * lora_a[a_off + ulong(r)];
+        }
       }
       float w_new = w_old + lscale * dot;
       vals[it] = w_new;
@@ -246,6 +262,15 @@ kernel void fuse_affine_q_3d(
   ulong a_slot_off = ulong(s) * ulong(D_in) * ulong(R);
   ulong b_slot_off = ulong(s) * ulong(R) * ulong(D_out);
 
+  threadgroup float b_row[256];
+  bool use_shared_b = (R <= 256u);
+  if (use_shared_b) {
+    for (uint r = lane; r < R; r += 32u) {
+      b_row[r] = lora_b[b_slot_off + ulong(r) * ulong(D_out) + ulong(o)];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
   float vals[8];
   uint n_it = (gs + 31u) >> 5;
   float lmin = INFINITY;
@@ -259,8 +284,14 @@ kernel void fuse_affine_q_3d(
       float w_old = float(fl_unpack_q(wrow, k, bits)) * old_s + old_b;
       float dot = 0.0f;
       ulong a_off = a_slot_off + ulong(k) * ulong(R);
-      for (uint r = 0u; r < R; r++) {
-        dot += lora_b[b_slot_off + ulong(r) * ulong(D_out) + ulong(o)] * lora_a[a_off + ulong(r)];
+      if (use_shared_b) {
+        for (uint r = 0u; r < R; r++) {
+          dot += b_row[r] * lora_a[a_off + ulong(r)];
+        }
+      } else {
+        for (uint r = 0u; r < R; r++) {
+          dot += lora_b[b_slot_off + ulong(r) * ulong(D_out) + ulong(o)] * lora_a[a_off + ulong(r)];
+        }
       }
       float w_new = w_old + lscale * dot;
       vals[it] = w_new;

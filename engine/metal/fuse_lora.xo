@@ -21,6 +21,223 @@ struct FuseLoraStats {
   pub total_pads: Int
 }
 
+struct FusePending {
+  w_name: Str
+  s_name: Str
+  bi_name: Str
+  bw: Int
+  bs: Int
+  bbi: Int
+  ba: Int
+  blb: Int
+  beids: Int
+}
+
+struct FuseDispatch {
+  kind: Int // 0 = 2D quant, 1 = 3D quant, 2 = dense
+  bw: Int
+  bs: Int
+  bbi: Int
+  ba: Int
+  blb: Int
+  beids: Int
+  n_groups_total: Int
+  p: List[UInt32]
+}
+
+struct FuseShardJob {
+  sname: Str
+  src_path: Str
+  metadata: Map[Str, Str]
+  tensors: List[safetensors.Tensor]
+  replaced: Map[Str, Bytes]
+}
+
+fn fl_free_pending(pending: List[FusePending]) {
+  for p in pending {
+    if p.bw != 0 { mg.xg_free(p.bw) }
+    if p.bs != 0 { mg.xg_free(p.bs) }
+    if p.bbi != 0 { mg.xg_free(p.bbi) }
+    if p.ba != 0 { mg.xg_free(p.ba) }
+    if p.blb != 0 { mg.xg_free(p.blb) }
+    if p.beids != 0 { mg.xg_free(p.beids) }
+  }
+}
+
+fn fl_read_exact_at(f: File, offset: Int, n: Int, label: Str) -> Bytes ! Str uses fs.read {
+  let first_opt = f.read_at(offset, n) ?? e => return Err("read ${label}: ${e}")
+  let first = match first_opt {
+    Some(b) => b
+    None => return Err("unexpected EOF reading ${label}")
+  }
+  if first.len() == n {
+    return Ok(first)
+  }
+  if first.len() == 0 {
+    return Err("short read on ${label}")
+  }
+  var got = BytesBuilder.with_capacity(n)
+  got.write(first)
+  var pos = offset + first.len()
+  var left = n - first.len()
+  while left > 0 {
+    let chunk_opt = f.read_at(pos, left) ?? e => return Err("read ${label}: ${e}")
+    let chunk = match chunk_opt {
+      Some(b) => b
+      None => return Err("unexpected EOF reading ${label}")
+    }
+    if chunk.len() == 0 {
+      return Err("short read on ${label}")
+    }
+    got.write(chunk)
+    pos += chunk.len()
+    left -= chunk.len()
+  }
+  Ok(got.freeze())
+}
+
+fn fl_write_shard(
+  fs: Fs,
+  out_dir: Str,
+  job: FuseShardJob,
+  align_to: Int,
+) -> Int ! Str uses (fs.read, fs.write) {
+  let sname = job.sname
+  let replaced = job.replaced
+  var real_tensors: List[safetensors.Tensor] = []
+  for t in job.tensors.sort_by(fn(x) { x.offset }) {
+    if t.name.starts_with("__pad_") { continue }
+    real_tensors.push(t)
+  }
+
+  var parts: List[Str] = []
+  if !job.metadata.is_empty() {
+    var kv: List[Str] = []
+    for (k, v) in job.metadata {
+      kv.push("${fl_json_quoted(k)}:${fl_json_quoted(v)}")
+    }
+    parts.push("\"__metadata__\":{${kv.join(",")}}")
+  }
+  var gaps: List[Int] = []
+  var pos = 0
+  var pads = 0
+  for t in real_tensors {
+    let gap = (align_to - pos % align_to) % align_to
+    if gap > 0 {
+      parts.push("\"__pad_${pads}\":{\"dtype\":\"U8\",\"shape\":[${gap}],\"data_offsets\":[${pos},${pos + gap}]}")
+      pads += 1
+      pos += gap
+    }
+    gaps.push(gap)
+    var dims: List[Str] = []
+    for d in t.shape { dims.push("${d}") }
+    parts.push("${fl_json_quoted(t.name)}:{\"dtype\":\"${t.dtype}\",\"shape\":[${dims.join(",")}],\"data_offsets\":[${pos},${pos + t.size}]}")
+    pos += t.size
+  }
+
+  var header = "{${parts.join(",")}}"
+  let fill = (align_to - (8 + header.len()) % align_to) % align_to
+  header = header + " ".repeat(fill)
+
+  let in_file = fs.open(job.src_path) ?? e => return Err("open ${sname}: ${e}")
+  let hdr_len_b = fl_read_exact_at(in_file, 0, 8, "${sname} header len")?
+  var hdr_len = 0
+  for bi in 0..8 {
+    hdr_len = hdr_len | (Int(hdr_len_b[bi]) << (bi * 8))
+  }
+  let data_start = 8 + hdr_len
+
+  let out_file = fs.create("${out_dir}/${sname}") ?? e => return Err("create ${sname}: ${e}")
+  let flush_thresh = 4 * 1024 * 1024
+  let direct_thresh = 1024 * 1024
+  let stream_chunk = 16 * 1024 * 1024
+  var wbuf = BytesBuilder.with_capacity(flush_thresh)
+  wbuf.write_le(header.len(), 8)
+  wbuf.write(header.bytes())
+
+  var i = 0
+  while i < real_tensors.len() {
+    let t = real_tensors[i]
+    if gaps[i] > 0 {
+      for _ in 0..gaps[i] { wbuf.write_byte(UInt8(0)) }
+    }
+    match replaced.get(t.name) {
+      Some(nb) => {
+        if nb.len() >= direct_thresh {
+          if wbuf.len() > 0 {
+            out_file.write(wbuf.freeze()) ?? e => return Err("write ${sname}: ${e}")
+            wbuf = BytesBuilder.with_capacity(flush_thresh)
+          }
+          out_file.write(nb) ?? e => return Err("write ${t.name}: ${e}")
+        } else if nb.len() > 0 {
+          wbuf.write(nb)
+          if wbuf.len() >= flush_thresh {
+            out_file.write(wbuf.freeze()) ?? e => return Err("write ${sname}: ${e}")
+            wbuf = BytesBuilder.with_capacity(flush_thresh)
+          }
+        }
+        i += 1
+      }
+      None => {
+        // Coalesce maximal contiguous unchanged run in the source shard so pread/write
+        // streams multi-hundred-MB weight blocks sequentially with zero mmap page faults.
+        let run_start = t.offset
+        var run_end = t.offset + t.size
+        var j = i + 1
+        while j < real_tensors.len() {
+          let tj = real_tensors[j]
+          if gaps[j] > 0 || replaced.get(tj.name).is_some() || tj.offset != run_end {
+            break
+          }
+          run_end += tj.size
+          j += 1
+        }
+        let run_len = run_end - run_start
+        if run_len >= direct_thresh {
+          if wbuf.len() > 0 {
+            out_file.write(wbuf.freeze()) ?? e => return Err("write ${sname}: ${e}")
+            wbuf = BytesBuilder.with_capacity(flush_thresh)
+          }
+          var src_off = data_start + run_start
+          var left = run_len
+          while left > 0 {
+            let take = if left < stream_chunk { left } else { stream_chunk }
+            let chunk = fl_read_exact_at(in_file, src_off, take, sname)?
+            out_file.write(chunk) ?? e => return Err("write ${sname}: ${e}")
+            src_off += take
+            left -= take
+          }
+        } else if run_len > 0 {
+          let chunk = fl_read_exact_at(in_file, data_start + run_start, run_len, sname)?
+          wbuf.write(chunk)
+          if wbuf.len() >= flush_thresh {
+            out_file.write(wbuf.freeze()) ?? e => return Err("write ${sname}: ${e}")
+            wbuf = BytesBuilder.with_capacity(flush_thresh)
+          }
+        }
+        i = j
+      }
+    }
+  }
+  if wbuf.len() > 0 {
+    out_file.write(wbuf.freeze()) ?? e => return Err("write tail ${sname}: ${e}")
+  }
+  let _ = in_file.close().ignore_err("close input shard")
+  out_file.close() ?? e => return Err("close ${sname}: ${e}")
+  Ok(pads)
+}
+
+fn fl_f32_bytes(ad: safetensors.File, t: safetensors.Tensor) -> Bytes ! Str {
+  if t.dtype == "F32" {
+    return Ok(ad.region(t).bytes(0, t.size))
+  }
+  let vals = match ad.floats(t) {
+    Ok(v) => v
+    Err(e) => return Err("read ${t.name}: ${e.display()}")
+  }
+  Ok(view_of(vals).as_bytes())
+}
+
 fn fl_dtype_code(dtype: Str) -> Int ! Str {
   if dtype == "BF16" { return Ok(0) }
   if dtype == "F16" { return Ok(1) }
@@ -191,304 +408,284 @@ pub fn fuse_lora_dir(
     fs.write("${out_dir}/${name}", raw) ?? e => return Err("write ${name}: ${e}")
   }
 
+  // Pipeline GPU fusion (1 batched command buffer per shard) with 2 concurrent shard writers
+  // so 34+ GB of shard I/O overlaps with GPU fusion without thrashing OS page cache.
+  let n_writers = if shard_names.len() < 2 { shard_names.len() } else { 2 }
+  let ch = Chan[FuseShardJob].new(1)
+  let err_mu = Mutex.new("")
+  let pads_mu = Mutex.new(0)
+  let failed = Atomic.new(false)
   var stats = FuseLoraStats{shards: 0, fused: 0, fused_q4: 0, fused_q5: 0, fused_q8: 0, fused_dense: 0, total_pads: 0}
+  var prod_err = ""
 
-  for sname in shard_names {
-    let sf = match safetensors.load(fs, "${model_dir}/${sname}") {
-      Ok(f) => f
-      Err(e) => return Err("load shard ${sname}: ${e.display()}")
+  scope s {
+    for _ in 0..n_writers {
+      let _ = s.spawn(fn() {
+        while true {
+          let job = match ch.recv() {
+            Some(j) => j
+            None => break
+          }
+          if failed.get() { continue }
+          match fl_write_shard(fs, out_dir, job, align_to) {
+            Ok(pads) => {
+              pads_mu.with(fn(var total: Int) { total += pads })
+            }
+            Err(e) => {
+              failed.set(true)
+              err_mu.with(fn(var prev: Str) {
+                if prev.is_empty() { prev = e }
+              })
+            }
+          }
+        }
+      })
     }
 
-    // Build replacement map for fused tensors in this shard.
-    var replaced: Map[Str, Bytes] = {}
-
-    for t in sf.tensors {
-      if !t.name.ends_with(".weight") { continue }
-      let pref = t.name[0..(t.name.len() - 7)]
-      let lpref = match fl_match_lora_prefix(pref, lora_keys) {
-        Some(p) => p
-        None => continue
+    for sname in shard_names {
+      if failed.get() { break }
+      let sf = match safetensors.load(fs, "${model_dir}/${sname}") {
+        Ok(f) => f
+        Err(e) => { prod_err = "load shard ${sname}: ${e.display()}"; break }
       }
 
-      let ta = ad.get("${lpref}.lora_a") ?? fault("missing lora_a")
-      let tb = ad.get("${lpref}.lora_b") ?? fault("missing lora_b")
+      var pending: List[FusePending] = []
+      var dispatches: List[FuseDispatch] = []
 
-      if ta.shape.len() == 3 && tb.shape.len() == 3 {
-        // 3D MoE-Sieve routed-expert LoRA: lora_a [M, D_in, R], lora_b [M, R, D_out], optional lora_experts [M] I32.
-        let m_hot = ta.shape[0]
-        let d_in = ta.shape[1]
-        let rank = ta.shape[2]
-        if tb.shape[0] != m_hot || tb.shape[1] != rank {
-          return Err("fuse-lora: 3D shape mismatch for ${lpref}: lora_a=${ta.shape}, lora_b=${tb.shape}")
+      for t in sf.tensors {
+        if !t.name.ends_with(".weight") { continue }
+        let pref = t.name[0..(t.name.len() - 7)]
+        let lpref = match fl_match_lora_prefix(pref, lora_keys) {
+          Some(p) => p
+          None => continue
         }
-        let d_out = tb.shape[2]
-        if t.shape.len() != 3 || t.shape[1] != d_out {
-          return Err("fuse-lora: 3D weight shape mismatch for ${t.name}: weight=${t.shape}, expected [E, ${d_out}, *]")
-        }
-        let n_exp = t.shape[0]
-        var exp_ids: List[Int] = []
-        match ad.get("${lpref}.lora_experts") {
-          Some(te) => {
-            let eb = match ad.mapped(fs, te) {
-              Ok(b) => b
-              Err(e) => return Err("map ${te.name}: ${e.display()}")
-            }
-            let ev = eb.view[UInt32]()
-            if ev.len() != m_hot {
-              return Err("fuse-lora: lora_experts len mismatch for ${lpref}: ${ev.len()} vs ${m_hot}")
-            }
-            for idx_e in 0..m_hot {
-              let eid = Int(ev[idx_e])
-              if eid < 0 || eid >= n_exp {
-                return Err("fuse-lora: expert id ${eid} out of range [0, ${n_exp}) for ${lpref}")
+
+        let ta = ad.get("${lpref}.lora_a") ?? fault("missing lora_a")
+        let tb = ad.get("${lpref}.lora_b") ?? fault("missing lora_b")
+
+        if ta.shape.len() == 3 && tb.shape.len() == 3 {
+          // 3D MoE-Sieve routed-expert LoRA: lora_a [M, D_in, R], lora_b [M, R, D_out], optional lora_experts [M] I32.
+          let m_hot = ta.shape[0]
+          let d_in = ta.shape[1]
+          let rank = ta.shape[2]
+          if tb.shape[0] != m_hot || tb.shape[1] != rank {
+            prod_err = "fuse-lora: 3D shape mismatch for ${lpref}: lora_a=${ta.shape}, lora_b=${tb.shape}"; break
+          }
+          let d_out = tb.shape[2]
+          if t.shape.len() != 3 || t.shape[1] != d_out {
+            prod_err = "fuse-lora: 3D weight shape mismatch for ${t.name}: weight=${t.shape}, expected [E, ${d_out}, *]"; break
+          }
+          let n_exp = t.shape[0]
+          var exp_ids: List[Int] = []
+          match ad.get("${lpref}.lora_experts") {
+            Some(te) => {
+              let eb = ad.region(te).bytes(0, te.size)
+              let ev = eb.view[UInt32]()
+              if ev.len() != m_hot {
+                prod_err = "fuse-lora: lora_experts len mismatch for ${lpref}: ${ev.len()} vs ${m_hot}"; break
               }
-              exp_ids.push(eid)
+              var bad_eid = false
+              for idx_e in 0..m_hot {
+                let eid = Int(ev[idx_e])
+                if eid < 0 || eid >= n_exp {
+                  prod_err = "fuse-lora: expert id ${eid} out of range [0, ${n_exp}) for ${lpref}"
+                  bad_eid = true
+                  break
+                }
+                exp_ids.push(eid)
+              }
+              if bad_eid { break }
+            }
+            None => {
+              for idx_e in 0..m_hot { exp_ids.push(idx_e) }
             }
           }
-          None => {
-            for idx_e in 0..m_hot { exp_ids.push(idx_e) }
+          let a_bytes = match fl_f32_bytes(ad, ta) {
+            Ok(v) => v
+            Err(e) => { prod_err = e; break }
           }
+          let b_bytes = match fl_f32_bytes(ad, tb) {
+            Ok(v) => v
+            Err(e) => { prod_err = e; break }
+          }
+          let w_raw = sf.region(t).bytes(0, t.size)
+
+          match (sf.get("${pref}.scales"), sf.get("${pref}.biases")) {
+            (Some(ts), Some(tbias)) => {
+              if ts.shape.len() != 3 || ts.shape[0] != n_exp || ts.shape[1] != d_out {
+                prod_err = "fuse-lora: 3D scales shape mismatch for ${pref}: ${ts.shape}"; break
+              }
+              let n_groups = ts.shape[2]
+              let gs = d_in / n_groups
+              if n_groups * gs != d_in || gs > 256 {
+                prod_err = "fuse-lora: unsupported 3D group_size ${gs} for ${pref}"; break
+              }
+              let bits = (t.shape[2] * 32) / d_in
+              if bits != 4 && bits != 5 && bits != 8 {
+                prod_err = "fuse-lora: unsupported 3D bitwidth ${bits} for ${pref}"; break
+              }
+              let sb_dtype = match fl_dtype_code(ts.dtype) {
+                Ok(c) => c
+                Err(e) => { prod_err = e; break }
+              }
+              let s_raw = sf.region(ts).bytes(0, ts.size)
+              let bi_raw = sf.region(tbias).bytes(0, tbias.size)
+              let ba = mg.xg_buffer(a_bytes)
+              let blb = mg.xg_buffer(b_bytes)
+              let beids = mg.xg_buffer(u32_to_bytes(exp_ids))
+              let bw = mg.xg_buffer(w_raw)
+              let bs = mg.xg_buffer(s_raw)
+              let bbi = mg.xg_buffer(bi_raw)
+              pending.push(FusePending{w_name: t.name, s_name: ts.name, bi_name: tbias.name, bw: bw, bs: bs, bbi: bbi, ba: ba, blb: blb, beids: beids})
+              dispatches.push(FuseDispatch{
+                kind: 1, bw: bw, bs: bs, bbi: bbi, ba: ba, blb: blb, beids: beids,
+                n_groups_total: m_hot * d_out * n_groups,
+                p: [u(m_hot), u(d_out), u(d_in), u(rank), u(bits), u(gs), u(sb_dtype), fbits(scale)],
+              })
+              if bits == 4 { stats.fused_q4 += 1 } else if bits == 5 { stats.fused_q5 += 1 } else { stats.fused_q8 += 1 }
+            }
+            _ => { prod_err = "fuse-lora: 3D dense weight fusion unsupported for ${pref}"; break }
+          }
+          stats.fused += 1
+          continue
         }
-        let a_vals = match ad.floats(ta) {
+
+        if ta.shape.len() != 2 || tb.shape.len() != 2 {
+          prod_err = "fuse-lora: expected 2D or 3D LoRA tensors for ${lpref}"; break
+        }
+        let d_in = ta.shape[0]
+        let rank = ta.shape[1]
+        if tb.shape[0] != rank {
+          prod_err = "fuse-lora: rank mismatch for ${lpref}: lora_a=${ta.shape}, lora_b=${tb.shape}"; break
+        }
+        let d_out = tb.shape[1]
+        if t.shape.len() != 2 || t.shape[0] != d_out {
+          prod_err = "fuse-lora: weight shape mismatch for ${t.name}: weight=${t.shape}, expected d_out=${d_out}"; break
+        }
+
+        let a_bytes = match fl_f32_bytes(ad, ta) {
           Ok(v) => v
-          Err(e) => return Err("read ${ta.name}: ${e.display()}")
+          Err(e) => { prod_err = e; break }
         }
-        let b_vals = match ad.floats(tb) {
+        let b_bytes = match fl_f32_bytes(ad, tb) {
           Ok(v) => v
-          Err(e) => return Err("read ${tb.name}: ${e.display()}")
+          Err(e) => { prod_err = e; break }
         }
-        let ba = mg.xg_buffer(view_of(a_vals).as_bytes())
-        let blb = mg.xg_buffer(view_of(b_vals).as_bytes())
-        let beids = mg.xg_buffer(u32_to_bytes(exp_ids))
-        let w_raw = match sf.mapped(fs, t) {
-          Ok(b) => b
-          Err(e) => return Err("map ${t.name}: ${e.display()}")
-        }
-        let bw = mg.xg_buffer(w_raw)
+        let w_raw = sf.region(t).bytes(0, t.size)
 
         match (sf.get("${pref}.scales"), sf.get("${pref}.biases")) {
           (Some(ts), Some(tbias)) => {
-            if ts.shape.len() != 3 || ts.shape[0] != n_exp || ts.shape[1] != d_out {
-              return Err("fuse-lora: 3D scales shape mismatch for ${pref}: ${ts.shape}")
+            if ts.shape.len() != 2 || ts.shape[0] != d_out {
+              prod_err = "fuse-lora: scales shape mismatch for ${pref}: ${ts.shape}"; break
             }
-            let n_groups = ts.shape[2]
+            let n_groups = ts.shape[1]
             let gs = d_in / n_groups
             if n_groups * gs != d_in || gs > 256 {
-              return Err("fuse-lora: unsupported 3D group_size ${gs} for ${pref}")
+              prod_err = "fuse-lora: unsupported group_size ${gs} for ${pref} (d_in=${d_in}, n_groups=${n_groups})"; break
             }
-            let bits = (t.shape[2] * 32) / d_in
+            let bits = (t.shape[1] * 32) / d_in
             if bits != 4 && bits != 5 && bits != 8 {
-              return Err("fuse-lora: unsupported 3D bitwidth ${bits} for ${pref}")
+              prod_err = "fuse-lora: unsupported bitwidth ${bits} for ${pref}"; break
             }
-            let sb_dtype = fl_dtype_code(ts.dtype)?
-            let s_raw = match sf.mapped(fs, ts) {
-              Ok(b) => b
-              Err(e) => return Err("map ${ts.name}: ${e.display()}")
+            let sb_dtype = match fl_dtype_code(ts.dtype) {
+              Ok(c) => c
+              Err(e) => { prod_err = e; break }
             }
-            let bi_raw = match sf.mapped(fs, tbias) {
-              Ok(b) => b
-              Err(e) => return Err("map ${tbias.name}: ${e.display()}")
-            }
+            let s_raw = sf.region(ts).bytes(0, ts.size)
+            let bi_raw = sf.region(tbias).bytes(0, tbias.size)
+            let ba = mg.xg_buffer(a_bytes)
+            let blb = mg.xg_buffer(b_bytes)
+            let bw = mg.xg_buffer(w_raw)
             let bs = mg.xg_buffer(s_raw)
             let bbi = mg.xg_buffer(bi_raw)
-
-            mg.xg_begin()
-            run_simd1d(
-              k_q3d,
-              [bw, bs, bbi, ba, blb, beids],
-              m_hot * d_out * n_groups,
-              [u(m_hot), u(d_out), u(d_in), u(rank), u(bits), u(gs), u(sb_dtype), fbits(scale)],
-            )
-            if mg.xg_commit() < 0 {
-              return Err("fuse-lora 3D GPU commit failed on ${pref}: ${mg.xg_last_error()}")
-            }
-            replaced.put(t.name, mg.xg_read(bw))
-            replaced.put(ts.name, mg.xg_read(bs))
-            replaced.put(tbias.name, mg.xg_read(bbi))
-            mg.xg_free(bs)
-            mg.xg_free(bbi)
+            pending.push(FusePending{w_name: t.name, s_name: ts.name, bi_name: tbias.name, bw: bw, bs: bs, bbi: bbi, ba: ba, blb: blb, beids: 0})
+            dispatches.push(FuseDispatch{
+              kind: 0, bw: bw, bs: bs, bbi: bbi, ba: ba, blb: blb, beids: 0,
+              n_groups_total: d_out * n_groups,
+              p: [u(d_out), u(d_in), u(rank), u(bits), u(gs), u(sb_dtype), fbits(scale)],
+            })
             if bits == 4 { stats.fused_q4 += 1 } else if bits == 5 { stats.fused_q5 += 1 } else { stats.fused_q8 += 1 }
           }
-          _ => return Err("fuse-lora: 3D dense weight fusion unsupported for ${pref}")
-        }
-        mg.xg_free(bw)
-        mg.xg_free(ba)
-        mg.xg_free(blb)
-        mg.xg_free(beids)
-        stats.fused += 1
-        continue
-      }
-
-      if ta.shape.len() != 2 || tb.shape.len() != 2 {
-        return Err("fuse-lora: expected 2D or 3D LoRA tensors for ${lpref}")
-      }
-      let d_in = ta.shape[0]
-      let rank = ta.shape[1]
-      if tb.shape[0] != rank {
-        return Err("fuse-lora: rank mismatch for ${lpref}: lora_a=${ta.shape}, lora_b=${tb.shape}")
-      }
-      let d_out = tb.shape[1]
-      if t.shape.len() != 2 || t.shape[0] != d_out {
-        return Err("fuse-lora: weight shape mismatch for ${t.name}: weight=${t.shape}, expected d_out=${d_out}")
-      }
-
-      let a_vals = match ad.floats(ta) {
-        Ok(v) => v
-        Err(e) => return Err("read ${ta.name}: ${e.display()}")
-      }
-      let b_vals = match ad.floats(tb) {
-        Ok(v) => v
-        Err(e) => return Err("read ${tb.name}: ${e.display()}")
-      }
-      let ba = mg.xg_buffer(view_of(a_vals).as_bytes())
-      let blb = mg.xg_buffer(view_of(b_vals).as_bytes())
-
-      let w_raw = match sf.mapped(fs, t) {
-        Ok(b) => b
-        Err(e) => return Err("map ${t.name}: ${e.display()}")
-      }
-      let bw = mg.xg_buffer(w_raw)
-
-      match (sf.get("${pref}.scales"), sf.get("${pref}.biases")) {
-        (Some(ts), Some(tbias)) => {
-          if ts.shape.len() != 2 || ts.shape[0] != d_out {
-            return Err("fuse-lora: scales shape mismatch for ${pref}: ${ts.shape}")
-          }
-          let n_groups = ts.shape[1]
-          let gs = d_in / n_groups
-          if n_groups * gs != d_in || gs > 256 {
-            return Err("fuse-lora: unsupported group_size ${gs} for ${pref} (d_in=${d_in}, n_groups=${n_groups})")
-          }
-          let bits = (t.shape[1] * 32) / d_in
-          if bits != 4 && bits != 5 && bits != 8 {
-            return Err("fuse-lora: unsupported bitwidth ${bits} for ${pref}")
-          }
-          let sb_dtype = fl_dtype_code(ts.dtype)?
-          let s_raw = match sf.mapped(fs, ts) {
-            Ok(b) => b
-            Err(e) => return Err("map ${ts.name}: ${e.display()}")
-          }
-          let bi_raw = match sf.mapped(fs, tbias) {
-            Ok(b) => b
-            Err(e) => return Err("map ${tbias.name}: ${e.display()}")
-          }
-          let bs = mg.xg_buffer(s_raw)
-          let bbi = mg.xg_buffer(bi_raw)
-
-          mg.xg_begin()
-          run_simd1d(
-            k_q,
-            [bw, bs, bbi, ba, blb],
-            d_out * n_groups,
-            [u(d_out), u(d_in), u(rank), u(bits), u(gs), u(sb_dtype), fbits(scale)],
-          )
-          if mg.xg_commit() < 0 {
-            return Err("fuse-lora GPU commit failed on ${pref}: ${mg.xg_last_error()}")
-          }
-
-          replaced.put(t.name, mg.xg_read(bw))
-          replaced.put(ts.name, mg.xg_read(bs))
-          replaced.put(tbias.name, mg.xg_read(bbi))
-          mg.xg_free(bs)
-          mg.xg_free(bbi)
-          if bits == 4 { stats.fused_q4 += 1 } else if bits == 5 { stats.fused_q5 += 1 } else { stats.fused_q8 += 1 }
-        }
-        _ => {
-          // Dense weight (BF16 / F16 / F32).
-          if t.shape[1] != d_in {
-            return Err("fuse-lora: dense weight shape mismatch for ${t.name}: ${t.shape} vs [${d_out}, ${d_in}]")
-          }
-          let w_dtype = fl_dtype_code(t.dtype)?
-          let total = d_out * d_in
-          let tg = 256
-          let gx = ((total + tg - 1) / tg) * tg
-          mg.xg_begin()
-          let _r = mg.xg_add(k_d, view_of([bw, ba, blb]), gx, 1, tg, view_of([u(d_out), u(d_in), u(rank), u(w_dtype), fbits(scale)]))
-          if mg.xg_commit() < 0 {
-            return Err("fuse-lora GPU commit failed on dense ${pref}: ${mg.xg_last_error()}")
-          }
-          replaced.put(t.name, mg.xg_read(bw))
-          stats.fused_dense += 1
-        }
-      }
-
-      mg.xg_free(bw)
-      mg.xg_free(ba)
-      mg.xg_free(blb)
-      stats.fused += 1
-    }
-
-    // Stream shard out with exact `align_to`-byte alignment (skipping old `__pad_*` tensors).
-    var real_tensors: List[safetensors.Tensor] = []
-    for t in sf.tensors.sort_by(fn(x) { x.offset }) {
-      if t.name.starts_with("__pad_") { continue }
-      real_tensors.push(t)
-    }
-
-    var parts: List[Str] = []
-    if !sf.metadata.is_empty() {
-      var kv: List[Str] = []
-      for (k, v) in sf.metadata {
-        kv.push("${fl_json_quoted(k)}:${fl_json_quoted(v)}")
-      }
-      parts.push("\"__metadata__\":{${kv.join(",")}}")
-    }
-    var gaps: List[Int] = []
-    var pos = 0
-    var pads = 0
-    for t in real_tensors {
-      let gap = (align_to - pos % align_to) % align_to
-      if gap > 0 {
-        parts.push("\"__pad_${pads}\":{\"dtype\":\"U8\",\"shape\":[${gap}],\"data_offsets\":[${pos},${pos + gap}]}")
-        pads += 1
-        pos += gap
-      }
-      gaps.push(gap)
-      var dims: List[Str] = []
-      for d in t.shape { dims.push("${d}") }
-      parts.push("${fl_json_quoted(t.name)}:{\"dtype\":\"${t.dtype}\",\"shape\":[${dims.join(",")}],\"data_offsets\":[${pos},${pos + t.size}]}")
-      pos += t.size
-    }
-
-    var header = "{${parts.join(",")}}"
-    let fill = (align_to - (8 + header.len()) % align_to) % align_to
-    header = header + " ".repeat(fill)
-
-    let out_file = fs.create("${out_dir}/${sname}") ?? e => return Err("create ${sname}: ${e}")
-    var head = BytesBuilder.with_capacity(8 + header.len())
-    head.write_le(header.len(), 8)
-    head.write(header.bytes())
-    out_file.write(head.freeze()) ?? e => return Err("write header ${sname}: ${e}")
-
-    for (i, t) in real_tensors.indexed() {
-      if gaps[i] > 0 {
-        var z = BytesBuilder.with_capacity(gaps[i])
-        for _ in 0..gaps[i] { z.write_byte(UInt8(0)) }
-        out_file.write(z.freeze()) ?? e => return Err("write pad ${sname}: ${e}")
-      }
-      if t.size > 0 {
-        match replaced.get(t.name) {
-          Some(nb) => {
-            out_file.write(nb) ?? e => return Err("write fused ${t.name}: ${e}")
-          }
-          None => {
-            let data = match sf.mapped(fs, t) {
-              Ok(b) => b
-              Err(e) => return Err("map ${t.name}: ${e.display()}")
+          _ => {
+            if t.shape[1] != d_in {
+              prod_err = "fuse-lora: dense weight shape mismatch for ${t.name}: ${t.shape} vs [${d_out}, ${d_in}]"; break
             }
-            out_file.write(data) ?? e => return Err("write ${t.name}: ${e}")
+            let w_dtype = match fl_dtype_code(t.dtype) {
+              Ok(c) => c
+              Err(e) => { prod_err = e; break }
+            }
+            let ba = mg.xg_buffer(a_bytes)
+            let blb = mg.xg_buffer(b_bytes)
+            let bw = mg.xg_buffer(w_raw)
+            pending.push(FusePending{w_name: t.name, s_name: "", bi_name: "", bw: bw, bs: 0, bbi: 0, ba: ba, blb: blb, beids: 0})
+            dispatches.push(FuseDispatch{
+              kind: 2, bw: bw, bs: 0, bbi: 0, ba: ba, blb: blb, beids: 0,
+              n_groups_total: d_out * d_in,
+              p: [u(d_out), u(d_in), u(rank), u(w_dtype), fbits(scale)],
+            })
+            stats.fused_dense += 1
           }
         }
+        stats.fused += 1
       }
+
+      if !prod_err.is_empty() {
+        fl_free_pending(pending)
+        break
+      }
+
+      // Single batched GPU command buffer for ALL fused tensors in this shard!
+      var replaced: Map[Str, Bytes] = {}
+      if dispatches.len() > 0 {
+        mg.xg_begin()
+        for d in dispatches {
+          if d.kind == 0 {
+            run_simd1d(k_q, [d.bw, d.bs, d.bbi, d.ba, d.blb], d.n_groups_total, d.p)
+          } else if d.kind == 1 {
+            run_simd1d(k_q3d, [d.bw, d.bs, d.bbi, d.ba, d.blb, d.beids], d.n_groups_total, d.p)
+          } else {
+            let tg = 256
+            let gx = ((d.n_groups_total + tg - 1) / tg) * tg
+            let _r = mg.xg_add(k_d, view_of([d.bw, d.ba, d.blb]), gx, 1, tg, view_of(d.p))
+          }
+        }
+        if mg.xg_commit() < 0 {
+          prod_err = "fuse-lora GPU commit failed on shard ${sname}: ${mg.xg_last_error()}"
+          fl_free_pending(pending)
+          break
+        }
+        for p in pending {
+          replaced.put(p.w_name, mg.xg_read(p.bw))
+          if p.bs != 0 { replaced.put(p.s_name, mg.xg_read(p.bs)) }
+          if p.bbi != 0 { replaced.put(p.bi_name, mg.xg_read(p.bbi)) }
+        }
+        fl_free_pending(pending)
+      }
+
+      stats.shards += 1
+      let job = FuseShardJob{
+        sname: sname,
+        src_path: "${model_dir}/${sname}",
+        metadata: sf.metadata,
+        tensors: sf.tensors,
+        replaced: replaced,
+      }
+      ch.send(job)
     }
-    out_file.close() ?? e => return Err("close ${sname}: ${e}")
-    stats.shards += 1
-    stats.total_pads += pads
+    ch.close()
   }
 
   mg.xg_free(k_q)
   mg.xg_free(k_q3d)
   mg.xg_free(k_d)
+  if !prod_err.is_empty() {
+    return Err(prod_err)
+  }
+  let write_err = err_mu.with(fn(e: Str) { e })
+  if !write_err.is_empty() {
+    return Err(write_err)
+  }
+  stats.total_pads = pads_mu.with(fn(t: Int) { t })
   Ok(stats)
 }
 
