@@ -1034,3 +1034,79 @@ test "GPU NVFP4 KV + MTP exact greedy parity (K=1..4), multi-slot fork+truncate,
 
   let _ = os.fs.remove_all(dir_qsa).ignore_err("clean temp dir")
 }
+
+test "Q4 bounds checks, MTP draft cap <= 7, dynamic lora_t growth, switch_mlp LoRA rejection, and Q4Lm.set_lora error preservation" {
+  let src = "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
+  let k_quant = mk_kernel(src, "q4_quant_bf16_affine")?
+  let dir = "/tmp/xo_qwen4_part_a_reg_test"
+  mk_test_qwen4_mtp_dir(os.fs, dir, k_quant, 1024)?
+  mg.xg_free(k_quant)
+  defer { os.fs.remove_all(dir).ignore_err("clean temp dir") }
+
+  var m = load_q4_opts(os.fs, dir, 64, false, true)?
+  let mtp0 = load_q4_mtp(os.fs, m, "${dir}/mtp.safetensors")?
+  m.mtp.push(mtp0)
+
+  // 1. Bounds checks on step / prefill_chunk / step_many
+  expect(m.step(0, -1)) == -1
+  expect(m.step(0, 64)) == -1
+  expect(m.prefill_chunk([1, 2], -1)) == -1
+  expect(m.prefill_chunk([1, 2], 63)) == -1
+  expect(m.step_many([1, 2], [0, 1], [0, 64]).len()) == 0
+  expect(m.step_many([1, 2], [0, -1], [0, 0]).len()) == 0
+
+  // 2. MTP replay_feed_draft clamps k > 7 to <= 7
+  let pf0 = m.run_many([1, 3, 5, 7], 0, 64)
+  expect(pf0 >= 0) == true
+  let drafts = m.mtp_replay_feed_draft(0, 0, [], 0, 0, pf0, m.hbuf, 0, 4, 12)
+  expect(drafts.len() <= 7) == true
+
+  // 3. Reject switch_mlp.*.lora_a explicitly in load_lora AND keep Q4Lm.open untouched on failed set_lora
+  let ad_bad = "${dir}/bad_lora"
+  os.fs.create_dir_all(ad_bad)?
+  os.fs.write("${ad_bad}/adapter_config.json", "{\"lora_parameters\":{\"rank\":2,\"scale\":2.0}}\n".bytes())?
+  let zero8 = f32_to_bytes([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+  fl_test_write_sf(os.fs, "${ad_bad}/adapters.safetensors", [
+    ("model.layers.0.mlp.switch_mlp.down_proj.lora_a", "F32", [1, 4, 2], zero8),
+    ("model.layers.0.mlp.switch_mlp.down_proj.lora_b", "F32", [1, 2, 4], zero8),
+  ])?
+  let lora_err = m.load_lora(os.fs, ad_bad)
+  expect(lora_err.is_err()) == true
+
+  // Also test valid LoRA + ensure_batch > 4096 grows lora_t when rank > 0
+  let ad_ok = "${dir}/ok_lora"
+  os.fs.create_dir_all(ad_ok)?
+  os.fs.write("${ad_ok}/adapter_config.json", "{\"lora_parameters\":{\"rank\":2,\"scale\":2.0}}\n".bytes())?
+  fl_test_write_sf(os.fs, "${ad_ok}/adapters.safetensors", [
+    ("model.layers.0.shared_expert_dummy.lora_a", "F32", [1, 4, 2], zero8),
+  ])?
+  expect(m.load_lora(os.fs, ad_ok).ok() ?? -1) == 0
+  expect(m.lora_rank) == 2
+  expect(m.ensure_batch(4160)) == true
+  expect(mg.xg_len(m.lora_t) >= 4160 * 2 * 4) == true
+
+  // Check Q4Lm.set_lora failure does NOT wipe n.open!
+  expect(m.ensure_slots(2)) == true
+  let samp = new_gpu_sampler(2)?
+  let lm = Q4Lm{
+    cell: Mutex.new(Q4Run{m: m, sampler: samp, held: [[], []], pend_pos: [0, 0], pend_in: [[], []], pend_out: [[], []]}),
+    open: Mutex.new([1]),
+    slots: 2,
+    eos: [2],
+    cap: 64,
+    chunk: 64,
+    name: "part-a-reg",
+    mtp_k: 2,
+  }
+  let set_err = lm.set_lora(os.fs, ad_bad)
+  expect(set_err.is_err()) == true
+  let open_after = lm.open.with(fn(l) { l.clone() })
+  expect(open_after) == [1]
+
+  // Check clean .free() drops all allocated model handles
+  let before = mg.xg_live()
+  samp.free()
+  let _ = lm.cell.with(fn(r) { r.m.free(); 0 })
+  let after = mg.xg_live()
+  expect(after < before) == true
+}

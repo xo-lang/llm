@@ -173,6 +173,30 @@ fn q4_push_q3d(
   Ok(())
 }
 
+fn q4_write_aligned_body(
+  f: File,
+  header: Str,
+  gaps: List[Int],
+  tensors: List[Q4PackTensor],
+) -> () ! Str uses fs.write {
+  var head = BytesBuilder.with_capacity(8 + header.len())
+  head.write_le(header.len(), 8)
+  head.write(header.bytes())
+  f.write(head.freeze()) ?? e => return Err("write header: ${e}")
+
+  for (i, t) in tensors.indexed() {
+    if gaps[i] > 0 {
+      var z = BytesBuilder.with_capacity(gaps[i])
+      for _ in 0..gaps[i] { z.write_byte(UInt8(0)) }
+      f.write(z.freeze()) ?? e => return Err("write pad: ${e}")
+    }
+    if t.data.len() > 0 {
+      f.write(t.data) ?? e => return Err("write ${t.name}: ${e}")
+    }
+  }
+  Ok(())
+}
+
 fn q4_write_aligned_safetensors(
   fs: Fs,
   out_path: Str,
@@ -203,23 +227,16 @@ fn q4_write_aligned_safetensors(
   header = header + " ".repeat(fill)
 
   let f = fs.create(out_path) ?? e => return Err("create ${out_path}: ${e}")
-  var head = BytesBuilder.with_capacity(8 + header.len())
-  head.write_le(header.len(), 8)
-  head.write(header.bytes())
-  f.write(head.freeze()) ?? e => return Err("write header: ${e}")
-
-  for (i, t) in tensors.indexed() {
-    if gaps[i] > 0 {
-      var z = BytesBuilder.with_capacity(gaps[i])
-      for _ in 0..gaps[i] { z.write_byte(UInt8(0)) }
-      f.write(z.freeze()) ?? e => return Err("write pad: ${e}")
+  match q4_write_aligned_body(f, header, gaps, tensors) {
+    Err(e) => {
+      let _ = f.close().ignore_err("close output safetensors")
+      Err(e)
     }
-    if t.data.len() > 0 {
-      f.write(t.data) ?? e => return Err("write ${t.name}: ${e}")
+    Ok(_) => {
+      f.close() ?? e => return Err("close ${out_path}: ${e}")
+      Ok(8 + header.len() + pos)
     }
   }
-  f.close() ?? e => return Err("close ${out_path}: ${e}")
-  Ok(8 + header.len() + pos)
 }
 
 fn q4_concat_bytes(a: Bytes, b: Bytes) -> Bytes {
@@ -360,40 +377,65 @@ fn q4_resolve_mtp_path(fs: Fs, dir: Str, env_val: Str) -> Str {
   ""
 }
 
-fn load_q4_mtp(fs: Fs, m: Q4, path: Str) -> Q4MTP ! Str {
-  let sf = safetensors.load(fs, path) ?? e => return Err("q4 mtp load ${path}: ${e}")
-  var loader = XLoader{fs: fs, files: [sf], keep: [], bytes: 0}
+fn mtp_track(var hs: List[Int], h: Int) -> Int {
+  if h != 0 { hs.push(h) }
+  h
+}
 
-  let enorm = loader.buf("mtp.pre_fc_norm_embedding.weight", "BF16")?
-  let hnorm = loader.buf("mtp.pre_fc_norm_hidden.weight", "BF16")?
-  let fc_emb = loader.qp("mtp.fc_embedding")?
-  let fc_hid = loader.qp("mtp.fc_hidden")?
-  let fhc = q4_load_hc(loader, "mtp.hyper_connection_mixer")?
+fn mtp_track_qp(var hs: List[Int], qp: QP) -> QP {
+  let _ = mtp_track(hs, qp.w)
+  let _ = mtp_track(hs, qp.s)
+  let _ = mtp_track(hs, qp.b)
+  qp
+}
+
+fn mtp_track_hc(var hs: List[Int], hc: Q4HC) -> Q4HC {
+  let _ = mtp_track(hs, hc.norm)
+  let _ = mtp_track_qp(hs, hc.down)
+  let _ = mtp_track_qp(hs, hc.up)
+  hc
+}
+
+fn mtp_free_handles(hs: List[Int]) {
+  for h in hs {
+    q35_free_buf(h)
+  }
+}
+
+fn load_q4_mtp_inner(var hs: List[Int], m: Q4, mut_loader: XLoader) -> Q4MTP ! Str {
+  var loader = mut_loader
+  let enorm = mtp_track(hs, loader.buf("mtp.pre_fc_norm_embedding.weight", "BF16")?)
+  let hnorm = mtp_track(hs, loader.buf("mtp.pre_fc_norm_hidden.weight", "BF16")?)
+  let fc_emb = mtp_track_qp(hs, loader.qp("mtp.fc_embedding")?)
+  let fc_hid = mtp_track_qp(hs, loader.qp("mtp.fc_hidden")?)
+  let fhc = mtp_track_hc(hs, q4_load_hc(loader, "mtp.hyper_connection_mixer")?)
 
   let p = "mtp.layers.0"
-  let ahc = q4_load_hc(loader, "${p}.attn_hyper_connection")?
-  let mhc = q4_load_hc(loader, "${p}.mlp_hyper_connection")?
-  let q = loader.qp("${p}.self_attn.q_proj")?
-  let k = loader.qp("${p}.self_attn.k_proj")?
-  let v = loader.qp("${p}.self_attn.v_proj")?
-  let o = loader.qp("${p}.self_attn.o_proj")?
-  let qn = loader.buf("${p}.self_attn.q_norm.weight", "BF16")?
-  let kn = loader.buf("${p}.self_attn.k_norm.weight", "BF16")?
-  let iqk = loader.qp("${p}.self_attn.indexer.index_qk_proj")?
-  let iqn = loader.buf("${p}.self_attn.indexer.q_layernorm.weight", "BF16")?
-  let ikn = loader.buf("${p}.self_attn.indexer.k_layernorm.weight", "BF16")?
-  let gate = loader.buf("${p}.mlp.gate.weight", "BF16")?
-  let eg = loader.qp("${p}.mlp.switch_mlp.gate_proj")?
-  let eu = loader.qp("${p}.mlp.switch_mlp.up_proj")?
-  let ed = loader.qp("${p}.mlp.switch_mlp.down_proj")?
-  let sgp = loader.qp("${p}.mlp.shared_expert.gate_proj")?
-  let sup = loader.qp("${p}.mlp.shared_expert.up_proj")?
-  let sdp = loader.qp("${p}.mlp.shared_expert.down_proj")?
-  let sg = loader.qp("${p}.mlp.shared_expert_gate")?
+  let ahc = mtp_track_hc(hs, q4_load_hc(loader, "${p}.attn_hyper_connection")?)
+  let mhc = mtp_track_hc(hs, q4_load_hc(loader, "${p}.mlp_hyper_connection")?)
+  let q = mtp_track_qp(hs, loader.qp("${p}.self_attn.q_proj")?)
+  let k = mtp_track_qp(hs, loader.qp("${p}.self_attn.k_proj")?)
+  let v = mtp_track_qp(hs, loader.qp("${p}.self_attn.v_proj")?)
+  let o = mtp_track_qp(hs, loader.qp("${p}.self_attn.o_proj")?)
+  let qn = mtp_track(hs, loader.buf("${p}.self_attn.q_norm.weight", "BF16")?)
+  let kn = mtp_track(hs, loader.buf("${p}.self_attn.k_norm.weight", "BF16")?)
+  let iqk = mtp_track_qp(hs, loader.qp("${p}.self_attn.indexer.index_qk_proj")?)
+  let iqn = mtp_track(hs, loader.buf("${p}.self_attn.indexer.q_layernorm.weight", "BF16")?)
+  let ikn = mtp_track(hs, loader.buf("${p}.self_attn.indexer.k_layernorm.weight", "BF16")?)
+  let gate = mtp_track(hs, loader.buf("${p}.mlp.gate.weight", "BF16")?)
+  let eg = mtp_track_qp(hs, loader.qp("${p}.mlp.switch_mlp.gate_proj")?)
+  let eu = mtp_track_qp(hs, loader.qp("${p}.mlp.switch_mlp.up_proj")?)
+  let ed = mtp_track_qp(hs, loader.qp("${p}.mlp.switch_mlp.down_proj")?)
+  let sgp = mtp_track_qp(hs, loader.qp("${p}.mlp.shared_expert.gate_proj")?)
+  let sup = mtp_track_qp(hs, loader.qp("${p}.mlp.shared_expert.up_proj")?)
+  let sdp = mtp_track_qp(hs, loader.qp("${p}.mlp.shared_expert.down_proj")?)
+  let sg = mtp_track_qp(hs, loader.qp("${p}.mlp.shared_expert_gate")?)
 
   let kv_bytes = m.kvh * m.max_pos * m.kv_row_bytes()
   let k16 = mg.xg_alloc(kv_bytes)
+  let _ = mtp_track(hs, k16)
   let v16 = mg.xg_alloc(kv_bytes)
+  let _ = mtp_track(hs, v16)
   if k16 == 0 || v16 == 0 {
     return Err("q4 mtp kv alloc: ${mg.xg_last_error()}")
   }
@@ -402,7 +444,9 @@ fn load_q4_mtp(fs: Fs, m: Q4, path: Str) -> Q4MTP ! Str {
   if m.idx_budget < m.max_pos {
     let idx_bytes = m.max_pos * m.idx_row_bytes()
     idx_k = mg.xg_alloc(idx_bytes)
+    let _ = mtp_track(hs, idx_k)
     idx_bk = mg.xg_alloc(idx_bytes)
+    let _ = mtp_track(hs, idx_bk)
     if idx_k == 0 || idx_bk == 0 {
       return Err("q4 mtp indexer alloc: ${mg.xg_last_error()}")
     }
@@ -424,6 +468,12 @@ fn load_q4_mtp(fs: Fs, m: Q4, path: Str) -> Q4MTP ! Str {
   let h = m.hidden
   let hc_dim = m.hc * h
 
+  let hview = mg.xg_alias()
+  if hview == 0 {
+    return Err("q4 mtp hview alloc: ${mg.xg_last_error()}")
+  }
+  hs.push(hview)
+
   Ok(Q4MTP{
     enorm: enorm,
     hnorm: hnorm,
@@ -439,16 +489,58 @@ fn load_q4_mtp(fs: Fs, m: Q4, path: Str) -> Q4MTP ! Str {
     k_argr_at: mk_kernel(src, "q4_argr_at")?,
     k_qsa_attend_sh: mk_kernel(src, "q4_qsa_attend_shared")?,
     k_qsa_attend_sh_nvfp4: mk_kernel(src, "q4_qsa_attend_shared_nvfp4")?,
-    demb: scratch(h)?,
-    en: scratch(h)?,
-    hn: scratch(hc_dim)?,
-    fc_e: scratch(h)?,
-    hbuf: scratch(hc_dim)?,
-    hview: mg.xg_alias(),
-    draft_ids: scratch(16)?,
-    sel_blk: scratch(m.idx_topk + 16)?,
-    dlast: scratch(hc_dim)?,
+    demb: mtp_track(hs, scratch(h)?),
+    en: mtp_track(hs, scratch(h)?),
+    hn: mtp_track(hs, scratch(hc_dim)?),
+    fc_e: mtp_track(hs, scratch(h)?),
+    hbuf: mtp_track(hs, scratch(hc_dim)?),
+    hview: hview,
+    draft_ids: mtp_track(hs, scratch(16)?),
+    sel_blk: mtp_track(hs, scratch(m.idx_topk + 16)?),
+    dlast: mtp_track(hs, scratch(hc_dim)?),
   })
+}
+
+fn load_q4_mtp(fs: Fs, m: Q4, path: Str) -> Q4MTP ! Str {
+  let sf = safetensors.load(fs, path) ?? e => return Err("q4 mtp load ${path}: ${e}")
+  let loader = XLoader{fs: fs, files: [sf], keep: [], bytes: 0}
+  var hs: List[Int] = []
+  match load_q4_mtp_inner(hs, m, loader) {
+    Ok(mtp) => Ok(mtp)
+    Err(e) => {
+      mtp_free_handles(hs)
+      Err(e)
+    }
+  }
+}
+
+fn (mtp: Q4MTP) free() {
+  for h in [mtp.enorm, mtp.hnorm,
+            mtp.fc_emb.w, mtp.fc_emb.s, mtp.fc_emb.b,
+            mtp.fc_hid.w, mtp.fc_hid.s, mtp.fc_hid.b,
+            mtp.fhc.norm, mtp.fhc.down.w, mtp.fhc.down.s, mtp.fhc.down.b,
+            mtp.fhc.up.w, mtp.fhc.up.s, mtp.fhc.up.b,
+            mtp.demb, mtp.en, mtp.hn, mtp.fc_e, mtp.hbuf, mtp.hview, mtp.draft_ids, mtp.sel_blk, mtp.dlast] {
+    q35_free_buf(h)
+  }
+  let ly = mtp.layer
+  for h in [ly.ahc.norm, ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, ly.ahc.up.w, ly.ahc.up.s, ly.ahc.up.b,
+            ly.mhc.norm, ly.mhc.down.w, ly.mhc.down.s, ly.mhc.down.b, ly.mhc.up.w, ly.mhc.up.s, ly.mhc.up.b,
+            ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, ly.o.w, ly.o.s, ly.o.b,
+            ly.qn, ly.kn, ly.iqk.w, ly.iqk.s, ly.iqk.b, ly.iqn, ly.ikn,
+            ly.gate, ly.eg.w, ly.eg.s, ly.eg.b, ly.eu.w, ly.eu.s, ly.eu.b, ly.ed.w, ly.ed.s, ly.ed.b,
+            ly.sgp.w, ly.sgp.s, ly.sgp.b, ly.sup.w, ly.sup.s, ly.sup.b, ly.sdp.w, ly.sdp.s, ly.sdp.b,
+            ly.sg.w, ly.sg.s, ly.sg.b] {
+    q35_free_buf(h)
+  }
+  if mtp.slot_k16.is_empty() {
+    for h in [ly.k16, ly.v16, ly.idx_k, ly.idx_bk] { q35_free_buf(h) }
+  } else {
+    for h in mtp.slot_k16 { q35_free_buf(h) }
+    for h in mtp.slot_v16 { q35_free_buf(h) }
+    for h in mtp.slot_idx_k { q35_free_buf(h) }
+    for h in mtp.slot_idx_bk { q35_free_buf(h) }
+  }
 }
 
 fn (var m: Q4) mtp_ensure_slots(want: Int) -> Bool {
@@ -469,6 +561,8 @@ fn (var m: Q4) mtp_ensure_slots(want: Int) -> Bool {
     let k16 = mg.xg_alloc(kv_bytes)
     let v16 = mg.xg_alloc(kv_bytes)
     if k16 == 0 || v16 == 0 {
+      mtp_free_handles([k16, v16])
+      m.mtp[0] = mtp
       return false
     }
     var ik = 0
@@ -477,6 +571,8 @@ fn (var m: Q4) mtp_ensure_slots(want: Int) -> Bool {
       ik = mg.xg_alloc(idx_bytes)
       ibk = mg.xg_alloc(idx_bytes)
       if ik == 0 || ibk == 0 {
+        mtp_free_handles([k16, v16, ik, ibk])
+        m.mtp[0] = mtp
         return false
       }
     }
@@ -682,7 +778,7 @@ fn (var m: Q4) mtp_replay_feed_draft(
   if m.mtp.is_empty() || k <= 0 {
     return []
   }
-  let kk = if k > 8 { 8 } else { k }
+  let kk = if k > 7 { 7 } else { k }
   let p_base = pos0 + m.mtp_pos_shift
   if p_base < 0 || p_base + kk > m.max_pos {
     return []
@@ -744,7 +840,7 @@ fn (var m: Q4) mtp_draft_k(tok: Int, h_buf: Int, h_off_bytes: Int, pos0: Int, k:
 
 // ---- Exact Speculative Verification for Qwen4 (`step_verify` / `step_verify_sampled`) ----
 
-fn q4_verify_init(m: Q4) -> Q4Verify ! Str {
+fn q4_verify_init_inner(var hs: List[Int], m: Q4) -> Q4Verify ! Str {
   let src = "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
   let cdim = 2 * m.hk * m.dk + m.hv * m.dv
   let hc_dim = m.hc * m.hidden
@@ -755,11 +851,11 @@ fn q4_verify_init(m: Q4) -> Q4Verify ! Str {
   var vcst: List[Int] = []
   for ly in m.layers {
     if ly.linear {
-      vqkv.push(scratch(8 * cdim)?)
-      va.push(scratch(8 * m.hv)?)
-      vb.push(scratch(8 * m.hv)?)
-      vstate.push(scratch(m.hv * m.dv * m.dk)?)
-      vcst.push(scratch(3 * cdim)?)
+      vqkv.push(mtp_track(hs, scratch(8 * cdim)?))
+      va.push(mtp_track(hs, scratch(8 * m.hv)?))
+      vb.push(mtp_track(hs, scratch(8 * m.hv)?))
+      vstate.push(mtp_track(hs, scratch(m.hv * m.dv * m.dk)?))
+      vcst.push(mtp_track(hs, scratch(3 * cdim)?))
     } else {
       vqkv.push(0)
       va.push(0)
@@ -779,9 +875,29 @@ fn q4_verify_init(m: Q4) -> Q4Verify ! Str {
     vb: vb,
     vstate: vstate,
     vcst: vcst,
-    vple_cst: scratch(9 * hc_dim)?,
-    vple_gnorm: scratch(8 * hc_dim)?,
+    vple_cst: mtp_track(hs, scratch(9 * hc_dim)?),
+    vple_gnorm: mtp_track(hs, scratch(8 * hc_dim)?),
   })
+}
+
+fn q4_verify_init(m: Q4) -> Q4Verify ! Str {
+  var hs: List[Int] = []
+  match q4_verify_init_inner(hs, m) {
+    Ok(v) => Ok(v)
+    Err(e) => {
+      mtp_free_handles(hs)
+      Err(e)
+    }
+  }
+}
+
+fn (v: Q4Verify) free() {
+  mtp_free_handles(v.vqkv)
+  mtp_free_handles(v.va)
+  mtp_free_handles(v.vb)
+  mtp_free_handles(v.vstate)
+  mtp_free_handles(v.vcst)
+  mtp_free_handles([v.vple_cst, v.vple_gnorm])
 }
 
 // Verify `ids` = `[t_0, d_1, ..., d_K]` (`nb = K + 1`, `2 <= nb <= 8`) at main positions `pos .. pos + nb - 1`

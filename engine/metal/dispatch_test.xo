@@ -156,3 +156,92 @@ test "level 7 with xg_ranges: runs on separate bytes of one buffer get no barrie
   mg.xg_free(big)
   mg.xg_free(src)
 }
+
+test "xometal alias offsets, async prof resolution, grid validation, and fread chain cleanup" {
+  let inc = mk_kernel(touch_src(), "inc") ?? e => fault(e)
+  let part = 256
+  let big = mg.xg_alloc(part * 4)
+  let dst = mg.xg_alloc(part)
+  let src = mg.xg_alloc(4096 * 4)
+  expect(big != 0 && dst != 0 && src != 0) == true
+  mg.xg_zero(big)
+  mg.xg_zero(dst)
+  mg.xg_zero(src)
+
+  // Sentinel at offset 0 of `big` must never be clobbered through alias at offset 256
+  mg.xg_write_at(big, 0, u32_to_bytes([0x12345678]))
+  let a = mg.xg_alias()
+  mg.xg_point_at(a, big, part)
+  expect(mg.xg_len(a)) == part * 3
+  mg.xg_write_at(a, 0, u32_to_bytes([0xCAFEBABE, 0x0BADF00D]))
+  expect(mg.xg_contents(a).len()) == part * 3
+  let whole_a = mg.xg_read(a)
+  expect(whole_a.len()) == part * 3
+  expect(Int(whole_a.view[UInt32]()[0])) == 0xCAFEBABE
+  expect(Int(mg.xg_read_at(a, 4, 4).view[UInt32]()[0])) == 0x0BADF00D
+  expect(Int(mg.xg_read_at(big, 0, 4).view[UInt32]()[0])) == 0x12345678
+
+  mg.xg_copy(dst, a, 8)
+  expect(Int(mg.xg_read_at(dst, 4, 4).view[UInt32]()[0])) == 0x0BADF00D
+  mg.xg_copy_at(a, 16, dst, 0, 8)
+  expect(Int(mg.xg_read_at(big, part + 20, 4).view[UInt32]()[0])) == 0x0BADF00D
+
+  mg.xg_zero(a)
+  expect(Int(mg.xg_read_at(big, 0, 4).view[UInt32]()[0])) == 0x12345678
+  expect(Int(mg.xg_read_at(a, 0, 4).view[UInt32]()[0])) == 0
+  expect(Int(mg.xg_read_at(big, part + 20, 4).view[UInt32]()[0])) == 0
+
+  // xg_run honors alias offset, and invalid grid (<= 0) returns -1 cleanly
+  let params: List[UInt32] = []
+  expect(mg.xg_run(inc, a, src, 0, 0, 64, 1, 0, 0, 0, 0) >= 0) == true
+  expect(Int(mg.xg_read_at(big, 0, 4).view[UInt32]()[0])) == 0x12345678
+  expect(Int(mg.xg_read_at(a, 0, 4).view[Float32]()[0])) == 1
+  expect(mg.xg_run(inc, a, src, 0, 0, 0, 1, 0, 0, 0, 0) < 0) == true
+  mg.xg_begin()
+  expect(mg.xg_add(inc, view_of([a, src]), 0, 1, 0, view_of(params)) < 0) == true
+  expect(mg.xg_commit() < 0) == true
+
+  // Pipelined xg_commit_async + xg_wait under xg_prof(1) resolves counters cleanly
+  if mg.xg_prof(1) == 0 {
+    mg.xg_begin()
+    let _r1 = mg.xg_add(inc, view_of([a, src]), 64, 1, 0, view_of(params))
+    expect(mg.xg_commit_async() == 0) == true
+    mg.xg_begin()
+    let _r2 = mg.xg_add(inc, view_of([dst, src]), 64, 1, 0, view_of(params))
+    expect(mg.xg_commit_async() == 0) == true
+    expect(mg.xg_wait() >= 0) == true
+    expect(mg.xg_wait() >= 0) == true
+    let rep = mg.xg_prof_report()
+    expect(rep.contains("inc ")) == true
+    let _ = mg.xg_prof(0)
+  }
+
+  // xg_fread_add respects alias offsets and xg_fread_chain cleans up cleanly
+  let want = K_GLM5.bytes()
+  var queued = false
+  var st0 = -1
+  var st1 = -1
+  for path in ["kernels/glm5.metal", "engine/metal/kernels/glm5.metal"] {
+    if !queued {
+      mg.xg_fread_add(a, 8, path, 0, 32)
+      st0 = mg.xg_fread_mark()
+      mg.xg_fread_add(a, 40, path, 32, 32)
+      st1 = mg.xg_fread_mark()
+      queued = mg.xg_fread_chain() == 0
+    }
+  }
+  expect(queued) == true
+  expect(mg.xg_fread_chain_wait(st0) == 0) == true
+  expect(mg.xg_fread_chain_wait(st1) == 0) == true
+  expect(Int(mg.xg_read_at(big, 0, 4).view[UInt32]()[0])) == 0x12345678
+  let got_chain = mg.xg_read_at(big, part + 8, 64)
+  for i in 0..64 {
+    expect(got_chain[i]) == want[i]
+  }
+  mg.xg_fread_close_all()
+
+  mg.xg_free(a)
+  mg.xg_free(dst)
+  mg.xg_free(big)
+  mg.xg_free(src)
+}

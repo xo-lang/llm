@@ -46,11 +46,12 @@ static char xg_devname[256];
 static int prof_on;
 static id<MTLCounterSampleBuffer> prof_sb[PROF_BUFS];
 static id<MTLCounterSet> prof_set;
-static NSUInteger prof_n;
+static uint64_t prof_head, prof_tail, batch_prof0, prof_epoch;
 static int64_t prof_k[PROF_MAX];
 static NSMutableDictionary<NSNumber *, NSString *> *knames;
 static NSMutableDictionary<NSNumber *, NSNumber *> *prof_ticks;
 static NSMutableDictionary<NSNumber *, NSNumber *> *prof_cnt;
+static NSMutableArray<NSArray<NSNumber *> *> *flying_prof;
 static char prof_text[32768];
 
 static void fail(NSString *s) { strlcpy(err, s.UTF8String ?: "error", sizeof err); }
@@ -118,6 +119,17 @@ static int64_t target(int64_t h) {
 static id get(int64_t h) {
   [lock lock];
   id o = objs[@(target(h))];
+  [lock unlock];
+  return o;
+}
+
+static id get_off(int64_t a, NSUInteger *out_off) {
+  [lock lock];
+  int64_t h = target(a);
+  id o = objs[@(h)];
+  if (out_off) {
+    *out_off = o ? (offs[@(h)].unsignedIntegerValue + alias_at[@(a)].unsignedIntegerValue) : 0;
+  }
   [lock unlock];
   return o;
 }
@@ -223,7 +235,10 @@ int64_t xg_kernel(const char *src, const char *name) {
     NSMutableDictionary<NSString *, NSNumber *> *pmap = kpipes[ckey];
     if (pmap) {
       NSNumber *hit = pmap[sname];
-      if (hit) return hit.longLongValue;
+      if (hit) {
+        if (get(hit.longLongValue)) return hit.longLongValue;
+        [pmap removeObjectForKey:sname];
+      }
     }
     NSError *e = nil;
     // Metal 4's language for the tensor types and MetalPerformancePrimitives
@@ -233,9 +248,11 @@ int64_t xg_kernel(const char *src, const char *name) {
     // arithmetic (the default is Metal's fast math, under which the
     // same source gave other bits in another kernel); relaxed: Metal's
     // middle mode
-    if (mm && @available(macOS 15.0, *)) {
-      if (!strcmp(mm, "safe")) { opts.mathMode = MTLMathModeSafe; opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise; }
-      else if (!strcmp(mm, "relaxed")) opts.mathMode = MTLMathModeRelaxed;
+    if (mm) {
+      if (@available(macOS 15.0, *)) {
+        if (!strcmp(mm, "safe")) { opts.mathMode = MTLMathModeSafe; opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise; }
+        else if (!strcmp(mm, "relaxed")) opts.mathMode = MTLMathModeRelaxed;
+      }
     }
     id<MTLLibrary> lib = klibs[ckey];
     if (!lib) {
@@ -407,55 +424,55 @@ static void prefault(const void *p, size_t len) {
 }
 
 int64_t xg_buffer_in_place(const unsigned char *data, int64_t n) {
-  if (!ready() || n <= 0) { fail(@"empty buffer"); return 0; }
-  // XO_METAL_COPY=1 (a probe): the bytes copied into memory Metal
-  // allocates, as xg_buffer does, in place of the mapped file's pages
-  {
-    static int copy = -1;
-    if (copy < 0) { const char *e = getenv("XO_METAL_COPY"); copy = (e && e[0] == '1') ? 1 : ((e && e[0] == '2') ? 2 : 0); }
-    if (copy == 1) return xg_buffer(data, n);
-    if (copy == 2) {
-      // (2: into a private buffer, the GPU's own memory, by a blit)
-      uintptr_t pg = (uintptr_t)getpagesize();
-      uintptr_t o2 = (uintptr_t)data % pg;
-      NSUInteger l2 = ((NSUInteger)n + o2 + pg - 1) / pg * pg;
-      id<MTLBuffer> src = [dev newBufferWithBytesNoCopy:(void *)((uintptr_t)data - o2) length:l2 options:MTLResourceStorageModeShared deallocator:nil];
-      id<MTLBuffer> dst = [dev newBufferWithLength:l2 options:MTLResourceStorageModePrivate];
-      if (!src || !dst) { fail(@"no private buffer"); return 0; }
-      id<MTLCommandBuffer> cb = [queue commandBuffer];
-      id<MTLBlitCommandEncoder> en = [cb blitCommandEncoder];
-      [en copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:l2];
-      [en endEncoding];
-      [cb commit];
-      [cb waitUntilCompleted];
-      int64_t h2 = keep(dst);
-      [lock lock];
-      offs[@(h2)] = @(o2);
-      [lock unlock];
-      return h2;
+  @autoreleasepool {
+    if (!ready() || n <= 0) { fail(@"empty buffer"); return 0; }
+    // XO_METAL_COPY=1 (a probe): the bytes copied into memory Metal
+    // allocates, as xg_buffer does, in place of the mapped file's pages
+    {
+      static int copy = -1;
+      if (copy < 0) { const char *e = getenv("XO_METAL_COPY"); copy = (e && e[0] == '1') ? 1 : ((e && e[0] == '2') ? 2 : 0); }
+      if (copy == 1) return xg_buffer(data, n);
+      if (copy == 2) {
+        // (2: into a private buffer, the GPU's own memory, by a blit)
+        uintptr_t pg = (uintptr_t)getpagesize();
+        uintptr_t o2 = (uintptr_t)data % pg;
+        NSUInteger l2 = ((NSUInteger)n + o2 + pg - 1) / pg * pg;
+        id<MTLBuffer> src = [dev newBufferWithBytesNoCopy:(void *)((uintptr_t)data - o2) length:l2 options:MTLResourceStorageModeShared deallocator:nil];
+        id<MTLBuffer> dst = [dev newBufferWithLength:l2 options:MTLResourceStorageModePrivate];
+        if (!src || !dst) { fail(@"no private buffer"); return 0; }
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> en = [cb blitCommandEncoder];
+        [en copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:l2];
+        [en endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        int64_t h2 = keep(dst);
+        [lock lock];
+        offs[@(h2)] = @(o2);
+        [lock unlock];
+        return h2;
+      }
     }
+    // a kernel reads 4 byte words through this memory: at an odd address
+    // it reads other values, with no error (Gemma 4 E4B's file as
+    // downloaded gave plausible, wrong embeddings)
+    if ((uintptr_t)data % 4 != 0) { fail(@"the tensor is not 4 byte aligned in its file: align the file first (mlxgen align IN OUT)"); return 0; }
+    // Metal wants whole pages: the buffer starts at the page holding data
+    // and the kernels are handed the offset
+    uintptr_t page = (uintptr_t)getpagesize();
+    uintptr_t off = (uintptr_t)data % page;
+    NSUInteger len = ((NSUInteger)n + off + page - 1) / page * page;
+    id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:(void *)((uintptr_t)data - off) length:len options:MTLResourceStorageModeShared deallocator:nil];
+    if (!b) { fail(@"Metal refused the memory in place"); return 0; }
+    int64_t h = keep(b);
+    prefault((void *)((uintptr_t)data - off), (size_t)len);
+    [lock lock];
+    if (!inplace) inplace = [NSMutableSet set];
+    [inplace addObject:b];
+    offs[@(h)] = @(off);
+    [lock unlock];
+    return h;
   }
-  // a kernel reads 4 byte words through this memory: at an odd address
-  // it reads other values, with no error (Gemma 4 E4B's file as
-  // downloaded gave plausible, wrong embeddings)
-  if ((uintptr_t)data % 4 != 0) { fail(@"the tensor is not 4 byte aligned in its file: align the file first (mlxgen align IN OUT)"); return 0; }
-  // Metal wants whole pages: the buffer starts at the page holding data
-  // and the kernels are handed the offset
-  uintptr_t page = (uintptr_t)getpagesize();
-  uintptr_t off = (uintptr_t)data % page;
-  NSUInteger len = ((NSUInteger)n + off + page - 1) / page * page;
-  id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:(void *)((uintptr_t)data - off) length:len options:MTLResourceStorageModeShared deallocator:nil];
-  if (!b) { fail(@"Metal refused the memory in place"); return 0; }
-  int64_t h = keep(b);
-  prefault((void *)((uintptr_t)data - off), (size_t)len);
-  [lock lock];
-  if (!inplace) inplace = [NSMutableSet set];
-  [inplace addObject:b];
-  [lock unlock];
-  [lock lock];
-  offs[@(h)] = @(off);
-  [lock unlock];
-  return h;
 }
 
 int64_t xg_alloc(int64_t n) {
@@ -471,6 +488,7 @@ int64_t xg_alloc(int64_t n) {
 
 static int64_t run(int64_t kernel, int64_t *hs, int64_t gx, int64_t gy, int64_t threads, uint32_t *ps) {
   @autoreleasepool {
+    if (gx <= 0 || gy <= 0) { fail(@"invalid grid dimensions"); return -1; }
     id<MTLComputePipelineState> p = get(kernel);
     if (!p) { fail(@"no such kernel"); return -1; }
     uint64_t t0 = mach_absolute_time();
@@ -479,11 +497,9 @@ static int64_t run(int64_t kernel, int64_t *hs, int64_t gx, int64_t gy, int64_t 
     [enc setComputePipelineState:p];
     for (int i = 0; i < 4; i++) {
       if (!hs[i]) continue;
-      id<MTLBuffer> b = get(hs[i]);
+      NSUInteger off = 0;
+      id<MTLBuffer> b = get_off(hs[i], &off);
       if (!b) { [enc endEncoding]; fail(@"no such buffer"); return -1; }
-      [lock lock];
-      NSUInteger off = offs[@(hs[i])].unsignedIntegerValue;
-      [lock unlock];
       [enc setBuffer:b offset:off atIndex:i];
     }
     [enc setBytes:ps length:4 * sizeof(uint32_t) atIndex:4];
@@ -689,6 +705,7 @@ void xg_begin(void) {
     free_next = 0;
     batch_bad = 0;
     batch_runs = 0;
+    batch_prof0 = prof_head;
     batch_sent = [NSMutableArray array];
   }
 }
@@ -708,25 +725,52 @@ static id<MTLCounterSampleBuffer> prof_buf(NSUInteger i) {
   return prof_sb[i];
 }
 
+static void prof_resolve_range(uint64_t from, uint64_t to) {
+  uint64_t pos = from;
+  while (pos < to) {
+    NSUInteger slot = (NSUInteger)(pos % PROF_MAX);
+    NSUInteger buf_idx = slot / PROF_PER;
+    NSUInteger off = slot % PROF_PER;
+    NSUInteger cnt = PROF_PER - off;
+    if (pos + cnt > to) cnt = (NSUInteger)(to - pos);
+    id<MTLCounterSampleBuffer> sb = prof_sb[buf_idx];
+    NSData *d = sb ? [sb resolveCounterRange:NSMakeRange(2 * off, 2 * cnt)] : nil;
+    if (d && d.length >= 2 * cnt * sizeof(MTLCounterResultTimestamp)) {
+      const MTLCounterResultTimestamp *ts = d.bytes;
+      for (NSUInteger i = 0; i < cnt; i++) {
+        uint64_t a = ts[2 * i].timestamp, b = ts[2 * i + 1].timestamp;
+        if (a == MTLCounterErrorValue || b == MTLCounterErrorValue || b < a) continue;
+        NSNumber *k = @(prof_k[(pos + i) % PROF_MAX]);
+        prof_ticks[k] = @(prof_ticks[k].unsignedLongLongValue + (b - a));
+        prof_cnt[k] = @(prof_cnt[k].longLongValue + 1);
+      }
+    }
+    pos += cnt;
+  }
+}
+
 int64_t xg_add(int64_t kernel, const int64_t *bufs, int64_t buf_count,
                int64_t gx, int64_t gy, int64_t group_width, const uint32_t *params, int64_t count) {
   @autoreleasepool {
   if (!batch_enc) { fail(@"xg_add outside a batch"); return -1; }
+  if (gx <= 0 || gy <= 0) { fail(@"invalid grid dimensions"); batch_bad = 1; return -1; }
   id<MTLComputePipelineState> p = get(kernel);
   if (!p || buf_count > 29) { fail(@"no such kernel, or more than 29 buffers"); batch_bad = 1; return -1; }
-  if (prof_on && prof_n < PROF_MAX && prof_buf(prof_n / PROF_PER)) {
+  uint64_t pslot = prof_head % PROF_MAX;
+  if (prof_on && (prof_head - prof_tail) < PROF_MAX && prof_buf((NSUInteger)(pslot / PROF_PER))) {
     [batch_enc endEncoding];
     MTLComputePassDescriptor *pd = [MTLComputePassDescriptor computePassDescriptor];
-    pd.sampleBufferAttachments[0].sampleBuffer = prof_sb[prof_n / PROF_PER];
-    pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * (prof_n % PROF_PER);
-    pd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * (prof_n % PROF_PER) + 1;
+    pd.sampleBufferAttachments[0].sampleBuffer = prof_sb[pslot / PROF_PER];
+    pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * (pslot % PROF_PER);
+    pd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * (pslot % PROF_PER) + 1;
     batch_enc = [batch_cb computeCommandEncoderWithDescriptor:pd];
     // XO_METAL_LABELS=1 (with the per-kernel profile, which gives every run its own encoder): the encoder is
     // labeled with the kernel's name, so a GPU trace (xctrace's Metal instruments) shows runs by kernel
     static int labels = -1;
     if (labels < 0) labels = getenv("XO_METAL_LABELS") ? 1 : 0;
     if (labels) { NSString *kn = knames[@(kernel)]; if (kn) batch_enc.label = kn; }
-    prof_k[prof_n++] = kernel;
+    prof_k[pslot] = kernel;
+    prof_head++;
   }
   [batch_enc setComputePipelineState:p];
   uint64_t kacc = ~0ull;
@@ -850,7 +894,9 @@ int64_t xg_commit_async(void) {
     [batch_cb commit];
     [batch_sent addObject:batch_cb];
     if (!flying) flying = [NSMutableArray array];
+    if (!flying_prof) flying_prof = [NSMutableArray array];
     [flying addObject:[batch_sent copy]];
+    [flying_prof addObject:@[@(prof_on ? (uint64_t)batch_prof0 : 0ULL), @(prof_on ? (uint64_t)prof_head : 0ULL), @(prof_epoch)]];
     batch_enc = nil;
     batch_cb = nil;
     batch_sent = nil;
@@ -865,11 +911,22 @@ int64_t xg_wait(void) {
     if (flying.count == 0) { fail(@"xg_wait with no batch in flight"); return -1; }
     NSArray<id<MTLCommandBuffer>> *parts = flying[0];
     [flying removeObjectAtIndex:0];
+    NSArray<NSNumber *> *pinfo = flying_prof.count > 0 ? flying_prof[0] : nil;
+    if (flying_prof.count > 0) [flying_prof removeObjectAtIndex:0];
     id<MTLCommandBuffer> last = parts.lastObject;
     [last waitUntilCompleted];
     NSError *e = nil;
     for (id<MTLCommandBuffer> c in parts) {
       if (c.error && !e) e = c.error;
+    }
+    if (pinfo) {
+      uint64_t p0 = pinfo[0].unsignedLongLongValue;
+      uint64_t p1 = pinfo[1].unsignedLongLongValue;
+      uint64_t ep = pinfo[2].unsignedLongLongValue;
+      if (prof_on && ep == prof_epoch) {
+        if (!e && p1 > p0) prof_resolve_range(p0, p1);
+        if (p1 > prof_tail) prof_tail = p1;
+      }
     }
     if (e) { fail(e.localizedDescription); return -1; }
     last_gpu_us = (int64_t)((last.GPUEndTime - parts[0].GPUStartTime) * 1e6);
@@ -883,6 +940,13 @@ int64_t xg_wait(void) {
 void xg_forget(void) {
   @autoreleasepool {
     if (flying.count > 0) [flying removeObjectAtIndex:0];
+    if (flying_prof.count > 0) {
+      NSArray<NSNumber *> *pinfo = flying_prof[0];
+      [flying_prof removeObjectAtIndex:0];
+      uint64_t p1 = pinfo[1].unsignedLongLongValue;
+      uint64_t ep = pinfo[2].unsignedLongLongValue;
+      if (prof_on && ep == prof_epoch && p1 > prof_tail) prof_tail = p1;
+    }
   }
 }
 
@@ -926,21 +990,9 @@ int64_t xg_commit(void) {
       cblog(all, "sync", last_encode_us, wait_us_all - cblog_wait_prev);
       cblog_wait_prev = wait_us_all;
     }
-    if (prof_on && prof_n > 0) {
-      for (NSUInteger at = 0; at < prof_n; at += PROF_PER) {
-        NSUInteger cnt = prof_n - at < PROF_PER ? prof_n - at : PROF_PER;
-        NSData *d = [prof_sb[at / PROF_PER] resolveCounterRange:NSMakeRange(0, 2 * cnt)];
-        const MTLCounterResultTimestamp *ts = d.bytes;
-        if (!d || d.length < 2 * cnt * sizeof(MTLCounterResultTimestamp)) continue;
-        for (NSUInteger i = 0; i < cnt; i++) {
-          uint64_t a = ts[2 * i].timestamp, b = ts[2 * i + 1].timestamp;
-          if (a == MTLCounterErrorValue || b == MTLCounterErrorValue || b < a) continue;
-          NSNumber *k = @(prof_k[at + i]);
-          prof_ticks[k] = @(prof_ticks[k].unsignedLongLongValue + (b - a));
-          prof_cnt[k] = @(prof_cnt[k].longLongValue + 1);
-        }
-      }
-      prof_n = 0;
+    if (prof_on && prof_head > batch_prof0) {
+      prof_resolve_range(batch_prof0, prof_head);
+      if (batch_prof0 == prof_tail) prof_tail = prof_head;
     }
     NSError *e = batch_cb.error;
     for (id<MTLCommandBuffer> c in batch_sent) {
@@ -960,9 +1012,15 @@ int64_t xg_commit(void) {
 xg_bytes xg_read_at(int64_t buffer, int64_t offset, int64_t n) {
   @autoreleasepool {
     xg_bytes out = {0, 0};
-    id<MTLBuffer> b = get(buffer);
-    if (!b || offset < 0 || n < 0 || (NSUInteger)(offset + n) > b.length) { fail(@"read outside a buffer"); return out; }
-    out.p = (const char *)b.contents + offset;
+    NSUInteger base = 0;
+    id<MTLBuffer> b = get_off(buffer, &base);
+    if (!b || offset < 0 || n < 0 || base > b.length ||
+        (NSUInteger)offset > b.length - base ||
+        (NSUInteger)n > (b.length - base) - (NSUInteger)offset) {
+      fail(@"read outside a buffer");
+      return out;
+    }
+    out.p = (const char *)b.contents + base + offset;
     out.n = n;
     return out;
   }
@@ -970,9 +1028,12 @@ xg_bytes xg_read_at(int64_t buffer, int64_t offset, int64_t n) {
 
 void xg_write_at(int64_t buffer, int64_t offset, const unsigned char *data, int64_t n) {
   @autoreleasepool {
-    id<MTLBuffer> b = get(buffer);
-    if (!b || offset < 0 || n <= 0 || (NSUInteger)(offset + n) > b.length) return;
-    memcpy((char *)b.contents + offset, data, (size_t)n);
+    NSUInteger base = 0;
+    id<MTLBuffer> b = get_off(buffer, &base);
+    if (!b || !data || offset < 0 || n <= 0 || base > b.length ||
+        (NSUInteger)offset > b.length - base ||
+        (NSUInteger)n > (b.length - base) - (NSUInteger)offset) return;
+    memcpy((char *)b.contents + base + offset, data, (size_t)n);
   }
 }
 
@@ -987,7 +1048,8 @@ static fread_job *fr_jobs;
 static size_t fr_n, fr_cap;
 static int fr_bad;
 // (not 0: the reads go through the OS file cache, xg_fread_cached)
-static int fr_cached;
+static _Atomic int fr_cached;
+static pthread_mutex_t fr_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary *fr_fds;
 // A line on standard error (a server's progress where the caller has no
 // stream to write to).
@@ -1003,13 +1065,30 @@ static _Atomic int64_t fr_unaligned;
 int64_t xg_fread_unaligned(void) { return fr_unaligned; }
 void xg_fread_cached(int64_t on) {
   fr_cached = on != 0;
+  pthread_mutex_lock(&fr_mu);
   for (NSString *k in fr_fds) fcntl(((NSNumber *)fr_fds[k]).intValue, F_NOCACHE, fr_cached ? 0 : 1);
+  pthread_mutex_unlock(&fr_mu);
+}
+void xg_fread_close_all(void) {
+  pthread_mutex_lock(&fr_mu);
+  if (fr_fds) {
+    for (NSString *k in fr_fds) {
+      int fd = ((NSNumber *)fr_fds[k]).intValue;
+      if (fd >= 0) close(fd);
+    }
+    [fr_fds removeAllObjects];
+  }
+  pthread_mutex_unlock(&fr_mu);
 }
 struct xg_win xg_contents(int64_t buffer) {
   @autoreleasepool {
     struct xg_win w = {0, 0};
-    id<MTLBuffer> b = get(buffer);
-    if (b) { w.p = b.contents; w.n = (int64_t)b.length; }
+    NSUInteger base = 0;
+    id<MTLBuffer> b = get_off(buffer, &base);
+    if (b && base <= b.length) {
+      w.p = (char *)b.contents + base;
+      w.n = (int64_t)(b.length - base);
+    }
     return w;
   }
 }
@@ -1067,9 +1146,17 @@ static int fr_read(int fd, char *dst, size_t n, off_t off) {
   return ok ? 0 : -1;
 }
 void xg_fread_add(int64_t buffer, int64_t at, const char *path, int64_t file_off, int64_t n) {
-  id<MTLBuffer> b = get(buffer);
-  if (!b || !path || at < 0 || n <= 0 || (NSUInteger)(at + n) > b.length) { fr_bad = 1; return; }
+  NSUInteger base = 0;
+  id<MTLBuffer> b = get_off(buffer, &base);
+  if (!b || !path || at < 0 || n <= 0 || base > b.length ||
+      (NSUInteger)at > b.length - base ||
+      (NSUInteger)n > (b.length - base) - (NSUInteger)at) {
+    fr_bad = 1;
+    return;
+  }
   NSString *key = [NSString stringWithUTF8String:path];
+  if (!key) { fr_bad = 1; return; }
+  pthread_mutex_lock(&fr_mu);
   if (!fr_fds) fr_fds = [NSMutableDictionary dictionary];
   NSNumber *have = fr_fds[key];
   int fd;
@@ -1077,16 +1164,17 @@ void xg_fread_add(int64_t buffer, int64_t at, const char *path, int64_t file_off
     fd = have.intValue;
   } else {
     fd = open(path, O_RDONLY);
-    if (fd < 0) { fr_bad = 1; return; }
+    if (fd < 0) { pthread_mutex_unlock(&fr_mu); fr_bad = 1; return; }
     // (not through the file cache: the pool is the copy kept; fr_read keeps its reads page aligned for it)
     if (!fr_cached) fcntl(fd, F_NOCACHE, 1);
     fr_fds[key] = @(fd);
   }
+  pthread_mutex_unlock(&fr_mu);
   if (fr_n == fr_cap) {
     fr_cap = fr_cap ? fr_cap * 2 : 256;
     fr_jobs = realloc(fr_jobs, fr_cap * sizeof(fread_job));
   }
-  fr_jobs[fr_n++] = (fread_job){(char *)b.contents + at, fd, (off_t)file_off, (size_t)n};
+  fr_jobs[fr_n++] = (fread_job){(char *)b.contents + base + at, fd, (off_t)file_off, (size_t)n};
 }
 // The microseconds xg_fread_run has taken in all, and the bytes it has read.
 static int64_t fr_us, fr_bytes;
@@ -1177,7 +1265,6 @@ int64_t xg_fread_join(void) {
 // read in a stage up to it failed).
 static size_t *ch_end;
 static size_t ch_n, ch_cap;
-static fread_job *ch_jobs;
 static pthread_mutex_t ch_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ch_cv = PTHREAD_COND_INITIALIZER;
 static int64_t ch_done;
@@ -1193,16 +1280,15 @@ int64_t xg_fread_mark(void) {
 int64_t xg_fread_chain(void) {
   size_t n = fr_n, stages = ch_n;
   if (fr_bad) { fr_bad = 0; fr_n = 0; ch_n = 0; return -1; }
-  ch_jobs = malloc((n ? n : 1) * sizeof(fread_job));
-  memcpy(ch_jobs, fr_jobs, n * sizeof(fread_job));
-  for (size_t i = 0; i < n; i++) fr_bytes += (int64_t)ch_jobs[i].n;
+  fread_job *jobs = malloc((n ? n : 1) * sizeof(fread_job));
+  memcpy(jobs, fr_jobs, n * sizeof(fread_job));
+  for (size_t i = 0; i < n; i++) fr_bytes += (int64_t)jobs[i].n;
   fr_n = 0;
   size_t *ends = malloc((stages ? stages : 1) * sizeof(size_t));
   memcpy(ends, ch_end, stages * sizeof(size_t));
   ch_n = 0;
   ch_done = 0;
   ch_bad = 0;
-  fread_job *jobs = ch_jobs;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     size_t from = 0;
     for (size_t st = 0; st < stages; st++) {
@@ -1222,6 +1308,7 @@ int64_t xg_fread_chain(void) {
       pthread_mutex_unlock(&ch_mu);
     }
     free(ends);
+    free(jobs);
   });
   return 0;
 }
@@ -1236,10 +1323,11 @@ int64_t xg_fread_chain_wait(int64_t stage) {
 xg_bytes xg_read(int64_t buffer) {
   @autoreleasepool {
     xg_bytes out = {0, 0};
-    id<MTLBuffer> b = get(buffer);
-    if (!b) { fail(@"no such buffer"); return out; }
-    out.p = b.contents;
-    out.n = (int64_t)b.length;
+    NSUInteger base = 0;
+    id<MTLBuffer> b = get_off(buffer, &base);
+    if (!b || base > b.length) { fail(@"no such buffer"); return out; }
+    out.p = (const char *)b.contents + base;
+    out.n = (int64_t)(b.length - base);
     return out;
   }
 }
@@ -1285,31 +1373,38 @@ int64_t xg_target(int64_t handle) {
 
 void xg_copy_at(int64_t dst, int64_t doff, int64_t src, int64_t soff, int64_t n) {
   @autoreleasepool {
-    id<MTLBuffer> d = get(dst), s = get(src);
-    if (!d || !s || n <= 0 || doff < 0 || soff < 0 || (NSUInteger)(doff + n) > d.length || (NSUInteger)(soff + n) > s.length) return;
-    memmove((char *)d.contents + doff, (char *)s.contents + soff, (size_t)n);
+    NSUInteger dbase = 0, sbase = 0;
+    id<MTLBuffer> d = get_off(dst, &dbase), s = get_off(src, &sbase);
+    if (!d || !s || n <= 0 || doff < 0 || soff < 0 || dbase > d.length || sbase > s.length ||
+        (NSUInteger)doff > d.length - dbase || (NSUInteger)n > (d.length - dbase) - (NSUInteger)doff ||
+        (NSUInteger)soff > s.length - sbase || (NSUInteger)n > (s.length - sbase) - (NSUInteger)soff) return;
+    memmove((char *)d.contents + dbase + doff, (char *)s.contents + sbase + soff, (size_t)n);
   }
 }
 
 int64_t xg_len(int64_t buffer) {
   @autoreleasepool {
-    id<MTLBuffer> b = get(buffer);
-    return b ? (int64_t)b.length : 0;
+    NSUInteger base = 0;
+    id<MTLBuffer> b = get_off(buffer, &base);
+    return (b && base <= b.length) ? (int64_t)(b.length - base) : 0;
   }
 }
 
 void xg_copy(int64_t dst, int64_t src, int64_t n) {
   @autoreleasepool {
-    id<MTLBuffer> d = get(dst), s = get(src);
-    if (!d || !s || n <= 0 || (NSUInteger)n > d.length || (NSUInteger)n > s.length) return;
-    memcpy(d.contents, s.contents, (size_t)n);
+    NSUInteger dbase = 0, sbase = 0;
+    id<MTLBuffer> d = get_off(dst, &dbase), s = get_off(src, &sbase);
+    if (!d || !s || n <= 0 || dbase > d.length || sbase > s.length ||
+        (NSUInteger)n > d.length - dbase || (NSUInteger)n > s.length - sbase) return;
+    memmove((char *)d.contents + dbase, (char *)s.contents + sbase, (size_t)n);
   }
 }
 
 void xg_zero(int64_t buffer) {
   @autoreleasepool {
-    id<MTLBuffer> b = get(buffer);
-    if (b) memset(b.contents, 0, b.length);
+    NSUInteger base = 0;
+    id<MTLBuffer> b = get_off(buffer, &base);
+    if (b && base <= b.length) memset((char *)b.contents + base, 0, b.length - base);
   }
 }
 
@@ -1346,7 +1441,10 @@ int64_t xg_prof(int64_t on) {
   @autoreleasepool {
     if (!ready()) return -1;
     prof_on = 0;
-    prof_n = 0;
+    prof_epoch++;
+    prof_head = 0;
+    prof_tail = 0;
+    batch_prof0 = 0;
     prof_ticks = [NSMutableDictionary new];
     prof_cnt = [NSMutableDictionary new];
     if (!on) return 0;

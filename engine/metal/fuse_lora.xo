@@ -53,14 +53,15 @@ struct FuseShardJob {
   replaced: Map[Str, Bytes]
 }
 
-fn fl_free_pending(pending: List[FusePending]) {
+fn fl_free_handles(hs: List[Int]) uses ffi {
+  for h in hs {
+    if h != 0 { mg.xg_free(h) }
+  }
+}
+
+fn fl_free_pending(pending: List[FusePending]) uses ffi {
   for p in pending {
-    if p.bw != 0 { mg.xg_free(p.bw) }
-    if p.bs != 0 { mg.xg_free(p.bs) }
-    if p.bbi != 0 { mg.xg_free(p.bbi) }
-    if p.ba != 0 { mg.xg_free(p.ba) }
-    if p.blb != 0 { mg.xg_free(p.blb) }
-    if p.beids != 0 { mg.xg_free(p.beids) }
+    fl_free_handles([p.bw, p.bs, p.bbi, p.ba, p.blb, p.beids])
   }
 }
 
@@ -96,50 +97,15 @@ fn fl_read_exact_at(f: File, offset: Int, n: Int, label: Str) -> Bytes ! Str use
   Ok(got.freeze())
 }
 
-fn fl_write_shard(
-  fs: Fs,
-  out_dir: Str,
-  job: FuseShardJob,
-  align_to: Int,
-) -> Int ! Str uses (fs.read, fs.write) {
-  let sname = job.sname
-  let replaced = job.replaced
-  var real_tensors: List[safetensors.Tensor] = []
-  for t in job.tensors.sort_by(fn(x) { x.offset }) {
-    if t.name.starts_with("__pad_") { continue }
-    real_tensors.push(t)
-  }
-
-  var parts: List[Str] = []
-  if !job.metadata.is_empty() {
-    var kv: List[Str] = []
-    for (k, v) in job.metadata {
-      kv.push("${fl_json_quoted(k)}:${fl_json_quoted(v)}")
-    }
-    parts.push("\"__metadata__\":{${kv.join(",")}}")
-  }
-  var gaps: List[Int] = []
-  var pos = 0
-  var pads = 0
-  for t in real_tensors {
-    let gap = (align_to - pos % align_to) % align_to
-    if gap > 0 {
-      parts.push("\"__pad_${pads}\":{\"dtype\":\"U8\",\"shape\":[${gap}],\"data_offsets\":[${pos},${pos + gap}]}")
-      pads += 1
-      pos += gap
-    }
-    gaps.push(gap)
-    var dims: List[Str] = []
-    for d in t.shape { dims.push("${d}") }
-    parts.push("${fl_json_quoted(t.name)}:{\"dtype\":\"${t.dtype}\",\"shape\":[${dims.join(",")}],\"data_offsets\":[${pos},${pos + t.size}]}")
-    pos += t.size
-  }
-
-  var header = "{${parts.join(",")}}"
-  let fill = (align_to - (8 + header.len()) % align_to) % align_to
-  header = header + " ".repeat(fill)
-
-  let in_file = fs.open(job.src_path) ?? e => return Err("open ${sname}: ${e}")
+fn fl_write_shard_io(
+  in_file: File,
+  out_file: File,
+  sname: Str,
+  real_tensors: List[safetensors.Tensor],
+  gaps: List[Int],
+  header: Str,
+  replaced: Map[Str, Bytes],
+) -> () ! Str uses (fs.read, fs.write) {
   let hdr_len_b = fl_read_exact_at(in_file, 0, 8, "${sname} header len")?
   var hdr_len = 0
   for bi in 0..8 {
@@ -147,7 +113,6 @@ fn fl_write_shard(
   }
   let data_start = 8 + hdr_len
 
-  let out_file = fs.create("${out_dir}/${sname}") ?? e => return Err("create ${sname}: ${e}")
   let flush_thresh = 4 * 1024 * 1024
   let direct_thresh = 1024 * 1024
   let stream_chunk = 16 * 1024 * 1024
@@ -222,9 +187,72 @@ fn fl_write_shard(
   if wbuf.len() > 0 {
     out_file.write(wbuf.freeze()) ?? e => return Err("write tail ${sname}: ${e}")
   }
+  Ok(())
+}
+
+fn fl_write_shard(
+  fs: Fs,
+  out_dir: Str,
+  job: FuseShardJob,
+  align_to: Int,
+) -> Int ! Str uses (fs.read, fs.write) {
+  let sname = job.sname
+  let replaced = job.replaced
+  var real_tensors: List[safetensors.Tensor] = []
+  for t in job.tensors.sort_by(fn(x) { x.offset }) {
+    if t.name.starts_with("__pad_") { continue }
+    real_tensors.push(t)
+  }
+
+  var parts: List[Str] = []
+  if !job.metadata.is_empty() {
+    var kv: List[Str] = []
+    for (k, v) in job.metadata {
+      kv.push("${fl_json_quoted(k)}:${fl_json_quoted(v)}")
+    }
+    parts.push("\"__metadata__\":{${kv.join(",")}}")
+  }
+  var gaps: List[Int] = []
+  var pos = 0
+  var pads = 0
+  for t in real_tensors {
+    let gap = (align_to - pos % align_to) % align_to
+    if gap > 0 {
+      parts.push("\"__pad_${pads}\":{\"dtype\":\"U8\",\"shape\":[${gap}],\"data_offsets\":[${pos},${pos + gap}]}")
+      pads += 1
+      pos += gap
+    }
+    gaps.push(gap)
+    var dims: List[Str] = []
+    for d in t.shape { dims.push("${d}") }
+    parts.push("${fl_json_quoted(t.name)}:{\"dtype\":\"${t.dtype}\",\"shape\":[${dims.join(",")}],\"data_offsets\":[${pos},${pos + t.size}]}")
+    pos += t.size
+  }
+
+  var header = "{${parts.join(",")}}"
+  let fill = (align_to - (8 + header.len()) % align_to) % align_to
+  header = header + " ".repeat(fill)
+
+  let in_file = fs.open(job.src_path) ?? e => return Err("open ${sname}: ${e}")
+  let out_file = match fs.create("${out_dir}/${sname}") {
+    Ok(f) => f
+    Err(e) => {
+      let _ = in_file.close().ignore_err("close input shard")
+      return Err("create ${sname}: ${e}")
+    }
+  }
+  let res = fl_write_shard_io(in_file, out_file, sname, real_tensors, gaps, header, replaced)
   let _ = in_file.close().ignore_err("close input shard")
-  out_file.close() ?? e => return Err("close ${sname}: ${e}")
-  Ok(pads)
+  match res {
+    Err(e) => {
+      let _ = out_file.close().ignore_err("close output shard")
+      return Err(e)
+    }
+    Ok(_) => {
+      out_file.close() ?? e => return Err("close ${sname}: ${e}")
+      Ok(pads)
+    }
+  }
 }
 
 fn fl_f32_bytes(ad: safetensors.File, t: safetensors.Tensor) -> Bytes ! Str {
@@ -376,12 +404,24 @@ pub fn fuse_lora_dir(
 
   let src = metal_src(K_FUSE_LORA, "fuse_lora.metal", [])
   let k_q = mk_kernel(src, "fuse_affine_q")?
-  let k_q3d = mk_kernel(src, "fuse_affine_q_3d")?
-  let k_d = mk_kernel(src, "fuse_dense_w")?
+  let k_q3d = match mk_kernel(src, "fuse_affine_q_3d") {
+    Ok(k) => k
+    Err(e) => { mg.xg_free(k_q); return Err(e) }
+  }
+  let k_d = match mk_kernel(src, "fuse_dense_w") {
+    Ok(k) => k
+    Err(e) => { mg.xg_free(k_q); mg.xg_free(k_q3d); return Err(e) }
+  }
 
   let _ = fs.create_dir_all(out_dir).ignore_err("create fuse output dir")
 
-  let entries = fs.read_dir(model_dir) ?? e => return Err("read_dir ${model_dir}: ${e}")
+  let entries = match fs.read_dir(model_dir) {
+    Ok(v) => v
+    Err(e) => {
+      mg.xg_free(k_q); mg.xg_free(k_q3d); mg.xg_free(k_d)
+      return Err("read_dir ${model_dir}: ${e}")
+    }
+  }
   var shard_names: List[Str] = []
   var meta_names: List[Str] = []
   for e in entries {
@@ -404,8 +444,20 @@ pub fn fuse_lora_dir(
 
   // Copy non-weight metadata files (config.json, tokenizer.json, index, etc.).
   for name in meta_names {
-    let raw = fs.read("${model_dir}/${name}") ?? e => return Err("read ${name}: ${e}")
-    fs.write("${out_dir}/${name}", raw) ?? e => return Err("write ${name}: ${e}")
+    let raw = match fs.read("${model_dir}/${name}") {
+      Ok(r) => r
+      Err(e) => {
+        mg.xg_free(k_q); mg.xg_free(k_q3d); mg.xg_free(k_d)
+        return Err("read ${name}: ${e}")
+      }
+    }
+    match fs.write("${out_dir}/${name}", raw) {
+      Ok(_) => {}
+      Err(e) => {
+        mg.xg_free(k_q); mg.xg_free(k_q3d); mg.xg_free(k_d)
+        return Err("write ${name}: ${e}")
+      }
+    }
   }
 
   // Pipeline GPU fusion (1 batched command buffer per shard) with 2 concurrent shard writers
@@ -479,20 +531,50 @@ pub fn fuse_lora_dir(
           var exp_ids: List[Int] = []
           match ad.get("${lpref}.lora_experts") {
             Some(te) => {
-              let eb = ad.region(te).bytes(0, te.size)
-              let ev = eb.view[UInt32]()
-              if ev.len() != m_hot {
-                prod_err = "fuse-lora: lora_experts len mismatch for ${lpref}: ${ev.len()} vs ${m_hot}"; break
+              if te.dtype != "U32" && te.dtype != "I32" {
+                prod_err = "fuse-lora: lora_experts dtype must be U32 or I32 for ${lpref}, got ${te.dtype}"; break
               }
+              let eb = ad.region(te).bytes(0, te.size)
+              if eb.len() != m_hot * 4 {
+                prod_err = "fuse-lora: lora_experts len mismatch for ${lpref}: ${eb.len() / 4} vs ${m_hot}"; break
+              }
+              var seen: List[Bool] = []
+              for _ in 0..n_exp { seen.push(false) }
               var bad_eid = false
-              for idx_e in 0..m_hot {
-                let eid = Int(ev[idx_e])
-                if eid < 0 || eid >= n_exp {
-                  prod_err = "fuse-lora: expert id ${eid} out of range [0, ${n_exp}) for ${lpref}"
-                  bad_eid = true
-                  break
+              if te.dtype == "I32" {
+                let ev = eb.view[Int32]()
+                for idx_e in 0..m_hot {
+                  let eid = Int(ev[idx_e])
+                  if eid < 0 || eid >= n_exp {
+                    prod_err = "fuse-lora: expert id ${eid} out of range [0, ${n_exp}) for ${lpref}"
+                    bad_eid = true
+                    break
+                  }
+                  if seen[eid] {
+                    prod_err = "fuse-lora: duplicate expert id ${eid} for ${lpref}"
+                    bad_eid = true
+                    break
+                  }
+                  seen[eid] = true
+                  exp_ids.push(eid)
                 }
-                exp_ids.push(eid)
+              } else {
+                let ev = eb.view[UInt32]()
+                for idx_e in 0..m_hot {
+                  let eid = Int(ev[idx_e])
+                  if eid < 0 || eid >= n_exp {
+                    prod_err = "fuse-lora: expert id ${eid} out of range [0, ${n_exp}) for ${lpref}"
+                    bad_eid = true
+                    break
+                  }
+                  if seen[eid] {
+                    prod_err = "fuse-lora: duplicate expert id ${eid} for ${lpref}"
+                    bad_eid = true
+                    break
+                  }
+                  seen[eid] = true
+                  exp_ids.push(eid)
+                }
               }
               if bad_eid { break }
             }
@@ -536,6 +618,11 @@ pub fn fuse_lora_dir(
               let bw = mg.xg_buffer(w_raw)
               let bs = mg.xg_buffer(s_raw)
               let bbi = mg.xg_buffer(bi_raw)
+              if ba == 0 || blb == 0 || beids == 0 || bw == 0 || bs == 0 || bbi == 0 {
+                fl_free_handles([ba, blb, beids, bw, bs, bbi])
+                prod_err = "fuse-lora: GPU buffer alloc failed for ${pref}: ${mg.xg_last_error()}"
+                break
+              }
               pending.push(FusePending{w_name: t.name, s_name: ts.name, bi_name: tbias.name, bw: bw, bs: bs, bbi: bbi, ba: ba, blb: blb, beids: beids})
               dispatches.push(FuseDispatch{
                 kind: 1, bw: bw, bs: bs, bbi: bbi, ba: ba, blb: blb, beids: beids,
@@ -598,6 +685,11 @@ pub fn fuse_lora_dir(
             let bw = mg.xg_buffer(w_raw)
             let bs = mg.xg_buffer(s_raw)
             let bbi = mg.xg_buffer(bi_raw)
+            if ba == 0 || blb == 0 || bw == 0 || bs == 0 || bbi == 0 {
+              fl_free_handles([ba, blb, bw, bs, bbi])
+              prod_err = "fuse-lora: GPU buffer alloc failed for ${pref}: ${mg.xg_last_error()}"
+              break
+            }
             pending.push(FusePending{w_name: t.name, s_name: ts.name, bi_name: tbias.name, bw: bw, bs: bs, bbi: bbi, ba: ba, blb: blb, beids: 0})
             dispatches.push(FuseDispatch{
               kind: 0, bw: bw, bs: bs, bbi: bbi, ba: ba, blb: blb, beids: 0,
@@ -617,6 +709,11 @@ pub fn fuse_lora_dir(
             let ba = mg.xg_buffer(a_bytes)
             let blb = mg.xg_buffer(b_bytes)
             let bw = mg.xg_buffer(w_raw)
+            if ba == 0 || blb == 0 || bw == 0 {
+              fl_free_handles([ba, blb, bw])
+              prod_err = "fuse-lora: GPU buffer alloc failed for ${pref}: ${mg.xg_last_error()}"
+              break
+            }
             pending.push(FusePending{w_name: t.name, s_name: "", bi_name: "", bw: bw, bs: 0, bbi: 0, ba: ba, blb: blb, beids: 0})
             dispatches.push(FuseDispatch{
               kind: 2, bw: bw, bs: 0, bbi: 0, ba: ba, blb: blb, beids: 0,

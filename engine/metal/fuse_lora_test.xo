@@ -612,3 +612,73 @@ test "wave3 primitives: std/mmap + NdArray.from_mmap GPU upload and FP8 safetens
   expect(Float(dec_e5[2])) == 1024.0
   expect(Float(dec_e5[3])) == 57344.0
 }
+
+test "fuse-lora validates lora_experts dtype, negative I32 ids, duplicates, and repeated kernel reuse" {
+  let base_dir = "/tmp/xo_test_fuse_val_base"
+  let ad_bad_dtype = "/tmp/xo_test_fuse_val_dtype"
+  let ad_dup = "/tmp/xo_test_fuse_val_dup"
+  let ad_neg = "/tmp/xo_test_fuse_val_neg"
+  let out_dir = "/tmp/xo_test_fuse_val_out"
+  for d in [base_dir, ad_bad_dtype, ad_dup, ad_neg, out_dir] {
+    let _ = os.fs.remove_all(d).ignore_err("clean dir")
+    os.fs.create_dir_all(d)?
+  }
+  defer {
+    for d in [base_dir, ad_bad_dtype, ad_dup, ad_neg, out_dir] {
+      let _ = os.fs.remove_all(d).ignore_err("clean dir")
+    }
+  }
+
+  let n_exp = 4
+  let m_hot = 2
+  let d_out = 8
+  let d_in = 64
+  let gs = 64
+  let rank = 2
+  var w_all: List[Float] = []
+  for i in 0..(n_exp * d_out * d_in) {
+    w_all.push(Float((i % 19) - 9) * 0.05)
+  }
+  let (wq, sq, bq) = fl_test_quantize_affine(w_all, n_exp * d_out, d_in, 4, gs)
+  fl_test_write_sf(os.fs, "${base_dir}/model.safetensors", [
+    ("model.layers.0.mlp.switch_mlp.down_proj.weight", "U32", [n_exp, d_out, d_in / 8], wq),
+    ("model.layers.0.mlp.switch_mlp.down_proj.scales", "BF16", [n_exp, d_out, 1], sq),
+    ("model.layers.0.mlp.switch_mlp.down_proj.biases", "BF16", [n_exp, d_out, 1], bq),
+  ])?
+  let la = det_floats(m_hot * d_in * rank, 11, 0.1)
+  let lb = det_floats(m_hot * rank * d_out, 12, 0.1)
+  let cfg_txt = "{\"lora_parameters\":{\"rank\":2,\"alpha\":2.0,\"scale\":1.0}}\n".bytes()
+
+  // 1. Bad dtype F32 for lora_experts
+  os.fs.write("${ad_bad_dtype}/adapter_config.json", cfg_txt)?
+  fl_test_write_sf(os.fs, "${ad_bad_dtype}/adapters.safetensors", [
+    ("model.layers.0.mlp.switch_mlp.down_proj.lora_a", "F32", [m_hot, d_in, rank], f32_to_bytes(la)),
+    ("model.layers.0.mlp.switch_mlp.down_proj.lora_b", "F32", [m_hot, rank, d_out], f32_to_bytes(lb)),
+    ("model.layers.0.mlp.switch_mlp.down_proj.lora_experts", "F32", [m_hot], f32_to_bytes([0.0, 1.0])),
+  ])?
+  let r_dtype = fuse_lora_dir(os.fs, base_dir, ad_bad_dtype, "${out_dir}/1", 0.0, 64)
+  expect(r_dtype.is_err()) == true
+
+  // 2. Duplicate expert id
+  os.fs.write("${ad_dup}/adapter_config.json", cfg_txt)?
+  fl_test_write_sf(os.fs, "${ad_dup}/adapters.safetensors", [
+    ("model.layers.0.mlp.switch_mlp.down_proj.lora_a", "F32", [m_hot, d_in, rank], f32_to_bytes(la)),
+    ("model.layers.0.mlp.switch_mlp.down_proj.lora_b", "F32", [m_hot, rank, d_out], f32_to_bytes(lb)),
+    ("model.layers.0.mlp.switch_mlp.down_proj.lora_experts", "U32", [m_hot], u32_to_bytes([2, 2])),
+  ])?
+  let r_dup = fuse_lora_dir(os.fs, base_dir, ad_dup, "${out_dir}/2", 0.0, 64)
+  expect(r_dup.is_err()) == true
+
+  // 3. Negative I32 expert id (-1 encoded as 0xFFFFFFFF in I32)
+  os.fs.write("${ad_neg}/adapter_config.json", cfg_txt)?
+  var neg_bb = BytesBuilder.with_capacity(8)
+  neg_bb.write_le(4294967295, 4)
+  neg_bb.write_le(1, 4)
+  fl_test_write_sf(os.fs, "${ad_neg}/adapters.safetensors", [
+    ("model.layers.0.mlp.switch_mlp.down_proj.lora_a", "F32", [m_hot, d_in, rank], f32_to_bytes(la)),
+    ("model.layers.0.mlp.switch_mlp.down_proj.lora_b", "F32", [m_hot, rank, d_out], f32_to_bytes(lb)),
+    ("model.layers.0.mlp.switch_mlp.down_proj.lora_experts", "I32", [m_hot], neg_bb.freeze()),
+  ])?
+  let r_neg = fuse_lora_dir(os.fs, base_dir, ad_neg, "${out_dir}/3", 0.0, 64)
+  expect(r_neg.is_err()) == true
+}

@@ -343,3 +343,33 @@ test "GPU Q4 fast_sft defaults false and matches FP32 SFT loss and gradients on 
     expect(max_abs_diff(gb_fp, gb_fs) < 0.02) == true
   }
 }
+
+test "GPU Q4 trainer lazy s_x_ref allocation, q4_emb_fwd Q8/Q5 guard, and .free() teardown" {
+  var m = make_tiny_q4_hybrid_model(true, true, false)?
+  // Lazy s_x_ref: 0 initially and stays 0 when kl_beta == 0.0
+  expect(m.s_x_ref) == 0
+  let ids = [1, 3, 5, 2]
+  let targets = [3, 5, 2, 7]
+  let mask = [0.0, 1.0, 1.0, 1.0]
+  m.zero_grads()
+  let (_ce0, kl0) = m.backward_sft_kl(ids, targets, mask, 1.0, 0.0)?
+  expect(kl0) == 0.0
+  expect(m.s_x_ref) == 0
+
+  // First positive kl_beta lazily allocates s_x_ref and computes non-negative KL
+  let (_ce1, kl1) = m.backward_sft_kl(ids, targets, mask, 1.0, 0.1)?
+  expect(m.s_x_ref != 0) == true
+  expect(mg.xg_len(m.s_x_ref)) == m.max_t * m.cfg.hidden * 4
+  expect(kl1 >= 0.0) == true
+
+  // q4_emb_fwd returns Err cleanly for unhandled Q8/Q5 without ple_host
+  let dummy = mg.xg_alloc(64)
+  let emb_q8_err = q4_emb_fwd(m.fks, m.qks, m.s_ids, Q4Weight.Q8(w: dummy, scales: dummy, biases: dummy), m.s_emb, 2, 16)
+  expect(emb_q8_err.is_err()) == true
+  mg.xg_free(dummy)
+
+  let before_free = mg.xg_live()
+  m.free()
+  let after_free = mg.xg_live()
+  expect(after_free < before_free) == true
+}
