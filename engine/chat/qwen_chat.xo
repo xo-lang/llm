@@ -290,9 +290,161 @@ fn qc_value(raw: Str) -> json.Value {
   json.Value.Str(raw)
 }
 
+fn qc_find_from(s: Str, needle: Str, from: Int) -> Int? {
+  if from < 0 || from >= s.len() || needle.len() == 0 {
+    return None
+  }
+  match s[from..s.len()].find(needle) {
+    Some(off) => Some(from + off)
+    None => None
+  }
+}
+
+fn qc_last_find(s: Str, needle: Str) -> Int? {
+  var last: Int? = None
+  var pos = 0
+  while pos < s.len() {
+    match qc_find_from(s, needle, pos) {
+      Some(idx) => {
+        last = Some(idx)
+        pos = idx + needle.len()
+      }
+      None => break
+    }
+  }
+  last
+}
+
+/// Find the balanced closing tag matching an already-opened `open_tag` (depth starts at 1).
+fn qc_find_balanced_close(s: Str, open_tag: Str, close_tag: Str) -> Int? {
+  var depth = 1
+  var pos = 0
+  while pos < s.len() {
+    let next_open = qc_find_from(s, open_tag, pos)
+    let next_close = qc_find_from(s, close_tag, pos)
+    match next_close {
+      None => return None
+      Some(c_idx) => {
+        match next_open {
+          Some(o_idx) => {
+            if o_idx < c_idx {
+              depth = depth + 1
+              pos = o_idx + open_tag.len()
+              continue
+            }
+          }
+          None => {}
+        }
+        depth = depth - 1
+        if depth == 0 {
+          return Some(c_idx)
+        }
+        pos = c_idx + close_tag.len()
+      }
+    }
+  }
+  None
+}
+
+/// Find the structural `</parameter>` closing a `<parameter=KEY>` value inside `body`,
+/// tracking nested `<parameter=`/`</parameter>` depth AND requiring the closing tag to be
+/// followed by `<parameter=` or end-of-body so literal XML tags inside Write/Edit/Bash code
+/// strings never truncate the tool call.
+fn qc_find_param_close(vb: Str) -> Int? {
+  var depth = 1
+  var pos = 0
+  var fallback_close: Int? = None
+  while pos < vb.len() {
+    let next_open = qc_find_from(vb, "<parameter=", pos)
+    let next_close = qc_find_from(vb, "</parameter>", pos)
+    match next_close {
+      None => return fallback_close
+      Some(c_idx) => {
+        match next_open {
+          Some(o_idx) => {
+            if o_idx < c_idx {
+              depth = depth + 1
+              pos = o_idx + "<parameter=".len()
+              continue
+            }
+          }
+          None => {}
+        }
+        if depth > 1 {
+          depth = depth - 1
+          pos = c_idx + "</parameter>".len()
+          continue
+        }
+        // depth == 1: check if this `</parameter>` is structurally followed by `<parameter=` or EOF.
+        let after = vb[c_idx + "</parameter>".len()..vb.len()].trim_start()
+        if after == "" || after.starts_with("<parameter=") {
+          return Some(c_idx)
+        }
+        // Otherwise likely an unbalanced literal `</parameter>` inside code: remember as fallback and keep scanning.
+        if fallback_close.is_none() {
+          fallback_close = Some(c_idx)
+        }
+        pos = c_idx + "</parameter>".len()
+      }
+    }
+  }
+  fallback_close
+}
+
+fn qc_parse_params(body: Str) -> List[(Str, json.Value)] {
+  var args: List[(Str, json.Value)] = []
+  var pr = body
+  while true {
+    match pr.find("<parameter=") {
+      Some(p0) => {
+        let pb = pr[p0 + "<parameter=".len()..pr.len()]
+        let gt = pb.find(">") ?? pb.len()
+        let key = pb[0..gt].trim()
+        let vb = if gt < pb.len() { pb[gt + 1..pb.len()] } else { "" }
+        let (val, more) = match qc_find_param_close(vb) {
+          Some(e) => (vb[0..e], vb[e + "</parameter>".len()..vb.len()])
+          None => (vb, "")
+        }
+        args.push((key, qc_value(val.trim_prefix("\n").trim_suffix("\n"))))
+        pr = more
+      }
+      None => break
+    }
+  }
+  args
+}
+
+/// Parse a single `<function=NAME>...</function>` call from inside a token-delimited
+/// `<tool_call>...</tool_call>` block, using the LAST `</function>` so embedded XML
+/// `<function=...></function>` strings inside code payloads never split the outer call.
+fn qwen_coder_single_call(inner: Str) -> Reply {
+  match inner.find("<function=") {
+    Some(f0) => {
+      let pre = inner[0..f0].trim_suffix("\n").trim_suffix("<tool_call>")
+      let fb = inner[f0 + "<function=".len()..inner.len()]
+      let (body, tail) = match qc_last_find(fb, "</function>") {
+        Some(e) => (fb[0..e], fb[e + "</function>".len()..fb.len()])
+        None => (fb, "")
+      }
+      let (name, param_body) = match body.find(">") {
+        Some(g) => (body[0..g].trim(), body[g + 1..body.len()])
+        None => ("", "")
+      }
+      var calls: List[Call] = []
+      if name != "" {
+        let args = qc_parse_params(param_body)
+        calls.push(Call{name: name, args: json.Value.Object(fields: args)})
+      }
+      let extra = (pre + tail.trim_prefix("\n").trim_prefix("</tool_call>")).replace("<tool_call>", "").replace("</tool_call>", "").trim()
+      Reply{text: extra, calls: calls}
+    }
+    None => Reply{text: inner.trim(), calls: []}
+  }
+}
+
 // (the model often leaves the opening <tool_call> out and writes
 // <function=...> ... </function></tool_call>: a call is found by its
-// <function= and ends at </function>)
+// <function= and ends at the balanced matching </function>)
 fn qwen_coder_reply(raw: Str) -> Reply {
   var calls: List[Call] = []
   var text = StrBuilder.new()
@@ -302,34 +454,19 @@ fn qwen_coder_reply(raw: Str) -> Reply {
       Some(f0) => {
         text.write(rest[0..f0].trim_suffix("\n").trim_suffix("<tool_call>"))
         let fb = rest[f0 + "<function=".len()..rest.len()]
-        let (body, tail) = match fb.find("</function>") {
+        let (body, tail) = match qc_find_balanced_close(fb, "<function=", "</function>") {
           Some(e) => (fb[0..e], fb[e + "</function>".len()..fb.len()])
-          None => (fb, "")
-        }
-        let name = match body.find(">") {
-          Some(g) => body[0..g].trim()
-          None => ""
-        }
-        var args: List[(Str, json.Value)] = []
-        var pr = body
-        while true {
-          match pr.find("<parameter=") {
-            Some(p0) => {
-              let pb = pr[p0 + "<parameter=".len()..pr.len()]
-              let gt = pb.find(">") ?? pb.len()
-              let key = pb[0..gt].trim()
-              let vb = if gt < pb.len() { pb[gt + 1..pb.len()] } else { "" }
-              let (val, more) = match vb.find("</parameter>") {
-                Some(e) => (vb[0..e], vb[e + "</parameter>".len()..vb.len()])
-                None => (vb, "")
-              }
-              args.push((key, qc_value(val.trim_prefix("\n").trim_suffix("\n"))))
-              pr = more
-            }
-            None => break
+          None => match qc_last_find(fb, "</function>") {
+            Some(e) => (fb[0..e], fb[e + "</function>".len()..fb.len()])
+            None => (fb, "")
           }
         }
+        let (name, param_body) = match body.find(">") {
+          Some(g) => (body[0..g].trim(), body[g + 1..body.len()])
+          None => ("", "")
+        }
         if name != "" {
+          let args = qc_parse_params(param_body)
           calls.push(Call{name: name, args: json.Value.Object(fields: args)})
         }
         rest = tail.trim_prefix("\n").trim_prefix("</tool_call>")
@@ -742,11 +879,20 @@ pub fn qwen4_view_ids(tk: Tokenizer, ids: List[Int]) -> InkReply {
   while i < n {
     if id_tc_open >= 0 && ids[i] == id_tc_open {
       var j = i + 1
-      while j < n && (id_tc_close < 0 || ids[j] != id_tc_close) {
+      var tc_depth = 1
+      while j < n {
+        if ids[j] == id_tc_open {
+          tc_depth = tc_depth + 1
+        } else if id_tc_close >= 0 && ids[j] == id_tc_close {
+          tc_depth = tc_depth - 1
+          if tc_depth == 0 {
+            break
+          }
+        }
         j = j + 1
       }
       let inner = tk.decode_bytes(ids[i + 1..j]).to_str_lossy()
-      let parsed = qwen_coder_reply(inner)
+      let parsed = qwen_coder_single_call(inner)
       if !parsed.calls.is_empty() {
         for c in parsed.calls {
           calls.push(c)
