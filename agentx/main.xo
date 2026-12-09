@@ -12,7 +12,7 @@ use std/json
 fn usage(os: Os) uses stdio {
   os.stdio.println("xo-agentx: Ambient-native composable coding agent harness")
   os.stdio.println("Usage:")
-  os.stdio.println("  xo-agentx chat [--workspace DIR] [--profile FILE] [--session ID] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
+  os.stdio.println("  xo-agentx chat [--workspace DIR] [--profile FILE] [--resume|--session ID] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  xo-agentx run [--workspace DIR] [--profile FILE] [--session ID] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
   os.stdio.println("  xo-agentx daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD]")
   os.stdio.println("  xo-agentx plugins [--workspace DIR] [--profile FILE] [--mode edit|plan] [--mcp NAME=CMD] [--plugin NAME=CMD]")
@@ -85,7 +85,7 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
       let pv = flag_val(args, i)
       if pv != "" { p.profile_paths.push(pv) }
       i = i + 2
-    } else if a == "--session" {
+    } else if a == "--session" || a == "--resume" {
       p.session_id = flag_val(args, i)
       i = i + 2
     } else if a == "--addr" {
@@ -475,6 +475,17 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
   })
 }
 
+fn print_resume_hint(os: Os, pal: CliPalette, sid: Str) uses stdio {
+  if pal.ansi {
+    let dim = "\x1b[38;2;128;122;114m"
+    os.stdio.eprintln("\n${dim}Resume this session with:${pal.reset}")
+    os.stdio.eprintln("${dim}xo-agentx chat --resume ${sid}${pal.reset}")
+  } else {
+    os.stdio.eprintln("\nResume this session with:")
+    os.stdio.eprintln("xo-agentx chat --resume ${sid}")
+  }
+}
+
 fn tui_plugin_enabled(rt: ambient.Ambient) -> Bool uses sync {
   match rt.get_service("ui:cli_tui") {
     Some(v) => ambient.get_bool(v, "enabled", false)
@@ -744,6 +755,8 @@ fn run_chat_tui(
     })
 
     // Main keyboard loop reads raw bytes and updates the pinned composer live.
+    let default_line2 = "Ctrl-C stop · /rewind · /plugins · /profile · /quit"
+    var last_ctrlc_ms = 0
     while true {
       let maybe_bs = os.stdio.read_bytes(64) ?? _ => None
       let bs = match maybe_bs {
@@ -789,15 +802,26 @@ fn run_chat_tui(
           KeyEvent.CtrlC => {
             if busy.get() {
               let _ = st.cancel_session(sid)
+              last_ctrlc_ms = 0
               tui.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
             } else if !tui.editor_is_empty() {
               tui.clear_editor(os.stdio, pal)
+              last_ctrlc_ms = 0
             } else {
-              should_quit = true
-              break
+              let now = os.clock.now().unix_millis()
+              if last_ctrlc_ms > 0 && now - last_ctrlc_ms <= 2500 {
+                should_quit = true
+                break
+              }
+              last_ctrlc_ms = now
+              tui.set_status_line2(os.stdio, pal, "ctrl+c again to exit")
             }
           }
           KeyEvent.ShiftTab => {
+            if last_ctrlc_ms > 0 {
+              last_ctrlc_ms = 0
+              tui.set_status_line2(os.stdio, pal, default_line2)
+            }
             let cur_m = rt.get_label("mode") ?? "edit"
             let next_m = if cur_m == "edit" { "plan" } else { "edit" }
             rt.set_label("mode", next_m)
@@ -824,6 +848,10 @@ fn run_chat_tui(
             }
           }
           _ => {
+            if last_ctrlc_ms > 0 {
+              last_ctrlc_ms = 0
+              tui.set_status_line2(os.stdio, pal, default_line2)
+            }
             match tui.apply_key(os.stdio, pal, k) {
               Some(line) => {
                 let tr = line.trim()
@@ -849,9 +877,11 @@ fn run_chat_tui(
     prompt_ch.close()
   }
 
+  let _ = st.persist_session_file(os.fs, sid).ignore_err("persist on exit")
+  let p_exit = active_cli_palette(rt)
   tui.stop(os.stdio)
   let _ = os.stdio.raw_input(false)
-  os.stdio.eprintln("[agentx] saved session ${sid} (resume with --session ${sid})")
+  print_resume_hint(os, p_exit, sid)
   0
 }
 
@@ -921,7 +951,8 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
       }
       if raw_ln == "" { continue }
       if raw_ln == "/quit" || raw_ln == "/exit" {
-        os.stdio.eprintln("[agentx] saved session ${sid} (resume with --session ${sid})")
+        let _ = st.persist_session_file(os.fs, sid).ignore_err("persist on exit")
+        print_resume_hint(os, pal, sid)
         break
       }
       if raw_ln == "/plan" || raw_ln == "/edit" {
