@@ -1,0 +1,73 @@
+// Unit tests for Ambient plugin-driven Web UI, Claude theme hot-swapping,
+// workspace file sidebar endpoints, CLI ANSI theme slot, and SSE/events API.
+use github.com/xo-lang/ambient
+use std/http
+use std/testing
+
+test "Web UI composes Claude theme + file sidebar and hot-reverts when disabled via POST /profile" uses (clock, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = "/tmp/agentx_ui_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(ws)?
+    o.fs.write("${ws}/hello.xo", "fn main() {}\n".bytes())?
+
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let bridge = new_os_bridge()
+    let ctrl = new_profile_controller(builtin_plugin_factories(st, bridge), [default_profile_layer()])
+    let _ = ctrl.reconcile_current(rt) ?? e => fault(e)
+    let jobs: Chan[WorkJob] = Chan.new(4)
+    let cfg = AgentxConfig{workspace: ws, model: "subconscious/deepseek-v4.1-flash-marathon", api_format: "responses"}
+    let r = build_daemon_router(o, rt, st, cfg, jobs, Some(ctrl))
+
+    // 1. Default profile has ui.theme.claude + ui.sidebar.files + ui.cli.claude active!
+    let html1 = r.call(http.new_request("GET", "http://x/", {}, b""))
+    expect(html1.status) == 200
+    let body1 = html1.body.to_str_lossy()
+    expect(body1.contains("AgentX · Claude Style")) == true
+    expect(body1.contains("#D97757")) == true
+    expect(body1.contains("subconscious/deepseek-v4.1-flash-marathon")) == true
+
+    let m1 = r.call(http.new_request("GET", "http://x/ui/manifest", {}, b""))
+    expect(m1.status) == 200
+    expect(m1.body.to_str_lossy().contains("\"name\":\"claude\"")) == true
+    expect(m1.body.to_str_lossy().contains("\"kind\":\"workspace_files\"")) == true
+    expect(active_cli_palette(rt).accent != "") == true
+
+    // 2. Workspace files API lists files and blocks traversal outside workspace.
+    let fl = r.call(http.new_request("GET", "http://x/workspace/files", {}, b""))
+    expect(fl.status) == 200
+    expect(fl.body.to_str_lossy().contains("hello.xo")) == true
+
+    let fc = r.call(http.new_request("GET", "http://x/workspace/file?path=hello.xo", {}, b""))
+    expect(fc.status) == 200
+    expect(fc.body.to_str_lossy().contains("fn main()")) == true
+
+    let esc = r.call(http.new_request("GET", "http://x/workspace/file?path=../../etc/passwd", {}, b""))
+    expect(esc.status) == 403
+
+    // 3. Hot-disable ui.theme.claude, ui.sidebar.files, and ui.cli.claude via POST /profile!
+    let off = r.call(http.new_request("POST", "http://x/profile", {}, "{\"plugins\":[{\"name\":\"ui.theme.claude\",\"enabled\":false},{\"name\":\"ui.sidebar.files\",\"enabled\":false},{\"name\":\"ui.cli.claude\",\"enabled\":false}]}".bytes()))
+    expect(off.status) == 200
+
+    let m2 = r.call(http.new_request("GET", "http://x/ui/manifest", {}, b""))
+    expect(m2.body.to_str_lossy().contains("\"name\":\"default\"")) == true
+    expect(m2.body.to_str_lossy().contains("\"panels\":[]")) == true
+    expect(active_cli_palette(rt).accent) == ""
+
+    let html2 = r.call(http.new_request("GET", "http://x/", {}, b""))
+    expect(html2.body.to_str_lossy().contains("#D97757")) == false
+
+    // 4. Session events JSON endpoint returns pushed events.
+    let s = st.create_session(o.clock, ws, "edit")
+    st.push_event(o.clock, s.id, "user", 1, "hello")
+    let evs = r.call(http.new_request("GET", "http://x/sessions/${s.id}/events?after=0", {}, b""))
+    expect(evs.status) == 200
+    expect(evs.body.to_str_lossy().contains("\"hello\"")) == true
+
+    rt.shutdown()
+    bridge.stop()
+    let _ = o.fs.remove_all(ws).ignore_err("cleanup ui test ws")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

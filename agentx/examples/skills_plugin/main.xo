@@ -1,0 +1,161 @@
+// Standalone out-of-process Ambient stdio plugin demo (`agentx-plugin-skills`).
+//
+// Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout and contributes:
+//   1. `ui:panel:skills`        -> adds a "Skills" sidebar panel to agentx's Web UI
+//   2. `tool_schema:ListSkills` -> registers the `ListSkills` tool for the LLM
+//   3. `tool:ListSkills`        -> lists markdown skills from `.agentx/skills` or built-in tips
+//   4. `before_turn` hook       -> injects a concise skill hint on turn 1
+//
+// Build: xo build -o ../../../bin/agentx-plugin-skills .
+// Run:   ./bin/xo-agentx daemon --plugin "skills=./bin/agentx-plugin-skills"
+use std/json
+use std/path
+
+fn jstr(s: Str) -> json.Value { json.Value.Str(s: s) }
+fn jint(n: Int) -> json.Value { json.Value.Int(n: n) }
+fn jbool(b: Bool) -> json.Value { json.Value.Bool(b: b) }
+fn jobj(fs: List[(Str, json.Value)]) -> json.Value { json.Value.Object(fields: fs) }
+fn jlist(xs: List[json.Value]) -> json.Value { json.Value.List(items: xs) }
+
+fn get_str(v: json.Value, k: Str) -> Str {
+  match v.get(k) {
+    Some(json.Value.Str(s)) => s
+    _ => ""
+  }
+}
+
+fn get_int(v: json.Value, k: Str, def: Int) -> Int {
+  match v.get(k) {
+    Some(json.Value.Int(n)) => n
+    _ => def
+  }
+}
+
+fn collect_skills(fs: Fs, cwd: Str) -> List[(Str, Str)] uses fs.read {
+  var out: List[(Str, Str)] = [
+    ("surgical-edits", "Read target files first, make minimal surgical edits, and run the project's test suite before finishing."),
+    ("xo-hygiene", "Verify with XO_WARNINGS=all xo check and xo test --real; avoid unchecked casts and handle every Result explicitly."),
+  ]
+  let sdir = path.join(path.join(cwd, ".agentx"), "skills")
+  match fs.read_dir(sdir) {
+    Ok(entries) => {
+      for ent in entries {
+        if !ent.is_dir && ent.name.ends_with(".md") {
+          let full = path.join(sdir, ent.name)
+          let body = fs.read_text(full) ?? _ => ""
+          if body.trim() != "" {
+            out.push((ent.name[0..ent.name.len() - 3], body.trim()))
+          }
+        }
+      }
+    }
+    Err(_) => {}
+  }
+  out
+}
+
+fn build_manifest(fs: Fs, cwd: Str) -> json.Value uses fs.read {
+  let skills = collect_skills(fs, cwd)
+  var items_html = "<div style=\"color:var(--muted);margin-bottom:8px;\">Loaded via external Ambient stdio plugin (" + "${skills.len()}" + " skills):</div>"
+  for (name, desc) in skills {
+    items_html = items_html + "<div class=\"card\" style=\"margin-bottom:8px;\"><strong>" + name + "</strong><div style=\"color:var(--muted);margin-top:4px;font-size:12px;\">" + desc + "</div></div>"
+  }
+  jobj([
+    ("values", jlist([
+      jobj([
+        ("name", jstr("ui:panel:skills")),
+        ("priority", jint(20)),
+        ("value", jobj([
+          ("id", jstr("skills")),
+          ("title", jstr("Skills")),
+          ("placement", jstr("right")),
+          ("kind", jstr("custom_html")),
+          ("html", jstr(items_html)),
+        ])),
+      ]),
+      jobj([
+        ("name", jstr("tool_schema:ListSkills")),
+        ("priority", jint(10)),
+        ("value", jobj([
+          ("name", jstr("ListSkills")),
+          ("description", jstr("List active workspace and built-in agent skills provided by the external skills stdio plugin.")),
+          ("input_schema", jobj([("type", jstr("object")), ("properties", jobj([]))])),
+          ("read_only", jbool(true)),
+        ])),
+      ]),
+    ])),
+    ("services", jlist([
+      jobj([("name", jstr("tool:ListSkills")), ("priority", jint(10))]),
+    ])),
+    ("hooks", jlist([
+      jobj([("hook", jstr("before_turn")), ("priority", jint(20))]),
+    ])),
+    ("events", jlist([])),
+    ("meta", jobj([("version", jstr("0.1.0")), ("kind", jstr("skills_manager"))])),
+  ])
+}
+
+fn rpc_ok(id: Int, result: json.Value) -> Str {
+  jobj([("jsonrpc", jstr("2.0")), ("id", jint(id)), ("result", result)]).encode()
+}
+
+fn rpc_err(id: Int, msg: Str) -> Str {
+  jobj([("jsonrpc", jstr("2.0")), ("id", jint(id)), ("error", jobj([("code", jint(-32000)), ("message", jstr(msg))]))]).encode()
+}
+
+pub fn main(os: Os) -> Int uses (fs.read, stdio) {
+  let cwd = "."
+  while true {
+    let maybe = os.stdio.read_line() ?? _ => None
+    let line = match maybe {
+      Some(s) => s.trim()
+      None => break
+    }
+    if line == "" { continue }
+    let v = json.parse_value(line) ?? _ => continue
+    let method = get_str(v, "method")
+    if method == "ambient/shutdown" {
+      break
+    }
+    let id = get_int(v, "id", 0)
+    if id == 0 { continue }
+    let params = v.get("params") ?? jobj([])
+    if method == "ambient/manifest" {
+      os.stdio.println(rpc_ok(id, build_manifest(os.fs, cwd)))
+    } else if method == "ambient/service" {
+      let sname = get_str(params, "name")
+      if sname == "tool:ListSkills" {
+        let skills = collect_skills(os.fs, cwd)
+        var lines: List[Str] = []
+        for (k, d) in skills { lines.push("- ${k}: ${d}") }
+        os.stdio.println(rpc_ok(id, jobj([("text", jstr(lines.join("\n")))])))
+      } else {
+        os.stdio.println(rpc_err(id, "unknown service: ${sname}"))
+      }
+    } else if method == "ambient/hook" {
+      let hook = get_str(params, "hook")
+      let val = params.get("value") ?? jobj([])
+      if hook == "before_turn" && get_int(val, "turn", 0) == 1 {
+        let prev = get_str(val, "reminder")
+        let hint = "[skills plugin active: call ListSkills if you need workspace conventions]"
+        let merged = if prev != "" { "${prev}\n${hint}" } else { hint }
+        var out_fs: List[(Str, json.Value)] = []
+        match val {
+          json.Value.Object(fs_list) => {
+            for (k, fv) in fs_list {
+              if k != "reminder" { out_fs.push((k, fv)) }
+            }
+          }
+          _ => {}
+        }
+        out_fs.push(("reminder", jstr(merged)))
+        os.stdio.println(rpc_ok(id, jobj(out_fs)))
+      } else {
+        os.stdio.println(rpc_ok(id, val))
+      }
+    } else {
+      os.stdio.println(rpc_err(id, "unknown method: ${method}"))
+    }
+  }
+  0
+}

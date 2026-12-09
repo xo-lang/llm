@@ -24,8 +24,43 @@ pub fn build_daemon_router(
   st: SessionStore,
   cfg: AgentxConfig,
   jobs: Chan[WorkJob],
+  prof_ctrl: ProfileController? = None,
 ) -> http.Router uses (clock, fs, sync) {
   var r = http.router()
+
+  r.handle("GET /", fn(_req: http.Request) -> http.Response ! Str {
+    let html = render_web_ui_html(rt, cfg)
+    Ok(http.text(200, html).with_header("Content-Type", "text/html; charset=utf-8"))
+  })
+
+  r.handle("GET /ui/manifest", fn(_req: http.Request) -> http.Response ! Str {
+    Ok(json_resp(200, compose_ui_manifest(rt, cfg).encode()))
+  })
+
+  r.handle("GET /workspace/files", fn(_req: http.Request) -> http.Response ! Str {
+    var files: List[Str] = []
+    let root = canonicalize_path(os.fs, cfg.workspace)
+    walk_files(os.fs, root, root, files, 400)
+    var vals: List[json.Value] = []
+    for f in files.sort() { vals.push(ambient.jstr(f)) }
+    Ok(json_resp(200, ambient.jobj([("workspace", ambient.jstr(cfg.workspace)), ("files", ambient.jlist(vals))]).encode()))
+  })
+
+  r.handle("GET /workspace/file", fn(req: http.Request) -> http.Response ! Str {
+    let rel = (req.query("path") ?? "").trim()
+    if rel == "" {
+      return Ok(json_err(400, "missing query param 'path'"))
+    }
+    let abs_p = match resolve_safe_path(os.fs, cfg.workspace, rel) {
+      Ok(p) => p
+      Err(e) => return Ok(json_err(403, e))
+    }
+    let txt = match os.fs.read_text(abs_p) {
+      Ok(s) => truncate_head_tail(s, 131072)
+      Err(e) => return Ok(json_err(404, "read failed: ${e}"))
+    }
+    Ok(json_resp(200, ambient.jobj([("path", ambient.jstr(rel)), ("content", ambient.jstr(txt))]).encode()))
+  })
 
   r.handle("GET /health", fn(_req: http.Request) -> http.Response ! Str {
     let tools = active_tool_defs(rt)
@@ -41,6 +76,44 @@ pub fn build_daemon_router(
 
   r.handle("GET /plugins", fn(_req: http.Request) -> http.Response ! Str {
     Ok(json_resp(200, json.encode_str(rt.status())))
+  })
+
+  r.handle("GET /profile", fn(_req: http.Request) -> http.Response ! Str {
+    match prof_ctrl {
+      Some(pc) => Ok(json_resp(200, pc.snapshot_json().encode()))
+      None => Ok(json_resp(200, ambient.jobj([("plugins", ambient.jlist([])), ("available_plugins", ambient.jlist([]))]).encode()))
+    }
+  })
+
+  r.handle("POST /profile", fn(req: http.Request) -> http.Response ! Str {
+    let pc = match prof_ctrl {
+      Some(c) => c
+      None => return Ok(json_err(400, "profile controller not attached"))
+    }
+    let raw = req.body.to_str_lossy()
+    let v = json.parse_value(raw) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    var rows: List[ambient.PluginRow] = []
+    match v.get("plugins") {
+      Some(_) => {
+        let layer = ambient.parse_profile_layer("http-patch", raw) ?? e => return Ok(json_err(400, e))
+        rows = layer.rows
+      }
+      None => {
+        let name = ambient.get_str(v, "name").trim()
+        if name == "" {
+          return Ok(json_err(400, "expected 'plugins' array or single plugin 'name'"))
+        }
+        rows.push(ambient.PluginRow{
+          name: name,
+          enabled: ambient.get_bool(v, "enabled", true),
+          config: v.get("config") ?? ambient.jobj([]),
+        })
+      }
+    }
+    match pc.apply_patch(rt, "http", rows) {
+      Ok(rep) => Ok(json_resp(200, json.encode_str(rep)))
+      Err(e) => Ok(json_err(400, e))
+    }
   })
 
   r.handle("POST /mode", fn(req: http.Request) -> http.Response ! Str {
@@ -82,6 +155,58 @@ pub fn build_daemon_router(
     }
   })
 
+  r.handle("GET /sessions/{id}/events", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let after = Int.parse(req.query("after") ?? "0") ?? 0
+    match st.events_after(sid, after) {
+      Some((evs, status)) => {
+        var ev_vals: List[json.Value] = []
+        for ev in evs {
+          ev_vals.push(json.parse_value(json.encode_str(ev)) ?? _ => ambient.jobj([]))
+        }
+        Ok(json_resp(200, ambient.jobj([("status", ambient.jstr(status)), ("events", ambient.jlist(ev_vals))]).encode()))
+      }
+      None => Ok(json_err(404, "session not found: ${sid}"))
+    }
+  })
+
+  r.handle("GET /sessions/{id}/stream", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    if st.get_session(sid).is_none() {
+      return Ok(json_err(404, "session not found: ${sid}"))
+    }
+    let start_after = Int.parse(req.query("after") ?? "0") ?? 0
+    Ok(http.stream(200, fn(w) -> () ! IoErr {
+      w.set_header("Content-Type", "text/event-stream")
+      w.set_header("Cache-Control", "no-cache")
+      var cursor = start_after
+      var idle_ticks = 0
+      while true {
+        match st.events_after(sid, cursor) {
+          Some((evs, _)) => {
+            if !evs.is_empty() {
+              idle_ticks = 0
+              for ev in evs {
+                if ev.seq > cursor { cursor = ev.seq }
+                let line = "data: ${json.encode_str(ev)}\n\n"
+                let _ = w.write(line.bytes())?
+              }
+            } else {
+              idle_ticks = idle_ticks + 1
+              if idle_ticks >= 150 {
+                idle_ticks = 0
+                let _ = w.write(": ping\n\n".bytes())?
+              }
+            }
+          }
+          None => break
+        }
+        os.clock.sleep(80ms)
+      }
+      Ok(())
+    }))
+  })
+
   r.handle("POST /sessions/{id}/messages", fn(req: http.Request) -> http.Response ! Str {
     let sid = req.param("id")
     if st.get_session(sid).is_none() {
@@ -112,6 +237,11 @@ pub fn build_daemon_router(
       return Ok(json_err(400, "missing approval 'id'"))
     }
     let allow = ambient.get_bool(v, "allow", false)
+    let always = ambient.get_bool(v, "always", false)
+    let tool = ambient.get_str(v, "tool").trim()
+    if allow && always && tool != "" {
+      st.approve_tool_for_session(sid, tool)
+    }
     let res = st.resolve_approval(sid, aid, allow)
     if res == "not_found" { return Ok(json_err(404, "approval not found: ${aid}")) }
     if res == "forbidden" { return Ok(json_err(403, "approval does not belong to session ${sid}")) }

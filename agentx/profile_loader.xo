@@ -1,0 +1,389 @@
+// Declarative layered Ambient profiles for agentx (`--profile <file.json>`,
+// auto-discovered `<workspace>/.agentx.json`, and live hot-reconcile via
+// `ProfileController` + daemon `GET/POST /profile`).
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+/// Parsed profile-level settings + plugin layer + external MCP/stdio specs.
+pub struct AgentxProfileDoc {
+  pub label: Str
+  pub has_llm_url: Bool = false
+  pub llm_url: Str = ""
+  pub has_api: Bool = false
+  pub api_format: Str = ""
+  pub has_model: Bool = false
+  pub model: Str = ""
+  pub has_effort: Bool = false
+  pub effort: Str = ""
+  pub has_mode: Bool = false
+  pub mode: Str = ""
+  pub has_max_turns: Bool = false
+  pub max_turns: Int = 0
+  pub has_max_tokens: Bool = false
+  pub max_tokens: Int = 0
+  pub has_stream: Bool = false
+  pub stream: Bool = true
+  pub has_responses_stateful: Bool = false
+  pub responses_stateful: Bool = false
+  pub has_repeat_breaker: Bool = false
+  pub repeat_breaker: Bool = false
+  pub mcps: List[McpSpec] = []
+  pub stdio_plugins: List[ambient.StdioPluginConfig] = []
+  pub layer: ambient.ProfileLayer
+}
+
+fn split_cmd_tokens(raw: Str) -> List[Str] {
+  var toks: List[Str] = []
+  for p in raw.trim().split(" ") {
+    let pt = p.trim()
+    if pt != "" { toks.push(pt) }
+  }
+  toks
+}
+
+/// Parse an `.agentx.json` profile document (supports either a full object with
+/// `plugins`, `mcps`, `stdio_plugins`, and default LLM/mode settings, or a bare
+/// JSON array of plugin rows compatible with `ambient.parse_profile_layer`).
+pub fn parse_agentx_profile(label: Str, raw_json: Str, workdir: Str = "") -> AgentxProfileDoc ! Str {
+  let v = json.parse_value(raw_json) ?? e => return Err("invalid profile JSON (${label}): ${e}")
+  match v {
+    json.Value.List(_) => {
+      let layer = ambient.parse_profile_layer(label, raw_json)?
+      return Ok(AgentxProfileDoc{label: label, layer: layer})
+    }
+    json.Value.Object(_) => {}
+    _ => return Err("profile (${label}) must be a JSON object or array")
+  }
+  let layer = match v.get("plugins") {
+    Some(_) => ambient.parse_profile_layer(label, raw_json)?
+    None => ambient.ProfileLayer{label: label, rows: []}
+  }
+  var doc = AgentxProfileDoc{label: label, layer: layer}
+  if ambient.get_str(v, "llm_url").trim() != "" {
+    doc.has_llm_url = true
+    doc.llm_url = ambient.get_str(v, "llm_url").trim()
+  }
+  let api0 = ambient.get_str(v, "api").trim()
+  let api1 = if api0 != "" { api0 } else { ambient.get_str(v, "api_format").trim() }
+  if api1 != "" {
+    doc.has_api = true
+    doc.api_format = api1
+  }
+  if ambient.get_str(v, "model").trim() != "" {
+    doc.has_model = true
+    doc.model = ambient.get_str(v, "model").trim()
+  }
+  if ambient.get_str(v, "effort").trim() != "" {
+    doc.has_effort = true
+    doc.effort = ambient.get_str(v, "effort").trim()
+  }
+  if ambient.get_str(v, "mode").trim() != "" {
+    doc.has_mode = true
+    doc.mode = ambient.get_str(v, "mode").trim()
+  }
+  match v.get("max_turns") {
+    Some(json.Value.Int(n)) => if n > 0 { doc.has_max_turns = true; doc.max_turns = n }
+    _ => {}
+  }
+  match v.get("max_tokens") {
+    Some(json.Value.Int(n)) => if n > 0 { doc.has_max_tokens = true; doc.max_tokens = n }
+    _ => {}
+  }
+  match v.get("stream") {
+    Some(json.Value.Bool(b)) => { doc.has_stream = true; doc.stream = b }
+    _ => {}
+  }
+  match v.get("responses_stateful") {
+    Some(json.Value.Bool(b)) => { doc.has_responses_stateful = true; doc.responses_stateful = b }
+    _ => {}
+  }
+  match v.get("repeat_breaker") {
+    Some(json.Value.Bool(b)) => { doc.has_repeat_breaker = true; doc.repeat_breaker = b }
+    _ => {}
+  }
+  match v.get("mcps") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        let name = ambient.get_str(it, "name").trim()
+        let cmd_str = ambient.get_str(it, "command").trim()
+        let url_str = ambient.get_str(it, "url").trim()
+        if name == "" { continue }
+        if url_str != "" {
+          doc.mcps.push(McpSpec{name: name, url: url_str, workdir: workdir})
+        } else if cmd_str != "" {
+          let toks = split_cmd_tokens(cmd_str)
+          if !toks.is_empty() {
+            var extra_args: List[Str] = if toks.len() > 1 { toks[1..toks.len()] } else { [] }
+            match it.get("args") {
+              Some(json.Value.List(alist)) => {
+                for a in alist {
+                  match a {
+                    json.Value.Str(s) => extra_args.push(s)
+                    _ => {}
+                  }
+                }
+              }
+              _ => {}
+            }
+            doc.mcps.push(McpSpec{name: name, command: toks[0], args: extra_args, workdir: workdir})
+          }
+        }
+      }
+    }
+    _ => {}
+  }
+  match v.get("stdio_plugins") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        let name = ambient.get_str(it, "name").trim()
+        let cmd_str = ambient.get_str(it, "command").trim()
+        if name == "" || cmd_str == "" { continue }
+        let toks = split_cmd_tokens(cmd_str)
+        if toks.is_empty() { continue }
+        var extra_args: List[Str] = if toks.len() > 1 { toks[1..toks.len()] } else { [] }
+        match it.get("args") {
+          Some(json.Value.List(alist)) => {
+            for a in alist {
+              match a {
+                json.Value.Str(s) => extra_args.push(s)
+                _ => {}
+              }
+            }
+          }
+          _ => {}
+        }
+        doc.stdio_plugins.push(ambient.StdioPluginConfig{
+          name: name,
+          command: toks[0],
+          args: extra_args,
+          workdir: workdir,
+          config: it.get("config") ?? ambient.jobj([]),
+        })
+      }
+    }
+    _ => {}
+  }
+  Ok(doc)
+}
+
+/// Apply parsed profile defaults onto `cfg` / `mode` / `mcps` / `stdio_plugins`.
+pub fn apply_profile_doc_defaults(
+  doc: AgentxProfileDoc,
+  var cfg: AgentxConfig,
+  var mode: Str,
+  var mcps: List[McpSpec],
+  var stdio_plugins: List[ambient.StdioPluginConfig],
+) {
+  if doc.has_llm_url { cfg.llm_url = doc.llm_url }
+  if doc.has_api { cfg.api_format = doc.api_format }
+  if doc.has_model { cfg.model = doc.model }
+  if doc.has_effort { cfg.effort = doc.effort }
+  if doc.has_mode { mode = doc.mode }
+  if doc.has_max_turns { cfg.max_turns = doc.max_turns }
+  if doc.has_max_tokens { cfg.max_tokens = doc.max_tokens }
+  if doc.has_stream { cfg.stream = doc.stream }
+  if doc.has_responses_stateful { cfg.responses_stateful = doc.responses_stateful }
+  if doc.has_repeat_breaker { cfg.repeat_breaker = doc.repeat_breaker }
+  for m in doc.mcps { mcps.push(m) }
+  for sp in doc.stdio_plugins { stdio_plugins.push(sp) }
+}
+
+/// Discover and load layered profile files in order:
+/// 1. `<workspace>/.agentx.json` (if it exists)
+/// 2. Each explicit `--profile <path>` file in CLI order
+pub fn load_profile_docs(fs: Fs, workspace: Str, explicit_paths: List[Str]) -> List[AgentxProfileDoc] ! Str uses fs.read {
+  var docs: List[AgentxProfileDoc] = []
+  let proj_path = path.join(workspace, ".agentx.json")
+  match fs.read_text(proj_path) {
+    Ok(raw) => docs.push(parse_agentx_profile(proj_path, raw, workspace)?)
+    Err(_) => {}
+  }
+  for p in explicit_paths {
+    let raw = fs.read_text(p) ?? e => return Err("read profile ${p}: ${e}")
+    docs.push(parse_agentx_profile(p, raw, workspace)?)
+  }
+  Ok(docs)
+}
+
+/// Default base plugin layer enabling all standard built-in agentx plugins.
+pub fn default_profile_layer() -> ambient.ProfileLayer {
+  ambient.ProfileLayer{
+    label: "base",
+    rows: [
+      ambient.PluginRow{name: "tools.readonly", enabled: true},
+      ambient.PluginRow{name: "tools.edit", enabled: true},
+      ambient.PluginRow{name: "policy", enabled: true},
+      ambient.PluginRow{name: "loop_guard", enabled: true},
+      ambient.PluginRow{name: "compactor", enabled: true},
+      ambient.PluginRow{name: "auto_continue", enabled: true},
+      ambient.PluginRow{name: "verify_nudge", enabled: true},
+      ambient.PluginRow{name: "turn_meter", enabled: true},
+      ambient.PluginRow{name: "rewind", enabled: true},
+      ambient.PluginRow{name: "ui.web", enabled: true},
+      ambient.PluginRow{name: "ui.theme.claude", enabled: true},
+      ambient.PluginRow{name: "ui.sidebar.files", enabled: true},
+      ambient.PluginRow{name: "ui.cli.claude", enabled: true},
+    ],
+  }
+}
+
+/// Construct the factory map for every built-in agentx plugin so
+/// `ambient.reconcile_profile` can mount, reconfigure, and dispose them live.
+pub fn builtin_plugin_factories(st: SessionStore, b: OsBridge) -> Map[Str, ambient.PluginFactory] {
+  var facs: Map[Str, ambient.PluginFactory] = {}
+  facs.put("tools.readonly", ambient.PluginFactory{
+    name: "tools.readonly",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { readonly_tools_plugin(b) },
+  })
+  facs.put("tools.edit", ambient.PluginFactory{
+    name: "tools.edit",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { edit_tools_plugin(b) },
+  })
+  facs.put("policy", ambient.PluginFactory{
+    name: "policy",
+    build: fn(cfg: json.Value) -> ambient.PluginSpec { policy_plugin(cfg) },
+  })
+  facs.put("loop_guard", ambient.PluginFactory{
+    name: "loop_guard",
+    build: fn(cfg: json.Value) -> ambient.PluginSpec { loop_guard_plugin(ambient.get_int(cfg, "max_dups", 5)) },
+  })
+  facs.put("compactor", ambient.PluginFactory{
+    name: "compactor",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { compactor_plugin() },
+  })
+  facs.put("auto_continue", ambient.PluginFactory{
+    name: "auto_continue",
+    build: fn(cfg: json.Value) -> ambient.PluginSpec { auto_continue_plugin(ambient.get_int(cfg, "max_continuations", 3)) },
+  })
+  facs.put("verify_nudge", ambient.PluginFactory{
+    name: "verify_nudge",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { verify_nudge_plugin() },
+  })
+  facs.put("turn_meter", ambient.PluginFactory{
+    name: "turn_meter",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { turn_meter_plugin() },
+  })
+  facs.put("rewind", ambient.PluginFactory{
+    name: "rewind",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { rewind_plugin(st, b) },
+  })
+  facs.put("ui.web", ambient.PluginFactory{
+    name: "ui.web",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { web_ui_plugin() },
+  })
+  facs.put("ui.theme.claude", ambient.PluginFactory{
+    name: "ui.theme.claude",
+    build: fn(cfg: json.Value) -> ambient.PluginSpec { claude_theme_plugin(cfg) },
+  })
+  facs.put("ui.sidebar.files", ambient.PluginFactory{
+    name: "ui.sidebar.files",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { sidebar_files_plugin() },
+  })
+  facs.put("ui.cli.claude", ambient.PluginFactory{
+    name: "ui.cli.claude",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { cli_claude_theme_plugin() },
+  })
+  facs
+}
+
+struct ProfileControllerInner {
+  layers: List[ambient.ProfileLayer]
+  rows: List[ambient.PluginRow]
+  ps: ambient.ProfileState
+  factories: Map[Str, ambient.PluginFactory]
+}
+
+/// Thread-safe live controller that owns the active Ambient profile layers and
+/// supports transactional hot-reconciliation (`POST /profile` or `/profile`).
+pub struct ProfileController {
+  inner: Mutex[ProfileControllerInner]
+}
+
+pub fn new_profile_controller(
+  factories: Map[Str, ambient.PluginFactory],
+  initial_layers: List[ambient.ProfileLayer],
+) -> ProfileController {
+  let merged = ambient.merge_profile_layers(initial_layers)
+  ProfileController{
+    inner: Mutex.new(ProfileControllerInner{
+      layers: initial_layers,
+      rows: merged,
+      ps: ambient.new_profile_state(),
+      factories: factories,
+    }),
+  }
+}
+
+/// Register an additional plugin factory (and optional default row) on the controller.
+pub fn (pc: ProfileController) register_factory(fac: ambient.PluginFactory) uses sync {
+  let _ = pc.inner.with(fn(var st: ProfileControllerInner) -> Int {
+    st.factories.put(fac.name, fac)
+    0
+  })
+}
+
+/// Reconcile the live Ambient runtime against the controller's current merged layers.
+pub fn (pc: ProfileController) reconcile_current(rt: ambient.Ambient) -> ambient.ReconcileReport ! Str uses sync {
+  let (rep_opt, err_str) = pc.inner.with(fn(var st: ProfileControllerInner) -> (ambient.ReconcileReport?, Str) {
+    st.rows = ambient.merge_profile_layers(st.layers)
+    match ambient.reconcile_profile(rt, st.ps, st.factories, st.rows) {
+      Ok(rep) => (Some(rep), "")
+      Err(e) => (None, e)
+    }
+  })
+  match rep_opt {
+    Some(rep) => Ok(rep)
+    None => Err(err_str)
+  }
+}
+
+/// Append a declarative patch layer and hot-reconcile the live Ambient runtime.
+/// If reconciliation fails (e.g. unknown plugin or invalid config), the layer is
+/// not committed so state stays consistent.
+pub fn (pc: ProfileController) apply_patch(
+  rt: ambient.Ambient,
+  label: Str,
+  patch_rows: List[ambient.PluginRow],
+) -> ambient.ReconcileReport ! Str uses sync {
+  let (rep_opt, err_str) = pc.inner.with(fn(var st: ProfileControllerInner) -> (ambient.ReconcileReport?, Str) {
+    var next_layers: List[ambient.ProfileLayer] = []
+    for l in st.layers { next_layers.push(l) }
+    next_layers.push(ambient.ProfileLayer{label: label, rows: patch_rows})
+    let next_rows = ambient.merge_profile_layers(next_layers)
+    match ambient.reconcile_profile(rt, st.ps, st.factories, next_rows) {
+      Ok(rep) => {
+        st.layers = next_layers
+        st.rows = next_rows
+        (Some(rep), "")
+      }
+      Err(e) => (None, e)
+    }
+  })
+  match rep_opt {
+    Some(rep) => Ok(rep)
+    None => Err(err_str)
+  }
+}
+
+/// Encode the current profile state and registered plugin factories as JSON.
+pub fn (pc: ProfileController) snapshot_json() -> json.Value uses sync {
+  pc.inner.with(fn(st: ProfileControllerInner) -> json.Value {
+    var row_vals: List[json.Value] = []
+    for r in st.rows {
+      row_vals.push(ambient.jobj([
+        ("name", ambient.jstr(r.name)),
+        ("enabled", ambient.jbool(r.enabled)),
+        ("config", r.config),
+      ]))
+    }
+    var fac_names: List[Str] = []
+    for (k, _) in st.factories { fac_names.push(k) }
+    var fac_vals: List[json.Value] = []
+    for n in fac_names.sort() { fac_vals.push(ambient.jstr(n)) }
+    ambient.jobj([
+      ("plugins", ambient.jlist(row_vals)),
+      ("available_plugins", ambient.jlist(fac_vals)),
+    ])
+  })
+}
