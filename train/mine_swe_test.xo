@@ -1,0 +1,133 @@
+// Unit tests for mine_swe.xo (pure diff/prompt helpers plus a temp git repo fixture).
+use std/path
+use std/testing
+
+fn git(o: Os, repo: Str, args: List[Str]) -> Str uses proc {
+  let out = o.proc.cmd("git", ["-C", repo] + args).output() ?? e => fault("git failed: ${e}")
+  expect(out.code) == 0
+  out.stdout.to_str_lossy().trim()
+}
+
+fn write_file(fs: Fs, p: Str, body: Str) {
+  let _ = fs.create_dir_all(path.dir(p)).ignore_err("mkdir parent")
+  let _ = fs.write(p, body.bytes()).ignore_err("write file")
+}
+
+test "is_std_excluded and is_simple_mod_name classify std modules" {
+  expect(is_std_excluded("prelude")) == true
+  expect(is_std_excluded("testing")) == true
+  expect(is_std_excluded("internal")) == true
+  expect(is_std_excluded("go")) == true
+  expect(is_std_excluded("debug")) == true
+  expect(is_std_excluded("cron")) == false
+  expect(is_simple_mod_name("cron")) == true
+  expect(is_simple_mod_name("json_v2")) == true
+  expect(is_simple_mod_name("")) == false
+  expect(is_simple_mod_name("a-b")) == false
+  expect(is_simple_mod_name("a/b")) == false
+}
+
+test "parse_numstat_changed sums added and deleted lines and skips junk" {
+  expect(parse_numstat_changed("12\t4\tstd/cron.xo\n3\t1\tstd/cron_test.xo\n")) == 20
+  expect(parse_numstat_changed("-\t-\tstd/bin.xo\n")) == 0
+  expect(parse_numstat_changed("x\ty\tstd/a.xo\n\n")) == 0
+  expect(parse_numstat_changed("")) == 0
+}
+
+test "clean_prompt_from_commit keeps body but drops trailers" {
+  let p = clean_prompt_from_commit(
+    "std/cron: fix clamp",
+    "Clamp must bound both ends.\n\nCo-authored-by: X\nTest: cron",
+    ["cron.xo"],
+    ["cron_test.xo"],
+  )
+  expect(p.contains("`cron.xo`")) == true
+  expect(p.contains("`cron_test.xo`")) == true
+  expect(p.contains("Clamp must bound both ends.")) == true
+  expect(p.contains("Co-authored-by")) == false
+  expect(p.contains("Test: cron")) == false
+  // Empty body falls back to the subject only.
+  let p2 = clean_prompt_from_commit("fix thing", "  ", [], [])
+  expect(p2.contains("fix thing")) == true
+}
+
+test "collect_candidates and verify_commit_candidate on a temp git repo" uses (fs, env, clock, proc) {
+  let td = path.join(host_temp_dir(os.env), "xo_mine_repo_${os.clock.now().unix_millis()}")
+  defer { let _ = os.fs.remove_all(td).ignore_err("cleanup mine repo") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let repo = path.join(td, "repo")
+    let _ = o.fs.create_dir_all(repo).ignore_err("mkdir repo")
+    let _ = git(o, repo, ["init", "-q"])
+    let buggy = "pub fn clamp(v: Int, lo: Int, hi: Int) -> Int {\n  if v < lo { lo } else { v }\n}\n"
+    let fixed = "pub fn clamp(v: Int, lo: Int, hi: Int) -> Int {\n  if v < lo { lo } else if v > hi { hi } else { v }\n}\n"
+    let old_test = "test \"clamp lo\" {\n  expect(clamp(-1, 0, 5)) == 0\n}\n"
+    let new_test = "test \"clamp lo\" {\n  expect(clamp(-1, 0, 5)) == 0\n}\n\ntest \"clamp hi\" {\n  expect(clamp(9, 0, 5)) == 5\n}\n"
+    write_file(o.fs, path.join(repo, "xo.mod"), "module example.com/swe_cron\n")
+    write_file(o.fs, path.join(path.join(repo, "std"), "cron.xo"), buggy)
+    write_file(o.fs, path.join(path.join(repo, "std"), "cron_test.xo"), old_test)
+    let _ = git(o, repo, ["add", "-A"])
+    let _ = git(o, repo, ["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "init"])
+    write_file(o.fs, path.join(path.join(repo, "std"), "cron.xo"), fixed)
+    write_file(o.fs, path.join(path.join(repo, "std"), "cron_test.xo"), new_test)
+    let _ = git(o, repo, ["add", "-A"])
+    let _ = git(o, repo, ["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "std/cron: clamp upper bound"])
+
+    let cands = collect_candidates(o.proc, repo, "HEAD")
+    expect(cands.len()) == 1
+    let c = cands[0]
+    expect(c.mod_name) == "std/cron"
+    expect(c.subject) == "std/cron: clamp upper bound"
+    expect(c.impl_paths) == ["std/cron.xo"]
+    expect(c.test_paths) == ["std/cron_test.xo"]
+
+    let xo_bin = o.env.get("XO") ?? "xo"
+    let v = verify_commit_candidate(o, repo, xo_bin, c, 1)
+    expect(v != None) == true
+    let row = v ?? jobj([])
+    expect(get_str(row, "module")) == "std/cron"
+    expect(get_str(row, "id").starts_with("swe_std_")) == true
+    expect(get_int(row, "changed_lines") >= 2) == true
+
+    // A commit touching < 2 impl lines is rejected.
+    write_file(o.fs, path.join(path.join(repo, "std"), "cron.xo"), fixed + "// note\n")
+    write_file(o.fs, path.join(path.join(repo, "std"), "cron_test.xo"), new_test + "// note\n")
+    let _ = git(o, repo, ["add", "-A"])
+    let _ = git(o, repo, ["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "std/cron: comment"])
+    let cands2 = collect_candidates(o.proc, repo, "HEAD")
+    expect(cands2.len()) == 2
+    expect(verify_commit_candidate(o, repo, xo_bin, cands2[0], 2) == None) == true
+
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "cmd_mine_swe mines a temp repo end to end" uses (stdio, fs, env, clock, proc) {
+  let td = path.join(host_temp_dir(os.env), "xo_mine_e2e_${os.clock.now().unix_millis()}")
+  defer { let _ = os.fs.remove_all(td).ignore_err("cleanup mine e2e dir") }
+  let repo = path.join(td, "repo")
+  let _ = os.fs.create_dir_all(repo).ignore_err("mkdir repo")
+  let buggy = "pub fn clamp(v: Int, lo: Int, hi: Int) -> Int {\n  if v < lo { lo } else { v }\n}\n"
+  let fixed = "pub fn clamp(v: Int, lo: Int, hi: Int) -> Int {\n  if v < lo { lo } else if v > hi { hi } else { v }\n}\n"
+  write_file(os.fs, path.join(repo, "xo.mod"), "module example.com/swe_cron\n")
+  write_file(os.fs, path.join(path.join(repo, "std"), "cron.xo"), buggy)
+  write_file(os.fs, path.join(path.join(repo, "std"), "cron_test.xo"), "test \"clamp lo\" {\n  expect(clamp(-1, 0, 5)) == 0\n}\n")
+
+  let out = path.join(path.join(td, "out"), "train.jsonl")
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let xo_bin = o.env.get("XO") ?? "xo"
+    let _ = git(o, repo, ["init", "-q"])
+    let _ = git(o, repo, ["add", "-A"])
+    let _ = git(o, repo, ["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "init"])
+    write_file(o.fs, path.join(path.join(repo, "std"), "cron.xo"), fixed)
+    write_file(o.fs, path.join(path.join(repo, "std"), "cron_test.xo"), "test \"clamp lo\" {\n  expect(clamp(-1, 0, 5)) == 0\n}\n\ntest \"clamp hi\" {\n  expect(clamp(9, 0, 5)) == 5\n}\n")
+    let _ = git(o, repo, ["add", "-A"])
+    let _ = git(o, repo, ["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "std/cron: clamp upper bound"])
+    expect(cmd_mine_swe(o, ["--repo", repo, "--xo", xo_bin, "--workers", "1", "--out-train", out])) == 0
+    Ok(())
+  }, os)
+  expect(rc) == 0
+  let body = os.fs.read_text(out) ?? _ => ""
+  expect(body.contains("swe_std_")) == true
+  expect(body.contains("std/cron")) == true
+}
