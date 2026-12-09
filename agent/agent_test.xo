@@ -1483,3 +1483,145 @@ test "build_workspace_context_header and is_parallel_readonly_batch work cleanly
   ]
   expect(is_parallel_readonly_batch(mixed_calls, pol, false)) == false
 }
+
+test "AnthropicSseParser streams thinking, text, tool_use deltas, usage, and errors" {
+  var p = new_anthropic_sse_parser()
+  let (k0, v0) = p.feed_line("event: message_start")?
+  expect(k0) == ""
+  expect(v0) == ""
+  let _ = p.feed_line("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":50}}}")?
+  let _ = p.feed_line("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}")?
+  let (tk1, tv1) = p.feed_line("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan \"}}")?
+  expect(tk1) == "thinking"
+  expect(tv1) == "plan "
+  let (tk2, tv2) = p.feed_line("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step\"}}")?
+  expect(tk2) == "thinking"
+  expect(tv2) == "step"
+  let _ = p.feed_line("data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")?
+  let (dk1, dv1) = p.feed_line("data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}")?
+  expect(dk1) == "text"
+  expect(dv1) == "Hello "
+  let (dk2, dv2) = p.feed_line("data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}")?
+  expect(dk2) == "text"
+  expect(dv2) == "world"
+  let (ck, cv) = p.feed_line("data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Read\",\"input\":{}}}")?
+  expect(ck) == "tool_start"
+  expect(cv) == "Read"
+  let _ = p.feed_line("data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\"}}")?
+  let _ = p.feed_line("data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"a.xo\\\"}\"}}")?
+  let _ = p.feed_line("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":42}}")?
+
+  let reply = p.finish()
+  expect(reply.thinking) == "plan step"
+  expect(reply.text) == "Hello world"
+  expect(reply.calls.len()) == 1
+  expect(reply.calls[0].id) == "toolu_1"
+  expect(reply.calls[0].name) == "Read"
+  expect(get_str(reply.calls[0].input, "file_path")) == "a.xo"
+  expect(reply.input_tokens) == 150
+  expect(reply.output_tokens) == 42
+  expect(reply.stop_reason) == "tool_use"
+
+  var ep = new_anthropic_sse_parser()
+  let err_res = ep.feed_line("data: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}")
+  expect(err_res.is_err()) == true
+}
+
+test "parse_approval_answer and session_approved_tools survive save_session_preserving_events" uses clock, fs, net.dial {
+  expect(parse_approval_answer("y")) == (true, false)
+  expect(parse_approval_answer("YES")) == (true, false)
+  expect(parse_approval_answer("a")) == (true, true)
+  expect(parse_approval_answer(" Always ")) == (true, true)
+  expect(parse_approval_answer("n")) == (false, false)
+  expect(parse_approval_answer("")) == (false, false)
+
+  let st = new_store("")
+  var cfg = AgentConfig{stream: true, approval_mode: "pause"}
+  let cloned = cfg.clone_config()
+  expect(cloned.stream) == true
+  expect(cloned.approval_mode) == "pause"
+
+  let sum = st.create_session(os.clock, "/tmp", cfg, "")
+  expect(st.is_tool_approved_for_session(sum.id, "Bash")) == false
+  let snap_before = st.get_session(sum.id) ?? return
+  st.approve_tool_for_session(sum.id, "Bash")
+  expect(st.is_tool_approved_for_session(sum.id, "Bash")) == true
+  let _ = st.save_session_preserving_events(sum.id, snap_before)
+  expect(st.is_tool_approved_for_session(sum.id, "Bash")) == true
+}
+
+test "call_llm_stream receives live SSE deltas and run_session_turn pause-approval returns immediately" uses clock, fs, net.dial, net.listen, proc {
+  let ws = "/tmp/xo_agent_sse_approval_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(path.join(ws, ".xo-agent"))?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup sse approval test ws") }
+  os.fs.write(path.join(ws, ".xo-agent/policy.json"), "{\"tools\":{\"Bash\":\"ask\"}}".bytes())?
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    var r = http.router()
+    r.handle("POST /v1/messages", fn(_req: http.Request) -> http.Response ! Str {
+      http.stream(200, fn(w) -> () ! IoErr {
+        w.set_header("Content-Type", "text/event-stream")
+        w.set_header("Cache-Control", "no-cache")
+        let _ = w.write("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25}}}\n\n".bytes())?
+        w.flush()?
+        let _ = w.write("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n".bytes())?
+        let _ = w.write("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Running \"}}\n\n".bytes())?
+        w.flush()?
+        let _ = w.write("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"cmd\"}}\n\n".bytes())?
+        let _ = w.write("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_bash_1\",\"name\":\"Bash\",\"input\":{}}}\n\n".bytes())?
+        let _ = w.write("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}}\n\n".bytes())?
+        let _ = w.write("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":12}}\n\n".bytes())?
+        let _ = w.write("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".bytes())?
+        w.flush()?
+        Ok(())
+      })
+    })
+    let listener = o.net.listen("127.0.0.1:0")?
+    let addr = listener.addr()
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() {
+        let _ = http.server(listener, r).with_stopper(stopper).serve().ignore_err("mock sse server stop")
+      })
+      defer {
+        stopper.stop()
+      }
+      var cfg = AgentConfig{
+        llm_url: "http://${addr}/v1",
+        model: "mock",
+        max_turns: 4,
+        stream: true,
+        approval_mode: "pause",
+        sandbox_bash: false,
+      }
+      let st = new_store("")
+      let sum = st.create_session(o.clock, ws, cfg, "")
+      let out = run_session_turn(o, st, sum.id, "run echo", "", cfg)
+      expect(out.error) == ""
+      expect(out.stopped_by) == "approval"
+      expect(out.final_text) == "Running cmd"
+      expect(out.input_tokens) == 25
+      expect(out.output_tokens) == 12
+      expect(out.pending_approval.is_some()) == true
+      match out.pending_approval {
+        Some(apr) => {
+          expect(apr.tool) == "Bash"
+          expect(apr.session_id) == sum.id
+        }
+        None => {}
+      }
+      let snap = st.get_session(sum.id) ?? return Ok(())
+      expect(snap.status) == "waiting_approval"
+      var saw_delta = false
+      for ev in snap.events {
+        if ev.kind == "text_delta" {
+          saw_delta = true
+        }
+      }
+      expect(saw_delta) == true
+      expect(snap.messages.len()) == 3
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

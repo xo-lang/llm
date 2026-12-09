@@ -15,6 +15,7 @@ pub struct RunOutcome {
   pub edits_made: Int = 0
   pub verified_ok: Bool = false
   pub stopped_by: Str = "model"
+  pub pending_approval: ApprovalRequest? = None
 }
 
 /// Detect whether a tool execution returned an error so Anthropic `tool_result` blocks
@@ -247,6 +248,27 @@ fn build_turn_reminder(
   parts.join("\n\n")
 }
 
+fn append_and_maybe_flush_think(buf: Mutex[Str], chunk: Str) -> Str {
+  buf.with(fn(var acc: Str) -> Str {
+    acc = acc + chunk
+    if acc.len() >= 160 || chunk.contains("\n") {
+      let out = acc
+      acc = ""
+      out
+    } else {
+      ""
+    }
+  })
+}
+
+fn drain_think_buf(buf: Mutex[Str]) -> Str {
+  buf.with(fn(var acc: Str) -> Str {
+    let out = acc
+    acc = ""
+    out
+  })
+}
+
 /// Execute one user prompt inside session `sid`, running up to `max_turns`
 /// tool rounds and streaming live events into `st`.
 pub fn run_session_turn(
@@ -361,6 +383,7 @@ pub fn run_session_turn(
   var run_err = ""
   var was_canceled = false
   var stopped_by = "max_turns"
+  var pending_approval: ApprovalRequest? = None
   var turn_i = 0
   var edits_made = 0
   var impl_edits_made = 0
@@ -399,13 +422,41 @@ pub fn run_session_turn(
 
     let empty_ef: Map[Str, Str] = {}
     let req_ef = if call_cfg.verbatim_edit { tracked_files } else { empty_ef }
-    let reply = match call_llm(os.net, call_cfg, dyn_sys, reminder, s.messages, cfg.seed + s.turns, mcp_schemas, req_ef) {
-      Ok(r) => r
-      Err(e) => {
-        run_err = e
-        stopped_by = "error"
-        st.push_event(os.clock, sid, "error", s.turns, e)
-        break
+    let reply = if call_cfg.stream && call_cfg.api_format != "openai" {
+      let think_buf = Mutex.new("")
+      let cur_turn = s.turns
+      let res = call_llm_stream(os.net, call_cfg, dyn_sys, reminder, s.messages, cfg.seed + s.turns, mcp_schemas, req_ef, fn(dk: Str, dv: Str) {
+        if dk == "text" {
+          st.push_live_event(os.clock, sid, "text_delta", cur_turn, dv)
+        } else if dk == "thinking" {
+          let flush_txt = append_and_maybe_flush_think(think_buf, dv)
+          if flush_txt != "" {
+            st.push_live_event(os.clock, sid, "thinking_delta", cur_turn, flush_txt)
+          }
+        }
+      })
+      let rem_think = drain_think_buf(think_buf)
+      if rem_think != "" {
+        st.push_live_event(os.clock, sid, "thinking_delta", cur_turn, rem_think)
+      }
+      match res {
+        Ok(r) => r
+        Err(e) => {
+          run_err = e
+          stopped_by = "error"
+          st.push_event(os.clock, sid, "error", s.turns, e)
+          break
+        }
+      }
+    } else {
+      match call_llm(os.net, call_cfg, dyn_sys, reminder, s.messages, cfg.seed + s.turns, mcp_schemas, req_ef) {
+        Ok(r) => r
+        Err(e) => {
+          run_err = e
+          stopped_by = "error"
+          st.push_event(os.clock, sid, "error", s.turns, e)
+          break
+        }
       }
     }
     s.input_tokens = s.input_tokens + reply.input_tokens
@@ -606,13 +657,24 @@ pub fn run_session_turn(
         out_txt = "Policy denied: ${reason}"
         st.push_event(os.clock, sid, "policy_denied", s.turns, "${c.name}: ${reason}")
       } else if decision == "ask" {
-        let apr = st.request_approval(sid, c.name, "${c.name} ${truncate_str(c.input.encode(), 180)} (${reason})")
-        st.push_event(os.clock, sid, "approval_required", s.turns, json.encode_str(apr))
-        let allowed = st.wait_approval(os.clock, apr.id, 60000)
-        if !allowed {
-          permitted = false
-          out_txt = "Approval denied or timed out for ${c.name} (id=${apr.id})"
-          st.push_event(os.clock, sid, "approval_denied", s.turns, "${c.name} (${apr.id})")
+        if st.is_tool_approved_for_session(sid, c.name) {
+          st.push_event(os.clock, sid, "approval_cached", s.turns, "${c.name} allowed by session approval")
+        } else {
+          let apr = st.request_approval(sid, c.name, "${c.name} ${truncate_str(c.input.encode(), 180)} (${reason})")
+          st.push_event(os.clock, sid, "approval_required", s.turns, json.encode_str(apr))
+          if cfg.approval_mode == "pause" {
+            permitted = false
+            pending_approval = Some(apr)
+            stopped_by = "approval"
+            batch_abort_reason = "paused pending user approval (${apr.id}) for ${c.name}"
+            break
+          }
+          let allowed = st.wait_approval(os.clock, apr.id, 60000)
+          if !allowed {
+            permitted = false
+            out_txt = "Approval denied or timed out for ${c.name} (id=${apr.id})"
+            st.push_event(os.clock, sid, "approval_denied", s.turns, "${c.name} (${apr.id})")
+          }
         }
       }
 
@@ -800,7 +862,7 @@ pub fn run_session_turn(
       fill_missing_tool_results(reply.calls, results, fill_msg)
     }
     s.messages.push(ChatMsg{role: "user", content: jlist(results)})
-    if run_err != "" || was_canceled {
+    if run_err != "" || was_canceled || pending_approval.is_some() {
       break
     }
 
@@ -812,16 +874,18 @@ pub fn run_session_turn(
     "canceled"
   } else if run_err != "" {
     "error"
+  } else if pending_approval.is_some() {
+    "waiting_approval"
   } else {
     "idle"
   }
   s.status = end_status
   let now = os.clock.now().unix_millis()
   s.updated_ms = now
-  st.push_event(os.clock, sid, "done", s.turns, if run_err != "" { run_err } else { "ok" })
+  st.push_event(os.clock, sid, "done", s.turns, if run_err != "" { run_err } else if pending_approval.is_some() { "waiting_approval" } else { "ok" })
 
   let final_snap = st.save_session_preserving_events(sid, s)
-  let ok_run = run_err == "" && !was_canceled
+  let ok_run = run_err == "" && !was_canceled && pending_approval.is_none()
   st.persist_session(final_snap, ok_run, if ok_run { 1.0 } else { 0.0 })
 
   // If this session is a child subagent running in the daemon worker pool,
@@ -851,5 +915,6 @@ pub fn run_session_turn(
     edits_made: edits_made,
     verified_ok: last_verify_ok,
     stopped_by: stopped_by,
+    pending_approval: pending_approval,
   }
 }

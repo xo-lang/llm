@@ -126,6 +126,7 @@ pub fn build_messages_payload_ext(
   seed: Int,
   extra_mcp_tools: List[json.Value],
   edit_files: Map[Str, Str] = {},
+  stream: Bool = false,
 ) -> Str {
   var sys = system_prompt_for_profile(cfg.tool_profile)
   if system_extra != "" {
@@ -149,6 +150,9 @@ pub fn build_messages_payload_ext(
     ("temperature", json.Value.Num(cfg.temp)),
     ("seed", jint(seed)),
   ]
+  if stream {
+    fields.push(("stream", jbool(true)))
+  }
   if cfg.temp > 0.0 {
     fields.push(("top_p", json.Value.Num(0.95)))
   }
@@ -471,6 +475,290 @@ pub fn parse_openai_chat_response(raw: Str) -> LlmReply ! Str {
     output_tokens: get_int(usage, "completion_tokens", 0),
     stop_reason: stop_reason,
   })
+}
+
+/// Accumulated state for one Anthropic SSE content block.
+pub struct SseBlockAcc {
+  pub kind: Str = ""
+  pub id: Str = ""
+  pub name: Str = ""
+  pub text: Str = ""
+  pub input_json: Str = ""
+  pub has_init_input: Bool = false
+  pub init_input: json.Value = json.Value.Null
+}
+
+/// Streaming parser for Anthropic `/v1/messages` SSE (`text/event-stream`).
+/// Handles `message_start`, `content_block_start`, `content_block_delta`
+/// (`thinking_delta`, `text_delta`, `input_json_delta`), `message_delta`, and `error`.
+pub struct AnthropicSseParser {
+  pub blocks: Map[Int, SseBlockAcc] = {}
+  pub block_order: List[Int] = []
+  pub input_tokens: Int = 0
+  pub output_tokens: Int = 0
+  pub stop_reason: Str = ""
+}
+
+pub fn new_anthropic_sse_parser() -> AnthropicSseParser {
+  AnthropicSseParser{}
+}
+
+/// Feed one SSE line (without trailing `\r`/`\n`). Returns `(delta_kind, delta_text)`
+/// where `delta_kind` is `"thinking"`, `"text"`, `"tool_start"`, or `""`.
+pub fn (var p: AnthropicSseParser) feed_line(line: Str) -> (Str, Str) ! Str {
+  let tr = line.trim()
+  if !tr.starts_with("data:") {
+    return Ok(("", ""))
+  }
+  let payload = tr[5..tr.len()].trim()
+  if payload == "" || payload == "[DONE]" {
+    return Ok(("", ""))
+  }
+  let v = json.parse_value(payload) ?? _ => return Ok(("", ""))
+  let ev_type = get_str(v, "type")
+  if ev_type == "error" {
+    let err_v = v.get("error") ?? v
+    return Err("LLM SSE error: ${err_v.encode()}")
+  }
+  if ev_type == "message_start" {
+    match v.get("message") {
+      Some(msg_v) => {
+        let usage = msg_v.get("usage") ?? jobj([])
+        let in_tok = get_int(usage, "input_tokens", 0) + get_int(usage, "cache_read_input_tokens", 0) + get_int(usage, "cache_creation_input_tokens", 0)
+        if in_tok > 0 {
+          p.input_tokens = in_tok
+        }
+        let out_tok = get_int(usage, "output_tokens", 0)
+        if out_tok > 0 {
+          p.output_tokens = out_tok
+        }
+      }
+      None => {}
+    }
+    return Ok(("", ""))
+  }
+  if ev_type == "content_block_start" {
+    let idx = get_int(v, "index", p.block_order.len())
+    let cb = v.get("content_block") ?? jobj([])
+    let kind = get_str(cb, "type")
+    var acc = SseBlockAcc{kind: kind}
+    if kind == "thinking" {
+      acc.text = get_str(cb, "thinking")
+    } else if kind == "text" {
+      acc.text = get_str(cb, "text")
+    } else if kind == "tool_use" {
+      acc.id = get_str(cb, "id")
+      acc.name = get_str(cb, "name")
+      match cb.get("input") {
+        Some(iv) => {
+          acc.has_init_input = true
+          acc.init_input = iv
+        }
+        None => {}
+      }
+    }
+    if p.blocks.get(idx).is_none() {
+      p.block_order.push(idx)
+    }
+    p.blocks.put(idx, acc)
+    if kind == "tool_use" && acc.name != "" {
+      return Ok(("tool_start", acc.name))
+    }
+    if kind == "text" && acc.text != "" {
+      return Ok(("text", acc.text))
+    }
+    if kind == "thinking" && acc.text != "" {
+      return Ok(("thinking", acc.text))
+    }
+    return Ok(("", ""))
+  }
+  if ev_type == "content_block_delta" {
+    let idx = get_int(v, "index", 0)
+    let delta = v.get("delta") ?? jobj([])
+    let dt = get_str(delta, "type")
+    var acc = p.blocks.get(idx) ?? SseBlockAcc{}
+    if p.blocks.get(idx).is_none() {
+      p.block_order.push(idx)
+    }
+    if dt == "thinking_delta" {
+      if acc.kind == "" {
+        acc.kind = "thinking"
+      }
+      let chunk = get_str(delta, "thinking")
+      acc.text = acc.text + chunk
+      p.blocks.put(idx, acc)
+      if chunk != "" {
+        return Ok(("thinking", chunk))
+      }
+    } else if dt == "text_delta" {
+      if acc.kind == "" {
+        acc.kind = "text"
+      }
+      let chunk = get_str(delta, "text")
+      acc.text = acc.text + chunk
+      p.blocks.put(idx, acc)
+      if chunk != "" {
+        return Ok(("text", chunk))
+      }
+    } else if dt == "input_json_delta" {
+      if acc.kind == "" {
+        acc.kind = "tool_use"
+      }
+      let pj = get_str(delta, "partial_json")
+      acc.input_json = acc.input_json + pj
+      p.blocks.put(idx, acc)
+    }
+    return Ok(("", ""))
+  }
+  if ev_type == "message_delta" {
+    let delta = v.get("delta") ?? jobj([])
+    let sr = get_str(delta, "stop_reason")
+    if sr != "" {
+      p.stop_reason = sr
+    }
+    let usage = v.get("usage") ?? jobj([])
+    let in_tok = get_int(usage, "input_tokens", 0) + get_int(usage, "cache_read_input_tokens", 0) + get_int(usage, "cache_creation_input_tokens", 0)
+    if in_tok > 0 {
+      p.input_tokens = in_tok
+    }
+    let out_tok = get_int(usage, "output_tokens", 0)
+    if out_tok > 0 {
+      p.output_tokens = out_tok
+    }
+    return Ok(("", ""))
+  }
+  Ok(("", ""))
+}
+
+/// Finalize the SSE stream into a canonical `LlmReply`.
+pub fn (p: AnthropicSseParser) finish() -> LlmReply {
+  var thinking_parts: List[Str] = []
+  var text_parts: List[Str] = []
+  var calls: List[ToolUse] = []
+  for (ord_i, idx) in p.block_order.indexed() {
+    match p.blocks.get(idx) {
+      Some(acc) => {
+        if acc.kind == "thinking" {
+          if acc.text != "" {
+            thinking_parts.push(acc.text)
+          }
+        } else if acc.kind == "text" {
+          if acc.text != "" {
+            text_parts.push(acc.text)
+          }
+        } else if acc.kind == "tool_use" {
+          let input_v = if acc.input_json.trim() != "" {
+            json.parse_value(acc.input_json) ?? _ => jobj([])
+          } else if acc.has_init_input {
+            acc.init_input
+          } else {
+            jobj([])
+          }
+          calls.push(ToolUse{
+            id: if acc.id != "" { acc.id } else { "tc_${ord_i + 1}" },
+            name: acc.name,
+            input: input_v,
+          })
+        }
+      }
+      None => {}
+    }
+  }
+  LlmReply{
+    thinking: thinking_parts.join("\n"),
+    text: text_parts.join("\n"),
+    calls: calls,
+    input_tokens: p.input_tokens,
+    output_tokens: p.output_tokens,
+    stop_reason: p.stop_reason,
+  }
+}
+
+fn header_ci(headers: Map[Str, Str], target_lower: Str) -> Str {
+  for (k, v) in headers {
+    if k.to_lower() == target_lower {
+      return v
+    }
+  }
+  ""
+}
+
+/// Stream an Anthropic `/v1/messages` response over SSE (`Client.open`), invoking
+/// `on_delta(kind, chunk)` as tokens arrive. Falls back cleanly to buffered JSON
+/// when `api_format == "openai"`, `!cfg.stream`, or the server returns `application/json`.
+pub fn call_llm_stream[fx: Effects](
+  net: Net,
+  cfg: AgentConfig,
+  system_extra: Str,
+  turn_reminder: Str,
+  msgs: List[ChatMsg],
+  seed: Int,
+  extra_mcp_tools: List[json.Value],
+  edit_files: Map[Str, Str],
+  on_delta: fn(Str, Str) uses fx,
+) -> LlmReply ! Str uses (net.dial, fx) {
+  if cfg.api_format == "openai" || !cfg.stream {
+    return call_llm(net, cfg, system_extra, turn_reminder, msgs, seed, extra_mcp_tools, edit_files)
+  }
+  let base = if cfg.llm_url.ends_with("/") { cfg.llm_url[0..cfg.llm_url.len() - 1] } else { cfg.llm_url }
+  let url = "${base}/messages"
+  let body = build_messages_payload_ext(cfg, system_extra, turn_reminder, msgs, seed, extra_mcp_tools, edit_files, true)
+  let headers = {
+    "Content-Type": "application/json",
+    "Accept": "text/event-stream",
+    "anthropic-version": "2023-06-01",
+  }
+  let req = http.new_request("POST", url, headers, body.bytes())
+  let cli = http.client(net, 300s)
+  let stream = cli.open(req) ?? e => return Err("HTTP stream call to ${url} failed: ${e}")
+  defer {
+    stream.close()
+  }
+  let head = stream.head()
+  if head.status < 200 || head.status >= 300 {
+    let raw = (stream.read_all(262144) ?? _ => "".bytes()).to_str_lossy()
+    return Err("LLM HTTP ${head.status}: ${truncate_str(raw, 400)}")
+  }
+  let ctype = header_ci(head.headers, "content-type").to_lower()
+  if ctype != "" && !ctype.contains("text/event-stream") {
+    let raw = (stream.read_all(33554432) ?? e => return Err("HTTP read body failed: ${e}")).to_str_lossy()
+    return parse_messages_response(raw)
+  }
+  var parser = new_anthropic_sse_parser()
+  let nl = "\n".bytes()
+  var buf = "".bytes()
+  while true {
+    let maybe_chunk = stream.read(8192) ?? e => return Err("LLM SSE read failed: ${e}")
+    match maybe_chunk {
+      None => break
+      Some(chunk) => {
+        buf = Bytes.join([buf, chunk], "".bytes())
+        while true {
+          match buf.cut(nl) {
+            Some((line_b, rest)) => {
+              buf = rest
+              let raw_ln = line_b.to_str_lossy()
+              let ln = if raw_ln.ends_with("\r") { raw_ln[0..raw_ln.len() - 1] } else { raw_ln }
+              let (dk, dv) = parser.feed_line(ln)?
+              if dk != "" {
+                on_delta(dk, dv)
+              }
+            }
+            None => break
+          }
+        }
+      }
+    }
+  }
+  if !buf.is_empty() {
+    let raw_ln = buf.to_str_lossy()
+    let ln = if raw_ln.ends_with("\r") { raw_ln[0..raw_ln.len() - 1] } else { raw_ln }
+    let (dk, dv) = parser.feed_line(ln)?
+    if dk != "" {
+      on_delta(dk, dv)
+    }
+  }
+  Ok(parser.finish())
 }
 
 /// Call the configured LLM endpoint over HTTP (Anthropic `/messages` or OpenAI `/chat/completions`).

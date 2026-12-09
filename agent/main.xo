@@ -56,12 +56,73 @@ pub fn parse_cli_mcp_spec(spec: Str) -> McpServerConfig? {
   }
 }
 
-fn print_live_events(os: Os, evs: List[TurnEvent], var cursor: Int) uses stdio {
+fn has_cli_flag(args: List[Str], flag: Str) -> Bool {
+  for a in args {
+    if a == flag {
+      return true
+    }
+  }
+  false
+}
+
+/// Parse an interactive CLI approval answer (`y`/`yes`, `a`/`always`, or deny).
+/// Returns `(allow, always_for_session)`.
+pub fn parse_approval_answer(raw: Str) -> (Bool, Bool) {
+  let ans = raw.trim().to_lower()
+  if ans == "a" || ans == "always" {
+    return (true, true)
+  }
+  if ans == "y" || ans == "yes" {
+    return (true, false)
+  }
+  (false, false)
+}
+
+fn print_live_events(
+  os: Os,
+  st: Store,
+  sid: Str,
+  evs: List[TurnEvent],
+  var cursor: Int,
+  var streamed_text_turn: Int,
+  interactive_approvals: Bool,
+) uses stdio {
   for ev in evs {
     if ev.seq > cursor {
       cursor = ev.seq
     }
-    if ev.kind == "tool_start" || ev.kind == "tool_done" || ev.kind == "loop_warning" || ev.kind == "compacted" || ev.kind == "rolled_history" || ev.kind == "error" {
+    if ev.kind == "text_delta" {
+      os.stdio.print(ev.message)
+      streamed_text_turn = ev.turn
+    } else if ev.kind == "approval_required" {
+      if interactive_approvals {
+        let apr_v = json.parse_value(ev.message) ?? _ => jobj([])
+        let aid = get_str(apr_v, "id")
+        let tool = get_str(apr_v, "tool")
+        let summary = get_str(apr_v, "summary")
+        if streamed_text_turn > 0 {
+          os.stdio.println("")
+          streamed_text_turn = 0
+        }
+        os.stdio.eprintln("\n[approval required] ${summary}")
+        os.stdio.eprint("Allow '${tool}'? [y]es / [n]o / [a]lways this session: ")
+        let raw_ans = match (os.stdio.read_line() ?? _ => None) {
+          Some(s) => s
+          None => "n"
+        }
+        let (allow, always) = parse_approval_answer(raw_ans)
+        if always && tool != "" {
+          st.approve_tool_for_session(sid, tool)
+        }
+        let _ = st.resolve_approval(aid, allow)
+      } else {
+        os.stdio.eprintln("[t${ev.turn} approval_required] ${ev.message}")
+      }
+    } else if ev.kind == "tool_start" || ev.kind == "tool_done" || ev.kind == "loop_warning" || ev.kind == "compacted" || ev.kind == "rolled_history" || ev.kind == "policy_denied" || ev.kind == "approval_cached" || ev.kind == "approval_denied" || ev.kind == "verify_nudge" || ev.kind == "error" {
+      if streamed_text_turn > 0 {
+        os.stdio.println("")
+        streamed_text_turn = 0
+      }
       os.stdio.eprintln("[t${ev.turn} ${ev.kind}] ${ev.message}")
     }
   }
@@ -74,7 +135,8 @@ fn run_turn_live(
   prompt: Str,
   cfg: AgentConfig,
   mcp: McpHub,
-) -> RunOutcome uses (clock, fs, net.dial, proc, stdio) {
+  interactive_approvals: Bool = false,
+) -> (RunOutcome, Bool) uses (clock, fs, net.dial, proc, stdio) {
   var init_seq = 0
   match st.events_after(sid, 0) {
     Some((evs, _)) => {
@@ -87,26 +149,31 @@ fn run_turn_live(
     None => {}
   }
   let done = Atomic.new(false)
+  let streamed_final = Atomic.new(false)
   var out = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, canceled: false, error: ""}
   scope sc {
     sc.spawn(fn() {
       var cursor = init_seq
+      var streamed_turn = 0
       while !done.get() {
         match st.events_after(sid, cursor) {
-          Some((evs, _)) => print_live_events(os, evs, cursor)
+          Some((evs, _)) => print_live_events(os, st, sid, evs, cursor, streamed_turn, interactive_approvals)
           None => {}
         }
-        os.clock.sleep(120ms)
+        os.clock.sleep(60ms)
       }
       match st.events_after(sid, cursor) {
-        Some((evs, _)) => print_live_events(os, evs, cursor)
+        Some((evs, _)) => print_live_events(os, st, sid, evs, cursor, streamed_turn, interactive_approvals)
         None => {}
+      }
+      if streamed_turn > 0 {
+        streamed_final.set(true)
       }
     })
     out = run_session_turn(os, st, sid, prompt, cfg.xo_bin, cfg, mcp)
     done.set(true)
   }
-  out
+  (out, streamed_final.get())
 }
 
 fn parse_common_cli_flags(
@@ -219,6 +286,15 @@ fn parse_common_cli_flags(
     } else if a == "--no-sandbox" {
       cfg.sandbox_bash = false
       i = i + 1
+    } else if a == "--stream" {
+      cfg.stream = true
+      i = i + 1
+    } else if a == "--no-stream" {
+      cfg.stream = false
+      i = i + 1
+    } else if a == "--approval" {
+      cfg.approval_mode = flag_val(args, i)
+      i = i + 2
     } else if a == "--trust-workspace-mcp" {
       cfg.trust_workspace_mcp = true
       i = i + 1
@@ -277,18 +353,38 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc,
   } else {
     st.create_session(os.clock, workspace, cfg, "").id
   }
-  let out = run_turn_live(os, st, sid, prompt, cfg, mcp)
+  let interactive = cfg.approval_mode == "interactive"
+  let (out, streamed) = run_turn_live(os, st, sid, prompt, cfg, mcp, interactive)
   if out.error != "" {
+    if streamed {
+      os.stdio.println("")
+    }
     os.stdio.eprintln("error: ${out.error}")
     return 1
   }
-  os.stdio.println(out.final_text)
+  if streamed {
+    os.stdio.println("")
+  } else if out.final_text != "" {
+    os.stdio.println(out.final_text)
+  }
+  match out.pending_approval {
+    Some(apr) => os.stdio.eprintln("[paused pending approval] id=${apr.id} tool=${apr.tool}: ${apr.summary}")
+    None => {}
+  }
   os.stdio.eprintln("--- session=${sid} stopped=${out.stopped_by} turns=${out.turns} tools=${out.tool_calls} in=${out.input_tokens}t out=${out.output_tokens}t ---")
   0
 }
 
 fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio) {
-  let (cfg, workspace, req_sid, cli_mcps, init_parts) = parse_common_cli_flags(os, args)
+  let (cfg0, workspace, req_sid, cli_mcps, init_parts) = parse_common_cli_flags(os, args)
+  var cfg = cfg0.clone_config()
+  if !has_cli_flag(args, "--no-stream") {
+    cfg.stream = true
+  }
+  if !has_cli_flag(args, "--approval") {
+    cfg.approval_mode = "interactive"
+  }
+  let interactive_ap = cfg.approval_mode == "interactive"
   let st = open_store(os.net, os.fs, cfg.state_dir) ?? _ => new_store(cfg.state_dir)
   defer {
     st.close()
@@ -317,10 +413,13 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc
 
   let init_prompt = init_parts.join(" ").trim()
   if init_prompt != "" {
-    let out0 = run_turn_live(os, st, sid, init_prompt, cfg, mcp)
+    let (out0, streamed0) = run_turn_live(os, st, sid, init_prompt, cfg, mcp, interactive_ap)
     if out0.error != "" {
+      if streamed0 { os.stdio.println("") }
       os.stdio.eprintln("error: ${out0.error}")
-    } else {
+    } else if streamed0 {
+      os.stdio.println("")
+    } else if out0.final_text != "" {
       os.stdio.println(out0.final_text)
     }
     os.stdio.eprintln("--- stopped=${out0.stopped_by} turns=${out0.turns} tools=${out0.tool_calls} ---")
@@ -387,11 +486,18 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc
       }
       continue
     }
-    let out = run_turn_live(os, st, sid, raw_ln, cfg, mcp)
+    let (out, streamed) = run_turn_live(os, st, sid, raw_ln, cfg, mcp, interactive_ap)
     if out.error != "" {
+      if streamed { os.stdio.println("") }
       os.stdio.eprintln("error: ${out.error}")
-    } else {
+    } else if streamed {
+      os.stdio.println("")
+    } else if out.final_text != "" {
       os.stdio.println(out.final_text)
+    }
+    match out.pending_approval {
+      Some(apr) => os.stdio.eprintln("[paused pending approval] id=${apr.id} tool=${apr.tool}: ${apr.summary}")
+      None => {}
     }
     if out.stopped_by == "max_turns" {
       os.stdio.eprintln("[chat] hit max_turns (${cfg.max_turns}) — type 'continue' or a steering instruction")
