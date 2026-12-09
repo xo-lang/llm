@@ -1,0 +1,405 @@
+// Session state, live event stream, file-checkpoint snapshots (for /rewind),
+// approvals, and atomic JSON session persistence for agentx.
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+pub struct Session {
+  pub id: Str
+  pub workspace: Str
+  pub mode: Str = "edit"
+  pub status: Str = "idle"
+  pub turns: Int = 0
+  pub tool_calls: Int = 0
+  pub input_tokens: Int = 0
+  pub output_tokens: Int = 0
+  pub created_ms: Int = 0
+  pub updated_ms: Int = 0
+  pub messages: List[ChatMsg] = []
+  pub turn_msg_offsets: Map[Int, Int] = {}
+  pub snapshots: List[FileSnapshot] = []
+  pub events: List[TurnEvent] = []
+  pub session_approved_tools: Map[Str, Bool] = {}
+  pub cancel_flag: Atomic[Bool]
+}
+
+pub struct SessionSummary {
+  pub id: Str
+  pub workspace: Str
+  pub mode: Str
+  pub status: Str
+  pub turns: Int
+  pub tool_calls: Int
+  pub input_tokens: Int
+  pub output_tokens: Int
+  pub created_ms: Int
+  pub updated_ms: Int
+} derive Json
+
+pub struct SessionStore {
+  pub state_dir: Str
+  sessions: Mutex[Map[Str, Session]]
+  approvals: Mutex[Map[Str, ApprovalRequest]]
+  seq: Atomic[Int]
+  snap_seq: Atomic[Int]
+}
+
+pub fn new_session_store(state_dir: Str = "") -> SessionStore {
+  SessionStore{
+    state_dir: state_dir,
+    sessions: Mutex.new({}),
+    approvals: Mutex.new({}),
+    seq: Atomic.new(0),
+    snap_seq: Atomic.new(0),
+  }
+}
+
+pub fn (s: Session) summary() -> SessionSummary {
+  SessionSummary{
+    id: s.id,
+    workspace: s.workspace,
+    mode: s.mode,
+    status: s.status,
+    turns: s.turns,
+    tool_calls: s.tool_calls,
+    input_tokens: s.input_tokens,
+    output_tokens: s.output_tokens,
+    created_ms: s.created_ms,
+    updated_ms: s.updated_ms,
+  }
+}
+
+pub fn (st: SessionStore) create_session(clock: Clock, workspace: Str, mode: Str = "edit") -> Session uses clock {
+  let n = st.seq.add(1)
+  let now = clock.now().unix_millis()
+  let sid = "ax-${now}-${n}"
+  let sess = Session{
+    id: sid,
+    workspace: workspace,
+    mode: mode,
+    status: "idle",
+    created_ms: now,
+    updated_ms: now,
+    cancel_flag: Atomic.new(false),
+  }
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    m.put(sid, sess)
+    0
+  })
+  sess
+}
+
+pub fn (st: SessionStore) get_session(sid: Str) -> Session? {
+  st.sessions.with(fn(m: Map[Str, Session]) -> Session? { m.get(sid) })
+}
+
+pub fn (st: SessionStore) list_sessions() -> List[SessionSummary] {
+  st.sessions.with(fn(m: Map[Str, Session]) -> List[SessionSummary] {
+    var out: List[SessionSummary] = []
+    for (_, s) in m {
+      out.push(s.summary())
+    }
+    out
+  })
+}
+
+pub fn (st: SessionStore) save_session_preserving_live(sid: Str, snap: Session) -> Session {
+  st.sessions.with(fn(var m: Map[Str, Session]) -> Session {
+    var saved = snap
+    match m.get(sid) {
+      Some(prev) => {
+        saved.events = prev.events
+        saved.snapshots = prev.snapshots
+        for (tk, tv) in prev.session_approved_tools {
+          if tv {
+            saved.session_approved_tools.put(tk, true)
+          }
+        }
+      }
+      None => {}
+    }
+    m.put(sid, saved)
+    saved
+  })
+}
+
+/// Replace session messages/snapshots/turns explicitly (used by `/rewind`).
+pub fn (st: SessionStore) apply_rewind_state(
+  sid: Str,
+  messages: List[ChatMsg],
+  snapshots: List[FileSnapshot],
+  turns: Int,
+  offsets: Map[Int, Int],
+) -> Session? {
+  st.sessions.with(fn(var m: Map[Str, Session]) -> Session? {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.messages = messages
+        s.snapshots = snapshots
+        s.turns = turns
+        s.turn_msg_offsets = offsets
+        m.put(sid, s)
+        Some(s)
+      }
+      None => None
+    }
+  })
+}
+
+pub fn (st: SessionStore) push_event(clock: Clock, sid: Str, kind: Str, turn: Int, message: Str) uses clock {
+  let now = clock.now().unix_millis()
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        let seq = s.events.len() + 1
+        s.events.push(TurnEvent{seq: seq, kind: kind, turn: turn, message: message, ts_ms: now})
+        s.updated_ms = now
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
+  })
+}
+
+pub fn (st: SessionStore) events_after(sid: Str, after_seq: Int) -> (List[TurnEvent], Str)? {
+  st.sessions.with(fn(m: Map[Str, Session]) -> (List[TurnEvent], Str)? {
+    match m.get(sid) {
+      Some(s) => {
+        var out: List[TurnEvent] = []
+        for ev in s.events {
+          if ev.seq > after_seq {
+            out.push(ev)
+          }
+        }
+        Some((out, s.status))
+      }
+      None => None
+    }
+  })
+}
+
+pub fn (st: SessionStore) cancel_session(sid: Str) -> Bool {
+  st.sessions.with(fn(m: Map[Str, Session]) -> Bool {
+    match m.get(sid) {
+      Some(s) => {
+        s.cancel_flag.set(true)
+        true
+      }
+      None => false
+    }
+  })
+}
+
+/// Record a pre-edit file snapshot for `/rewind` rollback.
+pub fn (st: SessionStore) record_snapshot(sid: Str, turn: Int, rel_path: Str, existed: Bool, content: Str) -> Int {
+  let id = st.snap_seq.add(1)
+  let snap = FileSnapshot{id: id, turn: turn, rel_path: rel_path, existed: existed, content: content}
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.snapshots.push(snap)
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
+  })
+  id
+}
+
+pub fn (st: SessionStore) approve_tool_for_session(sid: Str, tool: Str) {
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.session_approved_tools.put(tool, true)
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
+  })
+}
+
+pub fn (st: SessionStore) is_tool_approved_for_session(sid: Str, tool: Str) -> Bool {
+  st.sessions.with(fn(m: Map[Str, Session]) -> Bool {
+    match m.get(sid) {
+      Some(s) => s.session_approved_tools.get(tool) ?? false
+      None => false
+    }
+  })
+}
+
+pub fn (st: SessionStore) request_approval(sid: Str, tool: Str, summary: Str) -> ApprovalRequest {
+  let n = st.seq.add(1)
+  let aid = "apr-${n}"
+  let req = ApprovalRequest{id: aid, session_id: sid, tool: tool, summary: summary}
+  let _ = st.approvals.with(fn(var m: Map[Str, ApprovalRequest]) -> Int {
+    m.put(aid, req)
+    0
+  })
+  req
+}
+
+pub fn (st: SessionStore) resolve_approval(sid: Str, aid: Str, allow: Bool) -> Str {
+  st.approvals.with(fn(var m: Map[Str, ApprovalRequest]) -> Str {
+    match m.get(aid) {
+      Some(r0) => {
+        if sid != "" && r0.session_id != sid {
+          return "forbidden"
+        }
+        var r = r0
+        r.decided = true
+        r.allowed = allow
+        m.put(aid, r)
+        "ok"
+      }
+      None => "not_found"
+    }
+  })
+}
+
+pub fn (st: SessionStore) wait_approval(clock: Clock, aid: Str, max_wait_ms: Int) -> Bool uses clock {
+  defer {
+    let _ = st.approvals.with(fn(var m: Map[Str, ApprovalRequest]) -> Int {
+      let _ = m.remove(aid)
+      0
+    })
+  }
+  var waited = 0
+  while waited < max_wait_ms {
+    let maybe = st.approvals.with(fn(m: Map[Str, ApprovalRequest]) -> ApprovalRequest? { m.get(aid) })
+    match maybe {
+      Some(r) => if r.decided { return r.allowed }
+      None => return false
+    }
+    clock.sleep(80ms)
+    waited = waited + 80
+  }
+  false
+}
+
+/// Persist session messages + metadata to `<state_dir>/sessions/<sid>.json`.
+pub fn (st: SessionStore) persist_session_file(fs: Fs, sid: Str) -> () ! Str uses fs {
+  if st.state_dir == "" || st.state_dir == ":memory:" {
+    return Ok(())
+  }
+  let s = st.get_session(sid) ?? return Err("session not found: ${sid}")
+  let dir = path.join(st.state_dir, "sessions")
+  fs.create_dir_all(dir) ?? e => return Err("mkdir sessions: ${e}")
+  var msg_vals: List[json.Value] = []
+  for m in s.messages {
+    msg_vals.push(ambient.jobj([("role", ambient.jstr(m.role)), ("content", m.content)]))
+  }
+  var snap_vals: List[json.Value] = []
+  for sn in s.snapshots {
+    snap_vals.push(ambient.jobj([
+      ("id", ambient.jint(sn.id)),
+      ("turn", ambient.jint(sn.turn)),
+      ("rel_path", ambient.jstr(sn.rel_path)),
+      ("existed", ambient.jbool(sn.existed)),
+      ("content", ambient.jstr(sn.content)),
+    ]))
+  }
+  var off_fields: List[(Str, json.Value)] = []
+  for (tk, tv) in s.turn_msg_offsets {
+    off_fields.push(("${tk}", ambient.jint(tv)))
+  }
+  let payload = ambient.jobj([
+    ("id", ambient.jstr(s.id)),
+    ("workspace", ambient.jstr(s.workspace)),
+    ("mode", ambient.jstr(s.mode)),
+    ("status", ambient.jstr(s.status)),
+    ("turns", ambient.jint(s.turns)),
+    ("tool_calls", ambient.jint(s.tool_calls)),
+    ("input_tokens", ambient.jint(s.input_tokens)),
+    ("output_tokens", ambient.jint(s.output_tokens)),
+    ("created_ms", ambient.jint(s.created_ms)),
+    ("updated_ms", ambient.jint(s.updated_ms)),
+    ("messages", ambient.jlist(msg_vals)),
+    ("turn_msg_offsets", ambient.jobj(off_fields)),
+    ("snapshots", ambient.jlist(snap_vals)),
+  ]).encode()
+  fs.write(path.join(dir, "${sid}.json"), payload.bytes()) ?? e => return Err("write session: ${e}")
+  Ok(())
+}
+
+/// Reload a previously persisted session from `<state_dir>/sessions/<sid>.json`.
+pub fn (st: SessionStore) load_session_file(fs: Fs, sid: Str) -> Session ! Str uses fs.read {
+  if st.state_dir == "" || st.state_dir == ":memory:" {
+    return Err("persistence disabled")
+  }
+  let fp = path.join(path.join(st.state_dir, "sessions"), "${sid}.json")
+  let raw = fs.read_text(fp) ?? e => return Err("read session ${sid}: ${e}")
+  let v = json.parse_value(raw) ?? e => return Err("parse session ${sid}: ${e}")
+  var msgs: List[ChatMsg] = []
+  match v.get("messages") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        msgs.push(ChatMsg{role: ambient.get_str(it, "role"), content: it.get("content") ?? ambient.jstr("")})
+      }
+    }
+    _ => {}
+  }
+  var snaps: List[FileSnapshot] = []
+  match v.get("snapshots") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        snaps.push(FileSnapshot{
+          id: ambient.get_int(it, "id", 0),
+          turn: ambient.get_int(it, "turn", 0),
+          rel_path: ambient.get_str(it, "rel_path"),
+          existed: ambient.get_bool(it, "existed", false),
+          content: ambient.get_str(it, "content"),
+        })
+      }
+    }
+    _ => {}
+  }
+  var offs: Map[Int, Int] = {}
+  match v.get("turn_msg_offsets") {
+    Some(json.Value.Object(fs_list)) => {
+      for (k, fv) in fs_list {
+        match (Int.parse(k), fv) {
+          (Some(tk), json.Value.Int(tv)) => offs.put(tk, tv)
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  let sess = Session{
+    id: ambient.get_str(v, "id"),
+    workspace: ambient.get_str(v, "workspace"),
+    mode: if ambient.get_str(v, "mode") != "" { ambient.get_str(v, "mode") } else { "edit" },
+    status: "idle",
+    turns: ambient.get_int(v, "turns", 0),
+    tool_calls: ambient.get_int(v, "tool_calls", 0),
+    input_tokens: ambient.get_int(v, "input_tokens", 0),
+    output_tokens: ambient.get_int(v, "output_tokens", 0),
+    created_ms: ambient.get_int(v, "created_ms", 0),
+    updated_ms: ambient.get_int(v, "updated_ms", 0),
+    messages: msgs,
+    turn_msg_offsets: offs,
+    snapshots: snaps,
+    cancel_flag: Atomic.new(false),
+  }
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    m.put(sess.id, sess)
+    0
+  })
+  Ok(sess)
+}
+
+/// Estimate total character length across all messages in a conversation.
+pub fn messages_char_len(msgs: List[ChatMsg]) -> Int {
+  var total = 0
+  for m in msgs {
+    total = total + m.content.encode().len()
+  }
+  total
+}

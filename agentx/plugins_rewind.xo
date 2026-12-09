@@ -1,0 +1,80 @@
+// Built-in Ambient `/rewind` plugin (`DSH-rewind` style time-travel!).
+//
+// Provides the `"rewind"` Ambient service: truncates session conversation
+// history back to before `target_turn` and optionally rolls back all workspace
+// files modified on or after `target_turn` in LIFO snapshot order.
+use github.com/xo-lang/ambient
+use std/json
+
+/// Mountable Ambient plugin providing the `"rewind"` service.
+pub fn rewind_plugin(st: SessionStore, b: OsBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "rewind",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("rewind", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(inp, "session_id")
+        let target_turn = ambient.get_int(inp, "target_turn", 1)
+        let restore_files = ambient.get_bool(inp, "restore_files", true)
+        if target_turn < 1 {
+          return Err("target_turn must be >= 1")
+        }
+        let s0 = st.get_session(sid) ?? return Err("session not found: ${sid}")
+        let cut_offset = match s0.turn_msg_offsets.get(target_turn) {
+          Some(off) => off
+          None => if target_turn == 1 { 0 } else { return Err("no recorded message offset for turn ${target_turn}") }
+        }
+
+        var to_rollback: List[FileSnapshot] = []
+        var kept_snaps: List[FileSnapshot] = []
+        for sn in s0.snapshots {
+          if sn.turn >= target_turn {
+            to_rollback.push(sn)
+          } else {
+            kept_snaps.push(sn)
+          }
+        }
+
+        var restored_files = 0
+        if restore_files && !to_rollback.is_empty() {
+          restored_files = b.rewind_files(s0.workspace, to_rollback)?
+        }
+
+        let new_msgs = if cut_offset <= s0.messages.len() { s0.messages[0..cut_offset] } else { s0.messages }
+        var kept_offs: Map[Int, Int] = {}
+        for (tk, tv) in s0.turn_msg_offsets {
+          if tk < target_turn {
+            kept_offs.put(tk, tv)
+          }
+        }
+        let _ = st.apply_rewind_state(sid, new_msgs, kept_snaps, target_turn - 1, kept_offs)
+
+        Ok(ambient.jobj([
+          ("session_id", ambient.jstr(sid)),
+          ("rewound_to_turn", ambient.jint(target_turn)),
+          ("messages_remaining", ambient.jint(new_msgs.len())),
+          ("files_restored", ambient.jint(restored_files)),
+        ]))
+      })
+      Ok(())
+    },
+  }
+}
+
+/// Mount the standard default set of built-in Ambient plugins for agentx.
+pub fn mount_default_plugins(
+  rt: ambient.Ambient,
+  st: SessionStore,
+  b: OsBridge,
+  policy_cfg: json.Value = ambient.jobj([]),
+) -> () ! Str uses sync {
+  let _ = rt.mount(readonly_tools_plugin(b))?
+  let _ = rt.mount(edit_tools_plugin(b))?
+  let _ = rt.mount(policy_plugin(policy_cfg))?
+  let _ = rt.mount(loop_guard_plugin())?
+  let _ = rt.mount(compactor_plugin())?
+  let _ = rt.mount(auto_continue_plugin())?
+  let _ = rt.mount(verify_nudge_plugin())?
+  let _ = rt.mount(turn_meter_plugin())?
+  let _ = rt.mount(rewind_plugin(st, b))?
+  Ok(())
+}

@@ -1,0 +1,455 @@
+// CLI entrypoint for `xo-agentx` — the Ambient-powered coding agent harness.
+//
+// Subcommands:
+//   chat     Interactive multi-turn REPL with /plan, /edit, /rewind, /plugins, /status
+//   run      Run a single prompt in-process (supports --session resume & --plugin name=cmd)
+//   daemon   Start the persistent HTTP daemon with reactive /mode and /plugins introspection
+//   plugins  List mounted Ambient plugins, active tools, and coeffect status
+use github.com/xo-lang/ambient
+use std/http
+use std/json
+
+fn usage(os: Os) uses stdio {
+  os.stdio.println("xo-agentx: Ambient-native composable coding agent harness")
+  os.stdio.println("Usage:")
+  os.stdio.println("  xo-agentx chat [--workspace DIR] [--session ID] [--llm URL] [--api anthropic|openai] [--model qwen4] [--effort high] [--plugin NAME=CMD]")
+  os.stdio.println("  xo-agentx run [--workspace DIR] [--session ID] [--llm URL] [--api anthropic|openai] [--model qwen4] [--effort high] [--plugin NAME=CMD] <prompt>")
+  os.stdio.println("  xo-agentx daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--llm URL] [--api anthropic|openai] [--model qwen4] [--effort high]")
+  os.stdio.println("  xo-agentx plugins [--mode edit|plan] [--plugin NAME=CMD]")
+}
+
+fn flag_val(args: List[Str], i: Int) -> Str {
+  if i + 1 < args.len() { args[i + 1] } else { "" }
+}
+
+/// Parse `--plugin name=cmd arg1 arg2` into an `ambient.StdioPluginConfig`.
+pub fn parse_cli_plugin_spec(spec: Str, workdir: Str = "") -> ambient.StdioPluginConfig? {
+  let tr = spec.trim()
+  match tr.find("=") {
+    Some(eq) => {
+      let name = tr[0..eq].trim()
+      let rhs = tr[eq + 1..tr.len()].trim()
+      if name == "" || rhs == "" { return None }
+      var toks: List[Str] = []
+      for p in rhs.split(" ") {
+        let pt = p.trim()
+        if pt != "" { toks.push(pt) }
+      }
+      if toks.is_empty() { return None }
+      let cmd = toks[0]
+      let cargs = if toks.len() > 1 { toks[1..toks.len()] } else { [] }
+      Some(ambient.StdioPluginConfig{name: name, command: cmd, args: cargs, workdir: workdir})
+    }
+    None => None
+  }
+}
+
+pub fn parse_approval_answer(raw: Str) -> (Bool, Bool) {
+  let ans = raw.trim().to_lower()
+  if ans == "a" || ans == "always" { return (true, true) }
+  if ans == "y" || ans == "yes" { return (true, false) }
+  (false, false)
+}
+
+fn parse_cli_flags(args: List[Str]) -> (AgentxConfig, Str, Str, Str, List[ambient.StdioPluginConfig], List[Str]) {
+  var cfg = AgentxConfig{}
+  var addr = "127.0.0.1:7781"
+  var session_id = ""
+  var mode = "edit"
+  var plugins: List[ambient.StdioPluginConfig] = []
+  var rest: List[Str] = []
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--workspace" {
+      cfg.workspace = flag_val(args, i)
+      i = i + 2
+    } else if a == "--session" {
+      session_id = flag_val(args, i)
+      i = i + 2
+    } else if a == "--addr" {
+      addr = flag_val(args, i)
+      i = i + 2
+    } else if a == "--mode" {
+      mode = flag_val(args, i)
+      i = i + 2
+    } else if a == "--llm" {
+      cfg.llm_url = flag_val(args, i)
+      i = i + 2
+    } else if a == "--api" {
+      cfg.api_format = flag_val(args, i)
+      i = i + 2
+    } else if a == "--model" {
+      cfg.model = flag_val(args, i)
+      i = i + 2
+    } else if a == "--effort" {
+      cfg.effort = flag_val(args, i)
+      i = i + 2
+    } else if a == "--state" {
+      cfg.state_dir = flag_val(args, i)
+      i = i + 2
+    } else if a == "--max-turns" {
+      cfg.max_turns = Int.parse(flag_val(args, i)) ?? 48
+      i = i + 2
+    } else if a == "--max-tokens" {
+      cfg.max_tokens = Int.parse(flag_val(args, i)) ?? 8192
+      i = i + 2
+    } else if a == "--approval" {
+      cfg.approval_mode = flag_val(args, i)
+      i = i + 2
+    } else if a == "--no-stream" {
+      cfg.stream = false
+      i = i + 1
+    } else if a == "--stream" {
+      cfg.stream = true
+      i = i + 1
+    } else if a == "--repeat-breaker" {
+      cfg.repeat_breaker = true
+      i = i + 1
+    } else if a == "--plugin" {
+      match parse_cli_plugin_spec(flag_val(args, i), cfg.workspace) {
+        Some(pc) => plugins.push(pc)
+        None => {}
+      }
+      i = i + 2
+    } else {
+      rest.push(a)
+      i = i + 1
+    }
+  }
+  (cfg, addr, session_id, mode, plugins, rest)
+}
+
+fn print_plugins_table(os: Os, rt: ambient.Ambient) uses (stdio, sync) {
+  let tools = active_tool_defs(rt)
+  var tnames: List[Str] = []
+  for t in tools { tnames.push(t.name) }
+  os.stdio.eprintln("[ambient] mode=${rt.get_label("mode") ?? "edit"} active_tools=[${tnames.join(", ")}]")
+  for p in rt.status() {
+    var extra = ""
+    if !p.missing_services.is_empty() { extra = extra + " missing=[${p.missing_services.join(",")}]" }
+    if !p.mismatched_labels.is_empty() { extra = extra + " labels=[${p.mismatched_labels.join(",")}]" }
+    if p.last_error != "" { extra = extra + " err=${p.last_error}" }
+    os.stdio.eprintln("  #${p.id} ${p.name} state=${p.state} effects=${p.active_effects}${extra}")
+  }
+}
+
+fn print_live_events(
+  os: Os,
+  st: SessionStore,
+  sid: Str,
+  evs: List[TurnEvent],
+  var cursor: Int,
+  var streamed_turn: Int,
+  interactive_approvals: Bool,
+) uses stdio {
+  for ev in evs {
+    if ev.seq > cursor { cursor = ev.seq }
+    if ev.kind == "text_delta" {
+      os.stdio.print(ev.message)
+      streamed_turn = ev.turn
+    } else if ev.kind == "approval_required" {
+      if interactive_approvals {
+        let av = json.parse_value(ev.message) ?? _ => ambient.jobj([])
+        let aid = ambient.get_str(av, "id")
+        let tool = ambient.get_str(av, "tool")
+        let summary = ambient.get_str(av, "summary")
+        if streamed_turn > 0 { os.stdio.println(""); streamed_turn = 0 }
+        os.stdio.eprintln("\n[approval required] ${summary}")
+        os.stdio.eprint("Allow '${tool}'? [y]es / [n]o / [a]lways this session: ")
+        let raw_ans = match (os.stdio.read_line() ?? _ => None) {
+          Some(s) => s
+          None => "n"
+        }
+        let (allow, always) = parse_approval_answer(raw_ans)
+        if always && tool != "" { st.approve_tool_for_session(sid, tool) }
+        let _ = st.resolve_approval(sid, aid, allow)
+      } else {
+        os.stdio.eprintln("[t${ev.turn} approval_required] ${ev.message}")
+      }
+    } else if ev.kind == "tool_start" || ev.kind == "tool_done" || ev.kind == "compacted" || ev.kind == "auto_continue" || ev.kind == "verify_nudge" || ev.kind == "policy_denied" || ev.kind == "error" {
+      if streamed_turn > 0 { os.stdio.println(""); streamed_turn = 0 }
+      os.stdio.eprintln("[t${ev.turn} ${ev.kind}] ${ev.message}")
+    }
+  }
+}
+
+fn run_turn_live(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  sid: Str,
+  prompt: Str,
+  cfg: AgentxConfig,
+  interactive_approvals: Bool,
+) -> (RunOutcome, Bool) uses (clock, fs, net.dial, stdio, sync) {
+  var init_seq = 0
+  match st.events_after(sid, 0) {
+    Some((evs, _)) => {
+      for ev in evs {
+        if ev.seq > init_seq { init_seq = ev.seq }
+      }
+    }
+    None => {}
+  }
+  let done = Atomic.new(false)
+  let streamed = Atomic.new(false)
+  var out = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0}
+  scope sc {
+    sc.spawn(fn() {
+      var cursor = init_seq
+      var sturn = 0
+      while !done.get() {
+        match st.events_after(sid, cursor) {
+          Some((evs, _)) => print_live_events(os, st, sid, evs, cursor, sturn, interactive_approvals)
+          None => {}
+        }
+        os.clock.sleep(60ms)
+      }
+      match st.events_after(sid, cursor) {
+        Some((evs, _)) => print_live_events(os, st, sid, evs, cursor, sturn, interactive_approvals)
+        None => {}
+      }
+      if sturn > 0 { streamed.set(true) }
+    })
+    out = run_agentx_turn(os, rt, st, sid, prompt, cfg)
+    done.set(true)
+  }
+  (out, streamed.get())
+}
+
+fn run_with_runtime(
+  os: Os,
+  cfg: AgentxConfig,
+  init_mode: Str,
+  ext_plugins: List[ambient.StdioPluginConfig],
+  body: fn(ambient.Ambient, SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync),
+) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
+  let rt = ambient.new_ambient({"mode": init_mode})
+  let st = new_session_store(cfg.state_dir)
+  let bridge = new_os_bridge()
+  var rc = 0
+  scope sc {
+    sc.spawn(fn() {
+      run_os_bridge(os, st, cfg, bridge)
+    })
+    match mount_default_plugins(rt, st, bridge) {
+      Ok(_) => {
+        for ep in ext_plugins {
+          match ambient.start_stdio_plugin(os.proc, os.clock, ep) {
+            Ok((child, manifest, req_ch)) => {
+              let t_ms = ep.timeout_ms
+              sc.spawn(fn() {
+                ambient.run_stdio_plugin_actor(child, os.clock, req_ch, t_ms)
+              })
+              match ambient.mount_stdio_bridge(rt, ep, manifest, req_ch) {
+                Ok(h) => os.stdio.eprintln("[plugin] mounted stdio plugin '${h.name}' (#${h.plugin_id}, services=${h.manifest.services.len()}, hooks=${h.manifest.hooks.len()})")
+                Err(e) => os.stdio.eprintln("[plugin] failed to mount '${ep.name}': ${e}")
+              }
+            }
+            Err(e) => os.stdio.eprintln("[plugin] failed to start '${ep.name}': ${e}")
+          }
+        }
+        rc = body(rt, st)
+      }
+      Err(e) => {
+        os.stdio.eprintln("error mounting default plugins: ${e}")
+        rc = 1
+      }
+    }
+    rt.shutdown()
+    bridge.stop()
+  }
+  rc
+}
+
+fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
+  let (cfg, _, req_sid, mode, ext_plugins, rest) = parse_cli_flags(args)
+  let prompt = rest.join(" ").trim()
+  if prompt == "" {
+    os.stdio.eprintln("error: run requires a prompt")
+    return 2
+  }
+  run_with_runtime(os, cfg, mode, ext_plugins, fn(rt: ambient.Ambient, st: SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
+    let sid = if req_sid != "" {
+      match st.load_session_file(os.fs, req_sid) {
+        Ok(s) => s.id
+        Err(e) => { os.stdio.eprintln("error: ${e}"); return 1 }
+      }
+    } else {
+      st.create_session(os.clock, cfg.workspace, mode).id
+    }
+    let interactive = cfg.approval_mode == "interactive"
+    let (out, streamed) = run_turn_live(os, rt, st, sid, prompt, cfg, interactive)
+    if out.error != "" {
+      if streamed { os.stdio.println("") }
+      os.stdio.eprintln("error: ${out.error}")
+      return 1
+    }
+    if streamed { os.stdio.println("") } else if out.final_text != "" { os.stdio.println(out.final_text) }
+    os.stdio.eprintln("--- session=${sid} stopped=${out.stopped_by} turns=${out.turns} tools=${out.tool_calls} in=${out.input_tokens}t out=${out.output_tokens}t ---")
+    0
+  })
+}
+
+fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
+  let (cfg0, _, req_sid, mode, ext_plugins, rest) = parse_cli_flags(args)
+  var cfg = cfg0.clone_config()
+  if cfg.approval_mode == "wait" {
+    cfg.approval_mode = "interactive"
+  }
+  let interactive_ap = cfg.approval_mode == "interactive"
+  run_with_runtime(os, cfg, mode, ext_plugins, fn(rt: ambient.Ambient, st: SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
+    let sid = if req_sid != "" {
+      match st.load_session_file(os.fs, req_sid) {
+        Ok(s) => {
+          os.stdio.eprintln("[agentx] resumed session ${s.id} (turns=${s.turns}, mode=${s.mode})")
+          rt.set_label("mode", s.mode)
+          s.id
+        }
+        Err(e) => { os.stdio.eprintln("error: ${e}"); return 1 }
+      }
+    } else {
+      let s = st.create_session(os.clock, cfg.workspace, mode)
+      os.stdio.eprintln("[agentx] session=${s.id} workspace=${cfg.workspace} model=${cfg.model} effort=${cfg.effort}")
+      os.stdio.eprintln("[agentx] commands: /plan, /edit, /rewind <turn>, /plugins, /status, /quit")
+      s.id
+    }
+
+    let init_prompt = rest.join(" ").trim()
+    if init_prompt != "" {
+      let (out0, str0) = run_turn_live(os, rt, st, sid, init_prompt, cfg, interactive_ap)
+      if out0.error != "" {
+        if str0 { os.stdio.println("") }
+        os.stdio.eprintln("error: ${out0.error}")
+      } else if str0 {
+        os.stdio.println("")
+      } else if out0.final_text != "" {
+        os.stdio.println(out0.final_text)
+      }
+      os.stdio.eprintln("--- stopped=${out0.stopped_by} turns=${out0.turns} tools=${out0.tool_calls} ---")
+    }
+
+    while true {
+      os.stdio.eprint("\nagentx> ")
+      let raw_ln = match (os.stdio.read_line() ?? _ => None) {
+        Some(s) => s.trim()
+        None => break
+      }
+      if raw_ln == "" { continue }
+      if raw_ln == "/quit" || raw_ln == "/exit" {
+        os.stdio.eprintln("[agentx] saved session ${sid} (resume with --session ${sid})")
+        break
+      }
+      if raw_ln == "/plan" || raw_ln == "/edit" {
+        let next_mode = if raw_ln == "/plan" { "plan" } else { "edit" }
+        rt.set_label("mode", next_mode)
+        match st.get_session(sid) {
+          Some(s0) => {
+            var s = s0
+            s.mode = next_mode
+            let _ = st.save_session_preserving_live(sid, s)
+          }
+          None => {}
+        }
+        print_plugins_table(os, rt)
+        continue
+      }
+      if raw_ln == "/plugins" {
+        print_plugins_table(os, rt)
+        continue
+      }
+      if raw_ln.starts_with("/rewind") {
+        let arg = raw_ln["/rewind".len()..raw_ln.len()].trim()
+        let tgt = Int.parse(arg) ?? 1
+        match rt.call_service("rewind", ambient.jobj([
+          ("session_id", ambient.jstr(sid)),
+          ("target_turn", ambient.jint(tgt)),
+          ("restore_files", ambient.jbool(true)),
+        ])) {
+          Ok(res) => {
+            let _ = st.persist_session_file(os.fs, sid).ignore_err("persist after rewind")
+            os.stdio.eprintln("[rewind] ${res.encode()}")
+          }
+          Err(e) => os.stdio.eprintln("[rewind] failed: ${e}")
+        }
+        continue
+      }
+      if raw_ln == "/status" {
+        match st.get_session(sid) {
+          Some(s) => os.stdio.eprintln("[status] session=${s.id} mode=${s.mode} turns=${s.turns} msgs=${s.messages.len()} snaps=${s.snapshots.len()} tools=${s.tool_calls}")
+          None => os.stdio.eprintln("[status] session not found")
+        }
+        continue
+      }
+      let (out, streamed) = run_turn_live(os, rt, st, sid, raw_ln, cfg, interactive_ap)
+      if out.error != "" {
+        if streamed { os.stdio.println("") }
+        os.stdio.eprintln("error: ${out.error}")
+      } else if streamed {
+        os.stdio.println("")
+      } else if out.final_text != "" {
+        os.stdio.println(out.final_text)
+      }
+      os.stdio.eprintln("--- stopped=${out.stopped_by} turns=${out.turns} tools=${out.tool_calls} in=${out.input_tokens}t out=${out.output_tokens}t ---")
+    }
+    0
+  })
+}
+
+fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
+  let (cfg, addr, _, mode, ext_plugins, _) = parse_cli_flags(args)
+  run_with_runtime(os, cfg, mode, ext_plugins, fn(rt: ambient.Ambient, st: SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
+    let jobs: Chan[WorkJob] = Chan.new(64)
+    let r = build_daemon_router(os, rt, st, cfg, jobs)
+    let ln = os.net.listen(addr) ?? e => {
+      os.stdio.eprintln("listen ${addr}: ${e}")
+      return 1
+    }
+    os.stdio.println("xo-agentx daemon listening on http://${ln.addr()} (mode=${mode}, plugins=${rt.status().len()}, tools=${active_tool_defs(rt).len()})")
+    scope wsc {
+      for _ in 0..2 {
+        wsc.spawn(fn() {
+          while true {
+            match jobs.recv() {
+              Some(job) => { let _ = run_agentx_turn(os, rt, st, job.sid, job.prompt, cfg) }
+              None => break
+            }
+          }
+        })
+      }
+      let _ = http.server(ln, r).serve().ignore_err("agentx daemon stop")
+    }
+    0
+  })
+}
+
+fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
+  let (cfg, _, _, mode, ext_plugins, _) = parse_cli_flags(args)
+  run_with_runtime(os, cfg, mode, ext_plugins, fn(rt: ambient.Ambient, _st: SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
+    print_plugins_table(os, rt)
+    0
+  })
+}
+
+pub fn main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
+  let args = os.env.args()
+  if args.is_empty() {
+    usage(os)
+    return 2
+  }
+  let sub = args[0]
+  let rest = if args.len() > 1 { args[1..args.len()] } else { [] }
+  if sub == "chat" {
+    cmd_chat(os, rest)
+  } else if sub == "run" {
+    cmd_run(os, rest)
+  } else if sub == "daemon" {
+    cmd_daemon(os, rest)
+  } else if sub == "plugins" {
+    cmd_plugins(os, rest)
+  } else {
+    usage(os)
+    2
+  }
+}

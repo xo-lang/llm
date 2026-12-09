@@ -1,0 +1,419 @@
+// Built-in Ambient tool plugins for agentx (`tools.readonly` and `tools.edit`),
+// backed by a `Chan`-serialized OS bridge actor so Ambient's core stays purely `uses sync`.
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+enum OsToolOp {
+  Exec(kind: Str, sid: Str, turn: Int, workspace: Str, args: json.Value, reply: Chan[Result[json.Value, Str]])
+  RewindFiles(workspace: Str, snaps: List[FileSnapshot], reply: Chan[Result[Int, Str]])
+  Shutdown
+}
+
+/// Thread-safe handle for dispatching workspace FS/proc operations from Ambient tool plugins.
+pub struct OsBridge {
+  ch: Chan[OsToolOp]
+}
+
+pub fn new_os_bridge() -> OsBridge {
+  OsBridge{ch: Chan.new(64)}
+}
+
+pub fn (b: OsBridge) stop() uses sync {
+  let _ = b.ch.send(OsToolOp.Shutdown)
+}
+
+pub fn (b: OsBridge) exec_tool(kind: Str, payload: json.Value) -> json.Value ! Str uses sync {
+  let rch: Chan[Result[json.Value, Str]] = Chan.new(1)
+  let sid = ambient.get_str(payload, "session_id")
+  let turn = ambient.get_int(payload, "turn", 0)
+  let ws = ambient.get_str(payload, "workspace")
+  let args = payload.get("args") ?? ambient.jobj([])
+  let _ = b.ch.send(OsToolOp.Exec(kind: kind, sid: sid, turn: turn, workspace: ws, args: args, reply: rch))
+  rch.recv() ?? Err("os bridge closed")
+}
+
+pub fn (b: OsBridge) rewind_files(workspace: Str, snaps: List[FileSnapshot]) -> Int ! Str uses sync {
+  let rch: Chan[Result[Int, Str]] = Chan.new(1)
+  let _ = b.ch.send(OsToolOp.RewindFiles(workspace: workspace, snaps: snaps, reply: rch))
+  rch.recv() ?? Err("os bridge closed")
+}
+
+fn canonicalize_path(fs: Fs, raw: Str) -> Str uses fs.read {
+  let abs_p = path.clean(path.abs(fs, raw) ?? _ => path.clean(raw))
+  match path.eval_symlinks(fs, abs_p) {
+    Ok(rp) => path.clean(rp)
+    Err(_) => {
+      let parent = path.dir(abs_p)
+      let base = path.base(abs_p)
+      if parent == abs_p {
+        abs_p
+      } else {
+        match path.eval_symlinks(fs, parent) {
+          Ok(rp) => path.join(path.clean(rp), base)
+          Err(_) => abs_p
+        }
+      }
+    }
+  }
+}
+
+/// Resolve `rel` safely within `workspace`, rejecting path traversal outside workspace root.
+pub fn resolve_safe_path(fs: Fs, workspace: Str, rel: Str) -> Str ! Str uses fs.read {
+  let tr = rel.trim()
+  if tr == "" {
+    return Err("empty path")
+  }
+  let ws_root = canonicalize_path(fs, workspace)
+  let candidate = if path.is_abs(tr) { path.clean(tr) } else { path.clean(path.join(ws_root, tr)) }
+  let resolved = canonicalize_path(fs, candidate)
+  let ws_slash = if ws_root.ends_with("/") { ws_root } else { "${ws_root}/" }
+  if resolved != ws_root && !resolved.starts_with(ws_slash) {
+    return Err("path escapes workspace: ${rel}")
+  }
+  Ok(resolved)
+}
+
+fn exec_read_file(fs: Fs, ws: Str, args: json.Value, max_lines: Int, max_bytes: Int) -> Str uses fs.read {
+  let fp = ambient.get_str(args, "file_path")
+  let abs_p = resolve_safe_path(fs, ws, fp) ?? e => return "error: ${e}"
+  let txt = fs.read_text(abs_p) ?? e => return "error: read ${fp}: ${e}"
+  let lines = txt.split("\n")
+  let start0 = ambient.get_int(args, "start_line", 1)
+  let start = if start0 < 1 { 1 } else { start0 }
+  let end0 = ambient.get_int(args, "end_line", start + max_lines - 1)
+  let end_l = if end0 > lines.len() { lines.len() } else { end0 }
+  if start > lines.len() {
+    return "File: ${fp} (${lines.len()} lines; start_line ${start} past EOF)"
+  }
+  var sb = StrBuilder.new()
+  sb.write("File: ${fp} (lines ${start}-${end_l} of ${lines.len()})\n")
+  var i = start
+  while i <= end_l && (i - start) < max_lines {
+    sb.write("${i}: ${lines[i - 1]}\n")
+    i = i + 1
+  }
+  truncate_head_tail(sb.freeze(), max_bytes)
+}
+
+fn walk_files(fs: Fs, root: Str, dir: Str, var out: List[Str], max_files: Int) uses fs.read {
+  if out.len() >= max_files {
+    return
+  }
+  let entries = fs.read_dir(dir) ?? _ => return
+  for ent in entries {
+    let name = ent.name
+    if name == ".git" || name == "node_modules" || name == ".xo-agent" || name == ".xo-agentx" {
+      continue
+    }
+    let full = path.join(dir, name)
+    if ent.is_dir {
+      walk_files(fs, root, full, out, max_files)
+    } else {
+      let root_s = if root.ends_with("/") { root } else { "${root}/" }
+      let rel = if full.starts_with(root_s) { full[root_s.len()..full.len()] } else { full }
+      out.push(rel)
+    }
+    if out.len() >= max_files {
+      return
+    }
+  }
+}
+
+fn exec_glob_files(fs: Fs, ws: Str, args: json.Value) -> Str uses fs.read {
+  let pat = ambient.get_str(args, "pattern").trim()
+  let ws_root = canonicalize_path(fs, ws)
+  var files: List[Str] = []
+  walk_files(fs, ws_root, ws_root, files, 500)
+  var matched: List[Str] = []
+  for f in files.sort() {
+    if pat == "" || pat == "*" || pat == "**/*" {
+      matched.push(f)
+    } else if pat.starts_with("*.") {
+      let ext = pat[1..pat.len()]
+      if f.ends_with(ext) { matched.push(f) }
+    } else if f.contains(pat.replace("*", "")) {
+      matched.push(f)
+    }
+  }
+  if matched.is_empty() {
+    return "(no matching files)"
+  }
+  matched.join("\n")
+}
+
+fn exec_grep_files(fs: Fs, ws: Str, args: json.Value, max_bytes: Int) -> Str uses fs.read {
+  let pat = ambient.get_str(args, "pattern")
+  if pat == "" {
+    return "error: Grep requires non-empty pattern"
+  }
+  let sub = ambient.get_str(args, "path").trim()
+  let ws_root = canonicalize_path(fs, ws)
+  let base_dir = if sub != "" {
+    resolve_safe_path(fs, ws, sub) ?? e => return "error: ${e}"
+  } else {
+    ws_root
+  }
+  var files: List[Str] = []
+  match fs.stat(base_dir) {
+    Ok(Some(st_info)) => {
+      if st_info.is_dir {
+        walk_files(fs, ws_root, base_dir, files, 400)
+      } else {
+        let root_s = if ws_root.ends_with("/") { ws_root } else { "${ws_root}/" }
+        let rel = if base_dir.starts_with(root_s) { base_dir[root_s.len()..base_dir.len()] } else { base_dir }
+        files.push(rel)
+      }
+    }
+    Ok(None) => return "error: path not found: ${sub}"
+    Err(e) => return "error: stat ${sub}: ${e}"
+  }
+  var hits: List[Str] = []
+  for rel in files.sort() {
+    let full = path.join(ws_root, rel)
+    let txt = fs.read_text(full) ?? _ => continue
+    for (idx, ln) in txt.split("\n").indexed() {
+      if ln.contains(pat) {
+        hits.push("${rel}:${idx + 1}: ${ln}")
+        if hits.len() >= 200 {
+          break
+        }
+      }
+    }
+    if hits.len() >= 200 {
+      break
+    }
+  }
+  if hits.is_empty() {
+    return "(no matches for '${pat}')"
+  }
+  truncate_head_tail(hits.join("\n"), max_bytes)
+}
+
+fn snapshot_before_write(fs: Fs, st: SessionStore, sid: Str, turn: Int, rel: Str, abs_p: Str) uses fs.read {
+  if sid == "" {
+    return
+  }
+  match fs.read_text(abs_p) {
+    Ok(old_txt) => { let _ = st.record_snapshot(sid, turn, rel, true, old_txt) }
+    Err(_) => { let _ = st.record_snapshot(sid, turn, rel, false, "") }
+  }
+}
+
+fn exec_write_file(fs: Fs, st: SessionStore, sid: Str, turn: Int, ws: Str, args: json.Value) -> Str uses fs {
+  let fp = ambient.get_str(args, "file_path")
+  let content = ambient.get_str(args, "content")
+  let abs_p = resolve_safe_path(fs, ws, fp) ?? e => return "error: ${e}"
+  snapshot_before_write(fs, st, sid, turn, fp, abs_p)
+  let _ = fs.create_dir_all(path.dir(abs_p)).ignore_err("mkdir parent")
+  fs.write(abs_p, content.bytes()) ?? e => return "error: write ${fp}: ${e}"
+  "Wrote ${fp} (${content.len()} bytes)"
+}
+
+fn exec_edit_file(fs: Fs, st: SessionStore, sid: Str, turn: Int, ws: Str, args: json.Value) -> Str uses fs {
+  let fp = ambient.get_str(args, "file_path")
+  let old_s = ambient.get_str(args, "old_string")
+  let new_s = ambient.get_str(args, "new_string")
+  if old_s == "" {
+    return "error: Edit requires non-empty old_string"
+  }
+  let abs_p = resolve_safe_path(fs, ws, fp) ?? e => return "error: ${e}"
+  let txt = fs.read_text(abs_p) ?? e => return "error: read ${fp}: ${e}"
+  let parts = txt.split(old_s)
+  if parts.len() == 1 {
+    return "error: old_string not found in ${fp}"
+  }
+  if parts.len() > 2 {
+    return "error: old_string matched ${parts.len() - 1} times in ${fp}; provide more surrounding context"
+  }
+  snapshot_before_write(fs, st, sid, turn, fp, abs_p)
+  let updated = parts[0] + new_s + parts[1]
+  fs.write(abs_p, updated.bytes()) ?? e => return "error: write ${fp}: ${e}"
+  "Edited ${fp}"
+}
+
+fn exec_bash_cmd(os: Os, ws: Str, args: json.Value, default_timeout_s: Int, max_bytes: Int) -> Str uses (clock, fs.read, proc) {
+  let cmd_s = ambient.get_str(args, "command").trim()
+  if cmd_s == "" {
+    return "error: Bash requires non-empty command"
+  }
+  let sub = ambient.get_str(args, "workdir").trim()
+  let run_dir = if sub != "" {
+    resolve_safe_path(os.fs, ws, sub) ?? e => return "error: ${e}"
+  } else {
+    canonicalize_path(os.fs, ws)
+  }
+  let t_req = ambient.get_int(args, "timeout", default_timeout_s)
+  let timeout_s = if t_req < 1 { 1 } else if t_req > 300 { 300 } else { t_req }
+  let wrapped = "( ${cmd_s} ) &\nP=$!\n( sleep ${timeout_s}; kill -9 $P 2>/dev/null ) &\nW=$!\nwait $P\nRC=$?\nkill $W 2>/dev/null || true\nexit $RC"
+  let res = os.proc.cmd("sh", ["-c", wrapped]).dir(run_dir).output()
+  match res {
+    Ok(out) => {
+      let combined = out.stdout.to_str_lossy() + out.stderr.to_str_lossy()
+      let body = truncate_head_tail(combined, max_bytes)
+      if out.code != 0 {
+        "exit ${out.code}\n${body}"
+      } else if body.trim() == "" {
+        "(ok, no output)"
+      } else {
+        body
+      }
+    }
+    Err(e) => "error: bash failed: ${e}"
+  }
+}
+
+/// Actor loop owning OS FS/proc tool execution and `/rewind` file restoration.
+pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) uses (clock, fs, proc) {
+  while true {
+    match b.ch.recv() {
+      Some(OsToolOp.Exec(kind: kind, sid: sid, turn: turn, workspace: ws, args: args, reply: rch)) => {
+        let out_txt = if kind == "Read" {
+          exec_read_file(os.fs, ws, args, cfg.read_max_lines, cfg.read_max_bytes)
+        } else if kind == "Grep" {
+          exec_grep_files(os.fs, ws, args, cfg.grep_max_bytes)
+        } else if kind == "Glob" {
+          exec_glob_files(os.fs, ws, args)
+        } else if kind == "Write" {
+          exec_write_file(os.fs, st, sid, turn, ws, args)
+        } else if kind == "Edit" {
+          exec_edit_file(os.fs, st, sid, turn, ws, args)
+        } else if kind == "Bash" {
+          exec_bash_cmd(os, ws, args, cfg.bash_timeout_s, cfg.bash_max_bytes)
+        } else {
+          "error: unknown tool '${kind}'"
+        }
+        let _ = rch.send(Ok(ambient.jstr(out_txt)))
+      }
+      Some(OsToolOp.RewindFiles(workspace: ws, snaps: snaps, reply: rch)) => {
+        var restored = 0
+        // Unwind file snapshots in strict LIFO order!
+        var i = snaps.len() - 1
+        while i >= 0 {
+          let sn = snaps[i]
+          match resolve_safe_path(os.fs, ws, sn.rel_path) {
+            Ok(abs_p) => {
+              if sn.existed {
+                let _ = os.fs.create_dir_all(path.dir(abs_p)).ignore_err("mkdir rewind parent")
+                let _ = os.fs.write(abs_p, sn.content.bytes()).ignore_err("rewind write")
+              } else {
+                let _ = os.fs.remove(abs_p).ignore_err("rewind remove created file")
+              }
+              restored = restored + 1
+            }
+            Err(_) => {}
+          }
+          i = i - 1
+        }
+        let _ = rch.send(Ok(restored))
+      }
+      Some(OsToolOp.Shutdown) | None => break
+    }
+  }
+}
+
+/// Ambient plugin providing always-active read-only tools (`Read`, `Grep`, `Glob`).
+pub fn readonly_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "tools.readonly",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_tool(ctx, ToolDef{
+        name: "Read",
+        description: "Read a file from the workspace with optional start_line/end_line.",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("file_path", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("start_line", ambient.jobj([("type", ambient.jstr("integer"))])),
+            ("end_line", ambient.jobj([("type", ambient.jstr("integer"))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("file_path")])),
+        ]),
+        read_only: true,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Read", inp) })
+
+      register_tool(ctx, ToolDef{
+        name: "Grep",
+        description: "Search for a literal substring across workspace files.",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("pattern", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("path", ambient.jobj([("type", ambient.jstr("string"))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("pattern")])),
+        ]),
+        read_only: true,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Grep", inp) })
+
+      register_tool(ctx, ToolDef{
+        name: "Glob",
+        description: "List workspace files matching a filename pattern (e.g. '*.xo').",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("pattern", ambient.jobj([("type", ambient.jstr("string"))])),
+          ])),
+        ]),
+        read_only: true,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Glob", inp) })
+      Ok(())
+    },
+  }
+}
+
+/// Ambient plugin providing mutating tools (`Write`, `Edit`, `Bash`).
+/// Reactive spatial coeffect: automatically unmounts whenever ambient label
+/// `mode == "plan"`, and automatically remounts when switching back to `edit`!
+pub fn edit_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "tools.edit",
+    coeffects: ambient.CoeffectSpec{forbidden_labels: {"mode": "plan"}},
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_tool(ctx, ToolDef{
+        name: "Write",
+        description: "Create or overwrite a workspace file (auto-snapshotted for /rewind).",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("file_path", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("content", ambient.jobj([("type", ambient.jstr("string"))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("file_path"), ambient.jstr("content")])),
+        ]),
+        read_only: false,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Write", inp) })
+
+      register_tool(ctx, ToolDef{
+        name: "Edit",
+        description: "Replace one unique occurrence of old_string with new_string in a file (auto-snapshotted).",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("file_path", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("old_string", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("new_string", ambient.jobj([("type", ambient.jstr("string"))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("file_path"), ambient.jstr("old_string"), ambient.jstr("new_string")])),
+        ]),
+        read_only: false,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Edit", inp) })
+
+      register_tool(ctx, ToolDef{
+        name: "Bash",
+        description: "Execute a shell command inside the workspace with bounded timeout and output.",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("command", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("workdir", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("timeout", ambient.jobj([("type", ambient.jstr("integer"))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("command")])),
+        ]),
+        read_only: false,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Bash", inp) })
+      Ok(())
+    },
+  }
+}

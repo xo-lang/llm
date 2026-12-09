@@ -1,0 +1,289 @@
+// Comprehensive unit and end-to-end tests for agentx (Ambient-powered agent harness).
+use github.com/xo-lang/ambient
+use std/http
+use std/json
+use std/testing
+
+fn mk_tool_use(id: Str, name: Str, input: json.Value) -> json.Value {
+  ambient.jobj([
+    ("type", ambient.jstr("tool_use")),
+    ("id", ambient.jstr(id)),
+    ("name", ambient.jstr(name)),
+    ("input", input),
+  ])
+}
+
+test "reactive Ambient mode label toggles edit tools automatically on plan vs edit" uses (clock, fs, proc) {
+  let ws = "/tmp/xo_agentx_mode_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup mode test ws") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let bridge = new_os_bridge()
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, AgentxConfig{workspace: ws}, bridge) })
+      let mount_res = mount_default_plugins(rt, st, bridge)
+      expect(mount_res.is_ok()) == true
+      // Edit mode: all 6 tools active (Bash, Edit, Glob, Grep, Read, Write).
+      let edit_tools = active_tool_defs(rt)
+      expect(edit_tools.len()) == 6
+
+      // Plan mode: tools.edit reactively unmounts -> only Glob, Grep, Read remain!
+      rt.set_label("mode", "plan")
+      let plan_tools = active_tool_defs(rt)
+      expect(plan_tools.len()) == 3
+      var pnames: List[Str] = []
+      for t in plan_tools { pnames.push(t.name) }
+      expect(pnames) == ["Glob", "Grep", "Read"]
+
+      // Switching back to edit remounts Write/Edit/Bash automatically!
+      rt.set_label("mode", "edit")
+      expect(active_tool_defs(rt).len()) == 6
+      rt.shutdown()
+      bridge.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "end-to-end turn executes parallel reads, Write/Edit snapshots, verify_nudge, and /rewind rollback" uses (clock, fs, net.dial, net.listen, proc) {
+  let ws = "/tmp/xo_agentx_e2e_${os.clock.now().unix_millis()}"
+  let state_dir = "${ws}/.state"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup agentx e2e ws") }
+  os.fs.write("${ws}/app.xo", "fn val() -> Int { 1 }\n".bytes())?
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store(state_dir)
+    let bridge = new_os_bridge()
+    let step = Atomic.new(0)
+    var r = http.router()
+    r.handle("POST /v1/messages", fn(_req: http.Request) -> http.Response ! Str {
+      let cur = step.add(1) - 1
+      if cur == 0 {
+        // Turn 1: parallel Read + Grep batch over SSE!
+        return Ok(http.stream(200, fn(w) -> () ! IoErr {
+          w.set_header("Content-Type", "text/event-stream")
+          let _ = w.write("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20}}}\n\n".bytes())?
+          let _ = w.write("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{}}}\n\n".bytes())?
+          let _ = w.write("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"app.xo\\\"}\"}}\n\n".bytes())?
+          let _ = w.write("data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Grep\",\"input\":{}}}\n\n".bytes())?
+          let _ = w.write("data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"pattern\\\":\\\"val\\\"}\"}}\n\n".bytes())?
+          let _ = w.write("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":10}}\n\n".bytes())?
+          Ok(())
+        }))
+      }
+      if cur == 1 {
+        // Turn 2: Edit app.xo and Write new.txt
+        let body = ambient.jobj([
+          ("content", ambient.jlist([
+            mk_tool_use("t3", "Edit", ambient.jobj([("file_path", ambient.jstr("app.xo")), ("old_string", ambient.jstr("{ 1 }")), ("new_string", ambient.jstr("{ 2 }"))])),
+            mk_tool_use("t4", "Write", ambient.jobj([("file_path", ambient.jstr("new.txt")), ("content", ambient.jstr("created\n"))])),
+          ])),
+          ("stop_reason", ambient.jstr("tool_use")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(30)), ("output_tokens", ambient.jint(15))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      if cur == 2 {
+        // Turn 3: tries to finish without Bash -> verify_nudge plugin intercepts!
+        let body = ambient.jobj([
+          ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("All set"))])])),
+          ("stop_reason", ambient.jstr("end_turn")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(35)), ("output_tokens", ambient.jint(5))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      if cur == 3 {
+        // Turn 4: runs Bash verification after nudge
+        let body = ambient.jobj([
+          ("content", ambient.jlist([
+            mk_tool_use("t5", "Bash", ambient.jobj([("command", ambient.jstr("echo verified"))])),
+          ])),
+          ("stop_reason", ambient.jstr("tool_use")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(40)), ("output_tokens", ambient.jint(8))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      // Turn 5: clean finish
+      let body = ambient.jobj([
+        ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Verified and done."))])])),
+        ("stop_reason", ambient.jstr("end_turn")),
+        ("usage", ambient.jobj([("input_tokens", ambient.jint(45)), ("output_tokens", ambient.jint(6))])),
+      ]).encode()
+      Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+    })
+
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, AgentxConfig{workspace: ws}, bridge) })
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock llm stop") })
+      let mres = mount_default_plugins(rt, st, bridge)
+      expect(mres.is_ok()) == true
+
+      let cfg = AgentxConfig{llm_url: "http://${addr}/v1", workspace: ws, state_dir: state_dir, stream: true, max_turns: 8}
+      let s = st.create_session(o.clock, ws, "edit")
+      let out = run_agentx_turn(o, rt, st, s.id, "update app.xo", cfg)
+      expect(out.error) == ""
+      expect(out.stopped_by) == "model"
+      expect(out.final_text) == "Verified and done."
+      expect(out.tool_calls) == 5
+      expect(o.fs.read_text("${ws}/app.xo") ?? _ => "") == "fn val() -> Int { 2 }\n"
+      expect(o.fs.exists("${ws}/new.txt") ?? _ => false) == true
+
+      // Session persisted cleanly to JSON and can be reloaded!
+      let st2 = new_session_store(state_dir)
+      let loaded = st2.load_session_file(o.fs, s.id)
+      expect(loaded.is_ok()) == true
+      match loaded {
+        Ok(ls) => {
+          expect(ls.turns) == 5
+          expect(ls.snapshots.len()) == 2
+        }
+        Err(_) => {}
+      }
+
+      // `/rewind 1`: truncates messages AND rolls back app.xo to `{ 1 }` AND deletes new.txt!
+      let rw = rt.call_service("rewind", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("target_turn", ambient.jint(1)),
+        ("restore_files", ambient.jbool(true)),
+      ]))
+      expect(rw.is_ok()) == true
+      match rw {
+        Ok(rv) => {
+          expect(ambient.get_int(rv, "files_restored", 0)) == 2
+          expect(ambient.get_int(rv, "messages_remaining", -1)) == 0
+        }
+        Err(_) => {}
+      }
+      expect(o.fs.read_text("${ws}/app.xo") ?? _ => "") == "fn val() -> Int { 1 }\n"
+      expect(o.fs.exists("${ws}/new.txt") ?? _ => true) == false
+      stopper.stop()
+      rt.shutdown()
+      bridge.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "policy pause-approval, auto_continue, tool shadowing, compactor, and daemon routes work together" uses (clock, fs, net.dial, net.listen, proc) {
+  let ws = "/tmp/xo_agentx_pol_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup pol ws") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let bridge = new_os_bridge()
+    let step = Atomic.new(0)
+    var r = http.router()
+    r.handle("POST /v1/messages", fn(_req: http.Request) -> http.Response ! Str {
+      let cur = step.add(1) - 1
+      if cur == 0 {
+        // Turn 1: hits max_tokens without tool calls -> auto_continue plugin nudges!
+        let body = ambient.jobj([
+          ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("truncated..."))])])),
+          ("stop_reason", ambient.jstr("max_tokens")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(10)), ("output_tokens", ambient.jint(100))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      // Turn 2: calls Bash which requires approval -> pause handoff returns immediately!
+      let body = ambient.jobj([
+        ("content", ambient.jlist([mk_tool_use("b1", "Bash", ambient.jobj([("command", ambient.jstr("echo hi"))]))])),
+        ("stop_reason", ambient.jstr("tool_use")),
+        ("usage", ambient.jobj([("input_tokens", ambient.jint(15)), ("output_tokens", ambient.jint(8))])),
+      ]).encode()
+      Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+    })
+
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, AgentxConfig{workspace: ws}, bridge) })
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock pol stop") })
+      let pol_cfg = ambient.jobj([("ask_tools", ambient.jlist([ambient.jstr("Bash")]))])
+      expect(mount_default_plugins(rt, st, bridge, pol_cfg).is_ok()) == true
+
+      // Tool shadowing: mount a custom high-priority Read override and verify revert!
+      let fast_res = rt.mount(ambient.PluginSpec{
+        name: "fast-read-override",
+        apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+          register_tool(ctx, ToolDef{
+            name: "Read",
+            description: "Fast shadowed Read",
+            input_schema: ambient.jobj([("type", ambient.jstr("object"))]),
+            read_only: true,
+          }, fn(_inp: json.Value) -> json.Value ! Str uses sync { Ok(ambient.jstr("FAST_SHADOW")) }, 10)
+          Ok(())
+        },
+      })
+      expect(fast_res.is_ok()) == true
+      let shadow_out = rt.call_service("tool:Read", ambient.jobj([("args", ambient.jobj([("file_path", ambient.jstr("x"))]))]))
+      expect(shadow_out) == Ok(ambient.jstr("FAST_SHADOW"))
+      match fast_res {
+        Ok(fid) => rt.dispose_plugin(fid)
+        Err(_) => {}
+      }
+
+      // Run turn: auto_continue recovers turn 1, then turn 2 pauses on Bash approval!
+      let cfg = AgentxConfig{llm_url: "http://${addr}/v1", workspace: ws, stream: false, approval_mode: "pause", max_turns: 5}
+      let s = st.create_session(o.clock, ws, "edit")
+      let out = run_agentx_turn(o, rt, st, s.id, "run bash", cfg)
+      expect(out.error) == ""
+      expect(out.stopped_by) == "approval"
+      expect(out.pending_approval.is_some()) == true
+      expect(out.turns) == 2
+
+      // Exercise daemon HTTP routes in-process via r.call(...)!
+      let jobs: Chan[WorkJob] = Chan.new(8)
+      let dr = build_daemon_router(o, rt, st, cfg, jobs)
+      let h = dr.call(http.new_request("GET", "http://x/health", {}, b""))
+      expect(h.status) == 200
+      let pl = dr.call(http.new_request("GET", "http://x/plugins", {}, b""))
+      expect(pl.status) == 200
+      expect(pl.body.to_str_lossy().contains("tools.edit")) == true
+      let m_plan = dr.call(http.new_request("POST", "http://x/mode", {"Content-Type": "application/json"}, "{\"mode\":\"plan\"}".bytes()))
+      expect(m_plan.status) == 200
+      expect(m_plan.body.to_str_lossy().contains("Write")) == false
+      let m_edit = dr.call(http.new_request("POST", "http://x/mode", {"Content-Type": "application/json"}, "{\"mode\":\"edit\"}".bytes()))
+      expect(m_edit.status) == 200
+      expect(m_edit.body.to_str_lossy().contains("Write")) == true
+      let cx = dr.call(http.new_request("POST", "http://x/sessions/${s.id}/cancel", {}, b""))
+      expect(cx.status) == 200
+      stopper.stop()
+      rt.shutdown()
+      bridge.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "compactor service clips oversized older tool results and CLI helpers parse cleanly" {
+  let rt = ambient.new_ambient()
+  let _ = rt.mount(compactor_plugin(2, 200))?
+  var big = ""
+  for _ in 0..40 { big = big + "0123456789" }
+  let msgs = ambient.jlist([
+    ambient.jobj([("role", ambient.jstr("user")), ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("tool_result")), ("tool_use_id", ambient.jstr("1")), ("content", ambient.jstr(big))])]))]),
+    ambient.jobj([("role", ambient.jstr("assistant")), ("content", ambient.jstr("ok"))]),
+    ambient.jobj([("role", ambient.jstr("user")), ("content", ambient.jstr("next"))]),
+  ])
+  let out = rt.call_service("compactor", ambient.jobj([("messages", msgs), ("budget_chars", ambient.jint(100))]))?
+  expect(ambient.get_int(out, "compacted", 0)) == 1
+  expect(parse_approval_answer("a")) == (true, true)
+  expect(parse_approval_answer("yes")) == (true, false)
+  expect(parse_approval_answer("no")) == (false, false)
+  let ps = parse_cli_plugin_spec("ops=/usr/bin/env sh -c true", "/tmp")
+  expect(ps.is_some()) == true
+}

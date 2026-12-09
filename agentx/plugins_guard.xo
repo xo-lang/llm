@@ -1,0 +1,365 @@
+// Built-in Ambient behavioral plugins for agentx:
+// - `policy`         (before_tool: destructive command guardrails + deny/ask rules)
+// - `loop_guard`     (after_tool: duplicate-call warning & hard abort)
+// - `compactor`      (swappable service slot: clips oversized older tool outputs)
+// - `auto_continue`  (after_llm: recovers cleanly from max_tokens truncations)
+// - `verify_nudge`   (after_tool + before_finish: 1-shot verification reminder)
+// - `turn_meter`     (before_turn: KV-cache-friendly 1-line turn/context meter)
+use github.com/xo-lang/ambient
+use std/json
+
+fn list_str_field(v: json.Value, key: Str) -> List[Str] {
+  var out: List[Str] = []
+  match v.get(key) {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Str(s) => if s != "" { out.push(s) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// Permission policy plugin (`before_tool` interceptor, hot-reconfigurable via `rt.reconfigure`).
+pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "policy",
+    config: config,
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let deny_tools = list_str_field(ctx.config, "deny_tools")
+      let ask_tools = list_str_field(ctx.config, "ask_tools")
+      var deny_bash = [
+        "rm -rf /",
+        "rm -rf ~",
+        "mkfs.",
+        "dd if=",
+        ":(){",
+        "git push --force",
+        "git push -f",
+      ]
+      for extra in list_str_field(ctx.config, "deny_bash") {
+        deny_bash.push(extra)
+      }
+      let ask_bash = list_str_field(ctx.config, "ask_bash")
+
+      let _ = ctx.intercept("before_tool", 10, fn(v: json.Value) -> json.Value ! Str uses sync {
+        if ambient.get_str(v, "decision") == "deny" {
+          return Ok(v)
+        }
+        let tool = ambient.get_str(v, "tool")
+        let inp = v.get("input") ?? ambient.jobj([])
+        for dt in deny_tools {
+          if dt == tool {
+            return Ok(ambient.jobj([
+              ("session_id", ambient.jstr(ambient.get_str(v, "session_id"))),
+              ("tool", ambient.jstr(tool)),
+              ("input", inp),
+              ("decision", ambient.jstr("deny")),
+              ("reason", ambient.jstr("tool '${tool}' denied by policy")),
+            ]))
+          }
+        }
+        if tool == "Bash" {
+          let cmd = ambient.get_str(inp, "command")
+          for pat in deny_bash {
+            if cmd.contains(pat) {
+              return Ok(ambient.jobj([
+                ("session_id", ambient.jstr(ambient.get_str(v, "session_id"))),
+                ("tool", ambient.jstr(tool)),
+                ("input", inp),
+                ("decision", ambient.jstr("deny")),
+                ("reason", ambient.jstr("command matches forbidden pattern '${pat}'")),
+              ]))
+            }
+          }
+          for pat in ask_bash {
+            if cmd.contains(pat) {
+              return Ok(ambient.jobj([
+                ("session_id", ambient.jstr(ambient.get_str(v, "session_id"))),
+                ("tool", ambient.jstr(tool)),
+                ("input", inp),
+                ("decision", ambient.jstr("ask")),
+                ("reason", ambient.jstr("command matches approval pattern '${pat}'")),
+              ]))
+            }
+          }
+        }
+        for at in ask_tools {
+          if at == tool {
+            return Ok(ambient.jobj([
+              ("session_id", ambient.jstr(ambient.get_str(v, "session_id"))),
+              ("tool", ambient.jstr(tool)),
+              ("input", inp),
+              ("decision", ambient.jstr("ask")),
+              ("reason", ambient.jstr("tool '${tool}' requires user approval")),
+            ]))
+          }
+        }
+        Ok(v)
+      })
+      Ok(())
+    },
+  }
+}
+
+struct LoopState {
+  last_sig: Map[Str, Str] = {}
+  streak: Map[Str, Int] = {}
+}
+
+/// Duplicate-call loop breaker plugin (`after_tool` interceptor).
+pub fn loop_guard_plugin(max_dups: Int = 5) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "loop_guard",
+    config: ambient.jobj([("max_dups", ambient.jint(max_dups))]),
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let limit = ambient.get_int(ctx.config, "max_dups", 5)
+      let state = Mutex.new(LoopState{})
+      let _ = ctx.intercept("after_tool", 20, fn(v: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(v, "session_id")
+        let tool = ambient.get_str(v, "tool")
+        let inp = v.get("input") ?? ambient.jobj([])
+        var out = ambient.get_str(v, "output")
+        let is_err = ambient.get_bool(v, "is_error", false)
+        let sig = "${tool}:${inp.encode()}"
+        let cur_streak = state.with(fn(var st: LoopState) -> Int {
+          if (tool == "Edit" || tool == "Write") && !is_err {
+            st.last_sig.put(sid, sig)
+            st.streak.put(sid, 0)
+            return 0
+          }
+          let prev = st.last_sig.get(sid) ?? ""
+          if prev == sig {
+            let ns = (st.streak.get(sid) ?? 0) + 1
+            st.streak.put(sid, ns)
+            ns
+          } else {
+            st.last_sig.put(sid, sig)
+            st.streak.put(sid, 0)
+            0
+          }
+        })
+        var abort_flag = ambient.get_bool(v, "abort", false)
+        var abort_reason = ambient.get_str(v, "abort_reason")
+        if cur_streak >= 1 {
+          out = out + "\n\n[LOOP GUARD: Duplicate ${tool} call #${cur_streak + 1}. Do not repeat identical calls — change your approach or apply an Edit.]"
+        }
+        if cur_streak >= limit {
+          abort_flag = true
+          abort_reason = "aborted after ${cur_streak + 1} identical ${tool} calls"
+        }
+        Ok(ambient.jobj([
+          ("session_id", ambient.jstr(sid)),
+          ("tool", ambient.jstr(tool)),
+          ("input", inp),
+          ("output", ambient.jstr(out)),
+          ("is_error", ambient.jbool(is_err)),
+          ("abort", ambient.jbool(abort_flag)),
+          ("abort_reason", ambient.jstr(abort_reason)),
+        ]))
+      })
+      Ok(())
+    },
+  }
+}
+
+/// Default swappable `compactor` service plugin (clips oversized older tool results
+/// while keeping the most recent turns verbatim). Higher-priority plugins can shadow
+/// the `"compactor"` service slot cleanly (e.g. a Qwen-specific semantic compactor!).
+pub fn compactor_plugin(keep_recent: Int = 6, max_tool_chars: Int = 600) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "compactor",
+    config: ambient.jobj([("keep_recent", ambient.jint(keep_recent)), ("max_tool_chars", ambient.jint(max_tool_chars))]),
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let keep = ambient.get_int(ctx.config, "keep_recent", 6)
+      let cap = ambient.get_int(ctx.config, "max_tool_chars", 600)
+      let _ = ctx.provide_fn("compactor", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let msgs = match inp.get("messages") {
+          Some(json.Value.List(xs)) => xs
+          _ => return Ok(ambient.jobj([("messages", ambient.jlist([])), ("compacted", ambient.jint(0))]))
+        }
+        let cutoff = msgs.len() - keep
+        var n_comp = 0
+        var out_msgs: List[json.Value] = []
+        for (i, m) in msgs.indexed() {
+          if i >= cutoff || ambient.get_str(m, "role") != "user" {
+            out_msgs.push(m)
+            continue
+          }
+          match m.get("content") {
+            Some(json.Value.List(blocks)) => {
+              var new_blocks: List[json.Value] = []
+              for b in blocks {
+                if ambient.get_str(b, "type") == "tool_result" {
+                  let txt = ambient.get_str(b, "content")
+                  if txt.len() > cap {
+                    n_comp = n_comp + 1
+                    new_blocks.push(ambient.jobj([
+                      ("type", ambient.jstr("tool_result")),
+                      ("tool_use_id", ambient.jstr(ambient.get_str(b, "tool_use_id"))),
+                      ("content", ambient.jstr(truncate_head_tail(txt, cap))),
+                    ]))
+                  } else {
+                    new_blocks.push(b)
+                  }
+                } else {
+                  new_blocks.push(b)
+                }
+              }
+              out_msgs.push(ambient.jobj([("role", ambient.jstr("user")), ("content", ambient.jlist(new_blocks))]))
+            }
+            _ => out_msgs.push(m)
+          }
+        }
+        Ok(ambient.jobj([("messages", ambient.jlist(out_msgs)), ("compacted", ambient.jint(n_comp))]))
+      }, 0)
+      Ok(())
+    },
+  }
+}
+
+/// Auto-continue plugin (`after_llm` interceptor): recovers from up to `max_bounces`
+/// consecutive `max_tokens` truncations with zero tool calls (`DSH-auto-continue` style).
+pub fn auto_continue_plugin(max_bounces: Int = 2) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "auto_continue",
+    config: ambient.jobj([("max_bounces", ambient.jint(max_bounces))]),
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let limit = ambient.get_int(ctx.config, "max_bounces", 2)
+      let bounces: Mutex[Map[Str, Int]] = Mutex.new({})
+      let _ = ctx.intercept("after_llm", 10, fn(v: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(v, "session_id")
+        let sr = ambient.get_str(v, "stop_reason")
+        let calls_n = ambient.get_int(v, "calls_count", 0)
+        let turn = ambient.get_int(v, "turn", 0)
+        let max_t = ambient.get_int(v, "max_turns", 0)
+        if calls_n > 0 {
+          let _ = bounces.with(fn(var m: Map[Str, Int]) -> Int { m.put(sid, 0); 0 })
+          return Ok(v)
+        }
+        if sr == "max_tokens" || sr == "length" {
+          let nb = bounces.with(fn(var m: Map[Str, Int]) -> Int {
+            let n = (m.get(sid) ?? 0) + 1
+            m.put(sid, n)
+            n
+          })
+          if nb <= limit && turn < max_t {
+            return Ok(ambient.jobj([
+              ("session_id", ambient.jstr(sid)),
+              ("turn", ambient.jint(turn)),
+              ("max_turns", ambient.jint(max_t)),
+              ("stop_reason", ambient.jstr(sr)),
+              ("calls_count", ambient.jint(calls_n)),
+              ("action", ambient.jstr("continue")),
+              ("nudge", ambient.jstr("[AUTO-CONTINUE: Previous turn hit max_tokens without issuing a tool call. Immediately issue ONE concrete tool call or your concise final answer.]")),
+            ]))
+          }
+          return Ok(ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("action", ambient.jstr("abort")),
+            ("error", ambient.jstr("aborted after ${nb} consecutive max_tokens truncations")),
+          ]))
+        }
+        Ok(v)
+      })
+      Ok(())
+    },
+  }
+}
+
+struct VerifyState {
+  dirty: Map[Str, Bool] = {}
+  nudged: Map[Str, Bool] = {}
+}
+
+/// Language-agnostic verification nudge plugin (`after_tool` + `before_finish`):
+/// reminds the agent once before finishing if files were modified since the last Bash/MCP check.
+pub fn verify_nudge_plugin() -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "verify_nudge",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let state = Mutex.new(VerifyState{})
+      let _ = ctx.intercept("after_tool", 30, fn(v: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(v, "session_id")
+        let tool = ambient.get_str(v, "tool")
+        let is_err = ambient.get_bool(v, "is_error", false)
+        if !is_err {
+          if tool == "Write" || tool == "Edit" {
+            let _ = state.with(fn(var st: VerifyState) -> Int {
+              st.dirty.put(sid, true)
+              st.nudged.put(sid, false)
+              0
+            })
+          } else if tool == "Bash" || tool.starts_with("mcp__") {
+            let _ = state.with(fn(var st: VerifyState) -> Int {
+              st.dirty.put(sid, false)
+              0
+            })
+          }
+        }
+        Ok(v)
+      })
+      let _ = ctx.intercept("before_finish", 10, fn(v: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(v, "session_id")
+        if ambient.get_str(v, "mode") == "plan" {
+          return Ok(v)
+        }
+        let should_nudge = state.with(fn(var st: VerifyState) -> Bool {
+          let is_dirty = st.dirty.get(sid) ?? false
+          let already = st.nudged.get(sid) ?? false
+          if is_dirty && !already {
+            st.nudged.put(sid, true)
+            true
+          } else {
+            false
+          }
+        })
+        if should_nudge {
+          return Ok(ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("allow_finish", ambient.jbool(false)),
+            ("nudge", ambient.jstr("[VERIFY NUDGE: You modified files since your last Bash/test check. Run the project's build/test command via Bash to confirm everything compiles and passes before giving your final summary.]")),
+          ]))
+        }
+        Ok(v)
+      })
+      Ok(())
+    },
+  }
+}
+
+/// Lightweight turn/context meter plugin (`before_turn` interceptor).
+pub fn turn_meter_plugin() -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "turn_meter",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.intercept("before_turn", 50, fn(v: json.Value) -> json.Value ! Str uses sync {
+        let turn = ambient.get_int(v, "turn", 0)
+        let max_t = ambient.get_int(v, "max_turns", 0)
+        let chars = ambient.get_int(v, "msg_chars", 0)
+        let est_tok = if chars > 0 { (chars + 3) / 4 } else { 0 }
+        let rem = max_t - turn
+        let meter = if rem >= 0 && rem <= 4 {
+          "[METER] turn ${turn}/${max_t} (${rem} left — verify and wrap up) | ctx ~${est_tok} tok"
+        } else {
+          "[METER] turn ${turn}/${max_t} | ctx ~${est_tok} tok"
+        }
+        let prev = ambient.get_str(v, "reminder")
+        let combined = if prev == "" { meter } else { "${prev}\n\n${meter}" }
+        Ok(ambient.jobj([
+          ("session_id", ambient.jstr(ambient.get_str(v, "session_id"))),
+          ("turn", ambient.jint(turn)),
+          ("max_turns", ambient.jint(max_t)),
+          ("msg_chars", ambient.jint(chars)),
+          ("effort", ambient.jstr(ambient.get_str(v, "effort"))),
+          ("reminder", ambient.jstr(combined)),
+        ]))
+      })
+      Ok(())
+    },
+  }
+}

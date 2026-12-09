@@ -1,0 +1,472 @@
+// Ambient-native multi-turn Agent Kernel.
+//
+// Tool schemas, tool execution, policy checks, loop guards, compaction,
+// auto-continue, verification nudges, and `/rewind` are ALL composed via
+// `github.com/xo-lang/ambient` services, reactive coeffects, and pipelines.
+use github.com/xo-lang/ambient
+use std/json
+
+pub const TOOL_SCHEMA_PREFIX: Str = "tool_schema:"
+pub const TOOL_EXEC_PREFIX: Str = "tool:"
+
+/// Register a tool (both its schema value service and callable execution service)
+/// on an Ambient `Context`. Higher `priority` shadows built-in tools cleanly and
+/// automatically restores the previous provider when the owning scope unwinds!
+pub fn register_tool(
+  ctx: ambient.Context,
+  def: ToolDef,
+  exec_fn: fn(json.Value) -> json.Value ! Str uses sync,
+  priority: Int = 0,
+) uses sync {
+  let _ = ctx.provide("${TOOL_SCHEMA_PREFIX}${def.name}", encode_tool_def(def), priority)
+  let _ = ctx.provide_fn("${TOOL_EXEC_PREFIX}${def.name}", exec_fn, priority)
+}
+
+/// Discover all currently active tools from Ambient, sorted deterministically by
+/// name so prompt tool blocks remain 100% KV-cache-stable across turns.
+pub fn active_tool_defs(rt: ambient.Ambient) -> List[ToolDef] uses sync {
+  var names: List[Str] = []
+  for svc in rt.active_services() {
+    if svc.starts_with(TOOL_SCHEMA_PREFIX) {
+      names.push(svc[TOOL_SCHEMA_PREFIX.len()..svc.len()])
+    }
+  }
+  var out: List[ToolDef] = []
+  for name in names.sort() {
+    match rt.get_service("${TOOL_SCHEMA_PREFIX}${name}") {
+      Some(v) => match parse_tool_def(v) {
+        Some(td) => out.push(td)
+        None => {}
+      }
+      None => {}
+    }
+  }
+  out
+}
+
+fn is_tool_error_text(tool_name: Str, out_txt: Str) -> Bool {
+  if out_txt.starts_with("error:") || out_txt.starts_with("Policy denied:") || out_txt.starts_with("Approval denied") || out_txt.starts_with("mcp error") {
+    return true
+  }
+  if tool_name == "Bash" && out_txt.starts_with("exit ") {
+    return true
+  }
+  false
+}
+
+fn make_tool_result(tool_use_id: Str, content: Str, is_error: Bool) -> json.Value {
+  if is_error {
+    ambient.jobj([
+      ("type", ambient.jstr("tool_result")),
+      ("tool_use_id", ambient.jstr(tool_use_id)),
+      ("content", ambient.jstr(content)),
+      ("is_error", ambient.jbool(true)),
+    ])
+  } else {
+    ambient.jobj([
+      ("type", ambient.jstr("tool_result")),
+      ("tool_use_id", ambient.jstr(tool_use_id)),
+      ("content", ambient.jstr(content)),
+    ])
+  }
+}
+
+fn fill_missing_results(calls: List[ToolUse], var results: List[json.Value], reason: Str) {
+  var i = results.len()
+  while i < calls.len() {
+    results.push(make_tool_result(calls[i].id, "[${reason}]", true))
+    i = i + 1
+  }
+}
+
+pub fn base_system_prompt(workspace: Str, mode: Str, tools: List[ToolDef]) -> Str {
+  var names: List[Str] = []
+  for t in tools { names.push(t.name) }
+  var header = "You are a general-purpose software engineering agent running inside the Ambient-powered agentx harness.\nWorkspace root: `${workspace}` (pass paths relative to this workspace root).\nActive mode: `${mode}`.\nActive tools: ${names.join(", ")}.\nBe thorough, make surgical edits, verify changes by running the project's build/test command before finishing, and report exact outcomes."
+  if mode == "plan" {
+    header = header + "\nYou are in read-only `plan` mode: mutating tools are unmounted. Analyze the codebase and propose a concise plan."
+  }
+  header
+}
+
+/// Execute one multi-turn prompt inside session `sid`, delegating tool discovery,
+/// tool execution, compaction, policy, loop guards, auto-continue, and finish
+/// nudges to the live `ambient.Ambient` runtime!
+pub fn run_agentx_turn(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  sid: Str,
+  user_prompt: Str,
+  cfg: AgentxConfig,
+) -> RunOutcome uses (clock, fs, net.dial, sync) {
+  let s0 = match st.get_session(sid) {
+    Some(s) => s
+    None => return RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, stopped_by: "error", error: "session not found: ${sid}"}
+  }
+  var s = s0
+  s.status = "running"
+  s.cancel_flag.set(false)
+  let turn_start_offset = s.messages.len()
+  let next_user_turn = s.turns + 1
+  s.turn_msg_offsets.put(next_user_turn, turn_start_offset)
+  s.messages.push(ChatMsg{role: "user", content: ambient.jstr(user_prompt)})
+  let _ = st.save_session_preserving_live(sid, s)
+  st.push_event(os.clock, sid, "user", next_user_turn, truncate_head_tail(user_prompt, 400))
+
+  // Keep Ambient spatial `mode` label synced with session mode (`edit` vs `plan`).
+  rt.set_label("mode", s.mode)
+
+  var final_text = ""
+  var run_err = ""
+  var stopped_by = "max_turns"
+  var pending_apr: ApprovalRequest? = None
+  var turn_i = 0
+
+  while turn_i < cfg.max_turns {
+    if s.cancel_flag.get() {
+      stopped_by = "canceled"
+      st.push_event(os.clock, sid, "canceled", s.turns, "Canceled by caller")
+      break
+    }
+    turn_i = turn_i + 1
+    s.turns = s.turns + 1
+    st.push_event(os.clock, sid, "turn_start", s.turns, "Turn ${s.turns}/${cfg.max_turns}")
+
+    // 1. Compaction service slot (swappable via Ambient `compactor` service!).
+    let cur_chars = messages_char_len(s.messages)
+    if cur_chars > cfg.compact_budget_chars {
+      var msg_json: List[json.Value] = []
+      for m in s.messages {
+        msg_json.push(ambient.jobj([("role", ambient.jstr(m.role)), ("content", m.content)]))
+      }
+      match rt.call_service("compactor", ambient.jobj([
+        ("messages", ambient.jlist(msg_json)),
+        ("budget_chars", ambient.jint(cfg.compact_budget_chars)),
+      ])) {
+        Ok(res_v) => {
+          match res_v.get("messages") {
+            Some(json.Value.List(new_ms)) => {
+              var replaced: List[ChatMsg] = []
+              for nm in new_ms {
+                replaced.push(ChatMsg{role: ambient.get_str(nm, "role"), content: nm.get("content") ?? ambient.jstr("")})
+              }
+              let n_comp = ambient.get_int(res_v, "compacted", 0)
+              if n_comp > 0 {
+                s.messages = replaced
+                st.push_event(os.clock, sid, "compacted", s.turns, "Compacted ${n_comp} items via Ambient compactor")
+              }
+            }
+            _ => {}
+          }
+        }
+        Err(_) => {}
+      }
+    }
+
+    // 2. Discover active tools from Ambient (reactively reflects /plan, MCP, overrides!).
+    let tools = active_tool_defs(rt)
+    var tool_map: Map[Str, ToolDef] = {}
+    for td in tools { tool_map.put(td.name, td) }
+
+    // 3. `before_turn` interceptor pipeline (reminders, effort overrides, prompt hooks).
+    let bt_in = ambient.jobj([
+      ("session_id", ambient.jstr(sid)),
+      ("turn", ambient.jint(s.turns)),
+      ("max_turns", ambient.jint(cfg.max_turns)),
+      ("msg_chars", ambient.jint(messages_char_len(s.messages))),
+      ("effort", ambient.jstr(cfg.effort)),
+      ("reminder", ambient.jstr("")),
+    ])
+    let bt_out = rt.run_pipeline("before_turn", bt_in) ?? _ => bt_in
+    let reminder = ambient.get_str(bt_out, "reminder")
+    var call_cfg = cfg.clone_config()
+    let eff_ovr = ambient.get_str(bt_out, "effort")
+    if eff_ovr != "" { call_cfg.effort = eff_ovr }
+
+    let sys_prompt = base_system_prompt(s.workspace, s.mode, tools)
+    let cur_turn = s.turns
+    let reply = match call_llm(os.net, call_cfg, sys_prompt, reminder, s.messages, tools, cfg.seed + s.turns, fn(dk: Str, dv: Str) {
+      if dk == "text" {
+        st.push_event(os.clock, sid, "text_delta", cur_turn, dv)
+      }
+    }) {
+      Ok(r) => r
+      Err(e) => {
+        run_err = e
+        stopped_by = "error"
+        st.push_event(os.clock, sid, "error", s.turns, e)
+        break
+      }
+    }
+    s.input_tokens = s.input_tokens + reply.input_tokens
+    s.output_tokens = s.output_tokens + reply.output_tokens
+
+    // 4. `after_llm` interceptor pipeline (e.g. auto_continue on max_tokens truncation!).
+    let al_in = ambient.jobj([
+      ("session_id", ambient.jstr(sid)),
+      ("turn", ambient.jint(s.turns)),
+      ("max_turns", ambient.jint(cfg.max_turns)),
+      ("stop_reason", ambient.jstr(reply.stop_reason)),
+      ("calls_count", ambient.jint(reply.calls.len())),
+      ("action", ambient.jstr("proceed")),
+      ("nudge", ambient.jstr("")),
+    ])
+    let al_out = rt.run_pipeline("after_llm", al_in) ?? _ => al_in
+    let al_action = ambient.get_str(al_out, "action")
+    if al_action == "continue" {
+      st.push_event(os.clock, sid, "auto_continue", s.turns, "Auto-continuing after ${reply.stop_reason}")
+      s.messages.push(ChatMsg{role: "assistant", content: ambient.jstr("[truncated at ${reply.stop_reason}]")})
+      let nudge = ambient.get_str(al_out, "nudge")
+      s.messages.push(ChatMsg{role: "user", content: ambient.jstr(if nudge != "" { nudge } else { "Continue directly with your next concrete tool call or final answer." })})
+      continue
+    } else if al_action == "abort" {
+      run_err = ambient.get_str(al_out, "error")
+      if run_err == "" { run_err = "aborted by after_llm plugin" }
+      stopped_by = "error"
+      st.push_event(os.clock, sid, "error", s.turns, run_err)
+      break
+    }
+
+    if reply.thinking != "" {
+      st.push_event(os.clock, sid, "thinking", s.turns, truncate_head_tail(reply.thinking, 600))
+    }
+    if reply.text != "" {
+      final_text = reply.text
+      st.push_event(os.clock, sid, "text", s.turns, reply.text)
+    }
+    s.messages.push(ChatMsg{role: "assistant", content: reply_to_content_blocks(reply)})
+
+    // 5. No tool calls -> run `before_finish` pipeline (e.g. verify_nudge plugin!).
+    if reply.calls.is_empty() {
+      let bf_in = ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("turn", ambient.jint(s.turns)),
+        ("max_turns", ambient.jint(cfg.max_turns)),
+        ("mode", ambient.jstr(s.mode)),
+        ("allow_finish", ambient.jbool(true)),
+        ("nudge", ambient.jstr("")),
+      ])
+      let bf_out = rt.run_pipeline("before_finish", bf_in) ?? _ => bf_in
+      if !ambient.get_bool(bf_out, "allow_finish", true) && turn_i < cfg.max_turns {
+        let nudge = ambient.get_str(bf_out, "nudge")
+        st.push_event(os.clock, sid, "verify_nudge", s.turns, "Plugin nudged verification before finishing")
+        s.messages.push(ChatMsg{role: "user", content: ambient.jstr(nudge)})
+        continue
+      }
+      stopped_by = "model"
+      st.push_event(os.clock, sid, "turn_done", s.turns, "Finished with text response")
+      break
+    }
+
+    // 6. Execute tool batch (parallel read-only fast path when all tools are read-only & allowed).
+    var all_ro = reply.calls.len() >= 2
+    if all_ro {
+      for c in reply.calls {
+        match tool_map.get(c.name) {
+          Some(td) => if !td.read_only { all_ro = false }
+          None => all_ro = false
+        }
+      }
+    }
+    var results: List[json.Value] = []
+    var batch_abort = ""
+
+    if all_ro {
+      // Pre-check `before_tool` for every call; if any denies/asks, fall back to sequential loop.
+      var all_allowed = true
+      for c in reply.calls {
+        let chk_in = ambient.jobj([
+          ("session_id", ambient.jstr(sid)),
+          ("tool", ambient.jstr(c.name)),
+          ("input", c.input),
+          ("decision", ambient.jstr("allow")),
+          ("reason", ambient.jstr("")),
+        ])
+        let chk_out = rt.run_pipeline("before_tool", chk_in) ?? _ => chk_in
+        if ambient.get_str(chk_out, "decision") != "allow" {
+          all_allowed = false
+          break
+        }
+      }
+      if all_allowed {
+        let par_outs: Mutex[Map[Int, Str]] = Mutex.new({})
+        for c in reply.calls {
+          s.tool_calls = s.tool_calls + 1
+          st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_head_tail(c.input.encode(), 200)}")
+        }
+        scope p {
+          for (idx, c) in reply.calls.indexed() {
+            let call_name = c.name
+            let call_inp = ambient.jobj([
+              ("session_id", ambient.jstr(sid)),
+              ("turn", ambient.jint(s.turns)),
+              ("workspace", ambient.jstr(s.workspace)),
+              ("args", c.input),
+            ])
+            p.spawn(fn() {
+              let out_str = match rt.call_service("${TOOL_EXEC_PREFIX}${call_name}", call_inp) {
+                Ok(v) => match v {
+                  json.Value.Str(txt) => txt
+                  other => other.encode()
+                }
+                Err(e) => "error: ${e}"
+              }
+              let _ = par_outs.with(fn(var m: Map[Int, Str]) -> Int {
+                m.put(idx, out_str)
+                0
+              })
+            })
+          }
+        }
+        for (idx, c) in reply.calls.indexed() {
+          var out_txt = par_outs.with(fn(m: Map[Int, Str]) -> Str { m.get(idx) ?? "error: missing parallel result" })
+          let at_in = ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("tool", ambient.jstr(c.name)),
+            ("input", c.input),
+            ("output", ambient.jstr(out_txt)),
+            ("is_error", ambient.jbool(is_tool_error_text(c.name, out_txt))),
+          ])
+          let at_out = rt.run_pipeline("after_tool", at_in) ?? _ => at_in
+          out_txt = ambient.get_str(at_out, "output")
+          let is_err = ambient.get_bool(at_out, "is_error", is_tool_error_text(c.name, out_txt))
+          st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, 240)}")
+          results.push(make_tool_result(c.id, out_txt, is_err))
+        }
+        s.messages.push(ChatMsg{role: "user", content: ambient.jlist(results)})
+        let _ = st.save_session_preserving_live(sid, s)
+        continue
+      }
+    }
+
+    for c in reply.calls {
+      if s.cancel_flag.get() {
+        stopped_by = "canceled"
+        batch_abort = "canceled before execution"
+        break
+      }
+      s.tool_calls = s.tool_calls + 1
+      st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_head_tail(c.input.encode(), 200)}")
+
+      let bt_tool_in = ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("tool", ambient.jstr(c.name)),
+        ("input", c.input),
+        ("decision", ambient.jstr("allow")),
+        ("reason", ambient.jstr("")),
+      ])
+      let bt_tool_out = rt.run_pipeline("before_tool", bt_tool_in) ?? _ => bt_tool_in
+      let dec = ambient.get_str(bt_tool_out, "decision")
+      let reason = ambient.get_str(bt_tool_out, "reason")
+
+      var permitted = true
+      var out_txt = ""
+      if dec == "deny" {
+        permitted = false
+        out_txt = "Policy denied: ${reason}"
+        st.push_event(os.clock, sid, "policy_denied", s.turns, "${c.name}: ${reason}")
+      } else if dec == "ask" {
+        if st.is_tool_approved_for_session(sid, c.name) {
+          st.push_event(os.clock, sid, "approval_cached", s.turns, "${c.name} allowed by session approval")
+        } else {
+          let apr = st.request_approval(sid, c.name, "${c.name} ${truncate_head_tail(c.input.encode(), 180)} (${reason})")
+          st.push_event(os.clock, sid, "approval_required", s.turns, json.encode_str(apr))
+          if cfg.approval_mode == "pause" {
+            permitted = false
+            pending_apr = Some(apr)
+            stopped_by = "approval"
+            batch_abort = "paused pending approval (${apr.id}) for ${c.name}"
+            break
+          }
+          let allowed = st.wait_approval(os.clock, apr.id, 60000)
+          if !allowed {
+            permitted = false
+            out_txt = "Approval denied or timed out for ${c.name} (${apr.id})"
+            st.push_event(os.clock, sid, "approval_denied", s.turns, "${c.name} (${apr.id})")
+          }
+        }
+      }
+
+      if permitted {
+        let call_inp = ambient.jobj([
+          ("session_id", ambient.jstr(sid)),
+          ("turn", ambient.jint(s.turns)),
+          ("workspace", ambient.jstr(s.workspace)),
+          ("args", c.input),
+        ])
+        out_txt = match rt.call_service("${TOOL_EXEC_PREFIX}${c.name}", call_inp) {
+          Ok(v) => match v {
+            json.Value.Str(txt) => txt
+            other => other.encode()
+          }
+          Err(e) => "error: ${e}"
+        }
+      }
+
+      let at_in = ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("tool", ambient.jstr(c.name)),
+        ("input", c.input),
+        ("output", ambient.jstr(out_txt)),
+        ("is_error", ambient.jbool(!permitted || is_tool_error_text(c.name, out_txt))),
+        ("abort", ambient.jbool(false)),
+        ("abort_reason", ambient.jstr("")),
+      ])
+      let at_out = rt.run_pipeline("after_tool", at_in) ?? _ => at_in
+      out_txt = ambient.get_str(at_out, "output")
+      let is_err = ambient.get_bool(at_out, "is_error", !permitted || is_tool_error_text(c.name, out_txt))
+      st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, 240)}")
+      results.push(make_tool_result(c.id, out_txt, is_err))
+
+      if ambient.get_bool(at_out, "abort", false) {
+        run_err = ambient.get_str(at_out, "abort_reason")
+        if run_err == "" { run_err = "aborted by after_tool plugin" }
+        stopped_by = "loop_abort"
+        batch_abort = run_err
+        st.push_event(os.clock, sid, "loop_abort", s.turns, run_err)
+        break
+      }
+    }
+
+    if results.len() < reply.calls.len() {
+      fill_missing_results(reply.calls, results, if batch_abort != "" { batch_abort } else { "skipped" })
+    }
+    s.messages.push(ChatMsg{role: "user", content: ambient.jlist(results)})
+    let _ = st.save_session_preserving_live(sid, s)
+    if run_err != "" || stopped_by == "canceled" || pending_apr.is_some() {
+      break
+    }
+  }
+
+  s.status = if stopped_by == "canceled" {
+    "canceled"
+  } else if run_err != "" {
+    "error"
+  } else if pending_apr.is_some() {
+    "waiting_approval"
+  } else {
+    "idle"
+  }
+  s.updated_ms = os.clock.now().unix_millis()
+  st.push_event(os.clock, sid, "done", s.turns, if run_err != "" { run_err } else if pending_apr.is_some() { "waiting_approval" } else { "ok" })
+  let final_s = st.save_session_preserving_live(sid, s)
+  let _ = st.persist_session_file(os.fs, sid).ignore_err("persist agentx session")
+  rt.emit("turn_finished", ambient.jobj([
+    ("session_id", ambient.jstr(sid)),
+    ("stopped_by", ambient.jstr(stopped_by)),
+    ("turns", ambient.jint(final_s.turns)),
+    ("tool_calls", ambient.jint(final_s.tool_calls)),
+  ]))
+
+  RunOutcome{
+    final_text: final_text,
+    turns: final_s.turns,
+    tool_calls: final_s.tool_calls,
+    input_tokens: final_s.input_tokens,
+    output_tokens: final_s.output_tokens,
+    stopped_by: stopped_by,
+    error: run_err,
+    pending_approval: pending_apr,
+  }
+}
