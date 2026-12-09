@@ -757,3 +757,98 @@ test "GPU vec_sq_sum_accum, adamw_step_zero, and Hd=256 FlashAttention fwd/bwd m
     expect(abs_f(got_dv[idx] - (vop - vom) / (2.0 * eps)) < 0.001) == true
   }
 }
+
+fn cpu_ce_fkl_loss(logits: List[Float], ref_logits: List[Float], targets: List[Int], mask: List[Float], t_len: Int, vocab: Int, kl_beta: Float) -> (Float, Float) {
+  var sup = 0.0
+  for m in mask { sup += m }
+  var ce_tot = 0.0
+  var kl_tot = 0.0
+  for t in 0..t_len {
+    if mask[t] <= 0.0 { continue }
+    let base = t * vocab
+    var mx_s = -1e30
+    var mx_r = -1e30
+    for v in 0..vocab {
+      if logits[base + v] > mx_s { mx_s = logits[base + v] }
+      if ref_logits[base + v] > mx_r { mx_r = ref_logits[base + v] }
+    }
+    var sum_s = 0.0
+    var sum_r = 0.0
+    for v in 0..vocab {
+      sum_s += (logits[base + v] - mx_s).exp()
+      sum_r += (ref_logits[base + v] - mx_r).exp()
+    }
+    let lse_s = mx_s + sum_s.log()
+    let lse_r = mx_r + sum_r.log()
+    ce_tot += (lse_s - logits[base + targets[t]]) * mask[t]
+    var row_kl = 0.0
+    for v in 0..vocab {
+      let ls = logits[base + v] - lse_s
+      let lr = ref_logits[base + v] - lse_r
+      row_kl += lr.exp() * (lr - ls)
+    }
+    kl_tot += row_kl * mask[t]
+  }
+  (ce_tot / sup, kl_tot / sup)
+}
+
+test "GPU bwd_ce_fkl_loss matches finite-difference gradients and in-place aliasing" {
+  let ks = load_train_bwd_kernels()?
+  let t_len = 3
+  let vocab = 6
+  let logits = [
+    0.2, -0.5, 1.1, 0.3, -0.8, 0.4,
+    -0.4, 0.9, 0.1, -0.2, 0.6, -0.7,
+    0.7, 0.2, -0.3, 1.4, -0.1, 0.5,
+  ]
+  let ref_logits = [
+    -0.1, 0.4, 0.8, -0.2, -0.5, 0.2,
+    0.3, 0.1, -0.6, 0.5, 0.2, -0.1,
+    0.2, 0.9, -0.1, 0.7, 0.3, -0.4,
+  ]
+  let targets = [2, 1, 3]
+  let mask = [1.0, 0.0, 1.0]
+  let inv_sup = 0.5
+  let kl_beta = 0.06
+
+  let b_l = gpu_alloc_f32(logits)?
+  let b_r = gpu_alloc_f32(ref_logits)?
+  let b_t = gpu_alloc_u32(targets)?
+  let b_m = gpu_alloc_f32(mask)?
+  let b_dl = gpu_alloc_zero_f32(t_len * vocab)?
+  let b_ce = gpu_alloc_zero_f32(t_len)?
+  let b_kl = gpu_alloc_zero_f32(t_len)?
+
+  // Out-of-place check
+  mg.xg_begin()
+  dispatch_bwd_ce_fkl(ks, b_l, b_r, b_t, b_m, b_dl, b_ce, b_kl, t_len, vocab, inv_sup, kl_beta)
+  expect(mg.xg_commit() >= 0) == true
+  let got_dl = gpu_read_f32(b_dl, t_len * vocab)
+  let got_ce = gpu_read_f32(b_ce, t_len)
+  let got_kl = gpu_read_f32(b_kl, t_len)
+  let (ref_ce, ref_kl) = cpu_ce_fkl_loss(logits, ref_logits, targets, mask, t_len, vocab, kl_beta)
+  expect(abs_f((got_ce[0] + got_ce[1] + got_ce[2]) * inv_sup - ref_ce) < 0.0001) == true
+  expect(abs_f((got_kl[0] + got_kl[1] + got_kl[2]) * inv_sup - ref_kl) < 0.0001) == true
+
+  // Central finite differences on CE + kl_beta * KL(p_ref || p_theta)
+  let eps = 0.001
+  var fd_dl: List[Float] = []
+  for i in 0..(t_len * vocab) {
+    var lp = logits.clone()
+    var lm = logits.clone()
+    lp[i] = lp[i] + eps
+    lm[i] = lm[i] - eps
+    let (cep, klp) = cpu_ce_fkl_loss(lp, ref_logits, targets, mask, t_len, vocab, kl_beta)
+    let (cem, klm) = cpu_ce_fkl_loss(lm, ref_logits, targets, mask, t_len, vocab, kl_beta)
+    fd_dl.push(((cep + kl_beta * klp) - (cem + kl_beta * klm)) / (2.0 * eps))
+  }
+  expect(max_abs_diff(got_dl, fd_dl) < 0.0005) == true
+
+  // In-place aliasing check (`dlogits == ref_logits`, zero extra VRAM path used by backward_sft_kl)
+  let b_alias = gpu_alloc_f32(ref_logits)?
+  mg.xg_begin()
+  dispatch_bwd_ce_fkl(ks, b_l, b_alias, b_t, b_m, b_alias, b_ce, b_kl, t_len, vocab, inv_sup, kl_beta)
+  expect(mg.xg_commit() >= 0) == true
+  let got_alias = gpu_read_f32(b_alias, t_len * vocab)
+  expect(max_abs_diff(got_dl, got_alias) == 0.0) == true
+}

@@ -85,6 +85,86 @@ kernel void bwd_ce_loss(
 }
 
 // ============================================================================
+// 1b. Fused Masked Cross-Entropy + Full-Vocabulary Forward-KL Anchor (SFT)
+//     Objective per supervised token t (minimized):
+//       L_t = CE(p_theta, y_t) + kl_beta * KL(p_ref || p_theta)
+//           = -log p_theta(y_t) + kl_beta * sum_v p_ref(v) * (log p_ref(v) - log p_theta(v))
+//     Exact derivative w.r.t. student logit z_s[t, v]:
+//       dL_t / dz_s[t, v] = ((1 + kl_beta) * p_theta(v) - kl_beta * p_ref(v) - 1_{v == y_t}) * mask[t] * inv_sup
+//     Safe for in-place aliasing `dlogits == ref_logits` (each lane reads ref_logits[v]
+//     into a register after both reductions complete and before storing dlogits[v]).
+//     p = [T, V, as_type<uint>(inv_sup), as_type<uint>(kl_beta)]
+//     Dispatch: grid = (T * 32, 1, 1), tg = (32, 1, 1) — 1 SIMD group per token.
+// ============================================================================
+kernel void bwd_ce_fkl_loss(
+    device const float *logits     [[buffer(0)]],
+    device const float *ref_logits [[buffer(1)]],
+    device const uint  *targets    [[buffer(2)]],
+    device const float *mask       [[buffer(3)]],
+    device float       *dlogits    [[buffer(4)]],
+    device float       *losses     [[buffer(5)]],
+    device float       *kl_losses  [[buffer(6)]],
+    constant uint      *p          [[buffer(30)]],
+    uint gid                       [[threadgroup_position_in_grid]],
+    uint lane                      [[thread_index_in_simdgroup]]) {
+  uint T = p[0];
+  uint V = p[1];
+  float inv_sup = as_type<float>(p[2]);
+  float kl_beta = as_type<float>(p[3]);
+  if (gid >= T) return;
+
+  ulong row_off = ulong(gid) * ulong(V);
+  float m = mask[gid];
+  if (m == 0.0f) {
+    for (uint v = lane; v < V; v += 32u) {
+      dlogits[row_off + v] = 0.0f;
+    }
+    if (lane == 0u) {
+      losses[gid] = 0.0f;
+      kl_losses[gid] = 0.0f;
+    }
+    return;
+  }
+
+  float mx_s = -INFINITY;
+  float mx_r = -INFINITY;
+  for (uint v = lane; v < V; v += 32u) {
+    mx_s = max(mx_s, logits[row_off + v]);
+    mx_r = max(mx_r, ref_logits[row_off + v]);
+  }
+  mx_s = simd_max(mx_s);
+  mx_r = simd_max(mx_r);
+
+  float sum_s = 0.0f;
+  float sum_r = 0.0f;
+  for (uint v = lane; v < V; v += 32u) {
+    sum_s += exp(logits[row_off + v] - mx_s);
+    sum_r += exp(ref_logits[row_off + v] - mx_r);
+  }
+  float lse_s = mx_s + log(simd_sum(sum_s));
+  float lse_r = mx_r + log(simd_sum(sum_r));
+  uint tgt = targets[gid];
+  float scale = m * inv_sup;
+
+  float kl_acc = 0.0f;
+  for (uint v = lane; v < V; v += 32u) {
+    float ls = logits[row_off + v] - lse_s;
+    float lr = ref_logits[row_off + v] - lse_r;
+    float ps = exp(ls);
+    float pr = exp(lr);
+    kl_acc += pr * (lr - ls);
+    float g = (1.0f + kl_beta) * ps - kl_beta * pr - ((v == tgt) ? 1.0f : 0.0f);
+    dlogits[row_off + v] = g * scale;
+  }
+  kl_acc = simd_sum(kl_acc);
+  if (lane == 0u) {
+    float tgt_logit = (tgt < V) ? logits[row_off + tgt] : 0.0f;
+    losses[gid] = (lse_s - tgt_logit) * m;
+    kl_losses[gid] = max(kl_acc, 0.0f) * m;
+  }
+}
+
+// ============================================================================
 // 2. Fused GRPO Clipped-Ratio + Exact Schulman-K3 KL Forward + Backward
 //    Objective per supervised token t (minimized):
 //      lp      = log softmax(logits[t])[tgt]
