@@ -425,11 +425,90 @@ fn gemma_first(os: Os, dir: Str, copy: Bool) -> () ! Str {
   Ok(())
 }
 
+struct Q4BasaltFlags {
+  pos: List[Str]
+  mtp_window: Int
+  mtp_shortlist: Int
+  slot_init_kv: Int
+  swap_dir: Str
+}
+
+fn q4_parse_flag_int(name: Str, val: Str) -> Int ! Str {
+  let n = Int.parse(val) ?? return Err("invalid ${name}: ${val}")
+  if n < 0 { return Err("invalid ${name}: ${val}") }
+  Ok(n)
+}
+
+fn q4_parse_basalt_flags(args: List[Str]) -> Q4BasaltFlags ! Str {
+  var pos: List[Str] = []
+  var mtp_window = -1
+  var mtp_shortlist = -1
+  var slot_init_kv = -1
+  var swap_dir = ""
+  var i = 1
+  while i < args.len() {
+    let a = args[i]
+    if a == "--mtp-window" {
+      if i + 1 >= args.len() { return Err("--mtp-window requires a value") }
+      mtp_window = q4_parse_flag_int(a, args[i + 1])?
+      i += 2
+      continue
+    }
+    if a.starts_with("--mtp-window=") {
+      mtp_window = q4_parse_flag_int("--mtp-window", a.trim_prefix("--mtp-window="))?
+      i += 1
+      continue
+    }
+    if a == "--mtp-shortlist" {
+      if i + 1 >= args.len() { return Err("--mtp-shortlist requires a value") }
+      mtp_shortlist = q4_parse_flag_int(a, args[i + 1])?
+      i += 2
+      continue
+    }
+    if a.starts_with("--mtp-shortlist=") {
+      mtp_shortlist = q4_parse_flag_int("--mtp-shortlist", a.trim_prefix("--mtp-shortlist="))?
+      i += 1
+      continue
+    }
+    if a == "--slot-init-kv" {
+      if i + 1 >= args.len() { return Err("--slot-init-kv requires a value") }
+      slot_init_kv = q4_parse_flag_int(a, args[i + 1])?
+      i += 2
+      continue
+    }
+    if a.starts_with("--slot-init-kv=") {
+      slot_init_kv = q4_parse_flag_int("--slot-init-kv", a.trim_prefix("--slot-init-kv="))?
+      i += 1
+      continue
+    }
+    if a == "--slot-swap-dir" {
+      if i + 1 >= args.len() { return Err("--slot-swap-dir requires a value") }
+      swap_dir = args[i + 1]
+      i += 2
+      continue
+    }
+    if a.starts_with("--slot-swap-dir=") {
+      swap_dir = a.trim_prefix("--slot-swap-dir=")
+      i += 1
+      continue
+    }
+    pos.push(a)
+    i += 1
+  }
+  Ok(Q4BasaltFlags{
+    pos: pos,
+    mtp_window: mtp_window,
+    mtp_shortlist: mtp_shortlist,
+    slot_init_kv: slot_init_kv,
+    swap_dir: swap_dir,
+  })
+}
+
 // chat.serve over the Metal kernels, up to `sessions` conversations
 // kept (each its own key and value buffers), and one
 // position through every layer first, so the first request does not pay
 // the weights' and kernels' first use.
-fn serve_metal(os: Os, dir: Str, addr: Str, fast: Bool, sessions: Int, piece: Int, kvdir: Str, slots: Int) -> () ! Str {
+fn serve_metal(os: Os, dir: Str, addr: Str, fast: Bool, sessions: Int, piece: Int, kvdir: Str, slots: Int, mtp_window: Int = -1, mtp_shortlist: Int = -1, slot_init_kv: Int = -1, swap_dir: Str = "") -> () ! Str {
   let tk = chat.load_tokenizer(os.fs, dir)?
   let cfg = os.fs.read_text("${dir}/config.json") ?? e => return Err("${e}")
   if cfg.contains("inkling2") {
@@ -442,7 +521,7 @@ fn serve_metal(os: Os, dir: Str, addr: Str, fast: Bool, sessions: Int, piece: In
     // Qwen4-35B-A3B MoE (qwen4.xo, q4lm.xo): 1 slot by default, or sessions+1 when --sessions > 1 (or XO_QWEN_SLOTS)
     let env_slots = Int.parse(os.env.get("XO_QWEN_SLOTS") ?? "") ?? 0
     let qslots = if env_slots > 0 { env_slots } else { if sessions > 1 { sessions + 1 } else { 1 } }
-    let q = load_q4lm(os, dir, qslots)?
+    let q = load_q4lm_opts(os, dir, qslots, mtp_window, mtp_shortlist, slot_init_kv, swap_dir)?
     let kept = if q.slots > 1 { q.slots - 1 } else { 1 }
     os.stdio.println("qwen4: ${q.slots} conversation slot(s) (${kept} kept), ${q.cap} positions, ${q.kv_desc()}")
     return chat.serve(os, q, tk, dir, addr, kept, if piece > 0 { piece } else { 4096 }, kvdir)
@@ -833,16 +912,14 @@ fn main(os: Os) {
     return
   }
   if (args.get(0) ?? "") == "serve" {
-    // serve DIR [ADDR [fast|exact [SESSIONS [PIECE [KVDIR [SLOTS]]]]]]:
-    // (SLOTS: conversations kept and active together, 16; each is 0.3
-    // GB of footprint on E2B, 0.9 on E4B) chat's
-    // OpenAI and Anthropic endpoints on the Metal kernels; PIECE the
-    // positions of a prompt read a turn (256; Gemma 4 26B 2560, where its
-    // batch path's tiles fill: a cold 9,821 token prompt reads in 1.2 s
-    // for 3.5, a turn about 300 ms for 94), KVDIR where long prompts' keys
-    // and values are saved and loaded
-    match serve_metal(os, args.get(1) ?? ".", args.get(2) ?? "127.0.0.1:8089", (args.get(3) ?? "") == "fast", Int.parse(args.get(4) ?? "4") ?? 4, Int.parse(args.get(5) ?? "0") ?? 0, args.get(6) ?? "", Int.parse(args.get(7) ?? "16") ?? 16) {
-      Ok(_) => {}
+    // serve DIR [ADDR [fast|exact [SESSIONS [PIECE [KVDIR [SLOTS]]]]]] [--mtp-window N] [--mtp-shortlist N] [--slot-init-kv N] [--slot-swap-dir DIR]:
+    match q4_parse_basalt_flags(args) {
+      Ok(fl) => {
+        match serve_metal(os, fl.pos.get(0) ?? ".", fl.pos.get(1) ?? "127.0.0.1:8089", (fl.pos.get(2) ?? "") == "fast", Int.parse(fl.pos.get(3) ?? "4") ?? 4, Int.parse(fl.pos.get(4) ?? "0") ?? 0, fl.pos.get(5) ?? "", Int.parse(fl.pos.get(6) ?? "16") ?? 16, fl.mtp_window, fl.mtp_shortlist, fl.slot_init_kv, fl.swap_dir) {
+          Ok(_) => {}
+          Err(e) => os.stdio.println("serve: ${e}")
+        }
+      }
       Err(e) => os.stdio.println("serve: ${e}")
     }
     return
@@ -999,8 +1076,13 @@ fn main(os: Os) {
     return
   }
   if (args.get(0) ?? "") == "q4mtp" {
-    match q4_mtp_bench(os, args.get(1) ?? ".", args.get(2) ?? "") {
-      Ok(_) => {}
+    match q4_parse_basalt_flags(args) {
+      Ok(fl) => {
+        match q4_mtp_bench_with_opts(os, fl.pos.get(0) ?? ".", fl.pos.get(1) ?? "", fl.mtp_window, fl.mtp_shortlist, fl.slot_init_kv, fl.swap_dir) {
+          Ok(_) => {}
+          Err(e) => os.stdio.println("q4mtp: ${e}")
+        }
+      }
       Err(e) => os.stdio.println("q4mtp: ${e}")
     }
     return

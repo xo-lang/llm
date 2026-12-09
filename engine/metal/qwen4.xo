@@ -139,6 +139,8 @@ struct Q4Slot {
   sprev0: Int
   sprev1: Int
   mark: Int
+  kv_cap: Int = 0
+  swapped: Bool = false
 }
 
 /// @kernel_source: K_Q4, K_Q35, K_QWEN, K_GEMMA
@@ -283,6 +285,10 @@ struct Q4 {
   k_qsa_bk_fp8: Int
   k_qsa_score_fp8: Int
   k_qsa_score_b_fp8: Int
+  k_qkv_batch_el: Int = 0
+  k_flseg_batch_el: Int = 0
+  k_qkv_batch_nvfp4_el: Int = 0
+  k_flseg_batch_nvfp4_el: Int = 0
   // Single-token scratch buffers (hbuf/shbuf are per-slot handles swapped by bind())
   hbuf: Int
   shbuf: Int
@@ -410,6 +416,9 @@ struct Q4 {
   mark: Int = -1
   slots: List[Q4Slot] = []
   active_slot: Int = 0
+  kv_cap0: Int = 0
+  slot_init_kv: Int = 4096
+  swap_dir: Str = ""
   gpu_us: Int = 0
   b_gpu_us: Int = 0
   runs: Int = 0
@@ -632,11 +641,42 @@ fn (m: Q4) attn_layers_count() -> Int {
   n
 }
 
+fn q4_kv_alloc_bytes(kvh: Int, cap: Int, kv_rb: Int, kv_nvfp4: Bool) -> Int {
+  let rows = if !kv_nvfp4 && cap > 0 && cap < 256 { (kvh - 1) * cap + 256 } else { kvh * cap }
+  rows * kv_rb
+}
+
+fn (m: Q4) init_slot_cap() -> Int {
+  if m.slot_init_kv <= 0 || m.slot_init_kv >= m.max_pos { m.max_pos } else { m.slot_init_kv }
+}
+
+fn (m: Q4) slot_kv_cap(slot: Int) -> Int {
+  if m.slots.is_empty() {
+    if m.kv_cap0 > 0 { m.kv_cap0 } else { m.init_slot_cap() }
+  } else if slot >= 0 && slot < m.slots.len() {
+    m.slots[slot].kv_cap
+  } else {
+    m.init_slot_cap()
+  }
+}
+
+fn (m: Q4) active_kv_cap() -> Int {
+  m.slot_kv_cap(m.active_slot)
+}
+
 fn (m: Q4) kv_slot_bytes() -> Int {
-  let al = m.attn_layers_count() + (if !m.mtp.is_empty() { 1 } else { 0 })
-  let kv_per_layer = 2 * m.kvh * m.max_pos * m.kv_row_bytes()
-  let idx_per_layer = if m.idx_budget < m.max_pos { 2 * m.max_pos * m.idx_row_bytes() } else { 0 }
-  al * (kv_per_layer + idx_per_layer)
+  let al = m.attn_layers_count()
+  let cap = m.active_kv_cap()
+  let kv_per_layer = 2 * m.kvh * cap * m.kv_row_bytes()
+  let idx_per_layer = if m.idx_budget < m.max_pos { 2 * cap * m.idx_row_bytes() } else { 0 }
+  var total = al * (kv_per_layer + idx_per_layer)
+  if !m.mtp.is_empty() {
+    let mcap = m.mtp_kv_cap()
+    let mkv = 2 * m.kvh * mcap * m.kv_row_bytes()
+    let midx = if m.idx_budget < m.max_pos { 2 * mcap * m.idx_row_bytes() } else { 0 }
+    total += mkv + midx
+  }
+  total
 }
 
 fn (m: Q4) kv_mode_name() -> Str {
@@ -650,6 +690,10 @@ fn load_q4(fs: Fs, dir: Str, max_pos: Int) -> Q4 ! Str {
 }
 
 fn load_q4_opts(fs: Fs, dir: Str, max_pos: Int, kv_nvfp4: Bool, dense_fa: Bool) -> Q4 ! Str {
+  load_q4_opts_ext(fs, dir, max_pos, kv_nvfp4, dense_fa, 4096, "")
+}
+
+fn load_q4_opts_ext(fs: Fs, dir: Str, max_pos: Int, kv_nvfp4: Bool, dense_fa: Bool, slot_init_kv: Int, swap_dir: Str) -> Q4 ! Str {
   let raw = fs.read_text("${dir}/config.json") ?? e => return Err("config.json: ${e}")
   let root = json.parse_value(raw) ?? e => return Err("config.json: ${e}")
   let tc = root.get("text_config") ?? root
@@ -693,6 +737,7 @@ fn load_q4_opts(fs: Fs, dir: Str, max_pos: Int, kv_nvfp4: Bool, dense_fa: Bool) 
   }
   let kv_rb = if kv_nvfp4 { 144 } else { hd * 2 }
   let idx_rb = if kv_nvfp4 { 132 } else { idx_hd * 2 }
+  let init_cap = if slot_init_kv <= 0 || slot_init_kv >= max_pos { max_pos } else { slot_init_kv }
 
   var eos = 248046
   match tc.get("eos_token_id") {
@@ -857,14 +902,14 @@ fn load_q4_opts(fs: Fs, dir: Str, max_pos: Int, kv_nvfp4: Bool, dense_fa: Bool) 
       iqk = loader.qp("${p}.self_attn.indexer.index_qk_proj")?
       iqn = loader.buf("${p}.self_attn.indexer.q_layernorm.weight", "BF16")?
       ikn = loader.buf("${p}.self_attn.indexer.k_layernorm.weight", "BF16")?
-      k16 = mg.xg_alloc(kvh * max_pos * kv_rb)
-      v16 = mg.xg_alloc(kvh * max_pos * kv_rb)
+      k16 = mg.xg_alloc(q4_kv_alloc_bytes(kvh, init_cap, kv_rb, kv_nvfp4))
+      v16 = mg.xg_alloc(q4_kv_alloc_bytes(kvh, init_cap, kv_rb, kv_nvfp4))
       if k16 == 0 || v16 == 0 {
         return Err("layer ${i} kv alloc: ${mg.xg_last_error()}")
       }
       if effective_budget < max_pos {
-        idx_k = mg.xg_alloc(max_pos * idx_rb)
-        idx_bk = mg.xg_alloc(max_pos * idx_rb)
+        idx_k = mg.xg_alloc(init_cap * idx_rb)
+        idx_bk = mg.xg_alloc(init_cap * idx_rb)
         if idx_k == 0 || idx_bk == 0 {
           return Err("layer ${i} qsa idx alloc: ${mg.xg_last_error()}")
         }
@@ -908,6 +953,7 @@ fn load_q4_opts(fs: Fs, dir: Str, max_pos: Int, kv_nvfp4: Bool, dense_fa: Bool) 
     eps: eps, theta: theta, rot: rot, hk: hk, hv: hv, dk: dk, dv: dv,
     idx_nq: idx_nq, idx_hd: idx_hd, idx_budget: effective_budget, idx_cr: idx_cr, idx_topk: idx_topk,
     max_pos: max_pos, layers: layers, ple_tabs: ple_tabs, emb: emb, fhc: fhc, head: head,
+    kv_cap0: init_cap, slot_init_kv: init_cap, swap_dir: swap_dir,
     keep: loader.keep, bytes: loader.bytes,
     k_emb8: mk_kernel(src, "q4_emb8")?,
     k_emb8b: mk_kernel(src, "q4_emb8b")?,
@@ -1016,6 +1062,10 @@ fn load_q4_opts(fs: Fs, dir: Str, max_pos: Int, kv_nvfp4: Bool, dense_fa: Bool) 
     k_qsa_bk_fp8: mk_kernel(src, "q4_qsa_bk_fp8")?,
     k_qsa_score_fp8: mk_kernel(src, "q4_qsa_score_fp8")?,
     k_qsa_score_b_fp8: mk_kernel(src, "q4_qsa_score_b_fp8")?,
+    k_qkv_batch_el: mk_kernel(src, "q4_qkv_batch_elastic")?,
+    k_flseg_batch_el: mk_kernel(src, "q4_flseg_batch_elastic")?,
+    k_qkv_batch_nvfp4_el: mk_kernel(src, "q4_qkv_batch_nvfp4_elastic")?,
+    k_flseg_batch_nvfp4_el: mk_kernel(src, "q4_flseg_batch_nvfp4_elastic")?,
     hbuf: scratch(hc_dim)?,
     shbuf: scratch(hc_dim)?,
     normed: scratch(hc_dim)?,
@@ -1261,6 +1311,7 @@ fn (var m: Q4) reset() {
   m.ple_tabs.prev0 = m.ple_tabs.eos
   m.ple_tabs.prev1 = m.ple_tabs.eos
   m.mark = -1
+  m.mtp_reset_shortlist()
 }
 
 fn (var m: Q4) save_mark(pos: Int) {
@@ -1315,8 +1366,176 @@ fn (var m: Q4) restore_mark() {
 // Allocate per-conversation KV + DeltaNet state buffers for `want` slots (>= 1).
 // Slot 0 wraps the buffers already allocated in `load_q4`; additional slots allocate
 // independent per-layer state buffers so multiple conversations stay resident on GPU.
+fn (var m: Q4) sync_active_slot_scalars() {
+  if m.active_slot < 0 || m.active_slot >= m.slots.len() {
+    return
+  }
+  var cur = m.slots[m.active_slot]
+  cur.prev0 = m.ple_tabs.prev0
+  cur.prev1 = m.ple_tabs.prev1
+  cur.sprev0 = m.ple_tabs.sprev0
+  cur.sprev1 = m.ple_tabs.sprev1
+  cur.mark = m.mark
+  m.slots[m.active_slot] = cur
+}
+
+fn (var m: Q4) realloc_slot_kv(slot: Int, new_cap: Int, preserve_rows: Int) -> Bool {
+  if slot < 0 || (m.slots.is_empty() && slot != 0) || (!m.slots.is_empty() && slot >= m.slots.len()) {
+    return false
+  }
+  if new_cap < 0 || new_cap > m.max_pos {
+    return false
+  }
+  let cur_cap = m.slot_kv_cap(slot)
+  let cur_swapped = !m.slots.is_empty() && m.slots[slot].swapped
+  if !cur_swapped && cur_cap == new_cap {
+    return true
+  }
+  let has_qsa = m.idx_budget < m.max_pos
+  let kv_rb = m.kv_row_bytes()
+  let idx_rb = m.idx_row_bytes()
+  var allocd: List[Int] = []
+  var new_k: List[Int] = []
+  var new_v: List[Int] = []
+  var new_ik: List[Int] = []
+  var new_ibk: List[Int] = []
+  var ok = true
+  if new_cap > 0 {
+    let kv_bytes = q4_kv_alloc_bytes(m.kvh, new_cap, kv_rb, m.kv_nvfp4)
+    let idx_bytes = new_cap * idx_rb
+    for ly in m.layers {
+      var nk = 0
+      var nv = 0
+      var nik = 0
+      var nibk = 0
+      if !ly.linear {
+        nk = q4_alloc_b(ok, kv_bytes); if nk != 0 { allocd.push(nk) }
+        nv = q4_alloc_b(ok, kv_bytes); if nv != 0 { allocd.push(nv) }
+        if has_qsa {
+          nik = q4_alloc_b(ok, idx_bytes); if nik != 0 { allocd.push(nik) }
+          nibk = q4_alloc_b(ok, idx_bytes); if nibk != 0 { allocd.push(nibk) }
+        }
+      }
+      if !ok { break }
+      new_k.push(nk)
+      new_v.push(nv)
+      new_ik.push(nik)
+      new_ibk.push(nibk)
+    }
+    if !ok {
+      q4_free_handles(allocd)
+      return false
+    }
+  } else {
+    for _ in 0..m.layers.len() {
+      new_k.push(0); new_v.push(0); new_ik.push(0); new_ibk.push(0)
+    }
+  }
+
+  var copy_rows = if cur_swapped || cur_cap <= 0 || new_cap <= 0 || preserve_rows <= 0 { 0 } else { preserve_rows }
+  if copy_rows > cur_cap { copy_rows = cur_cap }
+  if copy_rows > new_cap { copy_rows = new_cap }
+
+  var old_allocs: List[Int] = []
+  for i in 0..m.layers.len() {
+    var ly = m.layers[i]
+    if !ly.linear {
+      let nk = new_k[i]
+      let nv = new_v[i]
+      let nik = new_ik[i]
+      let nibk = new_ibk[i]
+      var ok16 = ly.k16
+      var ov16 = ly.v16
+      var oik = ly.idx_k
+      var oibk = ly.idx_bk
+      if !m.slots.is_empty() {
+        let ls = m.slots[slot].layers[i]
+        ok16 = ls.k16; ov16 = ls.v16; oik = ls.idx_k; oibk = ls.idx_bk
+      }
+      if copy_rows > 0 && ok16 != 0 && ov16 != 0 {
+        let rbytes = copy_rows * kv_rb
+        for kh in 0..m.kvh {
+          mg.xg_copy_at(nk, kh * new_cap * kv_rb, ok16, kh * cur_cap * kv_rb, rbytes)
+          mg.xg_copy_at(nv, kh * new_cap * kv_rb, ov16, kh * cur_cap * kv_rb, rbytes)
+        }
+        if has_qsa && oik != 0 && oibk != 0 {
+          let ibytes = copy_rows * idx_rb
+          mg.xg_copy(nik, oik, ibytes)
+          mg.xg_copy(nibk, oibk, ibytes)
+        }
+      }
+      if !m.slots.is_empty() {
+        var sl = m.slots[slot]
+        var ls = sl.layers[i]
+        ls.k16 = nk; ls.v16 = nv; ls.idx_k = nik; ls.idx_bk = nibk
+        sl.layers[i] = ls
+        m.slots[slot] = sl
+      }
+      if m.slots.is_empty() || slot == m.active_slot {
+        ly.k16 = nk; ly.v16 = nv; ly.idx_k = nik; ly.idx_bk = nibk
+        m.layers[i] = ly
+      }
+      if ok16 != 0 { old_allocs.push(ok16) }
+      if ov16 != 0 { old_allocs.push(ov16) }
+      if oik != 0 { old_allocs.push(oik) }
+      if oibk != 0 { old_allocs.push(oibk) }
+    }
+  }
+  if !m.slots.is_empty() {
+    var sl = m.slots[slot]
+    sl.kv_cap = new_cap
+    sl.swapped = new_cap == 0
+    m.slots[slot] = sl
+  }
+  if m.slots.is_empty() || slot == m.active_slot {
+    m.kv_cap0 = new_cap
+  }
+  q4_free_handles(old_allocs)
+  true
+}
+
+fn (var m: Q4) ensure_slot_kv(slot: Int, need_pos: Int) -> Bool {
+  if slot < 0 || need_pos <= 0 {
+    return true
+  }
+  if need_pos > m.max_pos {
+    return false
+  }
+  if m.slots.is_empty() {
+    if slot != 0 { return false }
+    if need_pos <= m.kv_cap0 { return true }
+  } else {
+    if slot >= m.slots.len() || m.slots[slot].swapped { return false }
+    if need_pos <= m.slots[slot].kv_cap { return true }
+  }
+  let cur = m.slot_kv_cap(slot)
+  var nc = if cur < 1 { m.init_slot_cap() } else { cur }
+  while nc < need_pos && nc < m.max_pos {
+    nc *= 2
+  }
+  if nc > m.max_pos { nc = m.max_pos }
+  if nc < need_pos { nc = need_pos }
+  m.realloc_slot_kv(slot, nc, cur)
+}
+
+fn (var m: Q4) shrink_slot(slot: Int) -> Bool {
+  if slot < 0 || (m.slots.is_empty() && slot != 0) || (!m.slots.is_empty() && slot >= m.slots.len()) {
+    return false
+  }
+  let init_cap = m.init_slot_cap()
+  let cur = m.slot_kv_cap(slot)
+  let swapped = !m.slots.is_empty() && m.slots[slot].swapped
+  if swapped || cur > init_cap {
+    if !m.realloc_slot_kv(slot, init_cap, 0) {
+      return false
+    }
+  }
+  m.mtp_ensure_slot_kv(slot)
+}
+
 fn (var m: Q4) ensure_slots(want: Int) -> Bool {
   let target = if want < 1 { 1 } else { want }
+  let init_cap = m.init_slot_cap()
   if m.slots.is_empty() {
     var ls0: List[Q4LayerSlot] = []
     for ly in m.layers {
@@ -1332,13 +1551,15 @@ fn (var m: Q4) ensure_slots(want: Int) -> Bool {
       prev0: m.ple_tabs.prev0, prev1: m.ple_tabs.prev1,
       sprev0: m.ple_tabs.sprev0, sprev1: m.ple_tabs.sprev1,
       mark: m.mark,
+      kv_cap: if m.kv_cap0 > 0 { m.kv_cap0 } else { init_cap },
+      swapped: false,
     })
     m.active_slot = 0
   }
   let hc_dim = m.hc * m.hidden
   let cdim = 2 * m.hk * m.dk + m.hv * m.dv
-  let kv_bytes = m.kvh * m.max_pos * m.kv_row_bytes()
-  let idx_bytes = m.max_pos * m.idx_row_bytes()
+  let kv_bytes = q4_kv_alloc_bytes(m.kvh, init_cap, m.kv_row_bytes(), m.kv_nvfp4)
+  let idx_bytes = init_cap * m.idx_row_bytes()
   while m.slots.len() < target {
     var allocd: List[Int] = []
     var ok = true
@@ -1390,6 +1611,8 @@ fn (var m: Q4) ensure_slots(want: Int) -> Bool {
       prev0: m.ple_tabs.eos, prev1: m.ple_tabs.eos,
       sprev0: m.ple_tabs.eos, sprev1: m.ple_tabs.eos,
       mark: -1,
+      kv_cap: init_cap,
+      swapped: false,
     })
   }
   m.mtp_ensure_slots(target)
@@ -1400,14 +1623,7 @@ fn (var m: Q4) bind(slot: Int) {
   if slot < 0 || slot >= m.slots.len() || slot == m.active_slot {
     return
   }
-  let cur = m.active_slot
-  var cs = m.slots[cur]
-  cs.prev0 = m.ple_tabs.prev0
-  cs.prev1 = m.ple_tabs.prev1
-  cs.sprev0 = m.ple_tabs.sprev0
-  cs.sprev1 = m.ple_tabs.sprev1
-  cs.mark = m.mark
-  m.slots[cur] = cs
+  m.sync_active_slot_scalars()
 
   let s = m.slots[slot]
   for i in 0..m.layers.len() {
@@ -1432,6 +1648,7 @@ fn (var m: Q4) bind(slot: Int) {
   m.ple_tabs.sprev0 = s.sprev0
   m.ple_tabs.sprev1 = s.sprev1
   m.mark = s.mark
+  m.kv_cap0 = s.kv_cap
   m.active_slot = slot
   m.mtp_bind(slot)
 }
@@ -1448,21 +1665,25 @@ fn (var m: Q4) copy_slot(src: Int, dst: Int, from_mark: Bool, kv_len: Int) -> Bo
   if src < 0 || dst < 0 || src >= m.slots.len() || dst >= m.slots.len() || src == dst {
     return false
   }
-  // Sync currently active slot's scalar PLE/mark fields into m.slots before reading.
-  if m.active_slot >= 0 && m.active_slot < m.slots.len() {
-    var cur = m.slots[m.active_slot]
-    cur.prev0 = m.ple_tabs.prev0
-    cur.prev1 = m.ple_tabs.prev1
-    cur.sprev0 = m.ple_tabs.sprev0
-    cur.sprev1 = m.ple_tabs.sprev1
-    cur.mark = m.mark
-    m.slots[m.active_slot] = cur
+  if m.slots[src].swapped || m.slots[dst].swapped {
+    return false
   }
+  m.sync_active_slot_scalars()
   let cdim = 2 * m.hk * m.dk + m.hv * m.dv
   let sb = m.hv * m.dv * m.dk * 4
   let cb = 3 * cdim * 4
   let pcb = 9 * m.hc * m.hidden * 4
   let clamped_kv = if kv_len < 0 { 0 } else if kv_len > m.max_pos { m.max_pos } else { kv_len }
+  if clamped_kv > 0 {
+    if clamped_kv > m.slots[src].kv_cap {
+      return false
+    }
+    if !m.ensure_slot_kv(dst, clamped_kv) {
+      return false
+    }
+  }
+  let src_cap = m.slots[src].kv_cap
+  let dst_cap = m.slots[dst].kv_cap
   let ss_slot = m.slots[src]
   var ds_slot = m.slots[dst]
   for i in 0..m.layers.len() {
@@ -1485,9 +1706,8 @@ fn (var m: Q4) copy_slot(src: Int, dst: Int, from_mark: Bool, kv_len: Int) -> Bo
       let kv_rb = m.kv_row_bytes()
       let row_bytes = clamped_kv * kv_rb
       for kh in 0..m.kvh {
-        let off = kh * m.max_pos * kv_rb
-        mg.xg_copy_at(dl.k16, off, sl.k16, off, row_bytes)
-        mg.xg_copy_at(dl.v16, off, sl.v16, off, row_bytes)
+        mg.xg_copy_at(dl.k16, kh * dst_cap * kv_rb, sl.k16, kh * src_cap * kv_rb, row_bytes)
+        mg.xg_copy_at(dl.v16, kh * dst_cap * kv_rb, sl.v16, kh * src_cap * kv_rb, row_bytes)
       }
       if m.idx_budget < m.max_pos {
         let idx_rb = m.idx_row_bytes()
@@ -1520,6 +1740,276 @@ fn (var m: Q4) copy_slot(src: Int, dst: Int, from_mark: Bool, kv_len: Int) -> Bo
     m.mark = clamped_kv
   }
   true
+}
+
+fn q4_swap_parent(path: Str) -> Str {
+  match path.rfind("/") {
+    Some(idx) => if idx > 0 { path[0..idx] } else { "" }
+    None => ""
+  }
+}
+
+fn (m: Q4) swap_expected_bytes(kv_len: Int, mtp_rows: Int) -> Int {
+  let hc_dim = m.hc * m.hidden
+  let h_bytes = hc_dim * 4
+  let pcb = 9 * hc_dim * 4
+  let cdim = 2 * m.hk * m.dk + m.hv * m.dv
+  let sb = m.hv * m.dv * m.dk * 4
+  let cb = 3 * cdim * 4
+  let kv_rb = m.kv_row_bytes()
+  let idx_rb = m.idx_row_bytes()
+  let has_qsa = m.idx_budget < m.max_pos
+  var total = 22 * 8 + 2 * h_bytes
+  for ly in m.layers {
+    if ly.has_ple { total += 2 * pcb }
+    if ly.linear {
+      total += 2 * sb + 2 * cb
+    } else if kv_len > 0 {
+      total += 2 * m.kvh * kv_len * kv_rb
+      if has_qsa { total += 2 * kv_len * idx_rb }
+    }
+  }
+  if !m.mtp.is_empty() && mtp_rows > 0 {
+    total += 2 * m.kvh * mtp_rows * kv_rb
+    if has_qsa { total += 2 * mtp_rows * idx_rb }
+  }
+  total
+}
+
+fn (var m: Q4) encode_slot_swap(slot: Int, kv_len: Int) -> Bytes ! Str uses ffi {
+  if slot < 0 { return Err("swap_out_slot: invalid slot ${slot}") }
+  if m.slots.is_empty() && slot == 0 {
+    if !m.ensure_slots(1) { return Err("swap_out_slot: ensure_slots failed") }
+  }
+  if slot >= m.slots.len() { return Err("swap_out_slot: invalid slot ${slot}") }
+  if m.slots[slot].swapped { return Err("swap_out_slot: slot ${slot} already swapped") }
+  m.sync_active_slot_scalars()
+
+  let s = m.slots[slot]
+  let cur_cap = s.kv_cap
+  let clamped_kv = if kv_len < 0 { 0 } else if kv_len > cur_cap { cur_cap } else { kv_len }
+  let has_qsa = m.idx_budget < m.max_pos
+  let has_mtp = !m.mtp.is_empty()
+  let mtp_rows = m.mtp_swap_rows(clamped_kv)
+  let hc_dim = m.hc * m.hidden
+  let h_bytes = hc_dim * 4
+  let pcb = 9 * hc_dim * 4
+  let cdim = 2 * m.hk * m.dk + m.hv * m.dv
+  let sb = m.hv * m.dv * m.dk * 4
+  let cb = 3 * cdim * 4
+  let kv_rb = m.kv_row_bytes()
+  let idx_rb = m.idx_row_bytes()
+
+  var bb = BytesBuilder.with_capacity(m.swap_expected_bytes(clamped_kv, mtp_rows))
+  bb.write_le(0x315057533451, 8)
+  bb.write_le(1, 8)
+  bb.write_le(m.hidden, 8)
+  bb.write_le(m.hc, 8)
+  bb.write_le(m.layers.len(), 8)
+  bb.write_le(m.hv, 8)
+  bb.write_le(m.dv, 8)
+  bb.write_le(m.dk, 8)
+  bb.write_le(m.hk, 8)
+  bb.write_le(m.heads, 8)
+  bb.write_le(m.kvh, 8)
+  bb.write_le(m.hd, 8)
+  bb.write_le(if m.kv_nvfp4 { 1 } else { 0 }, 8)
+  bb.write_le(if has_qsa { 1 } else { 0 }, 8)
+  bb.write_le(if has_mtp { 1 } else { 0 }, 8)
+  bb.write_le(clamped_kv, 8)
+  bb.write_le(s.prev0 + 1, 8)
+  bb.write_le(s.prev1 + 1, 8)
+  bb.write_le(s.sprev0 + 1, 8)
+  bb.write_le(s.sprev1 + 1, 8)
+  bb.write_le(s.mark + 1, 8)
+  bb.write_le(mtp_rows, 8)
+
+  bb.write(mg.xg_read_at(s.hbuf, 0, h_bytes))
+  bb.write(mg.xg_read_at(s.shbuf, 0, h_bytes))
+  for i in 0..m.layers.len() {
+    let ly = m.layers[i]
+    let ls = s.layers[i]
+    if ly.has_ple {
+      bb.write(mg.xg_read_at(ls.ple_cst, 0, pcb))
+      bb.write(mg.xg_read_at(ls.ple_scst, 0, pcb))
+    }
+    if ly.linear {
+      bb.write(mg.xg_read_at(ls.state, 0, sb))
+      bb.write(mg.xg_read_at(ls.sstate, 0, sb))
+      bb.write(mg.xg_read_at(ls.cst, 0, cb))
+      bb.write(mg.xg_read_at(ls.scst, 0, cb))
+    } else if clamped_kv > 0 {
+      let rbytes = clamped_kv * kv_rb
+      for kh in 0..m.kvh {
+        bb.write(mg.xg_read_at(ls.k16, kh * cur_cap * kv_rb, rbytes))
+        bb.write(mg.xg_read_at(ls.v16, kh * cur_cap * kv_rb, rbytes))
+      }
+      if has_qsa {
+        let ibytes = clamped_kv * idx_rb
+        bb.write(mg.xg_read_at(ls.idx_k, 0, ibytes))
+        bb.write(mg.xg_read_at(ls.idx_bk, 0, ibytes))
+      }
+    }
+  }
+  if has_mtp && mtp_rows > 0 {
+    m.mtp_append_swap(slot, mtp_rows, bb)
+  }
+  Ok(bb.freeze())
+}
+
+fn (var m: Q4) decode_slot_swap(slot: Int, raw: Bytes, label: Str) -> () ! Str uses ffi {
+  if slot < 0 { return Err("swap_in_slot: invalid slot ${slot}") }
+  if m.slots.is_empty() && slot == 0 {
+    if !m.ensure_slots(1) { return Err("swap_in_slot: ensure_slots failed") }
+  }
+  if slot >= m.slots.len() { return Err("swap_in_slot: invalid slot ${slot}") }
+  if raw.len() < 22 * 8 {
+    return Err("swap_in_slot ${label}: truncated header")
+  }
+  if le64(raw, 0) != 0x315057533451 || le64(raw, 8) != 1 {
+    return Err("swap_in_slot ${label}: bad magic/version")
+  }
+  let has_qsa = m.idx_budget < m.max_pos
+  let has_mtp = !m.mtp.is_empty()
+  if le64(raw, 16) != m.hidden || le64(raw, 24) != m.hc || le64(raw, 32) != m.layers.len() ||
+     le64(raw, 40) != m.hv || le64(raw, 48) != m.dv || le64(raw, 56) != m.dk || le64(raw, 64) != m.hk ||
+     le64(raw, 72) != m.heads || le64(raw, 80) != m.kvh || le64(raw, 88) != m.hd ||
+     le64(raw, 96) != (if m.kv_nvfp4 { 1 } else { 0 }) ||
+     le64(raw, 104) != (if has_qsa { 1 } else { 0 }) ||
+     le64(raw, 112) != (if has_mtp { 1 } else { 0 }) {
+    return Err("swap_in_slot ${label}: model geometry mismatch")
+  }
+  let clamped_kv = le64(raw, 120)
+  let p0 = le64(raw, 128) - 1
+  let p1 = le64(raw, 136) - 1
+  let sp0 = le64(raw, 144) - 1
+  let sp1 = le64(raw, 152) - 1
+  let mk = le64(raw, 160) - 1
+  let mtp_rows = le64(raw, 168)
+  if clamped_kv < 0 || clamped_kv > m.max_pos || mtp_rows < 0 || mtp_rows > m.mtp_kv_cap() {
+    return Err("swap_in_slot ${label}: invalid length kv=${clamped_kv} mtp=${mtp_rows}")
+  }
+  if raw.len() != m.swap_expected_bytes(clamped_kv, mtp_rows) {
+    return Err("swap_in_slot ${label}: payload length mismatch")
+  }
+
+  var target_cap = m.init_slot_cap()
+  while target_cap < clamped_kv && target_cap < m.max_pos {
+    target_cap *= 2
+  }
+  if target_cap > m.max_pos { target_cap = m.max_pos }
+  if target_cap < clamped_kv { target_cap = clamped_kv }
+  if !m.realloc_slot_kv(slot, target_cap, 0) {
+    return Err("swap_in_slot: realloc slot ${slot} failed")
+  }
+  if !m.mtp_ensure_slot_kv(slot) {
+    return Err("swap_in_slot: realloc mtp slot ${slot} failed")
+  }
+
+  let hc_dim = m.hc * m.hidden
+  let h_bytes = hc_dim * 4
+  let pcb = 9 * hc_dim * 4
+  let cdim = 2 * m.hk * m.dk + m.hv * m.dv
+  let sb = m.hv * m.dv * m.dk * 4
+  let cb = 3 * cdim * 4
+  let kv_rb = m.kv_row_bytes()
+  let idx_rb = m.idx_row_bytes()
+
+  var s = m.slots[slot]
+  var off = 22 * 8
+  mg.xg_write_at(s.hbuf, 0, raw[off..off + h_bytes]); off += h_bytes
+  mg.xg_write_at(s.shbuf, 0, raw[off..off + h_bytes]); off += h_bytes
+  for i in 0..m.layers.len() {
+    let ly = m.layers[i]
+    let ls = s.layers[i]
+    if ly.has_ple {
+      mg.xg_write_at(ls.ple_cst, 0, raw[off..off + pcb]); off += pcb
+      mg.xg_write_at(ls.ple_scst, 0, raw[off..off + pcb]); off += pcb
+    }
+    if ly.linear {
+      mg.xg_write_at(ls.state, 0, raw[off..off + sb]); off += sb
+      mg.xg_write_at(ls.sstate, 0, raw[off..off + sb]); off += sb
+      mg.xg_write_at(ls.cst, 0, raw[off..off + cb]); off += cb
+      mg.xg_write_at(ls.scst, 0, raw[off..off + cb]); off += cb
+    } else if clamped_kv > 0 {
+      let rbytes = clamped_kv * kv_rb
+      for kh in 0..m.kvh {
+        mg.xg_write_at(ls.k16, kh * target_cap * kv_rb, raw[off..off + rbytes]); off += rbytes
+        mg.xg_write_at(ls.v16, kh * target_cap * kv_rb, raw[off..off + rbytes]); off += rbytes
+      }
+      if has_qsa {
+        let ibytes = clamped_kv * idx_rb
+        mg.xg_write_at(ls.idx_k, 0, raw[off..off + ibytes]); off += ibytes
+        mg.xg_write_at(ls.idx_bk, 0, raw[off..off + ibytes]); off += ibytes
+      }
+    }
+  }
+  if has_mtp && mtp_rows > 0 {
+    off = m.mtp_restore_swap(slot, mtp_rows, raw, off)
+  }
+  s.prev0 = p0
+  s.prev1 = p1
+  s.sprev0 = sp0
+  s.sprev1 = sp1
+  s.mark = mk
+  s.swapped = false
+  m.slots[slot] = s
+  if m.active_slot == slot {
+    m.ple_tabs.prev0 = p0
+    m.ple_tabs.prev1 = p1
+    m.ple_tabs.sprev0 = sp0
+    m.ple_tabs.sprev1 = sp1
+    m.mark = mk
+    m.kv_cap0 = target_cap
+    m.mtp_bind(slot)
+  }
+  Ok(())
+}
+
+fn (var m: Q4) swap_out_slot(fs: Fs, slot: Int, kv_len: Int, path: Str) -> () ! Str uses (fs.write, ffi) {
+  let blob = m.encode_slot_swap(slot, kv_len)?
+  let parent = q4_swap_parent(path)
+  if parent != "" {
+    let _ = fs.create_dir_all(parent).ignore_err("mkdir swap")
+  }
+  fs.write(path, blob) ?? e => return Err("swap_out_slot write ${path}: ${e}")
+
+  let _ = m.realloc_slot_kv(slot, 0, 0)
+  m.mtp_drop_slot_kv(slot)
+  Ok(())
+}
+
+fn (var m: Q4) swap_in_slot(fs: Fs, slot: Int, path: Str) -> () ! Str uses (fs.read, ffi) {
+  let raw = fs.read(path) ?? e => return Err("swap_in_slot read ${path}: ${e}")
+  m.decode_slot_swap(slot, raw, path)
+}
+
+fn (var m: Q4) swap_out_slot_path(slot: Int, kv_len: Int, path: Str) -> () ! Str uses ffi {
+  let blob = m.encode_slot_swap(slot, kv_len)?
+  if mg.xg_swap_write(path, blob) < 0 {
+    return Err("swap_out_slot write ${path}: ${mg.xg_last_error()}")
+  }
+  let _ = m.realloc_slot_kv(slot, 0, 0)
+  m.mtp_drop_slot_kv(slot)
+  Ok(())
+}
+
+fn (var m: Q4) swap_in_slot_path(slot: Int, path: Str) -> () ! Str uses ffi {
+  let sz = mg.xg_swap_size(path)
+  if sz < 22 * 8 {
+    return Err("swap_in_slot read ${path}: missing or truncated")
+  }
+  let tmp = mg.xg_alloc(sz)
+  if tmp == 0 {
+    return Err("swap_in_slot alloc failed: ${mg.xg_last_error()}")
+  }
+  if mg.xg_swap_read(path, tmp, sz) < 0 {
+    mg.xg_free(tmp)
+    return Err("swap_in_slot read ${path}: ${mg.xg_last_error()}")
+  }
+  let raw = mg.xg_read_at(tmp, 0, sz)
+  mg.xg_free(tmp)
+  m.decode_slot_swap(slot, raw, path)
 }
 
 // Compute exact Qwen4 PLE n-gram embeddings for `ids` on CPU directly from mmap'd safetensors
@@ -1645,6 +2135,11 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
   if pos < 0 || pos >= m.max_pos {
     return -1
   }
+  if !m.ensure_slot_kv(m.active_slot, pos + 1) {
+    return -1
+  }
+  m.mtp_observe([id])
+  let kv_cap = m.active_kv_cap()
   let h = m.hidden
   let hc = m.hc
   let hc_dim = hc * h
@@ -1711,13 +2206,13 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
         m.lora(1, m.x, h, ly.la_v, ly.lb_v, m.vraw, m.kvh * hd)
       }
       let qkv_k = if m.kv_nvfp4 { m.k_qkv_nvfp4 } else { m.k_qkv }
-      run(qkv_k, [m.qraw, m.kraw, m.vraw, ly.qn, ly.kn, m.qb, m.gatev, ly.k16, ly.v16], m.heads + 2 * m.kvh, [u(hd), u(m.heads), u(m.kvh), eps, u(pos), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
+      run(qkv_k, [m.qraw, m.kraw, m.vraw, ly.qn, ly.kn, m.qb, m.gatev, ly.k16, ly.v16], m.heads + 2 * m.kvh, [u(hd), u(m.heads), u(m.kvh), eps, u(pos), fbits(m.theta), u(kv_cap), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
       if m.idx_budget < m.max_pos {
         // QSA indexer update (keep idx_k / idx_bk populated for sparse long context)
         let qk_k = if m.kv_nvfp4 { m.k_qsa_qk_fp8 } else { m.k_qsa_qk }
         let bk_k = if m.kv_nvfp4 { m.k_qsa_bk_fp8 } else { m.k_qsa_bk }
         m.lin8_1(ly.iqk, m.x, m.iqk_raw, (m.idx_nq + 1) * m.idx_hd, h)
-        let _iqk = kadd(qk_k, [m.iqk_raw, ly.iqn, ly.ikn, m.q_idx, ly.idx_k, ly.idx_bk], 32, m.idx_nq + 1, 32, [u(m.idx_hd), u(m.idx_nq), u(pos), u(m.max_pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
+        let _iqk = kadd(qk_k, [m.iqk_raw, ly.iqn, ly.ikn, m.q_idx, ly.idx_k, ly.idx_bk], 32, m.idx_nq + 1, 32, [u(m.idx_hd), u(m.idx_nq), u(pos), u(kv_cap), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
         let _ibk = kadd(bk_k, [ly.idx_k, ly.ikn, ly.idx_bk], 32, 1, 32, [u(m.idx_hd), u(pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
       }
       if pos + 1 <= m.idx_budget {
@@ -1725,10 +2220,10 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
         let sg = if pos < 6144 { 256 } else { 512 }
         let segs = pos / sg + 1
         if m.kv_nvfp4 {
-          let _f = kadd(m.k_flseg_nvfp4, [m.qb, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 32 * hpg * segs, m.kvh, 32 * hpg, [u(hpg), u(hd), u(pos), u(sg), u(m.max_pos), u(segs)])
+          let _f = kadd(m.k_flseg_nvfp4, [m.qb, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 32 * hpg * segs, m.kvh, 32 * hpg, [u(hpg), u(hd), u(pos), u(sg), u(kv_cap), u(segs)])
         } else {
           run_plain(m.k_toh, [m.qb, m.qh], qw / 4, none)
-          let _f = kadd(m.k_flseg, [m.qh, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 128 * segs, m.kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(m.max_pos * hd), u(segs)])
+          let _f = kadd(m.k_flseg, [m.qh, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 128 * segs, m.kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(kv_cap * hd), u(segs)])
         }
         run_plain(m.k_flmerge, [m.fpo, m.fpm, m.fps, m.att], qw / 4, [u(m.heads), u(hd), u(hpg), u(segs)])
       } else {
@@ -1737,7 +2232,7 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
         let sa_k = if m.kv_nvfp4 { m.k_qsa_attend_nvfp4 } else { m.k_qsa_attend }
         let _sc = kadd(sc_k, [m.q_idx, ly.idx_bk, m.bscores], 32, nb, 32, [u(m.idx_hd), u(m.idx_nq), u(m.idx_cr)])
         let _tp = kadd(m.k_qsa_top, [m.bscores, m.sel_blk], 1, 1, 1, [u(nb), u(m.idx_topk)])
-        let _sa = kadd(sa_k, [m.qb, ly.k16, ly.v16, m.sel_blk, m.att], 32, m.heads, 32, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(pos)])
+        let _sa = kadd(sa_k, [m.qb, ly.k16, ly.v16, m.sel_blk, m.att], 32, m.heads, 32, [u(hd), u(m.heads), u(m.kvh), u(kv_cap), u(m.idx_topk), u(m.idx_cr), u(pos)])
       }
       run_plain(m.k_agate, [m.att, m.gatev], qw, none)
       if has_lora && ly.la_o != 0 {
@@ -1791,7 +2286,9 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
   }
   m.gpu_us += mg.xg_last_gpu_us()
   m.runs += 1
-  Int(mg.xg_read_at(m.arg_pick, 0, 4).view[UInt32]()[0])
+  let tok = Int(mg.xg_read_at(m.arg_pick, 0, 4).view[UInt32]()[0])
+  if tok >= 0 { m.mtp_observe([tok]) }
+  tok
 }
 
 fn q4_prefill_uses_step(n: Int, lora_rank: Int) -> Bool {
@@ -1815,9 +2312,11 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
     }
     return tok
   }
-  if !m.ensure_batch(n) {
+  if !m.ensure_batch(n) || !m.ensure_slot_kv(m.active_slot, p0 + n) {
     return -1
   }
+  m.mtp_observe(ids)
+  let kv_cap = m.active_kv_cap()
   let h = m.hidden
   let hc = m.hc
   let hc_dim = hc * h
@@ -1888,13 +2387,13 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
       m.lin8_mm(ly.v, m.b_xh, m.b_vraw, n, m.kvh * hd, h)
       m.lora(n, m.b_x, h, ly.la_v, ly.lb_v, m.b_vraw, m.kvh * hd)
       let qkvb_k = if m.kv_nvfp4 { m.k_qkvb_nvfp4 } else { m.k_qkvb }
-      run(qkvb_k, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qb, m.b_gate, ly.k16, ly.v16], n * (m.heads + 2 * m.kvh), [u(hd), u(m.heads), u(m.kvh), eps, u(p0), fbits(m.theta), u(m.max_pos), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
+      run(qkvb_k, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qb, m.b_gate, ly.k16, ly.v16], n * (m.heads + 2 * m.kvh), [u(hd), u(m.heads), u(m.kvh), eps, u(p0), fbits(m.theta), u(kv_cap), fbits(1.0 / Float(hd).sqrt()), u(m.rot)])
       if m.idx_budget < m.max_pos {
         // Keep QSA indexer cache up to date across the prompt when sparse attention is enabled
         let qk_k = if m.kv_nvfp4 { m.k_qsa_qk_fp8 } else { m.k_qsa_qk }
         let bk_k = if m.kv_nvfp4 { m.k_qsa_bk_fp8 } else { m.k_qsa_bk }
         m.lin8_mm(ly.iqk, m.b_xh, m.b_iqk, n, (m.idx_nq + 1) * m.idx_hd, h)
-        let _iqk = kadd(qk_k, [m.b_iqk, ly.iqn, ly.ikn, m.b_qidx, ly.idx_k, ly.idx_bk], 32, n * (m.idx_nq + 1), 32, [u(m.idx_hd), u(m.idx_nq), u(p0), u(m.max_pos), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
+        let _iqk = kadd(qk_k, [m.b_iqk, ly.iqn, ly.ikn, m.b_qidx, ly.idx_k, ly.idx_bk], 32, n * (m.idx_nq + 1), 32, [u(m.idx_hd), u(m.idx_nq), u(p0), u(kv_cap), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
         let _ibk = kadd(bk_k, [ly.idx_k, ly.ikn, ly.idx_bk], 32, n, 32, [u(m.idx_hd), u(p0), u(m.rot), fbits(m.theta), eps, u(m.idx_cr)])
       }
       if p0 + n <= m.idx_budget {
@@ -1902,12 +2401,12 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
         let hpg = m.heads / m.kvh
         if m.kv_nvfp4 {
           let qblks = (n + 3) / 4
-          let _fl = kadd(m.k_flash_nvfp4, [m.b_qb, ly.k16, ly.v16, m.b_att], 32 * hpg, qblks * m.kvh, 32 * hpg, [u(n), u(hd), u(m.heads), u(m.kvh), u(p0), u(m.max_pos)])
+          let _fl = kadd(m.k_flash_nvfp4, [m.b_qb, ly.k16, ly.v16, m.b_att], 32 * hpg, qblks * m.kvh, 32 * hpg, [u(n), u(hd), u(m.heads), u(m.kvh), u(p0), u(kv_cap)])
         } else {
           let blk = n * hpg
           let ta = (blk + 31) / 32
           run_plain(m.k_qpermh, [m.b_qb, m.b_qph], n * qw, [u(n), u(m.heads), u(m.kvh), u(hd), u(0)])
-          let _fl = kadd(m.k_flash, [m.b_qph, ly.k16, ly.v16, m.b_qb], 128, m.kvh * ta, 128, [u(blk), u(hd), u(hpg), u(p0), u(ta), u(m.max_pos * hd), u(0)])
+          let _fl = kadd(m.k_flash, [m.b_qph, ly.k16, ly.v16, m.b_qb], 128, m.kvh * ta, 128, [u(blk), u(hd), u(hpg), u(p0), u(ta), u(kv_cap * hd), u(0)])
           run_plain(m.k_qperm, [m.b_qb, m.b_att], n * qw, [u(n), u(m.heads), u(m.kvh), u(hd), u(1)])
         }
       } else {
@@ -1918,7 +2417,7 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
         let sab_k = if m.kv_nvfp4 { m.k_qsa_attend_b_nvfp4 } else { m.k_qsa_attend_b }
         let _sc = kadd(scb_k, [m.b_qidx, ly.idx_bk, m.b_bscores], 32 * nb_max, n, 32, [u(m.idx_hd), u(m.idx_nq), u(m.idx_cr), u(p0), u(nb_max)])
         run_plain(m.k_qsa_top_b, [m.b_bscores, m.b_sel_blk], n, [u(p0), u(nb_max), u(m.idx_topk), u(m.idx_cr), u(m.idx_budget), u(n)])
-        let _sa = kadd(sab_k, [m.b_qb, ly.k16, ly.v16, m.b_sel_blk, m.b_att], 32 * hpg, n * m.kvh, 32 * hpg, [u(hd), u(m.heads), u(m.kvh), u(m.max_pos), u(m.idx_topk), u(m.idx_cr), u(p0), u(m.idx_budget)])
+        let _sa = kadd(sab_k, [m.b_qb, ly.k16, ly.v16, m.b_sel_blk, m.b_att], 32 * hpg, n * m.kvh, 32 * hpg, [u(hd), u(m.heads), u(m.kvh), u(kv_cap), u(m.idx_topk), u(m.idx_cr), u(p0), u(m.idx_budget)])
       }
       run_plain(m.k_agate, [m.b_att, m.b_gate], n * qw, none)
       run_plain(m.k_f2h4, [m.b_att, m.b_xh], (n * qw) / 4, none)
@@ -1996,7 +2495,9 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
   let _ar = kadd(m.k_argr, [m.arg_part, m.arg_pick], 32, 1, 32, [u(64)])
   if mg.xg_commit() < 0 { return -1 }
   m.b_gpu_us += mg.xg_last_gpu_us()
-  Int(mg.xg_read_at(m.arg_pick, 0, 4).view[UInt32]()[0])
+  let tok = Int(mg.xg_read_at(m.arg_pick, 0, 4).view[UInt32]()[0])
+  if tok >= 0 { m.mtp_observe([tok]) }
+  tok
 }
 
 // Continuous batched multi-sequence decode: advances `n` independent conversations
@@ -2034,6 +2535,12 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
   if max_sl >= m.slots.len() {
     if !m.ensure_slots(max_sl + 1) { return [] }
   }
+  for i in 0..n {
+    if !m.ensure_slot_kv(slots[i], poss[i] + 1) {
+      return []
+    }
+  }
+  m.mtp_observe(ids)
   if !m.ensure_batch(n) || !m.ensure_decode_batch(n) {
     return []
   }
@@ -2056,10 +2563,13 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
   var pos8: List[UInt32] = []
   var sg8: List[UInt32] = []
   var segs8: List[UInt32] = []
+  var cap8: List[UInt32] = []
+  var ks8: List[UInt32] = []
   var max_segs = 1
   for bi in 0..8 {
     let si = if bi < n { slots[bi] } else { slots[0] }
     let pi = if bi < n { poss[bi] } else { 0 }
+    let ci = m.slot_kv_cap(si)
     let sgi = if pi < 6144 { 256 } else { 512 }
     let nsi = if bi < n { pi / sgi + 1 } else { 0 }
     if nsi > max_segs { max_segs = nsi }
@@ -2067,10 +2577,12 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
     pos8.push(u(pi))
     sg8.push(u(sgi))
     segs8.push(u(nsi))
+    cap8.push(u(ci))
+    ks8.push(u(if m.kv_nvfp4 { ci } else { ci * hd }))
   }
   let fls_stride = if m.kv_nvfp4 { m.max_pos } else { m.max_pos * hd }
-  let qkv_ps: List[UInt32] = [u(hd), u(m.heads), u(m.kvh), eps, fbits(m.theta), u(m.max_pos), inv_s, u(m.rot), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7]]
-  let fls_ps: List[UInt32] = [u(hpg), u(hd), u(m.kvh), u(fls_stride), u(max_segs), u(m.heads), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7], sg8[0], sg8[1], sg8[2], sg8[3], sg8[4], sg8[5], sg8[6], sg8[7], segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
+  let qkv_ps: List[UInt32] = [u(hd), u(m.heads), u(m.kvh), eps, fbits(m.theta), u(m.max_pos), inv_s, u(m.rot), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7], cap8[0], cap8[1], cap8[2], cap8[3], cap8[4], cap8[5], cap8[6], cap8[7]]
+  let fls_ps: List[UInt32] = [u(hpg), u(hd), u(m.kvh), u(fls_stride), u(max_segs), u(m.heads), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7], sg8[0], sg8[1], sg8[2], sg8[3], sg8[4], sg8[5], sg8[6], sg8[7], segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7], ks8[0], ks8[1], ks8[2], ks8[3], ks8[4], ks8[5], ks8[6], ks8[7]]
   let flm_ps: List[UInt32] = [u(m.heads), u(hd), u(hpg), u(max_segs), u(n), segs8[0], segs8[1], segs8[2], segs8[3], segs8[4], segs8[5], segs8[6], segs8[7]]
   let ple_ps: List[UInt32] = [u(hc_dim), u(n), pos8[0], pos8[1], pos8[2], pos8[3], pos8[4], pos8[5], pos8[6], pos8[7]]
 
@@ -2188,12 +2700,12 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
       let v6 = m.slots[s8[6]].layers[li].v16
       let v7 = m.slots[s8[7]].layers[li].v16
       // All `n` slots' QKV norm+RoPE, Metal 4 FlashAttention segments, and merge in 3 single dispatches!
-      let qkvb_batch_k = if m.kv_nvfp4 { m.k_qkv_batch_nvfp4 } else { m.k_qkv_batch }
+      let qkvb_batch_k = if m.kv_nvfp4 { m.k_qkv_batch_nvfp4_el } else { m.k_qkv_batch_el }
       run(qkvb_batch_k, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qh_all, m.b_gate, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7], n * (m.heads + 2 * m.kvh), qkv_ps)
       if m.kv_nvfp4 {
-        let _f = kadd(m.k_flseg_batch_nvfp4, [m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7], 32 * hpg * max_segs, n * m.kvh, 32 * hpg, fls_ps)
+        let _f = kadd(m.k_flseg_batch_nvfp4_el, [m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7], 32 * hpg * max_segs, n * m.kvh, 32 * hpg, fls_ps)
       } else {
-        let _f = kadd(m.k_flseg_batch, [m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7], 128 * max_segs, n * m.kvh, 128, fls_ps)
+        let _f = kadd(m.k_flseg_batch_el, [m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7], 128 * max_segs, n * m.kvh, 128, fls_ps)
       }
       run_plain(m.k_flmerge_batch, [m.b_fpo_all, m.b_fpm_all, m.b_fps_all, m.b_att], (n * qw) / 4, flm_ps)
       run_plain(m.k_agate, [m.b_att, m.b_gate], n * qw, none)
@@ -2267,6 +2779,7 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
   for i in 0..n {
     picks.push(Int(pv[i]))
   }
+  m.mtp_observe(picks)
   picks
 }
 

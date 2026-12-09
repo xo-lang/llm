@@ -332,6 +332,7 @@ fn q4_test_mtp_stub(m: Q4) -> Q4MTP ! Str uses ffi {
     layer: ly, keep: [], bytes: 0,
     k_rms_full: 0, k_emb8_buf: 0, k_fch_add: 0, k_argr_at: 0,
     k_qsa_attend_sh: 0, k_qsa_attend_sh_nvfp4: 0,
+    kv_cap: m.max_pos,
     demb: 0, en: 0, hn: 0, fc_e: 0, hbuf: 0, hview: 0, draft_ids: 0, sel_blk: 0, dlast: 0,
   })
 }
@@ -1109,4 +1110,372 @@ test "Q4 bounds checks, MTP draft cap <= 7, dynamic lora_t growth, switch_mlp Lo
   let _ = lm.cell.with(fn(r) { r.m.free(); 0 })
   let after = mg.xg_live()
   expect(after < before) == true
+}
+
+test "Basalt Idea #2: MTP shortlist kernel parity, vocab file, ring eviction, and full-vocab fallback" {
+  // 1. Direct kernel parity: q4_lin8_shortlist + qwargp + q4_argr_map_at vs full q4_lin8
+  let src = "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
+  let k_quant = mk_kernel(src, "q4_quant_bf16_affine")?
+  let k_lin8 = mk_kernel(src, "q4_lin8")?
+  let k_sl = mk_kernel(src, "q4_lin8_shortlist")?
+  let k_argp = mk_kernel(src, "qwargp")?
+  let k_map = mk_kernel(src, "q4_argr_map_at")?
+  let k_argr_full = mk_kernel(src, "q4_argr_at")?
+
+  let kdim = 256
+  let full_v = 2560
+  var w_nb: NumBuf[BFloat16] = NumBuf.zeroed(full_v * kdim)
+  for r in 0..full_v {
+    for c in 0..kdim {
+      let base_v = if r == 2400 {
+        1.0
+      } else {
+        Float(((r * 7 + c * 3) % 19) - 9) * 0.02
+      }
+      w_nb.set(r * kdim + c, BFloat16(Float32(base_v)))
+    }
+  }
+  let w_raw = w_nb.freeze().as_bytes()
+  var sl_t: List[Q4PackTensor] = []
+  q4_push_q2d(sl_t, k_quant, "w_test", w_raw, full_v, kdim, 8)?
+  var wi = 0
+  var si = 0
+  var bi = 0
+  for pt in sl_t {
+    if pt.name == "w_test.weight" { wi = mg.xg_buffer(pt.data) }
+    if pt.name == "w_test.scales" { si = mg.xg_buffer(pt.data) }
+    if pt.name == "w_test.biases" { bi = mg.xg_buffer(pt.data) }
+  }
+  expect(wi != 0 && si != 0 && bi != 0) == true
+  var xb = BytesBuilder.with_capacity(kdim * 4)
+  for _j in 0..kdim {
+    xb.write_le(Int(Float32(1.0).to_bits()), 4)
+  }
+  let x_buf = mg.xg_buffer(xb.freeze())
+  var sl_ids_list: List[Int] = []
+  for j in 0..64 { sl_ids_list.push(j) }
+  sl_ids_list.push(2400)
+  sl_ids_list.push(1234)
+  var idb = BytesBuilder.with_capacity(sl_ids_list.len() * 4)
+  for tid in sl_ids_list { idb.write_le(tid, 4) }
+  let sl_ids_buf = mg.xg_buffer(idb.freeze())
+  let out_full = mg.xg_alloc(full_v * 4)
+  let out_sl = mg.xg_alloc(sl_ids_list.len() * 4)
+  let part_buf = mg.xg_alloc(128 * 4)
+  let pick_full = mg.xg_alloc(16)
+  let pick_sl = mg.xg_alloc(16)
+
+  mg.xg_begin()
+  let _f1 = kadd(k_lin8, [wi, si, bi, x_buf, out_full], 128, (full_v + 3) / 4, 128, [u(kdim), u(full_v)])
+  let _fp = kadd(k_argp, [out_full, part_buf], 256, 64, 256, [u(full_v), u(64)])
+  let _fr = kadd(k_argr_full, [part_buf, pick_full], 32, 1, 32, [u(64), u(0)])
+  let _s1 = kadd(k_sl, [wi, si, bi, x_buf, sl_ids_buf, out_sl], 128, (sl_ids_list.len() + 3) / 4, 128, [u(kdim), u(sl_ids_list.len())])
+  let _sp = kadd(k_argp, [out_sl, part_buf], 256, 64, 256, [u(sl_ids_list.len()), u(64)])
+  let _sr = kadd(k_map, [part_buf, sl_ids_buf, pick_sl], 32, 1, 32, [u(64), u(3)])
+  expect(mg.xg_commit() >= 0) == true
+  expect(Int(mg.xg_read_at(pick_full, 0, 4).view[UInt32]()[0])) == 2400
+  expect(Int(mg.xg_read_at(pick_sl, 3 * 4, 4).view[UInt32]()[0])) == 2400
+
+  for h in [wi, si, bi, x_buf, sl_ids_buf, out_full, out_sl, part_buf, pick_full, pick_sl, k_lin8, k_sl, k_argp, k_map, k_argr_full] {
+    mg.xg_free(h)
+  }
+
+  // 2. End-to-end model shortlist + vocab file + dynamic ring eviction + parity
+  let dir = "/tmp/xo_test_basalt_shortlist"
+  mk_test_qwen4_mtp_dir(os.fs, dir, k_quant, 64)?
+  mg.xg_free(k_quant)
+  let vf = "${dir}/extra_vocab.json"
+  os.fs.write(vf, "[200, 205]\n210\n".bytes())?
+
+  var m = load_q4_opts_ext(os.fs, dir, 32, false, true, 32, "")?
+  let mtp_sl = load_q4_mtp_opts(os.fs, m, "${dir}/mtp.safetensors", 32, 16, vf)?
+  expect(mtp_sl.short_ids != 0) == true
+  expect(mtp_sl.short_static_n) == 19
+  expect(mtp_sl.short_n) == 19
+  m.mtp.push(mtp_sl)
+
+  // Dedup + ring population
+  m.observe_tokens([180, 181, 180, 5, 200])
+  expect(m.mtp[0].ring_len) == 2
+  expect(m.mtp[0].short_n) == 21
+  expect(m.mtp[0].in_short[180]) == true
+  expect(m.mtp[0].in_short[181]) == true
+
+  // Fill remaining ring slots and verify ring capacity
+  var fill_toks: List[Int] = []
+  for t in 16..256 {
+    if t != 200 && t != 205 && t != 210 && t != 180 && t != 181 {
+      fill_toks.push(t)
+    }
+  }
+  let cap_r = m.mtp[0].ring_cap
+  expect(cap_r) == (256 - 19)
+  m.observe_tokens(fill_toks)
+  expect(m.mtp[0].ring_len) == cap_r
+  expect(m.mtp[0].short_n) == 256
+
+  // Verify 1024-entry dynamic context ring FIFO eviction on vocab > 1024
+  var ring_in: List[Bool] = []
+  for i in 0..1536 { ring_in.push(i < 16) }
+  var ring_buf1024: List[Int] = []
+  for _ in 0..1024 { ring_buf1024.push(0) }
+  let sl1024_buf = mg.xg_alloc((16 + 1024) * 4)
+  var m_ring = q4_test_stub(32, 32, false)?
+  var mtp_ring = q4_test_mtp_stub(m_ring)?
+  mtp_ring.short_ids = sl1024_buf
+  mtp_ring.short_n = 16
+  mtp_ring.short_static_n = 16
+  mtp_ring.short_cap = 1040
+  mtp_ring.ring_cap = 1024
+  mtp_ring.ring_buf = ring_buf1024
+  mtp_ring.in_short = ring_in
+  m_ring.vocab = 1536
+  m_ring.mtp.push(mtp_ring)
+  var uniq1024: List[Int] = []
+  for t in 16..1040 { uniq1024.push(t) }
+  m_ring.observe_tokens(uniq1024)
+  expect(m_ring.mtp[0].ring_len) == 1024
+  expect(m_ring.mtp[0].ring_head) == 0
+  expect(m_ring.mtp[0].in_short[16]) == true
+  m_ring.observe_tokens([1040, 1041])
+  expect(m_ring.mtp[0].ring_len) == 1024
+  expect(m_ring.mtp[0].ring_head) == 2
+  expect(m_ring.mtp[0].in_short[16]) == false
+  expect(m_ring.mtp[0].in_short[17]) == false
+  expect(m_ring.mtp[0].in_short[18]) == true
+  expect(m_ring.mtp[0].in_short[1040]) == true
+  expect(m_ring.mtp[0].in_short[1041]) == true
+  m_ring.free()
+
+  // Verify reset() clears dynamic ring cleanly
+  m.reset()
+  expect(m.mtp[0].ring_len) == 0
+  expect(m.mtp[0].short_n) == 19
+  expect(m.mtp[0].in_short[180]) == false
+  expect(m.mtp[0].in_short[205]) == true
+
+  // Target baseline & MTP shortlisted parity
+  let prompt = [3, 7, 11, 200, 190]
+  m.mtp = []
+  let b0 = m.run_many(prompt, 0, 512)
+  var ref: List[Int] = [b0]
+  var cur = b0
+  for i in 1..10 {
+    cur = m.step(cur, prompt.len() + i - 1)
+    ref.push(cur)
+  }
+  m.reset()
+  m.mtp.push(mtp_sl)
+  let p0 = m.prefill_with_mtp(prompt, 0)
+  expect(p0) == ref[0]
+  let got = m.gen_mtp_greedy(p0, prompt.len(), 10, 3)
+  expect(got) == ref
+  m.free()
+
+  // Verify shortlist_n=0 disables shortlist
+  var m0 = load_q4_opts_ext(os.fs, dir, 32, false, true, 32, "")?
+  let mtp_off = load_q4_mtp_opts(os.fs, m0, "${dir}/mtp.safetensors", 32, 0, "")?
+  expect(mtp_off.short_ids) == 0
+  expect(mtp_off.short_n) == 0
+  m0.mtp.push(mtp_off)
+  m0.free()
+  let _ = os.fs.remove_all(dir).ignore_err("clean dir")
+}
+
+test "Basalt Idea #4a: bounded MTP sliding window wraps past kv_cap in FP16/NVFP4 dense and QSA modes" {
+  let src = "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
+  let k_quant = mk_kernel(src, "q4_quant_bf16_affine")?
+  let dir = "/tmp/xo_test_basalt_mtp_window"
+  mk_test_qwen4_mtp_dir(os.fs, dir, k_quant, 16)?
+  mg.xg_free(k_quant)
+
+  // 1. QSA window alignment check (13 rounded up to multiple of cr=4 -> 16)
+  var m_align = load_q4_opts_ext(os.fs, dir, 64, true, false, 64, "")?
+  let mtp_align = load_q4_mtp_opts(os.fs, m_align, "${dir}/mtp.safetensors", 13, 0, "")?
+  expect(mtp_align.kv_cap) == 16
+  m_align.mtp.push(mtp_align)
+  m_align.free()
+
+  // 2. FP16 Dense FA + bounded mtp_window=16 past kv_cap (prompt=20, decode=12 -> pos 32)
+  var m_fp = load_q4_opts_ext(os.fs, dir, 64, false, true, 64, "")?
+  let prompt: List[Int] = [5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61, 65, 69, 73, 77, 81]
+  let b0 = m_fp.run_many(prompt, 0, 512)
+  var ref_fp: List[Int] = [b0]
+  var cur_fp = b0
+  for i in 1..12 {
+    cur_fp = m_fp.step(cur_fp, prompt.len() + i - 1)
+    ref_fp.push(cur_fp)
+  }
+  m_fp.reset()
+  let mtp_fp = load_q4_mtp_opts(os.fs, m_fp, "${dir}/mtp.safetensors", 16, 0, "")?
+  expect(mtp_fp.kv_cap) == 16
+  m_fp.mtp.push(mtp_fp)
+  let gp0 = m_fp.prefill_with_mtp(prompt, 0)
+  expect(gp0) == ref_fp[0]
+  let got_fp = m_fp.gen_mtp_greedy(gp0, prompt.len(), 12, 3)
+  expect(got_fp) == ref_fp
+  m_fp.free()
+
+  // 3. NVFP4 + QSA (idx_budget=16, idx_cr=4) + bounded mtp_window=12 wrapping ring cleanly during QSA + skip_topk lookahead
+  var m_nv = load_q4_opts_ext(os.fs, dir, 64, true, false, 64, "")?
+  let n0 = m_nv.run_many(prompt, 0, 512)
+  var ref_nv: List[Int] = [n0]
+  var cur_nv = n0
+  for i in 1..12 {
+    cur_nv = m_nv.step(cur_nv, prompt.len() + i - 1)
+    ref_nv.push(cur_nv)
+  }
+  m_nv.reset()
+  let mtp_nv = load_q4_mtp_opts(os.fs, m_nv, "${dir}/mtp.safetensors", 12, 0, "")?
+  expect(mtp_nv.kv_cap) == 12
+  m_nv.mtp.push(mtp_nv)
+  let gn0 = m_nv.prefill_with_mtp(prompt, 0)
+  expect(gn0) == ref_nv[0]
+  let got_nv = m_nv.gen_mtp_greedy(gn0, prompt.len(), 12, 3)
+  expect(got_nv) == ref_nv
+  m_nv.free()
+
+  let _ = os.fs.remove_all(dir).ignore_err("clean dir")
+}
+
+test "Basalt Idea #4b: elastic KV pool doubles on growth, handles heterogeneous step_many slots, and shrinks on free" {
+  let src = "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
+  let k_quant = mk_kernel(src, "q4_quant_bf16_affine")?
+  let dir = "/tmp/xo_test_basalt_elastic"
+  mk_test_qwen4_mtp_dir(os.fs, dir, k_quant, 64)?
+  mg.xg_free(k_quant)
+
+  for use_nvfp4 in [false, true] {
+    var m_ref = load_q4_opts_ext(os.fs, dir, 32, use_nvfp4, true, 0, "")?
+    expect(m_ref.active_kv_cap()) == 32
+    var m = load_q4_opts_ext(os.fs, dir, 32, use_nvfp4, true, 4, "")?
+    expect(m.active_kv_cap()) == 4
+    expect(m.kv_slot_bytes() < m_ref.kv_slot_bytes()) == true
+
+    // Step 0..3 fits inside initial cap=4 without growing
+    var r_tok = 0
+    var e_tok = 0
+    for p in 0..4 {
+      let tid = 10 + p
+      r_tok = m_ref.step(tid, p)
+      e_tok = m.step(tid, p)
+      expect(e_tok) == r_tok
+    }
+    expect(m.active_kv_cap()) == 4
+
+    // Step pos=4 doubles 4 -> 8; step pos=8 doubles 8 -> 16
+    for p in 4..10 {
+      r_tok = m_ref.step(r_tok, p)
+      e_tok = m.step(e_tok, p)
+      expect(e_tok) == r_tok
+    }
+    expect(m.active_kv_cap()) == 16
+
+    // Ensure second slot starts at cap=4 while slot 0 is at cap=16 -> heterogeneous step_many!
+    expect(m.ensure_slots(2)) == true
+    expect(m.slot_kv_cap(0)) == 16
+    expect(m.slot_kv_cap(1)) == 4
+    expect(m_ref.ensure_slots(2)) == true
+    expect(m_ref.copy_slot(0, 1, false, 10)) == true
+    // Reset slot 1 on m_ref & m for independent seq 1 starting at pos=0
+    m_ref.bind(1); m_ref.reset()
+    let r1_0 = m_ref.step(99, 0)
+    m_ref.bind(0)
+    let r0_10 = m_ref.step(r_tok, 10)
+    let batch_picks = m.step_many([e_tok, 99], [0, 1], [10, 0])
+    expect(batch_picks) == [r0_10, r1_0]
+
+    // copy_slot grows smaller dst slot automatically when needed
+    expect(m.copy_slot(0, 1, false, 11)) == true
+    expect(m.slot_kv_cap(1)) == 16
+
+    // shrink_slot frees oversized KV buffers back down to init_kv=4
+    expect(m.shrink_slot(0)) == true
+    expect(m.slot_kv_cap(0)) == 4
+    m.free()
+    m_ref.free()
+  }
+
+  let _ = os.fs.remove_all(dir).ignore_err("clean dir")
+}
+
+test "Basalt Idea #4c: swap_out_slot drops GPU KV handles and swap_in_slot restores exact continuation (QSA+NVFP4+MTP+Q4Lm)" {
+  let src = "${K_GEMMA}\n${K_QWEN}\n${K_Q35}\n${K_Q4}"
+  let k_quant = mk_kernel(src, "q4_quant_bf16_affine")?
+  let dir = "/tmp/xo_test_basalt_swap"
+  mk_test_qwen4_mtp_dir(os.fs, dir, k_quant, 8)?
+  mg.xg_free(k_quant)
+
+  var m = load_q4_opts_ext(os.fs, dir, 48, true, false, 8, "")?
+  let mtp = load_q4_mtp_opts(os.fs, m, "${dir}/mtp.safetensors", 32, 0, "")?
+  m.mtp.push(mtp)
+  expect(m.ensure_slots(2)) == true
+
+  let prompt = [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48]
+  m.bind(0)
+  let t0 = m.prefill_with_mtp(prompt, 0)
+  expect(t0 >= 0) == true
+  expect(m.slot_kv_cap(0)) == 16
+  // Clone slot 0 state into slot 1 BEFORE swapping out slot 0 (control path)
+  expect(m.copy_slot(0, 1, false, prompt.len())) == true
+  m.bind(1)
+  let ref_gen = m.gen_mtp_greedy(t0, prompt.len(), 8, 3)
+
+  // Swap out slot 0 -> GPU KV handles dropped and count decreases
+  m.bind(0)
+  let live_before = mg.xg_live()
+  let swap_file = "${dir}/slot_0.q4swap"
+  m.swap_out_slot(os.fs, 0, prompt.len(), swap_file)?
+  expect(m.slots[0].swapped) == true
+  expect(m.slot_kv_cap(0)) == 0
+  expect(m.slots[0].layers[1].k16) == 0
+  expect(mg.xg_live() < live_before) == true
+  expect(m.ensure_slot_kv(0, 13)) == false
+
+  // Reject corrupted / truncated swap file without mutating slot
+  os.fs.write("${dir}/bad.q4swap", "BAD".bytes())?
+  expect(m.swap_in_slot(os.fs, 0, "${dir}/bad.q4swap").is_err()) == true
+  expect(m.slots[0].swapped) == true
+
+  // Swap slot 0 back in -> exact continuation matches unswapped slot 1!
+  m.swap_in_slot(os.fs, 0, swap_file)?
+  expect(m.slots[0].swapped) == false
+  expect(m.slot_kv_cap(0)) == 16
+  expect(m.slots[0].layers[1].k16 != 0) == true
+  m.bind(0)
+  let got_gen = m.gen_mtp_greedy(t0, prompt.len(), 8, 3)
+  expect(got_gen) == ref_gen
+  m.free()
+
+  // Also test Q4Lm POSIX swap_out + auto-swap-in in Engine.step() + shrink on free()
+  let os_swap_dir = "/tmp/xo_test_q4lm_posix_swap_${os.clock.now().unix_nanos()}"
+  var m_lm = load_q4_opts_ext(os.fs, dir, 32, false, true, 4, os_swap_dir)?
+  expect(m_lm.ensure_slots(2)) == true
+  let lm_samp = new_gpu_sampler(2)?
+  let lm = Q4Lm{
+    cell: Mutex.new(Q4Run{m: m_lm, sampler: lm_samp, held: [[], []], pend_pos: [0, 0], pend_in: [[], []], pend_out: [[], []]}),
+    open: Mutex.new([1, 0]),
+    slots: 2,
+    eos: [2],
+    cap: 32,
+    chunk: 64,
+    name: "qwen4",
+    mtp_k: 0,
+    swap_dir: os_swap_dir,
+  }
+  let (lt0, lc0) = lm.read([5, 6, 7, 8, 9, 10], Cache{keys: [], values: [], len: 0})
+  let lslot = lc0.keys[0]
+  expect(lm.cell.with(fn(r) { r.m.slot_kv_cap(lslot) })) == 8
+  lm.swap_out(lslot)?
+  expect(lm.cell.with(fn(r) { r.m.slots[lslot].swapped })) == true
+  // Calling Engine.step auto-swaps slot back in and continues!
+  let (lt1, lc1) = lm.step([lt0], lc0)
+  expect(lt1 >= 0) == true
+  expect(lm.cell.with(fn(r) { r.m.slots[lslot].swapped })) == false
+  lm.free(lc1)
+  expect(lm.cell.with(fn(r) { r.m.slot_kv_cap(lslot) })) == 4
+  mg.xg_swap_remove("${os_swap_dir}/slot_${lslot}.q4swap")
+  lm_samp.free()
+  let _ = lm.cell.with(fn(r) { r.m.free(); 0 })
+  let _ = os.fs.remove_all(dir).ignore_err("clean dir")
 }

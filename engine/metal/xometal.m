@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
@@ -1477,5 +1478,112 @@ const char *xg_prof_report(void) {
       at += (size_t)snprintf(prof_text + at, sizeof prof_text - at, "%s %lld %llu\n", (knames[k] ?: @"?").UTF8String, prof_cnt[k].longLongValue, prof_ticks[k].unsignedLongLongValue / 1000);
     }
     return prof_text;
+  }
+}
+
+static int xg_mkdir_p_parent(const char *path) {
+  if (!path || !*path) return -1;
+  char tmp[4096];
+  size_t len = strlen(path);
+  if (len >= sizeof(tmp)) return -1;
+  memcpy(tmp, path, len + 1);
+  char *slash = strrchr(tmp, '/');
+  if (!slash || slash == tmp) return 0;
+  *slash = '\0';
+  for (char *p = tmp + 1; *p; p++) {
+    if (*p == '/') {
+      *p = '\0';
+      if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+      *p = '/';
+    }
+  }
+  if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+  return 0;
+}
+
+int64_t xg_swap_write(const char *path, const unsigned char *data, int64_t n) {
+  if (!path || n < 0 || (n > 0 && !data)) {
+    fail(@"xg_swap_write: invalid argument");
+    return -1;
+  }
+  if (xg_mkdir_p_parent(path) != 0) {
+    fail([NSString stringWithFormat:@"xg_swap_write: mkdir failed for %s: %s", path, strerror(errno)]);
+    return -1;
+  }
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    fail([NSString stringWithFormat:@"xg_swap_write: open %s: %s", path, strerror(errno)]);
+    return -1;
+  }
+  int64_t off = 0;
+  while (off < n) {
+    ssize_t w = write(fd, data + off, (size_t)(n - off));
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      int e = errno;
+      close(fd);
+      unlink(path);
+      fail([NSString stringWithFormat:@"xg_swap_write: write %s: %s", path, strerror(e)]);
+      return -1;
+    }
+    off += (int64_t)w;
+  }
+  if (close(fd) != 0) {
+    fail([NSString stringWithFormat:@"xg_swap_write: close %s: %s", path, strerror(errno)]);
+    return -1;
+  }
+  return 0;
+}
+
+int64_t xg_swap_size(const char *path) {
+  if (!path) return -1;
+  struct stat st;
+  if (stat(path, &st) != 0) return -1;
+  return (int64_t)st.st_size;
+}
+
+int64_t xg_swap_read(const char *path, int64_t buffer, int64_t n) {
+  @autoreleasepool {
+    if (!path || n < 0) {
+      fail(@"xg_swap_read: invalid argument");
+      return -1;
+    }
+    NSUInteger base = 0;
+    id<MTLBuffer> b = get_off(buffer, &base);
+    if (!b || (uint64_t)n > b.length || base > b.length - (NSUInteger)n) {
+      fail(@"xg_swap_read: destination buffer too small");
+      return -1;
+    }
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+      fail([NSString stringWithFormat:@"xg_swap_read: open %s: %s", path, strerror(errno)]);
+      return -1;
+    }
+    unsigned char *dst = (unsigned char *)b.contents + base;
+    int64_t off = 0;
+    while (off < n) {
+      ssize_t r = read(fd, dst + off, (size_t)(n - off));
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        int e = errno;
+        close(fd);
+        fail([NSString stringWithFormat:@"xg_swap_read: read %s: %s", path, strerror(e)]);
+        return -1;
+      }
+      if (r == 0) {
+        close(fd);
+        fail([NSString stringWithFormat:@"xg_swap_read: unexpected EOF on %s", path]);
+        return -1;
+      }
+      off += (int64_t)r;
+    }
+    close(fd);
+    return 0;
+  }
+}
+
+void xg_swap_remove(const char *path) {
+  if (path && *path) {
+    unlink(path);
   }
 }

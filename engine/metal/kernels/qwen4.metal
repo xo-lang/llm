@@ -2502,27 +2502,25 @@ kernel void q4_delta_batch(device const float *qn [[buffer(0)]], device const fl
 }
 
 // Batched QKV norm + RoPE + per-slot KV cache write across n slots in 1 dispatch!
-// Grid: gx = 32, gy = n * (heads + 2 * kvh), gw = 32.
-// p = [hd, heads, kvh, eps, theta, max_pos, scale, R, n, pos0..pos7]
-kernel void q4_qkv_batch(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]],
-                         device const float *vraw [[buffer(2)]], device const ushort *wq [[buffer(3)]],
-                         device const ushort *wk [[buffer(4)]], device half *qh_all [[buffer(5)]],
-                         device float *gate [[buffer(6)]],
-                         device half *k0 [[buffer(7)]], device half *k1 [[buffer(8)]],
-                         device half *k2 [[buffer(9)]], device half *k3 [[buffer(10)]],
-                         device half *k4 [[buffer(11)]], device half *k5 [[buffer(12)]],
-                         device half *k6 [[buffer(13)]], device half *k7 [[buffer(14)]],
-                         device half *v0 [[buffer(15)]], device half *v1 [[buffer(16)]],
-                         device half *v2 [[buffer(17)]], device half *v3 [[buffer(18)]],
-                         device half *v4 [[buffer(19)]], device half *v5 [[buffer(20)]],
-                         device half *v6 [[buffer(21)]], device half *v7 [[buffer(22)]],
-                         constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
-  uint hd = p[0], heads = p[1], kvh = p[2], max_pos = p[5], R = p[7], hf = R / 2u, n = p[8];
+// Legacy (`ElasticCap=false`): p = [hd, heads, kvh, eps, theta, max_pos, scale, R, n, pos0..pos7]
+// Elastic (`ElasticCap=true`): ... + cap0..cap7
+template <bool ElasticCap>
+static inline void q4_qkv_batch_core(
+    const device float *qraw, const device float *kraw, const device float *vraw,
+    const device ushort *wq, const device ushort *wk,
+    device half *qh_all, device float *gate,
+    device half *k0, device half *k1, device half *k2, device half *k3,
+    device half *k4, device half *k5, device half *k6, device half *k7,
+    device half *v0, device half *v1, device half *v2, device half *v3,
+    device half *v4, device half *v5, device half *v6, device half *v7,
+    constant uint *p, uint2 t) {
+  uint hd = p[0], heads = p[1], kvh = p[2], R = p[7], hf = R / 2u, n = p[8];
   uint rows_per = heads + 2u * kvh;
   uint b_idx = t.y / rows_per;
   uint ly = t.y - b_idx * rows_per;
   if (b_idx >= n) return;
   uint pos_u = p[9u + b_idx];
+  uint slot_cap = ElasticCap ? p[17u + b_idx] : p[5];
   device half *k16 = (b_idx == 0u) ? k0 : (b_idx == 1u) ? k1 : (b_idx == 2u) ? k2 : (b_idx == 3u) ? k3
                    : (b_idx == 4u) ? k4 : (b_idx == 5u) ? k5 : (b_idx == 6u) ? k6 : k7;
   device half *v16 = (b_idx == 0u) ? v0 : (b_idx == 1u) ? v1 : (b_idx == 2u) ? v2 : (b_idx == 3u) ? v3
@@ -2534,7 +2532,7 @@ kernel void q4_qkv_batch(device const float *qraw [[buffer(0)]], device const fl
   device float *go = gate + ulong(b_idx) * heads * hd;
   if (ly >= heads + kvh) {
     uint vh = ly - heads - kvh;
-    for (uint i = t.x; i < hd; i += 32u) v16[(ulong(vh) * max_pos + pos_u) * hd + i] = half(vr[vh * hd + i]);
+    for (uint i = t.x; i < hd; i += 32u) v16[(ulong(vh) * slot_cap + pos_u) * hd + i] = half(vr[vh * hd + i]);
     return;
   }
   bool isq = ly < heads;
@@ -2555,35 +2553,62 @@ kernel void q4_qkv_batch(device const float *qraw [[buffer(0)]], device const fl
       float cs = cos(ang), sn = sin(ang);
       x = i < hf ? a * cs - b * sn : a * sn + b * cs;
     }
-    if (isq) qh[hi * hd + i] = half(x * scale); else k16[(ulong(hi) * max_pos + pos_u) * hd + i] = half(x);
+    if (isq) qh[hi * hd + i] = half(x * scale); else k16[(ulong(hi) * slot_cap + pos_u) * hd + i] = half(x);
     if (isq) go[hi * hd + i] = v[hd + i];
   }
 }
 
+kernel void q4_qkv_batch(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]],
+                         device const float *vraw [[buffer(2)]], device const ushort *wq [[buffer(3)]],
+                         device const ushort *wk [[buffer(4)]], device half *qh_all [[buffer(5)]],
+                         device float *gate [[buffer(6)]],
+                         device half *k0 [[buffer(7)]], device half *k1 [[buffer(8)]],
+                         device half *k2 [[buffer(9)]], device half *k3 [[buffer(10)]],
+                         device half *k4 [[buffer(11)]], device half *k5 [[buffer(12)]],
+                         device half *k6 [[buffer(13)]], device half *k7 [[buffer(14)]],
+                         device half *v0 [[buffer(15)]], device half *v1 [[buffer(16)]],
+                         device half *v2 [[buffer(17)]], device half *v3 [[buffer(18)]],
+                         device half *v4 [[buffer(19)]], device half *v5 [[buffer(20)]],
+                         device half *v6 [[buffer(21)]], device half *v7 [[buffer(22)]],
+                         constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
+  q4_qkv_batch_core<false>(qraw, kraw, vraw, wq, wk, qh_all, gate, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, t);
+}
+
+kernel void q4_qkv_batch_elastic(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]],
+                                 device const float *vraw [[buffer(2)]], device const ushort *wq [[buffer(3)]],
+                                 device const ushort *wk [[buffer(4)]], device half *qh_all [[buffer(5)]],
+                                 device float *gate [[buffer(6)]],
+                                 device half *k0 [[buffer(7)]], device half *k1 [[buffer(8)]],
+                                 device half *k2 [[buffer(9)]], device half *k3 [[buffer(10)]],
+                                 device half *k4 [[buffer(11)]], device half *k5 [[buffer(12)]],
+                                 device half *k6 [[buffer(13)]], device half *k7 [[buffer(14)]],
+                                 device half *v0 [[buffer(15)]], device half *v1 [[buffer(16)]],
+                                 device half *v2 [[buffer(17)]], device half *v3 [[buffer(18)]],
+                                 device half *v4 [[buffer(19)]], device half *v5 [[buffer(20)]],
+                                 device half *v6 [[buffer(21)]], device half *v7 [[buffer(22)]],
+                                 constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
+  q4_qkv_batch_core<true>(qraw, kraw, vraw, wq, wk, qh_all, gate, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, t);
+}
+
 // Batched Metal 4 FlashAttention segment pass across ALL n slots in 1 dispatch!
 // Grid: gx = 128 * max_segs, gy = n * kvh, gw = 128.
-// p = [hpg, hd, kvh, KS, max_segs, heads, n, pos0..pos7, sg0..sg7, segs0..segs7]
-kernel void q4_flseg_batch(device half *qh_all [[buffer(0)]], device float *po_all [[buffer(1)]],
-                           device float *pm_all [[buffer(2)]], device float *ps_all [[buffer(3)]],
-                           device half *k0 [[buffer(4)]], device half *k1 [[buffer(5)]],
-                           device half *k2 [[buffer(6)]], device half *k3 [[buffer(7)]],
-                           device half *k4 [[buffer(8)]], device half *k5 [[buffer(9)]],
-                           device half *k6 [[buffer(10)]], device half *k7 [[buffer(11)]],
-                           device half *v0 [[buffer(12)]], device half *v1 [[buffer(13)]],
-                           device half *v2 [[buffer(14)]], device half *v3 [[buffer(15)]],
-                           device half *v4 [[buffer(16)]], device half *v5 [[buffer(17)]],
-                           device half *v6 [[buffer(18)]], device half *v7 [[buffer(19)]],
-                           constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
-                           uint lid [[thread_index_in_threadgroup]]) {
-  threadgroup half st[32 * 256];
-  threadgroup float pmx[128];
-  threadgroup float psm[128];
-  threadgroup float fac[32];
-  uint rows = p[0], hd = p[1], kvh = p[2], KS = p[3], max_segs = p[4], heads = p[5], n = p[6];
+// Legacy (`ElasticCap=false`): p = [hpg, hd, kvh, KS, max_segs, heads, n, pos0..pos7, sg0..sg7, segs0..segs7]
+// Elastic (`ElasticCap=true`): ... + ks0..ks7
+template <bool ElasticCap>
+static inline void q4_flseg_batch_core(
+    device half *qh_all, device float *po_all, device float *pm_all, device float *ps_all,
+    device half *k0, device half *k1, device half *k2, device half *k3,
+    device half *k4, device half *k5, device half *k6, device half *k7,
+    device half *v0, device half *v1, device half *v2, device half *v3,
+    device half *v4, device half *v5, device half *v6, device half *v7,
+    threadgroup half *st, threadgroup float *pmx, threadgroup float *psm, threadgroup float *fac,
+    constant uint *p, uint3 tg, uint lid) {
+  uint rows = p[0], hd = p[1], kvh = p[2], max_segs = p[4], heads = p[5], n = p[6];
   uint b_idx = tg.y / kvh;
   uint kh = tg.y - b_idx * kvh;
   uint seg = tg.x;
   if (b_idx >= n) return;
+  uint KS_b = ElasticCap ? p[31u + b_idx] : p[3];
   uint pos = p[7u + b_idx];
   uint sg_sz = p[15u + b_idx];
   uint segs = p[23u + b_idx];
@@ -2601,7 +2626,7 @@ kernel void q4_flseg_batch(device half *qh_all [[buffer(0)]], device float *po_a
   tensor<device half, dextents<int32_t, 2>, tensor_inline> Q(q + ulong(kh) * rows * hd, dextents<int32_t, 2>(hd, rows));
   tensor<device float, dextents<int32_t, 2>, tensor_inline> Out(po_all + slot * hd, dextents<int32_t, 2>(hd, rows));
   tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> S(st, dextents<int32_t, 2>(256, rows));
-  tensor<device half, dextents<int32_t, 2>, tensor_inline> V0(v + ulong(kh) * KS, dextents<int32_t, 2>(hd, 256));
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> V0(v + ulong(kh) * KS_b, dextents<int32_t, 2>(hd, 256));
   constexpr auto d1 = matmul2d_descriptor(32, 256, 256, false, true, true);
   constexpr auto d2 = matmul2d_descriptor(32, 128, 256, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<d1, execution_simdgroups<4>> op1;
@@ -2619,7 +2644,7 @@ kernel void q4_flseg_batch(device half *qh_all [[buffer(0)]], device float *po_a
   for (uint kt = 0u; kt < rounds; kt++) {
     uint k0_off = kb + kt * 256u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> K(k + ulong(kh) * KS + ulong(k0_off) * hd, dextents<int32_t, 2>(hd, 256));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> K(k + ulong(kh) * KS_b + ulong(k0_off) * hd, dextents<int32_t, 2>(hd, 256));
     op1.run(Q, K, S);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float lm = -INFINITY;
@@ -2662,7 +2687,7 @@ kernel void q4_flseg_batch(device half *qh_all [[buffer(0)]], device float *po_a
         o1[i] *= fac[id[1]];
       }
     }
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> V(v + ulong(kh) * KS + ulong(k0_off) * hd, dextents<int32_t, 2>(hd, 256));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> V(v + ulong(kh) * KS_b + ulong(k0_off) * hd, dextents<int32_t, 2>(hd, 256));
     op2.run(S, V, o0);
     auto V1 = V.slice(128, 0);
     op2.run(S, V1, o1);
@@ -2671,6 +2696,44 @@ kernel void q4_flseg_batch(device half *qh_all [[buffer(0)]], device float *po_a
   o0.store(Out);
   auto Out1 = Out.slice(128, 0);
   o1.store(Out1);
+}
+
+kernel void q4_flseg_batch(device half *qh_all [[buffer(0)]], device float *po_all [[buffer(1)]],
+                           device float *pm_all [[buffer(2)]], device float *ps_all [[buffer(3)]],
+                           device half *k0 [[buffer(4)]], device half *k1 [[buffer(5)]],
+                           device half *k2 [[buffer(6)]], device half *k3 [[buffer(7)]],
+                           device half *k4 [[buffer(8)]], device half *k5 [[buffer(9)]],
+                           device half *k6 [[buffer(10)]], device half *k7 [[buffer(11)]],
+                           device half *v0 [[buffer(12)]], device half *v1 [[buffer(13)]],
+                           device half *v2 [[buffer(14)]], device half *v3 [[buffer(15)]],
+                           device half *v4 [[buffer(16)]], device half *v5 [[buffer(17)]],
+                           device half *v6 [[buffer(18)]], device half *v7 [[buffer(19)]],
+                           constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
+                           uint lid [[thread_index_in_threadgroup]]) {
+  threadgroup half st[32 * 256];
+  threadgroup float pmx[128];
+  threadgroup float psm[128];
+  threadgroup float fac[32];
+  q4_flseg_batch_core<false>(qh_all, po_all, pm_all, ps_all, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, st, pmx, psm, fac, p, tg, lid);
+}
+
+kernel void q4_flseg_batch_elastic(device half *qh_all [[buffer(0)]], device float *po_all [[buffer(1)]],
+                                   device float *pm_all [[buffer(2)]], device float *ps_all [[buffer(3)]],
+                                   device half *k0 [[buffer(4)]], device half *k1 [[buffer(5)]],
+                                   device half *k2 [[buffer(6)]], device half *k3 [[buffer(7)]],
+                                   device half *k4 [[buffer(8)]], device half *k5 [[buffer(9)]],
+                                   device half *k6 [[buffer(10)]], device half *k7 [[buffer(11)]],
+                                   device half *v0 [[buffer(12)]], device half *v1 [[buffer(13)]],
+                                   device half *v2 [[buffer(14)]], device half *v3 [[buffer(15)]],
+                                   device half *v4 [[buffer(16)]], device half *v5 [[buffer(17)]],
+                                   device half *v6 [[buffer(18)]], device half *v7 [[buffer(19)]],
+                                   constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
+                                   uint lid [[thread_index_in_threadgroup]]) {
+  threadgroup half st[32 * 256];
+  threadgroup float pmx[128];
+  threadgroup float psm[128];
+  threadgroup float fac[32];
+  q4_flseg_batch_core<true>(qh_all, po_all, pm_all, ps_all, k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, st, pmx, psm, fac, p, tg, lid);
 }
 
 // Batched FlashAttention segment merge across ALL n slots in 1 dispatch!
@@ -3390,7 +3453,8 @@ static inline void q4_qkv_one_nvfp4(const device float *qr, const device float *
                                     device float *q_f32, device half *q_f16, device float *gate,
                                     device uchar *k4, device uchar *v4,
                                     uint ly, uint lane, uint hd, uint heads, uint kvh,
-                                    uint max_pos, uint at_pos, float eps, float theta, float scale, uint R) {
+                                    uint max_pos, uint at_pos, uint slot_pos,
+                                    float eps, float theta, float scale, uint R) {
   uint off = lane * 8u;
   if (ly >= heads + kvh) {
     uint vh = ly - heads - kvh;
@@ -3399,7 +3463,7 @@ static inline void q4_qkv_one_nvfp4(const device float *qr, const device float *
       float vals[8];
       #pragma clang loop unroll(full)
       for (uint k = 0u; k < 8u; k++) vals[k] = vp[k];
-      q4_pack8_nvfp4(v4 + (ulong(vh) * max_pos + at_pos) * Q4_NVFP4_ROW, lane, vals);
+      q4_pack8_nvfp4(v4 + (ulong(vh) * max_pos + slot_pos) * Q4_NVFP4_ROW, lane, vals);
     }
     return;
   }
@@ -3468,7 +3532,7 @@ static inline void q4_qkv_one_nvfp4(const device float *qr, const device float *
     *(device packed_float4 *)(gate + qoff) = *(const device packed_float4 *)(src + hd + off);
     *(device packed_float4 *)(gate + qoff + 4u) = *(const device packed_float4 *)(src + hd + off + 4u);
   } else if (hd == 256u) {
-    q4_pack8_nvfp4(k4 + (ulong(hi) * max_pos + at_pos) * Q4_NVFP4_ROW, lane, vals);
+    q4_pack8_nvfp4(k4 + (ulong(hi) * max_pos + slot_pos) * Q4_NVFP4_ROW, lane, vals);
   }
 }
 
@@ -3507,7 +3571,7 @@ kernel void q4_qkv_nvfp4(device const float *qraw [[buffer(0)]], device const fl
                          device uchar *k4 [[buffer(7)]], device uchar *v4 [[buffer(8)]],
                          constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
   q4_qkv_one_nvfp4<false>(qraw, kraw, vraw, wq, wk, q, nullptr, gate, k4, v4,
-                          t.y, t.x, p[0], p[1], p[2], p[6], p[4],
+                          t.y, t.x, p[0], p[1], p[2], p[6], p[4], p[4],
                           as_type<float>(p[3]), as_type<float>(p[5]), as_type<float>(p[7]), p[8]);
 }
 
@@ -3521,16 +3585,17 @@ kernel void q4_qkvb_nvfp4(device const float *qraw [[buffer(0)]], device const f
                           constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
   uint hd = p[0], heads = p[1], kvh = p[2], per = heads + 2u * kvh;
   uint pp = t.y / per, ly = t.y - pp * per;
+  uint at_pos = p[4] + pp;
   q4_qkv_one_nvfp4<false>(qraw + ulong(pp) * 2ul * heads * hd,
                           kraw + ulong(pp) * kvh * hd,
                           vraw + ulong(pp) * kvh * hd,
                           wq, wk, q + ulong(pp) * heads * hd, nullptr,
                           gate + ulong(pp) * heads * hd, k4, v4,
-                          ly, t.x, hd, heads, kvh, p[6], p[4] + pp,
+                          ly, t.x, hd, heads, kvh, p[6], at_pos, at_pos,
                           as_type<float>(p[3]), as_type<float>(p[5]), as_type<float>(p[7]), p[8]);
 }
 
-template <bool QHalf>
+template <bool QHalf, bool ElasticCap>
 static inline void q4_qkv_batch_nvfp4_core(
     const device float *qraw, const device float *kraw, const device float *vraw,
     const device ushort *wq, const device ushort *wk,
@@ -3544,6 +3609,7 @@ static inline void q4_qkv_batch_nvfp4_core(
   uint b_idx = t.y / per, ly = t.y - b_idx * per;
   if (b_idx >= n) return;
   uint pos_u = p[9u + b_idx];
+  uint slot_cap = ElasticCap ? p[17u + b_idx] : p[5];
   device uchar *k_buf = (b_idx == 0u) ? k0 : (b_idx == 1u) ? k1 : (b_idx == 2u) ? k2 : (b_idx == 3u) ? k3
                       : (b_idx == 4u) ? k4 : (b_idx == 5u) ? k5 : (b_idx == 6u) ? k6 : k7;
   device uchar *v_buf = (b_idx == 0u) ? v0 : (b_idx == 1u) ? v1 : (b_idx == 2u) ? v2 : (b_idx == 3u) ? v3
@@ -3555,7 +3621,7 @@ static inline void q4_qkv_batch_nvfp4_core(
                           QHalf ? nullptr : (qf_all + ulong(b_idx) * heads * hd),
                           QHalf ? (qh_all + ulong(b_idx) * heads * hd) : nullptr,
                           gate + ulong(b_idx) * heads * hd, k_buf, v_buf,
-                          ly, t.x, hd, heads, kvh, p[5], pos_u,
+                          ly, t.x, hd, heads, kvh, slot_cap, pos_u, pos_u,
                           as_type<float>(p[3]), as_type<float>(p[4]), as_type<float>(p[6]), p[7]);
 }
 
@@ -3574,8 +3640,25 @@ kernel void q4_qkv_batch_nvfp4(device const float *qraw [[buffer(0)]], device co
                                device uchar *v4 [[buffer(19)]], device uchar *v5 [[buffer(20)]],
                                device uchar *v6 [[buffer(21)]], device uchar *v7 [[buffer(22)]],
                                constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
-  q4_qkv_batch_nvfp4_core<true>(qraw, kraw, vraw, wq, wk, nullptr, qh_all, gate,
-                                k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, t);
+  q4_qkv_batch_nvfp4_core<true, false>(qraw, kraw, vraw, wq, wk, nullptr, qh_all, gate,
+                                       k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, t);
+}
+
+kernel void q4_qkv_batch_nvfp4_elastic(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]],
+                                       device const float *vraw [[buffer(2)]], device const ushort *wq [[buffer(3)]],
+                                       device const ushort *wk [[buffer(4)]], device half *qh_all [[buffer(5)]],
+                                       device float *gate [[buffer(6)]],
+                                       device uchar *k0 [[buffer(7)]], device uchar *k1 [[buffer(8)]],
+                                       device uchar *k2 [[buffer(9)]], device uchar *k3 [[buffer(10)]],
+                                       device uchar *k4 [[buffer(11)]], device uchar *k5 [[buffer(12)]],
+                                       device uchar *k6 [[buffer(13)]], device uchar *k7 [[buffer(14)]],
+                                       device uchar *v0 [[buffer(15)]], device uchar *v1 [[buffer(16)]],
+                                       device uchar *v2 [[buffer(17)]], device uchar *v3 [[buffer(18)]],
+                                       device uchar *v4 [[buffer(19)]], device uchar *v5 [[buffer(20)]],
+                                       device uchar *v6 [[buffer(21)]], device uchar *v7 [[buffer(22)]],
+                                       constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
+  q4_qkv_batch_nvfp4_core<true, true>(qraw, kraw, vraw, wq, wk, nullptr, qh_all, gate,
+                                      k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, t);
 }
 
 // Batched QKV norm + RoPE + NVFP4 KV cache write keeping float Q (exact parity with single-token q4_qkv_nvfp4).
@@ -3593,8 +3676,25 @@ kernel void q4_qkv_batch_f32_nvfp4(device const float *qraw [[buffer(0)]], devic
                                    device uchar *v4 [[buffer(19)]], device uchar *v5 [[buffer(20)]],
                                    device uchar *v6 [[buffer(21)]], device uchar *v7 [[buffer(22)]],
                                    constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
-  q4_qkv_batch_nvfp4_core<false>(qraw, kraw, vraw, wq, wk, qf_all, nullptr, gate,
-                                 k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, t);
+  q4_qkv_batch_nvfp4_core<false, false>(qraw, kraw, vraw, wq, wk, qf_all, nullptr, gate,
+                                        k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, t);
+}
+
+kernel void q4_qkv_batch_f32_nvfp4_elastic(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]],
+                                           device const float *vraw [[buffer(2)]], device const ushort *wq [[buffer(3)]],
+                                           device const ushort *wk [[buffer(4)]], device float *qf_all [[buffer(5)]],
+                                           device float *gate [[buffer(6)]],
+                                           device uchar *k0 [[buffer(7)]], device uchar *k1 [[buffer(8)]],
+                                           device uchar *k2 [[buffer(9)]], device uchar *k3 [[buffer(10)]],
+                                           device uchar *k4 [[buffer(11)]], device uchar *k5 [[buffer(12)]],
+                                           device uchar *k6 [[buffer(13)]], device uchar *k7 [[buffer(14)]],
+                                           device uchar *v0 [[buffer(15)]], device uchar *v1 [[buffer(16)]],
+                                           device uchar *v2 [[buffer(17)]], device uchar *v3 [[buffer(18)]],
+                                           device uchar *v4 [[buffer(19)]], device uchar *v5 [[buffer(20)]],
+                                           device uchar *v6 [[buffer(21)]], device uchar *v7 [[buffer(22)]],
+                                           constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
+  q4_qkv_batch_nvfp4_core<false, true>(qraw, kraw, vraw, wq, wk, qf_all, nullptr, gate,
+                                       k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, t);
 }
 
 // Single-slot decode FlashAttention segment pass over NVFP4 KV cache (reads float q directly).
@@ -3633,7 +3733,7 @@ kernel void q4_flseg_nvfp4(device const float *q [[buffer(0)]], device const uch
   }
 }
 
-template <bool QHalf>
+template <bool QHalf, bool ElasticCap>
 static inline void q4_flseg_batch_nvfp4_core(
     const device half *qh_all, const device float *qf_all,
     device float *po_all, device float *pm_all, device float *ps_all,
@@ -3642,11 +3742,12 @@ static inline void q4_flseg_batch_nvfp4_core(
     const device uchar *v0, const device uchar *v1, const device uchar *v2, const device uchar *v3,
     const device uchar *v4, const device uchar *v5, const device uchar *v6, const device uchar *v7,
     constant uint *p, uint3 tg, uint sg, uint lane) {
-  uint rows = p[0], hd = p[1], kvh = p[2], max_pos = p[3], max_segs = p[4], heads = p[5], n = p[6];
+  uint rows = p[0], hd = p[1], kvh = p[2], max_segs = p[4], heads = p[5], n = p[6];
   uint b_idx = tg.y / kvh;
   uint kh = tg.y - b_idx * kvh;
   uint seg = tg.x;
   if (b_idx >= n || sg >= rows) return;
+  uint cap_b = ElasticCap ? p[31u + b_idx] : p[3];
   uint pos = p[7u + b_idx];
   uint sg_sz = p[15u + b_idx];
   uint segs = p[23u + b_idx];
@@ -3666,8 +3767,8 @@ static inline void q4_flseg_batch_nvfp4_core(
     q0 = ld4(qf);
     q1 = ld4(qf + 4u);
   }
-  const device uchar *kbase = k_buf + ulong(kh) * max_pos * Q4_NVFP4_ROW;
-  const device uchar *vbase = v_buf + ulong(kh) * max_pos * Q4_NVFP4_ROW;
+  const device uchar *kbase = k_buf + ulong(kh) * cap_b * Q4_NVFP4_ROW;
+  const device uchar *vbase = v_buf + ulong(kh) * cap_b * Q4_NVFP4_ROW;
   uint kb = seg * sg_sz;
   uint kp_end = (kb <= pos) ? min(pos, kb + sg_sz - 1u) : 0u;
   float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
@@ -3703,8 +3804,25 @@ kernel void q4_flseg_batch_nvfp4(device const half *qh_all [[buffer(0)]], device
                                  constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
                                  uint sg [[simdgroup_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]]) {
-  q4_flseg_batch_nvfp4_core<true>(qh_all, nullptr, po_all, pm_all, ps_all,
-                                  k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, tg, sg, lane);
+  q4_flseg_batch_nvfp4_core<true, false>(qh_all, nullptr, po_all, pm_all, ps_all,
+                                         k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, tg, sg, lane);
+}
+
+kernel void q4_flseg_batch_nvfp4_elastic(device const half *qh_all [[buffer(0)]], device float *po_all [[buffer(1)]],
+                                         device float *pm_all [[buffer(2)]], device float *ps_all [[buffer(3)]],
+                                         device const uchar *k0 [[buffer(4)]], device const uchar *k1 [[buffer(5)]],
+                                         device const uchar *k2 [[buffer(6)]], device const uchar *k3 [[buffer(7)]],
+                                         device const uchar *k4 [[buffer(8)]], device const uchar *k5 [[buffer(9)]],
+                                         device const uchar *k6 [[buffer(10)]], device const uchar *k7 [[buffer(11)]],
+                                         device const uchar *v0 [[buffer(12)]], device const uchar *v1 [[buffer(13)]],
+                                         device const uchar *v2 [[buffer(14)]], device const uchar *v3 [[buffer(15)]],
+                                         device const uchar *v4 [[buffer(16)]], device const uchar *v5 [[buffer(17)]],
+                                         device const uchar *v6 [[buffer(18)]], device const uchar *v7 [[buffer(19)]],
+                                         constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
+                                         uint sg [[simdgroup_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]]) {
+  q4_flseg_batch_nvfp4_core<true, true>(qh_all, nullptr, po_all, pm_all, ps_all,
+                                        k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, tg, sg, lane);
 }
 
 // Batched FlashAttention segment pass over NVFP4 KV with float Q (exact parity with q4_flseg_nvfp4).
@@ -3723,8 +3841,25 @@ kernel void q4_flseg_batch_f32_nvfp4(device const float *qf_all [[buffer(0)]], d
                                      constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
                                      uint sg [[simdgroup_index_in_threadgroup]],
                                      uint lane [[thread_index_in_simdgroup]]) {
-  q4_flseg_batch_nvfp4_core<false>(nullptr, qf_all, po_all, pm_all, ps_all,
-                                   k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, tg, sg, lane);
+  q4_flseg_batch_nvfp4_core<false, false>(nullptr, qf_all, po_all, pm_all, ps_all,
+                                          k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, tg, sg, lane);
+}
+
+kernel void q4_flseg_batch_f32_nvfp4_elastic(device const float *qf_all [[buffer(0)]], device float *po_all [[buffer(1)]],
+                                             device float *pm_all [[buffer(2)]], device float *ps_all [[buffer(3)]],
+                                             device const uchar *k0 [[buffer(4)]], device const uchar *k1 [[buffer(5)]],
+                                             device const uchar *k2 [[buffer(6)]], device const uchar *k3 [[buffer(7)]],
+                                             device const uchar *k4 [[buffer(8)]], device const uchar *k5 [[buffer(9)]],
+                                             device const uchar *k6 [[buffer(10)]], device const uchar *k7 [[buffer(11)]],
+                                             device const uchar *v0 [[buffer(12)]], device const uchar *v1 [[buffer(13)]],
+                                             device const uchar *v2 [[buffer(14)]], device const uchar *v3 [[buffer(15)]],
+                                             device const uchar *v4 [[buffer(16)]], device const uchar *v5 [[buffer(17)]],
+                                             device const uchar *v6 [[buffer(18)]], device const uchar *v7 [[buffer(19)]],
+                                             constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
+                                             uint sg [[simdgroup_index_in_threadgroup]],
+                                             uint lane [[thread_index_in_simdgroup]]) {
+  q4_flseg_batch_nvfp4_core<false, true>(nullptr, qf_all, po_all, pm_all, ps_all,
+                                         k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7, p, tg, sg, lane);
 }
 
 // Prefill causal FlashAttention over NVFP4 KV cache (4-query GQA warp-shared register kernel, zero qpermh/qperm).
@@ -4016,4 +4151,448 @@ kernel void q4_qsa_score_b_fp8(device const float *q_idx [[buffer(0)]], device c
     tot += max(d, 0.0f);
   }
   if (lane == 0u) bscores[ulong(pp) * nb_max + blk] = tot;
+}
+
+// ---- Basalt Idea #2: MTP Draft-Vocabulary Shortlisting ----
+
+// Sparse 8-bit lm_head matvec over M shortlisted token rows (`ids[0..M-1]`).
+// Grid: gx = 128, gy = (M + 3) / 4, gw = 128. p = [K, M]
+kernel void q4_lin8_shortlist(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                              device const ushort *b [[buffer(2)]], device const float *x [[buffer(3)]],
+                              device const uint *ids [[buffer(4)]], device float *out [[buffer(5)]],
+                              constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  uint K = p[0], M = p[1];
+  uint idx = gt.y * 4u + sg;
+  if (idx >= M) return;
+  uint row = ids[idx];
+  uint words = K >> 2, grp = K >> 6;
+  float v = q4_dot8(w + ulong(row) * words, s + ulong(row) * grp, b + ulong(row) * grp, x, words, lane);
+  if (lane == 0u) out[idx] = v;
+}
+
+// GPU argmax reduce mapping shortlisted index through `ids[mi]` -> real vocab token ID in `picks[dst_idx]`.
+// Grid: gx = 32, gy = 1, gw = 32. p = [chunks, dst_idx]
+kernel void q4_argr_map_at(device const uint *part [[buffer(0)]], device const uint *ids [[buffer(1)]],
+                           device uint *picks [[buffer(2)]], constant uint *p [[buffer(30)]],
+                           uint li [[thread_index_in_simdgroup]]) {
+  uint chunks = p[0], dst_idx = p[1];
+  float best = -INFINITY;
+  uint bi = 0xFFFFFFFFu;
+  for (uint c = li; c < chunks; c += 32u) {
+    float v = as_type<float>(part[c * 2u]);
+    uint idx = part[c * 2u + 1u];
+    if (v > best || (v == best && idx < bi)) { best = v; bi = idx; }
+  }
+  float mv = simd_max(best);
+  uint mi = simd_min(best == mv ? bi : 0xFFFFFFFFu);
+  if (li == 0u) picks[dst_idx] = (mi == 0xFFFFFFFFu) ? 0u : ids[mi];
+}
+
+// ---- Basalt Idea #4a: Bounded Sliding-Window MTP KV & QSA Indexer ----
+
+// Single-token MTP QKV norm + RoPE (at true `pos`) + FP16 ring-buffer KV write at `pos % kv_cap`.
+// Grid: gx = 32, gy = heads + 2 * kvh, gw = 32. p = [hd, heads, kvh, eps, pos, theta, kv_cap, scale, R]
+kernel void q4_mtp_qkv(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]],
+                       device const float *vraw [[buffer(2)]], device const ushort *wq [[buffer(3)]],
+                       device const ushort *wk [[buffer(4)]], device float *q [[buffer(5)]],
+                       device float *gate [[buffer(6)]], device half *k16 [[buffer(7)]],
+                       device half *v16 [[buffer(8)]], constant uint *p [[buffer(30)]],
+                       uint2 t [[thread_position_in_grid]]) {
+  uint hd = p[0], heads = p[1], kvh = p[2], pos_u = p[4], kv_cap = p[6], R = p[8], hf = R >> 1;
+  uint slot_pos = pos_u % kv_cap;
+  if (t.y >= heads + kvh) {
+    uint vh = t.y - heads - kvh;
+    for (uint i = t.x; i < hd; i += 32u) v16[(ulong(vh) * kv_cap + slot_pos) * hd + i] = half(vraw[vh * hd + i]);
+    return;
+  }
+  bool isq = t.y < heads;
+  uint hi = isq ? t.y : t.y - heads;
+  const device float *v = isq ? qraw + ulong(hi) * 2ul * hd : kraw + ulong(hi) * hd;
+  const device ushort *w = isq ? wq : wk;
+  float ss = 0.0f;
+  for (uint i = t.x; i < hd; i += 32u) ss += v[i] * v[i];
+  ss = simd_sum(ss);
+  float r = rsqrt(ss / float(hd) + as_type<float>(p[3]));
+  float pos = float(pos_u), scale = isq ? as_type<float>(p[7]) : 1.0f;
+  for (uint i = t.x; i < hd; i += 32u) {
+    float x = v[i] * r * bf(w[i]);
+    if (i < R) {
+      uint lo = i < hf ? i : i - hf;
+      float a = v[lo] * r * bf(w[lo]), b = v[lo + hf] * r * bf(w[lo + hf]);
+      float ang = pos * pow(as_type<float>(p[5]), -float(lo) / float(hf));
+      float cs = cos(ang), sn = sin(ang);
+      x = i < hf ? a * cs - b * sn : a * sn + b * cs;
+    }
+    if (isq) {
+      q[hi * hd + i] = x * scale;
+      gate[hi * hd + i] = v[hd + i];
+    } else {
+      k16[(ulong(hi) * kv_cap + slot_pos) * hd + i] = half(x);
+    }
+  }
+}
+
+// Single-token MTP QKV norm + RoPE (at true `pos`) + NVFP4 ring-buffer KV write at `pos % kv_cap`.
+// Grid: gx = 32, gy = heads + 2 * kvh, gw = 32. p = [hd, heads, kvh, eps, pos, theta, kv_cap, scale, R]
+kernel void q4_mtp_qkv_nvfp4(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]],
+                             device const float *vraw [[buffer(2)]], device const ushort *wq [[buffer(3)]],
+                             device const ushort *wk [[buffer(4)]], device float *q [[buffer(5)]],
+                             device float *gate [[buffer(6)]],
+                             device uchar *k4 [[buffer(7)]], device uchar *v4 [[buffer(8)]],
+                             constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
+  uint kv_cap = p[6], pos = p[4], slot_pos = pos % kv_cap;
+  q4_qkv_one_nvfp4<false>(qraw, kraw, vraw, wq, wk, q, nullptr, gate, k4, v4,
+                          t.y, t.x, p[0], p[1], p[2], kv_cap, pos, slot_pos,
+                          as_type<float>(p[3]), as_type<float>(p[5]), as_type<float>(p[7]), p[8]);
+}
+
+// Windowed FlashAttention segment pass over FP16 ring-buffer KV (`[win0, pos]`, row = kp % kv_cap).
+// Grid: gx = 32 * hpg * segs, gy = kvh, gw = 32 * hpg. p = [hpg, hd, pos, sg_sz, kv_cap, segs, win0]
+kernel void q4_mtp_flseg_win(device const float *q [[buffer(0)]], device const half *k16 [[buffer(1)]],
+                             device const half *v16 [[buffer(2)]], device float *po [[buffer(3)]],
+                             device float *pm [[buffer(4)]], device float *ps [[buffer(5)]],
+                             constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+  uint hpg = p[0], hd = p[1], pos = p[2], sg_sz = p[3], kv_cap = p[4], segs = p[5], win0 = p[6];
+  uint seg = tg.x, kh = tg.y;
+  if (seg >= segs || sg >= hpg) return;
+  uint stride_c = hd >> 5;
+  const device float *qh = q + (ulong(kh) * hpg + sg) * hd;
+  const device half *kbase = k16 + ulong(kh) * kv_cap * hd;
+  const device half *vbase = v16 + ulong(kh) * kv_cap * hd;
+  uint kb = win0 + seg * sg_sz;
+  uint kp_end = (kb <= pos) ? min(pos, kb + sg_sz - 1u) : 0u;
+  float acc[8];
+  for (uint j = 0u; j < 8u; j++) acc[j] = 0.0f;
+  float mx = -INFINITY, sm = 0.0f;
+  if (kb <= pos) {
+    for (uint kp = kb; kp <= kp_end; kp++) {
+      uint r = kp % kv_cap;
+      const device half *kr = kbase + ulong(r) * hd;
+      float sc = 0.0f;
+      for (uint j = 0u; j < stride_c; j++) {
+        uint i = j * 32u + lane;
+        sc += qh[i] * float(kr[i]);
+      }
+      sc = simd_sum(sc);
+      float m_new = max(mx, sc);
+      float alpha = isinf(mx) ? 0.0f : exp(mx - m_new);
+      float beta = exp(sc - m_new);
+      sm = sm * alpha + beta;
+      mx = m_new;
+      const device half *vr = vbase + ulong(r) * hd;
+      for (uint j = 0u; j < stride_c; j++) {
+        uint i = j * 32u + lane;
+        acc[j] = acc[j] * alpha + beta * float(vr[i]);
+      }
+    }
+  }
+  ulong slot = (ulong(kh) * segs + seg) * hpg + sg;
+  device float *oh = po + slot * hd;
+  for (uint j = 0u; j < stride_c; j++) oh[j * 32u + lane] = acc[j];
+  if (lane == 0u) {
+    pm[slot] = mx;
+    ps[slot] = sm;
+  }
+}
+
+// Windowed FlashAttention segment pass over NVFP4 ring-buffer KV (`[win0, pos]`, row = kp % kv_cap).
+// Grid: gx = 32 * hpg * segs, gy = kvh, gw = 32 * hpg. p = [hpg, hd, pos, sg_sz, kv_cap, segs, win0]
+kernel void q4_mtp_flseg_win_nvfp4(device const float *q [[buffer(0)]], device const uchar *k4 [[buffer(1)]],
+                                   device const uchar *v4 [[buffer(2)]], device float *po [[buffer(3)]],
+                                   device float *pm [[buffer(4)]], device float *ps [[buffer(5)]],
+                                   constant uint *p [[buffer(30)]], uint3 tg [[threadgroup_position_in_grid]],
+                                   uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+  uint hpg = p[0], hd = p[1], pos = p[2], sg_sz = p[3], kv_cap = p[4], segs = p[5], win0 = p[6];
+  uint seg = tg.x, kh = tg.y;
+  if (seg >= segs || sg >= hpg) return;
+  uint off = lane * 8u;
+  const device float *qh = q + (ulong(kh) * hpg + sg) * hd + off;
+  float4 q0 = ld4(qh);
+  float4 q1 = ld4(qh + 4u);
+  const device uchar *kbase = k4 + ulong(kh) * kv_cap * Q4_NVFP4_ROW;
+  const device uchar *vbase = v4 + ulong(kh) * kv_cap * Q4_NVFP4_ROW;
+  uint kb = win0 + seg * sg_sz;
+  uint kp_end = (kb <= pos) ? min(pos, kb + sg_sz - 1u) : 0u;
+  float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+  float mx = -INFINITY, sm = 0.0f;
+  if (kb <= pos) {
+    for (uint kp = kb; kp <= kp_end; kp++) {
+      uint r = kp % kv_cap;
+      q4_nvfp4_dot_acc(lane, kbase + ulong(r) * Q4_NVFP4_ROW, vbase + ulong(r) * Q4_NVFP4_ROW,
+                       q0, q1, acc0, acc1, mx, sm);
+    }
+  }
+  ulong slot = (ulong(kh) * segs + seg) * hpg + sg;
+  *(device packed_float4 *)(po + slot * hd + off) = packed_float4(acc0);
+  *(device packed_float4 *)(po + slot * hd + off + 4u) = packed_float4(acc1);
+  if (lane == 0u) {
+    pm[slot] = mx;
+    ps[slot] = sm;
+  }
+}
+
+// Ring-buffer QSA QK norm+RoPE & FP16 key write (`pos % kv_cap`).
+// p = [D, nq, p0, kv_cap, R, theta, eps, cr]
+kernel void q4_mtp_qsa_qk(device const float *qk_raw [[buffer(0)]], device const ushort *qn [[buffer(1)]],
+                          device const ushort *kn [[buffer(2)]], device float *q_idx [[buffer(3)]],
+                          device half *idx_k [[buffer(4)]], device half *idx_bk [[buffer(5)]],
+                          constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
+  uint D = p[0], nq = p[1], p0 = p[2], kv_cap = p[3], R = p[4], hf = R >> 1;
+  uint stride = nq + 1u;
+  uint pp = t.y / stride, h = t.y % stride;
+  uint pos = p0 + pp;
+  const device float *v = qk_raw + ulong(pp * stride + h) * D;
+  if (h < nq) {
+    float ss = 0.0f;
+    for (uint i = t.x; i < D; i += 32u) ss += v[i] * v[i];
+    float r = rsqrt(simd_sum(ss) / float(D) + as_type<float>(p[6]));
+    device float *o = q_idx + ulong(pp * nq + h) * D;
+    for (uint i = t.x; i < D; i += 32u) {
+      float val = v[i] * r * bf(qn[i]);
+      if (i < R) {
+        uint lo = i < hf ? i : i - hf;
+        float a = v[lo] * r * bf(qn[lo]), b = v[lo + hf] * r * bf(qn[lo + hf]);
+        float ang = float(pos) * pow(as_type<float>(p[5]), -float(lo) / float(hf));
+        float cs = cos(ang), sn = sin(ang);
+        val = i < hf ? a * cs - b * sn : a * sn + b * cs;
+      }
+      o[i] = val;
+    }
+  } else {
+    uint slot_pos = pos % kv_cap;
+    for (uint i = t.x; i < D; i += 32u) idx_k[ulong(slot_pos) * D + i] = half(v[i]);
+  }
+}
+
+// Ring-buffer QSA FP16 block key mean-pool + norm + RoPE (reads `at % kv_cap`, writes `pos % kv_cap`).
+// p = [D, pos, R, theta, eps, cr, kv_cap]
+kernel void q4_mtp_qsa_bk(device const half *idx_k [[buffer(0)]], device const ushort *kn [[buffer(1)]],
+                          device half *idx_bk [[buffer(2)]], constant uint *p [[buffer(30)]],
+                          uint2 t [[thread_position_in_grid]]) {
+  uint D = p[0], pos = p[1] + t.y, R = p[2], hf = R >> 1, cr = p[5], kv_cap = p[6];
+  uint slot_pos = pos % kv_cap;
+  float pooled[4];
+  float ss = 0.0f;
+  uint idx_i = 0u;
+  for (uint i = t.x; i < D; i += 32u, idx_i++) {
+    float s = 0.0f;
+    for (uint j = 0u; j < cr; j++) {
+      int at = int(pos) - int(cr - 1u) + int(j);
+      if (at >= 0) s += float(idx_k[ulong(uint(at) % kv_cap) * D + i]);
+    }
+    float m = s / float(cr);
+    pooled[idx_i] = m;
+    ss += m * m;
+  }
+  float r = rsqrt(simd_sum(ss) / float(D) + as_type<float>(p[4]));
+  float off = float(int(pos) - int(cr - 1u));
+  float a = pooled[0] * r * bf(kn[t.x]);
+  float b = pooled[1] * r * bf(kn[t.x + 32u]);
+  float ang = off * pow(as_type<float>(p[3]), -float(t.x) / float(hf));
+  float cs = cos(ang), sn = sin(ang);
+  device half *o = idx_bk + ulong(slot_pos) * D;
+  o[t.x] = half(a * cs - b * sn);
+  o[t.x + 32u] = half(a * sn + b * cs);
+  o[t.x + 64u] = half(pooled[2] * r * bf(kn[t.x + 64u]));
+  o[t.x + 96u] = half(pooled[3] * r * bf(kn[t.x + 96u]));
+}
+
+// Ring-buffer QSA FP16 block scoring over `[win_blk0 .. win_blk0 + nb - 1]`.
+// Grid: gx = 32, gy = nb, gw = 32. p = [D, nq, cr, win_blk0, nb_cap]
+kernel void q4_mtp_qsa_score(device const float *q_idx [[buffer(0)]], device const half *idx_bk [[buffer(1)]],
+                             device float *bscores [[buffer(2)]], constant uint *p [[buffer(30)]],
+                             uint2 t [[thread_position_in_grid]]) {
+  uint D = p[0], nq = p[1], cr = p[2], win_blk0 = p[3], nb_cap = p[4], blk = t.y;
+  uint phys_blk = (win_blk0 + blk) % nb_cap;
+  const device half *bk = idx_bk + ulong(phys_blk * cr + (cr - 1u)) * D;
+  float tot = 0.0f;
+  for (uint h = 0u; h < nq; h++) {
+    const device float *qh = q_idx + ulong(h) * D;
+    float d = 0.0f;
+    for (uint i = t.x * 4u; i < D; i += 128u) {
+      float4 kv = float4(float(bk[i]), float(bk[i+1]), float(bk[i+2]), float(bk[i+3]));
+      d += dot(ld4(qh + i), kv);
+    }
+    d = simd_sum(d);
+    tot += max(d, 0.0f);
+  }
+  if (t.x == 0u) bscores[blk] = tot;
+}
+
+// Ring-buffer QSA FP16 sparse attention (supports shared top-k from step 0 with `win0` guard).
+// Grid: gx = 32, gy = heads, gw = 32. p = [hd, heads, kvh, kv_cap, K, cr, pos, sel_pos, win_blk0, win0]
+kernel void q4_mtp_qsa_attend(device const float *q [[buffer(0)]], device const half *k16 [[buffer(1)]],
+                              device const half *v16 [[buffer(2)]], device const uint *sel_blk [[buffer(3)]],
+                              device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
+                              uint2 t [[thread_position_in_grid]]) {
+  uint hd = p[0], heads = p[1], kvh = p[2], kv_cap = p[3], K = p[4], cr = p[5];
+  uint pos = p[6], sel_pos = p[7], win_blk0 = p[8], win0 = p[9];
+  uint h = t.y, kh = h / (heads / kvh), stride_c = hd >> 5;
+  const device float *qh = q + ulong(h) * hd;
+  const device half *kbase = k16 + ulong(kh) * kv_cap * hd;
+  const device half *vbase = v16 + ulong(kh) * kv_cap * hd;
+  float acc[8];
+  for (uint j = 0u; j < 8u; j++) acc[j] = 0.0f;
+  float m = -INFINITY, l = 0.0f;
+  uint n_complete = (sel_pos + 1u) / cr;
+  uint tail_start = max(win0, n_complete * cr);
+  uint n_tail = (pos + 1u > tail_start) ? (pos + 1u - tail_start) : 0u;
+  uint k_tot = K * cr;
+  uint total = k_tot + n_tail;
+  for (uint idx = 0u; idx < total; idx++) {
+    uint logical_kp = idx < k_tot ? (win_blk0 + sel_blk[idx / cr]) * cr + (idx % cr) : tail_start + (idx - k_tot);
+    if (logical_kp < win0) continue;
+    uint kp = logical_kp % kv_cap;
+    const device half *kr = kbase + ulong(kp) * hd;
+    float sc = 0.0f;
+    for (uint j = 0u; j < stride_c; j++) {
+      uint i = j * 32u + t.x;
+      sc += qh[i] * float(kr[i]);
+    }
+    sc = simd_sum(sc);
+    float m_new = max(m, sc);
+    float alpha = isinf(m) ? 0.0f : exp(m - m_new);
+    float beta = exp(sc - m_new);
+    l = l * alpha + beta;
+    m = m_new;
+    const device half *vr = vbase + ulong(kp) * hd;
+    for (uint j = 0u; j < stride_c; j++) {
+      uint i = j * 32u + t.x;
+      acc[j] = acc[j] * alpha + beta * float(vr[i]);
+    }
+  }
+  float inv = l > 0.0f ? (1.0f / l) : 0.0f;
+  device float *oh = out + ulong(h) * hd;
+  for (uint j = 0u; j < stride_c; j++) oh[j * 32u + t.x] = acc[j] * inv;
+}
+
+// Ring-buffer QSA QK norm+RoPE & FP8 key write (`pos % kv_cap`).
+// p = [D, nq, p0, kv_cap, R, theta, eps, cr]
+kernel void q4_mtp_qsa_qk_fp8(device const float *qk_raw [[buffer(0)]], device const ushort *qn [[buffer(1)]],
+                              device const ushort *kn [[buffer(2)]], device float *q_idx [[buffer(3)]],
+                              device uchar *idx_k [[buffer(4)]], device uchar *idx_bk [[buffer(5)]],
+                              constant uint *p [[buffer(30)]], uint2 t [[thread_position_in_grid]]) {
+  uint D = p[0], nq = p[1], p0 = p[2], kv_cap = p[3], R = p[4], hf = R >> 1;
+  uint stride = nq + 1u;
+  uint pp = t.y / stride, h = t.y % stride;
+  uint pos = p0 + pp;
+  const device float *v = qk_raw + ulong(pp * stride + h) * D;
+  if (h < nq) {
+    float ss = 0.0f;
+    for (uint i = t.x; i < D; i += 32u) ss += v[i] * v[i];
+    float r = rsqrt(simd_sum(ss) / float(D) + as_type<float>(p[6]));
+    device float *o = q_idx + ulong(pp * nq + h) * D;
+    for (uint i = t.x; i < D; i += 32u) {
+      float val = v[i] * r * bf(qn[i]);
+      if (i < R) {
+        uint lo = i < hf ? i : i - hf;
+        float a = v[lo] * r * bf(qn[lo]), b = v[lo + hf] * r * bf(qn[lo + hf]);
+        float ang = float(pos) * pow(as_type<float>(p[5]), -float(lo) / float(hf));
+        float cs = cos(ang), sn = sin(ang);
+        val = i < hf ? a * cs - b * sn : a * sn + b * cs;
+      }
+      o[i] = val;
+    }
+  } else if (D == 128u) {
+    uint slot_pos = pos % kv_cap;
+    float4 kv = float4(v[t.x], v[t.x + 32u], v[t.x + 64u], v[t.x + 96u]);
+    q4_pack4_fp8(idx_k + ulong(slot_pos) * Q4_FP8_IDX_ROW, t.x, kv);
+  }
+}
+
+// Ring-buffer QSA FP8 block key mean-pool + norm + RoPE (reads `at % kv_cap`, writes `pos % kv_cap`).
+// p = [D, pos, R, theta, eps, cr, kv_cap]
+kernel void q4_mtp_qsa_bk_fp8(device const uchar *idx_k [[buffer(0)]], device const ushort *kn [[buffer(1)]],
+                              device uchar *idx_bk [[buffer(2)]], constant uint *p [[buffer(30)]],
+                              uint2 t [[thread_position_in_grid]]) {
+  uint D = p[0], pos = p[1] + t.y, R = p[2], hf = R >> 1, cr = p[5], kv_cap = p[6], lane = t.x;
+  if (D != 128u) return;
+  uint slot_pos = pos % kv_cap;
+  float p0v = 0.0f, p1v = 0.0f, p2v = 0.0f, p3v = 0.0f;
+  for (uint j = 0u; j < cr; j++) {
+    int at = int(pos) - int(cr - 1u) + int(j);
+    if (at >= 0) {
+      const device uchar *kr = idx_k + ulong(uint(at) % kv_cap) * Q4_FP8_IDX_ROW;
+      float sc = ((const device float *)(kr + 128u))[0];
+      p0v += float(q4_e4m3_to_h(kr[lane])) * sc;
+      p1v += float(q4_e4m3_to_h(kr[lane + 32u])) * sc;
+      p2v += float(q4_e4m3_to_h(kr[lane + 64u])) * sc;
+      p3v += float(q4_e4m3_to_h(kr[lane + 96u])) * sc;
+    }
+  }
+  float inv_cr = 1.0f / float(cr);
+  p0v *= inv_cr; p1v *= inv_cr; p2v *= inv_cr; p3v *= inv_cr;
+  float ss = p0v * p0v + p1v * p1v + p2v * p2v + p3v * p3v;
+  float r = rsqrt(simd_sum(ss) / float(D) + as_type<float>(p[4]));
+  float off = float(int(pos) - int(cr - 1u));
+  float a = p0v * r * bf(kn[lane]);
+  float b = p1v * r * bf(kn[lane + 32u]);
+  float ang = off * pow(as_type<float>(p[3]), -float(lane) / float(hf));
+  float cs = cos(ang), sn = sin(ang);
+  float4 outv = float4(a * cs - b * sn, a * sn + b * cs,
+                       p2v * r * bf(kn[lane + 64u]), p3v * r * bf(kn[lane + 96u]));
+  q4_pack4_fp8(idx_bk + ulong(slot_pos) * Q4_FP8_IDX_ROW, lane, outv);
+}
+
+// Ring-buffer QSA FP8 block scoring over `[win_blk0 .. win_blk0 + nb - 1]`.
+// Grid: gx = 32, gy = nb, gw = 32. p = [D, nq, cr, win_blk0, nb_cap]
+kernel void q4_mtp_qsa_score_fp8(device const float *q_idx [[buffer(0)]], device const uchar *idx_bk [[buffer(1)]],
+                                 device float *bscores [[buffer(2)]], constant uint *p [[buffer(30)]],
+                                 uint2 t [[thread_position_in_grid]]) {
+  uint D = p[0], nq = p[1], cr = p[2], win_blk0 = p[3], nb_cap = p[4], blk = t.y, lane = t.x;
+  if (D != 128u) return;
+  uint phys_blk = (win_blk0 + blk) % nb_cap;
+  const device uchar *bk = idx_bk + ulong(phys_blk * cr + (cr - 1u)) * Q4_FP8_IDX_ROW;
+  float sc = ((const device float *)(bk + 128u))[0];
+  float4 bv = float4(float(q4_e4m3_to_h(bk[lane])),
+                     float(q4_e4m3_to_h(bk[lane + 32u])),
+                     float(q4_e4m3_to_h(bk[lane + 64u])),
+                     float(q4_e4m3_to_h(bk[lane + 96u]))) * sc;
+  float tot = 0.0f;
+  for (uint h = 0u; h < nq; h++) {
+    const device float *qh = q_idx + ulong(h) * D;
+    float4 qv = float4(qh[lane], qh[lane + 32u], qh[lane + 64u], qh[lane + 96u]);
+    float d = simd_sum(dot(qv, bv));
+    tot += max(d, 0.0f);
+  }
+  if (lane == 0u) bscores[blk] = tot;
+}
+
+// Ring-buffer QSA NVFP4 sparse attention (supports shared top-k from step 0 with `win0` guard).
+// Grid: gx = 32, gy = heads, gw = 32. p = [hd, heads, kvh, kv_cap, K, cr, pos, sel_pos, win_blk0, win0]
+kernel void q4_mtp_qsa_attend_nvfp4(device const float *q [[buffer(0)]], device const uchar *k4 [[buffer(1)]],
+                                    device const uchar *v4 [[buffer(2)]], device const uint *sel_blk [[buffer(3)]],
+                                    device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
+                                    uint2 t [[thread_position_in_grid]]) {
+  uint hd = p[0], heads = p[1], kvh = p[2], kv_cap = p[3], K = p[4], cr = p[5];
+  uint pos = p[6], sel_pos = p[7], win_blk0 = p[8], win0 = p[9];
+  uint h = t.y, kh = h / (heads / kvh), lane = t.x, off = lane * 8u;
+  const device float *qh = q + ulong(h) * hd + off;
+  float4 q0 = ld4(qh);
+  float4 q1 = ld4(qh + 4u);
+  const device uchar *kbase = k4 + ulong(kh) * kv_cap * Q4_NVFP4_ROW;
+  const device uchar *vbase = v4 + ulong(kh) * kv_cap * Q4_NVFP4_ROW;
+  float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+  float mx = -INFINITY, sm = 0.0f;
+  uint n_complete = (sel_pos + 1u) / cr;
+  uint tail_start = max(win0, n_complete * cr);
+  uint n_tail = (pos + 1u > tail_start) ? (pos + 1u - tail_start) : 0u;
+  uint k_tot = K * cr;
+  uint total = k_tot + n_tail;
+  for (uint idx = 0u; idx < total; idx++) {
+    uint logical_kp = idx < k_tot ? (win_blk0 + sel_blk[idx / cr]) * cr + (idx % cr) : tail_start + (idx - k_tot);
+    if (logical_kp < win0) continue;
+    uint kp = logical_kp % kv_cap;
+    q4_nvfp4_dot_acc(lane, kbase + ulong(kp) * Q4_NVFP4_ROW, vbase + ulong(kp) * Q4_NVFP4_ROW,
+                     q0, q1, acc0, acc1, mx, sm);
+  }
+  float inv = sm > 0.0f ? (1.0f / sm) : 0.0f;
+  device float *oh = out + ulong(h) * hd + off;
+  *(device packed_float4 *)(oh) = packed_float4(acc0 * inv);
+  *(device packed_float4 *)(oh + 4u) = packed_float4(acc1 * inv);
 }

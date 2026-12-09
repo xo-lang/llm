@@ -74,9 +74,22 @@ struct Q4Lm {
   chunk: Int
   name: Str
   mtp_k: Int
+  swap_dir: Str = ""
 }
 
 fn load_q4lm(os: Os, dir: Str, req_slots: Int) -> Q4Lm ! Str {
+  load_q4lm_opts(os, dir, req_slots, -1, -1, -1, "")
+}
+
+fn load_q4lm_opts(
+  os: Os,
+  dir: Str,
+  req_slots: Int,
+  mtp_window: Int,
+  mtp_shortlist_n: Int,
+  slot_init_kv: Int,
+  swap_dir: Str,
+) -> Q4Lm ! Str {
   if os.env.get("XO_METAL_CONC").is_none() {
     mg.xg_conc_set(7)
   }
@@ -85,7 +98,15 @@ fn load_q4lm(os: Os, dir: Str, req_slots: Int) -> Q4Lm ! Str {
   let slots = if req_slots < 1 { 1 } else { req_slots }
   let use_nvfp4 = q4_kv_nvfp4_from_env(os)?
   let dense_fa = q4_dense_fa_from_env(os, mp)
-  var m = load_q4_opts(os.fs, dir, mp, use_nvfp4, dense_fa)?
+  let init_kv = if slot_init_kv >= 0 { slot_init_kv } else { Int.parse(os.env.get("XO_Q4_SLOT_INIT_KV") ?? "") ?? 4096 }
+  let sw_dir = if swap_dir != "" { swap_dir } else { os.env.get("XO_Q4_SLOT_SWAP_DIR") ?? "" }
+  let mwin = if mtp_window >= 0 { mtp_window } else { Int.parse(os.env.get("XO_Q4_MTP_WINDOW") ?? "") ?? 32768 }
+  let sl_n = if mtp_shortlist_n >= 0 { mtp_shortlist_n } else { Int.parse(os.env.get("XO_Q4_MTP_SHORTLIST") ?? "") ?? 16384 }
+  let sl_file = os.env.get("XO_Q4_MTP_VOCAB_FILE") ?? ""
+  if sw_dir != "" {
+    let _ = os.fs.create_dir_all(sw_dir).ignore_err("mkdir q4 swap")
+  }
+  var m = load_q4_opts_ext(os.fs, dir, mp, use_nvfp4, dense_fa, init_kv, sw_dir)?
   let mtp_env = os.env.get("XO_Q4_MTP") ?? ""
   let mtp_path = if mtp_env == "0" || mtp_env == "off" || mtp_env == "none" {
     ""
@@ -100,9 +121,10 @@ fn load_q4lm(os: Os, dir: Str, req_slots: Int) -> Q4Lm ! Str {
   }
   let mtp_k = Int.parse(os.env.get("XO_Q4_MTP_K") ?? "") ?? 2
   if !mtp_path.is_empty() && mtp_k > 0 {
-    let mtp = load_q4_mtp(os.fs, m, mtp_path)?
+    let mtp = load_q4_mtp_opts(os.fs, m, mtp_path, mwin, sl_n, sl_file)?
     m.mtp.push(mtp)
-    os.stdio.eprintln("q4: loaded native MTP from ${mtp_path} (${mtp.bytes / 1048576} MB, K=${mtp_k}, kv=${m.kv_mode_name()})")
+    let sl_desc = if mtp.short_ids != 0 { "${mtp.short_n}/${m.vocab}" } else { "full(${m.vocab})" }
+    os.stdio.eprintln("q4: loaded native MTP from ${mtp_path} (${mtp.bytes / 1048576} MB, K=${mtp_k}, win=${mtp.kv_cap}, shortlist=${sl_desc}, kv=${m.kv_mode_name()})")
   }
   let lora_dir = os.env.get("XO_Q4_LORA") ?? (os.env.get("XO_Q35_LORA") ?? "")
   if !lora_dir.is_empty() {
@@ -142,7 +164,66 @@ fn load_q4lm(os: Os, dir: Str, req_slots: Int) -> Q4Lm ! Str {
     chunk: chunk,
     name: "qwen4",
     mtp_k: mtp_k,
+    swap_dir: sw_dir,
   })
+}
+
+fn (n: Q4Lm) swap_path(slot: Int) -> Str {
+  "${n.swap_dir}/slot_${slot}.q4swap"
+}
+
+fn (n: Q4Lm) ensure_slot_resident(var r: Q4Run, slot: Int) -> Bool uses ffi {
+  if slot < 0 || slot >= r.m.slots.len() {
+    return false
+  }
+  if !r.m.slots[slot].swapped {
+    return true
+  }
+  if n.swap_dir == "" {
+    return false
+  }
+  let path = n.swap_path(slot)
+  match r.m.swap_in_slot_path(slot, path) {
+    Ok(_) => {
+      mg.xg_swap_remove(path)
+      true
+    }
+    Err(_) => false
+  }
+}
+
+fn (n: Q4Lm) swap_out(slot: Int) -> () ! Str uses ffi {
+  if n.swap_dir == "" {
+    return Err("swap_dir not configured")
+  }
+  let path = n.swap_path(slot)
+  let err_msg = n.cell.with(fn(var r) {
+    if slot < 0 || slot >= r.held.len() {
+      return "swap_out: invalid slot ${slot}"
+    }
+    match r.m.swap_out_slot_path(slot, r.held[slot].len(), path) {
+      Ok(_) => ""
+      Err(e) => e
+    }
+  })
+  if err_msg != "" { return Err(err_msg) }
+  Ok(())
+}
+
+fn (n: Q4Lm) swap_in(slot: Int) -> () ! Str uses ffi {
+  if n.swap_dir == "" {
+    return Err("swap_dir not configured")
+  }
+  let path = n.swap_path(slot)
+  let err_msg = n.cell.with(fn(var r) {
+    match r.m.swap_in_slot_path(slot, path) {
+      Ok(_) => ""
+      Err(e) => e
+    }
+  })
+  if err_msg != "" { return Err(err_msg) }
+  mg.xg_swap_remove(path)
+  Ok(())
 }
 
 fn (n: Q4Lm) take() -> Int {
@@ -172,8 +253,11 @@ fn (n: Q4Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
     return (-1, cache)
   }
   let tok = n.cell.with(fn(var r) {
-    r.m.bind(slot)
     if is_new {
+      if !r.m.shrink_slot(slot) {
+        return -1
+      }
+      r.m.bind(slot)
       r.held[slot] = []
       r.clear_pend(slot)
       r.m.reset()
@@ -181,8 +265,14 @@ fn (n: Q4Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
       if start != 0 {
         return -1
       }
-    } else if !r.reconcile_slot(slot, start, n.chunk) {
-      return -1
+    } else {
+      if !n.ensure_slot_resident(r, slot) {
+        return -1
+      }
+      r.m.bind(slot)
+      if !r.reconcile_slot(slot, start, n.chunk) {
+        return -1
+      }
     }
     var t = -1
     let mtp_on = !r.m.mtp.is_empty() && n.mtp_k > 0
@@ -283,7 +373,7 @@ fn (n: Q4Lm) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cac
   }
   let picks = n.cell.with(fn(var r) {
     for i in 0..toks.len() {
-      if !r.reconcile_slot(slots[i], poss[i], n.chunk) {
+      if !n.ensure_slot_resident(r, slots[i]) || !r.reconcile_slot(slots[i], poss[i], n.chunk) {
         return []
       }
     }
@@ -315,6 +405,9 @@ fn (n: Q4Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
   let slot = cache.keys[0]
   let start = cache.len
   let tok = n.cell.with(fn(var r) {
+    if !n.ensure_slot_resident(r, slot) {
+      return -1
+    }
     r.m.bind(slot)
     let idx = start - r.pend_pos[slot]
     if idx >= 0 && idx < r.pend_out[slot].len() && r.pend_in[slot][idx] == toks[0] {
@@ -420,7 +513,7 @@ fn (n: Q4Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[B
   }
   let picks = n.cell.with(fn(var r) {
     for i in 0..k {
-      if !r.reconcile_slot(slots[i], poss[i], n.chunk) {
+      if !n.ensure_slot_resident(r, slots[i]) || !r.reconcile_slot(slots[i], poss[i], n.chunk) {
         return []
       }
     }
@@ -538,6 +631,7 @@ fn (n: Q4Lm) truncate(cache: Cache, k: Int) -> Cache {
   let slot = cache.keys[0]
   let ok = n.cell.with(fn(var r) {
     if slot < 0 || slot >= r.held.len() { return false }
+    if !n.ensure_slot_resident(r, slot) { return false }
     if k >= r.held[slot].len() {
       r.m.bind(slot)
       r.clear_pend(slot)
@@ -560,6 +654,7 @@ fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache {
   }
   let ok = n.cell.with(fn(var r) {
     if src < 0 || src >= r.held.len() || k > r.held[src].len() { return false }
+    if !n.ensure_slot_resident(r, src) || !r.m.shrink_slot(dst) { return false }
     r.clear_pend(dst)
     let keep = r.held[src][0..k]
     r.m.bind(src)
@@ -618,7 +713,7 @@ fn (n: Q4Lm) mark(cache: Cache) {
   if cache.keys.is_empty() { return }
   let slot = cache.keys[0]
   n.cell.with(fn(var r) {
-    if r.reconcile_slot(slot, cache.len, n.chunk) {
+    if n.ensure_slot_resident(r, slot) && r.reconcile_slot(slot, cache.len, n.chunk) {
       r.m.bind(slot)
       r.m.save_mark(cache.len)
     }
@@ -638,8 +733,12 @@ fn (n: Q4Lm) free(cache: Cache) {
       r.pend_in[slot] = []
       r.pend_out[slot] = []
     }
+    let _ = r.m.shrink_slot(slot)
     0
   })
+  if n.swap_dir != "" {
+    mg.xg_swap_remove(n.swap_path(slot))
+  }
   n.give(slot)
 }
 
@@ -657,11 +756,11 @@ fn (n: Q4Lm) kv_desc() -> Str {
 }
 
 fn (n: Q4Lm) stats() -> Str {
-  let (lr, ldir, kv_mode, kv_slot_bytes, mtp_on, rnds, dr, ac) = n.cell.with(fn(var r) {
-    (r.m.lora_rank, r.m.lora_dir, r.m.kv_mode_name(), r.m.kv_slot_bytes(), !r.m.mtp.is_empty(), r.m.spec_rounds, r.m.spec_drafted, r.m.spec_accepted)
+  let (lr, ldir, kv_mode, kv_slot_bytes, mtp_on, rnds, dr, ac, init_kv, mtp_win) = n.cell.with(fn(var r) {
+    (r.m.lora_rank, r.m.lora_dir, r.m.kv_mode_name(), r.m.kv_slot_bytes(), !r.m.mtp.is_empty(), r.m.spec_rounds, r.m.spec_drafted, r.m.spec_accepted, r.m.init_slot_cap(), r.m.mtp_kv_cap())
   })
   let kv_total_mb = (n.slots * kv_slot_bytes) / 1048576
-  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"slots\":${n.slots},\"kv_mode\":${json.encode_str(kv_mode)},\"kv_slot_bytes\":${kv_slot_bytes},\"kv_total_mb\":${kv_total_mb},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)},\"mtp\":${mtp_on},\"mtp_k\":${n.mtp_k},\"spec_rounds\":${rnds},\"spec_drafted\":${dr},\"spec_accepted\":${ac}"
+  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"slots\":${n.slots},\"kv_mode\":${json.encode_str(kv_mode)},\"kv_slot_bytes\":${kv_slot_bytes},\"kv_total_mb\":${kv_total_mb},\"slot_init_kv\":${init_kv},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)},\"mtp\":${mtp_on},\"mtp_k\":${n.mtp_k},\"mtp_window\":${mtp_win},\"spec_rounds\":${rnds},\"spec_drafted\":${dr},\"spec_accepted\":${ac}"
 }
 
 fn (n: Q4Lm) id() -> Str { n.name }

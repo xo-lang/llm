@@ -174,7 +174,12 @@ int64_t xg_peak_footprint(void);
 // A kernel's GPU time inside a batch: on (1, sums cleared) or off (0);
 // the report is "all N us", then "name runs microseconds" a kernel,
 // the largest first. Each run is its own pass while it is on.
+// Profiler & disk swap helpers
 int64_t xg_prof(int64_t on);
 const char *xg_prof_report(void);
+int64_t xg_swap_write(const char *path, const unsigned char *data, int64_t n);
+int64_t xg_swap_size(const char *path);
+int64_t xg_swap_read(const char *path, int64_t buffer, int64_t n);
+void xg_swap_remove(const char *path);
 
 #endif
