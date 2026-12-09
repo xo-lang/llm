@@ -14,6 +14,129 @@ pub struct RunOutcome {
   pub error: Str
   pub edits_made: Int = 0
   pub verified_ok: Bool = false
+  pub stopped_by: Str = "model"
+}
+
+/// Detect whether a tool execution returned an error so Anthropic `tool_result` blocks
+/// can set `"is_error": true` for clean model self-correction.
+pub fn is_tool_error_output(tool_name: Str, out_txt: Str) -> Bool {
+  if out_txt.starts_with("error:") || out_txt.starts_with("error ") || out_txt.starts_with("Policy denied:") || out_txt.starts_with("Approval denied") || out_txt.starts_with("mcp error") || out_txt.starts_with("mcp http error") {
+    return true
+  }
+  if tool_name == "Bash" && out_txt.starts_with("exit ") {
+    return true
+  }
+  if out_txt.contains("xo check FAILED") {
+    return true
+  }
+  false
+}
+
+/// Build an Anthropic `tool_result` content block, setting `is_error: true` when failed.
+pub fn make_tool_result_block(tool_use_id: Str, content: Str, is_error: Bool) -> json.Value {
+  if is_error {
+    jobj([
+      ("type", jstr("tool_result")),
+      ("tool_use_id", jstr(tool_use_id)),
+      ("content", jstr(content)),
+      ("is_error", jbool(true)),
+    ])
+  } else {
+    jobj([
+      ("type", jstr("tool_result")),
+      ("tool_use_id", jstr(tool_use_id)),
+      ("content", jstr(content)),
+    ])
+  }
+}
+
+/// Guarantee every assistant `tool_use` receives a matching `tool_result` (preventing
+/// orphaned `tool_use_id` errors when a turn is canceled or aborted mid-batch).
+pub fn fill_missing_tool_results(
+  calls: List[ToolUse],
+  var results: List[json.Value],
+  reason: Str,
+) {
+  let done = results.len()
+  var i = done
+  while i < calls.len() {
+    results.push(make_tool_result_block(calls[i].id, "[${reason}]", true))
+    i = i + 1
+  }
+}
+
+/// Replace a session's message history with a single semantic compaction handoff message.
+pub fn apply_semantic_compaction(var s: Session, summary: Str) {
+  let handoff = "[SESSION COMPACTION SUMMARY]\n${summary.trim()}\n[/SESSION COMPACTION SUMMARY]\n\nContinue from this verified state."
+  s.messages = [
+    ChatMsg{role: "user", content: jstr(handoff)},
+    ChatMsg{role: "assistant", content: jstr("Understood — I have the compacted session context and am ready for the next instruction.")},
+  ]
+}
+
+struct StepPrep {
+  call_cfg: AgentConfig
+  reminder: Str
+  cur_msg_chars: Int
+}
+
+/// Per-step preparation hook (AI SDK `prepareStep` pattern): compacts oversized context,
+/// filters active tools for read-only/plan mode, selects turn effort, and builds the
+/// KV-cache-stable dynamic reminder.
+fn prepare_step(
+  os: Os,
+  st: Store,
+  sid: Str,
+  var s: Session,
+  cfg: AgentConfig,
+  turn_i: Int,
+  edits_made: Int,
+  recalled_mems: Str,
+  var force_fast_next: Bool,
+  var escalated_next: Bool,
+) -> StepPrep uses (clock, fs, net.dial) {
+  var cur_msg_chars = messages_char_len(s.messages)
+  var msgs_changed = false
+  if cur_msg_chars > cfg.compact_budget_chars {
+    let (compacted_msgs, n_comp) = compact_messages(s.messages, 3, 600)
+    if n_comp > 0 {
+      s.messages = compacted_msgs
+      msgs_changed = true
+      st.push_event(os.clock, sid, "compacted", s.turns, "Compacted ${n_comp} older tool outputs")
+    }
+  }
+  let (rolled_msgs, did_roll) = roll_compact_history(s.messages, s.scratchpad, s.todos, cfg.roll_max_msgs)
+  if did_roll {
+    s.messages = rolled_msgs
+    msgs_changed = true
+    st.push_event(os.clock, sid, "rolled_history", s.turns, "Rolled earlier turns into session handoff summary")
+  }
+  if msgs_changed {
+    cur_msg_chars = messages_char_len(s.messages)
+  }
+
+  let unread_inbox = st.take_unread_inbox(sid)
+  if !unread_inbox.is_empty() {
+    st.push_event(os.clock, sid, "inbox_delivered", s.turns, "Delivered ${unread_inbox.len()} inter-agent message(s)")
+  }
+  let mem_once = if turn_i == 1 { recalled_mems } else { "" }
+  let meter = format_turn_meter(turn_i, cfg.max_turns, cur_msg_chars, edits_made)
+  let reminder = build_turn_reminder(mem_once, s.scratchpad, s.todos, unread_inbox, meter)
+
+  var turn_effort = cfg.effort
+  if force_fast_next {
+    turn_effort = "none"
+    force_fast_next = false
+  } else if escalated_next && cfg.escalate_thinking && (cfg.effort == "" || cfg.effort == "none" || cfg.effort == "off") {
+    turn_effort = "high"
+    escalated_next = false
+  }
+  var next_c = cfg.clone_config()
+  next_c.effort = turn_effort
+  if s.read_only {
+    next_c.tool_profile = "plan"
+  }
+  StepPrep{call_cfg: next_c, reminder: reminder, cur_msg_chars: cur_msg_chars}
 }
 
 pub fn is_runaway_truncation(reply: LlmReply) -> Bool {
@@ -197,6 +320,7 @@ pub fn run_session_turn(
   var final_text = ""
   var run_err = ""
   var was_canceled = false
+  var stopped_by = "max_turns"
   var turn_i = 0
   var edits_made = 0
   var impl_edits_made = 0
@@ -219,6 +343,7 @@ pub fn run_session_turn(
   while turn_i < cfg.max_turns {
     if s.cancel_flag.get() {
       was_canceled = true
+      stopped_by = "canceled"
       st.push_event(os.clock, sid, "canceled", s.turns, "Canceled by caller")
       break
     }
@@ -226,59 +351,9 @@ pub fn run_session_turn(
     s.turns = s.turns + 1
     st.push_event(os.clock, sid, "turn_start", s.turns, "Turn ${s.turns}/${cfg.max_turns}")
 
-    // 1. Budget-gated compaction with hysteresis: only compact when history exceeds
-    //    cfg.compact_budget_chars (default 44KB, or 88KB at 32K ctx), trimming older
-    //    tool outputs to 600 chars while keeping 3 recent tool turns verbatim so one
-    //    compaction pass frees plenty of headroom and keeps KV-cache prefixes hot.
-    // 2. Roll-compact only very long sessions (default 60+ messages = turn 30+)
-    //    so 24-turn coding runs never suffer mid-task amnesia.
-    var cur_msg_chars = messages_char_len(s.messages)
-    var msgs_changed = false
-    if cur_msg_chars > cfg.compact_budget_chars {
-      let (compacted_msgs, n_comp) = compact_messages(s.messages, 3, 600)
-      if n_comp > 0 {
-        s.messages = compacted_msgs
-        msgs_changed = true
-        st.push_event(os.clock, sid, "compacted", s.turns, "Compacted ${n_comp} older tool outputs")
-      }
-    }
-    let (rolled_msgs, did_roll) = roll_compact_history(s.messages, s.scratchpad, s.todos, cfg.roll_max_msgs)
-    if did_roll {
-      s.messages = rolled_msgs
-      msgs_changed = true
-      st.push_event(os.clock, sid, "rolled_history", s.turns, "Rolled earlier turns into session handoff summary")
-    }
-    if msgs_changed {
-      cur_msg_chars = messages_char_len(s.messages)
-    }
-
-    // Drain any incoming inter-agent messages delivered to this session's inbox.
-    let unread_inbox = st.take_unread_inbox(sid)
-    if !unread_inbox.is_empty() {
-      st.push_event(os.clock, sid, "inbox_delivered", s.turns, "Delivered ${unread_inbox.len()} inter-agent message(s)")
-    }
-    let mem_once = if turn_i == 1 { recalled_mems } else { "" }
-    let meter = format_turn_meter(turn_i, cfg.max_turns, cur_msg_chars, edits_made)
-    let reminder = build_turn_reminder(mem_once, s.scratchpad, s.todos, unread_inbox, meter)
-
-    // Optionally switch effort for one turn:
-    // - After a runaway max_tokens thinking loop, force fast mode (`effort="none"`) to emit a concrete tool call.
-    // - After repeated LoopGuard hits or verify failure in fast mode, escalate to thinking (`effort="high"`).
-    var turn_effort = cfg.effort
-    if force_fast_next {
-      turn_effort = "none"
-      force_fast_next = false
-    } else if escalated_next && cfg.escalate_thinking && (cfg.effort == "" || cfg.effort == "none" || cfg.effort == "off") {
-      turn_effort = "high"
-      escalated_next = false
-    }
-    let call_cfg = if turn_effort != cfg.effort {
-      var next_c = cfg.clone_config()
-      next_c.effort = turn_effort
-      next_c
-    } else {
-      cfg
-    }
+    let prep = prepare_step(os, st, sid, s, cfg, turn_i, edits_made, recalled_mems, force_fast_next, escalated_next)
+    let call_cfg = prep.call_cfg
+    let reminder = prep.reminder
 
     let empty_ef: Map[Str, Str] = {}
     let req_ef = if call_cfg.verbatim_edit { tracked_files } else { empty_ef }
@@ -286,6 +361,7 @@ pub fn run_session_turn(
       Ok(r) => r
       Err(e) => {
         run_err = e
+        stopped_by = "error"
         st.push_event(os.clock, sid, "error", s.turns, e)
         break
       }
@@ -309,6 +385,7 @@ pub fn run_session_turn(
         continue
       }
       run_err = "aborted after ${max_tok_bounces} consecutive max_tokens truncations without tool calls"
+      stopped_by = "error"
       st.push_event(os.clock, sid, "error", s.turns, run_err)
       break
     }
@@ -407,14 +484,18 @@ pub fn run_session_turn(
           }
         }
       }
+      stopped_by = "model"
       st.push_event(os.clock, sid, "turn_done", s.turns, "Finished with text response")
       break
     }
 
     var results: List[json.Value] = []
+    var batch_abort_reason = ""
     for c in reply.calls {
       if s.cancel_flag.get() {
         was_canceled = true
+        stopped_by = "canceled"
+        batch_abort_reason = "canceled before execution"
         break
       }
       s.tool_calls = s.tool_calls + 1
@@ -500,6 +581,8 @@ pub fn run_session_turn(
             cfg.bash_max_bytes,
             sb_deny_net,
             sb_confine_w,
+            cfg.auto_check_on_edit,
+            cfg.bash_timeout_s,
           )
           s.scratchpad = sp_cur
         }
@@ -601,20 +684,24 @@ pub fn run_session_turn(
       }
 
       st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_str(out_txt, 240)}")
-      results.push(jobj([
-        ("type", jstr("tool_result")),
-        ("tool_use_id", jstr(c.id)),
-        ("content", jstr(out_txt)),
-      ]))
+      let is_err = !permitted || is_tool_error_output(c.name, out_txt)
+      results.push(make_tool_result_block(c.id, out_txt, is_err))
       if hard_loop_abort {
         run_err = abort_reason
+        stopped_by = "loop_abort"
+        batch_abort_reason = "aborted before execution: ${abort_reason}"
         st.push_event(os.clock, sid, "loop_abort", s.turns, run_err)
         break
       }
     }
 
+    // Guarantee every assistant tool_use has a matching tool_result even on cancel/abort!
+    if results.len() < reply.calls.len() {
+      let fill_msg = if batch_abort_reason != "" { batch_abort_reason } else { "skipped before execution" }
+      fill_missing_tool_results(reply.calls, results, fill_msg)
+    }
     s.messages.push(ChatMsg{role: "user", content: jlist(results)})
-    if run_err != "" {
+    if run_err != "" || was_canceled {
       break
     }
 
@@ -664,5 +751,6 @@ pub fn run_session_turn(
     error: run_err,
     edits_made: edits_made,
     verified_ok: last_verify_ok,
+    stopped_by: stopped_by,
   }
 }

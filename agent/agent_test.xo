@@ -1293,3 +1293,173 @@ test "exec_list_agents isolates session trees and POST /approve rejects cross-se
   expect(st.wait_approval(os.clock, apr.id, 1000)) == true
   expect(st.approvals.with(fn(m) { m.contains(apr.id) })) == false
 }
+
+test "general and plan profiles are language-agnostic without XoLookup" {
+  let def_cfg = AgentConfig{}
+  expect(def_cfg.tool_profile) == "general"
+  expect(def_cfg.verify_xo) == false
+  expect(def_cfg.auto_check_on_edit) == false
+  expect(def_cfg.inject_symbol_map) == false
+  expect(def_cfg.prompt_caching) == true
+  expect(def_cfg.bash_timeout_s) == 60
+
+  let gsys = system_prompt_for_profile("general")
+  expect(gsys.contains("XoLookup")) == false
+  expect(gsys.contains("Bash")) == true
+
+  match anthropic_tools_for_profile("general") {
+    json.Value.List(items) => {
+      expect(items.len()) == 14
+      var has_xolookup = false
+      for it in items {
+        if get_str(it, "name") == "XoLookup" { has_xolookup = true }
+      }
+      expect(has_xolookup) == false
+    }
+    _ => expect(false) == true
+  }
+  match anthropic_tools_for_profile("plan") {
+    json.Value.List(items) => {
+      var has_mut = false
+      for it in items {
+        let nm = get_str(it, "name")
+        if nm == "Edit" || nm == "Write" || nm == "Bash" || nm == "SpawnAgent" || nm == "XoLookup" {
+          has_mut = true
+        }
+      }
+      expect(has_mut) == false
+      expect(items.len()) == 9
+    }
+    _ => expect(false) == true
+  }
+}
+
+test "exec_bash supports workdir confinement, timeout clamping, and head+tail truncation" uses clock, env, fs, proc {
+  let tmp = "/tmp/xo_agent_bash_enh_${os.clock.now().unix_millis()}"
+  let sub = "${tmp}/subpkg"
+  os.fs.create_dir_all(sub)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup bash test dir") }
+  os.fs.write("${sub}/marker.txt", "hello_subdir\n".bytes())?
+
+  testing.run_main(fn(o: Os) -> () ! Error {
+    let ok = exec_bash(o, tmp, "", jobj([("command", jstr("cat marker.txt")), ("workdir", jstr("subpkg")), ("timeout", jint(15))]), 4096, true, true, 60)
+    expect(ok) == "hello_subdir"
+
+    let esc = exec_bash(o, tmp, "", jobj([("command", jstr("pwd")), ("workdir", jstr("../../"))]), 4096, true, true, 60)
+    expect(esc.contains("escapes workspace")) == true
+  }, os)
+
+  // Head+tail truncation preserves both prefix and trailing failure summary
+  var sb = StrBuilder.new()
+  sb.write("HEADER_START\n")
+  for _ in 0..80 {
+    sb.write("filler line 0123456789abcdefghijklmnopqrstuvwxyz\n")
+  }
+  sb.write("FINAL_TEST_FAILURE_SUMMARY: expected 42 got 0\n")
+  let clipped = truncate_head_tail(sb.freeze(), 300)
+  expect(clipped.contains("HEADER_START")) == true
+  expect(clipped.contains("bytes omitted")) == true
+  expect(clipped.contains("FINAL_TEST_FAILURE_SUMMARY: expected 42 got 0")) == true
+}
+
+test "fill_missing_tool_results prevents orphaned tool_use_id and make_tool_result_block tags is_error" {
+  let calls = [
+    ToolUse{id: "tc_1", name: "Read", input: jobj([])},
+    ToolUse{id: "tc_2", name: "Bash", input: jobj([])},
+    ToolUse{id: "tc_3", name: "Edit", input: jobj([])},
+  ]
+  var results: List[json.Value] = [make_tool_result_block("tc_1", "ok content", false)]
+  fill_missing_tool_results(calls, results, "canceled before execution")
+  expect(results.len()) == 3
+  expect(get_str(results[0], "tool_use_id")) == "tc_1"
+  expect(results[0].get("is_error").is_none()) == true
+  expect(get_str(results[1], "tool_use_id")) == "tc_2"
+  expect(get_str(results[1], "content")) == "[canceled before execution]"
+  expect(results[1].get("is_error") == Some(jbool(true))) == true
+  expect(get_str(results[2], "tool_use_id")) == "tc_3"
+  expect(results[2].get("is_error") == Some(jbool(true))) == true
+
+  expect(is_tool_error_output("Bash", "exit 1\nfailed")) == true
+  expect(is_tool_error_output("Bash", "OK (exit 0)")) == false
+  expect(is_tool_error_output("Edit", "error: old_string not found")) == true
+  expect(is_tool_error_output("Edit", "Edited foo.xo")) == false
+}
+
+test "build_messages_payload_ext sets ephemeral cache_control marks on last tool and prior turn" {
+  let cfg = AgentConfig{model: "qwen4", effort: "high", prompt_caching: true}
+  let msgs = [
+    ChatMsg{role: "user", content: jstr("turn 1")},
+    ChatMsg{role: "assistant", content: jstr("reply 1")},
+    ChatMsg{role: "user", content: jstr("turn 2")},
+  ]
+  let raw = build_messages_payload_ext(cfg, "", "", msgs, 1, [])
+  let v = json.parse_value(raw)?
+  // Last tool carries cache_control: ephemeral
+  match v.get("tools") {
+    Some(json.Value.List(ts)) => {
+      let last_t = ts[ts.len() - 1]
+      expect(get_str(last_t.get("cache_control") ?? jobj([]), "type")) == "ephemeral"
+    }
+    _ => expect(false) == true
+  }
+  // Second-to-last message carries cache_control: ephemeral on its last content block
+  match v.get("messages") {
+    Some(json.Value.List(ms)) => {
+      expect(ms.len()) == 3
+      match ms[1].get("content") {
+        Some(json.Value.List(blks)) => {
+          expect(get_str(blks[blks.len() - 1].get("cache_control") ?? jobj([]), "type")) == "ephemeral"
+        }
+        _ => expect(false) == true
+      }
+    }
+    _ => expect(false) == true
+  }
+}
+
+test "apply_semantic_compaction and parse_cli_mcp_spec work cleanly" uses clock, fs, net.dial {
+  let st = new_store("")
+  let cfg = AgentConfig{model: "qwen4"}
+  let sum = st.create_session(os.clock, ".", cfg, "")
+  var s = st.get_session(sum.id) ?? fault("missing session")
+  s.messages = [
+    ChatMsg{role: "user", content: jstr("msg 1")},
+    ChatMsg{role: "assistant", content: jstr("rep 1")},
+    ChatMsg{role: "user", content: jstr("msg 2")},
+    ChatMsg{role: "assistant", content: jstr("rep 2")},
+  ]
+  apply_semantic_compaction(s, "- Edited engine/chat/serve.xo\n- All 64 tests pass")
+  expect(s.messages.len()) == 2
+  expect(get_str(s.messages[0].content, "") == "") == true
+  match s.messages[0].content {
+    json.Value.Str(t) => expect(t.contains("Edited engine/chat/serve.xo")) == true
+    _ => expect(false) == true
+  }
+
+  let mc = parse_cli_mcp_spec("xo=/usr/local/bin/xo mcp") ?? fault("expected stdio mcp")
+  expect(mc.name) == "xo"
+  expect(mc.command) == "/usr/local/bin/xo"
+  expect(mc.args) == ["mcp"]
+  let hc = parse_cli_mcp_spec("docs=http://127.0.0.1:9000/mcp") ?? fault("expected http mcp")
+  expect(hc.url) == "http://127.0.0.1:9000/mcp"
+  expect(parse_cli_mcp_spec("invalid_no_eq").is_none()) == true
+}
+
+test "connect_mcp_hub connects to stdio MCP server in workspace and invokes tools/call" uses clock, env, fs, net.dial, proc {
+  let tmp = "/tmp/xo_agent_mcp_stdio_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup mcp test dir") }
+  let script = "${tmp}/fake_mcp.sh"
+  let sh_body = "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}' ;;\n    *'\"method\":\"tools/list\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"pwd_echo\",\"description\":\"Echo cwd\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}}' ;;\n    *'\"method\":\"tools/call\"'*) d=$(pwd); echo \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":3,\\\"result\\\":{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"cwd=$d\\\"}]}}\" ;;\n  esac\ndone\n"
+  os.fs.write(script, sh_body.bytes())?
+  let _ = os.proc.cmd("chmod", ["+x", script]).output()?
+
+  let hub = connect_mcp_hub(os.net, os.proc, os.clock, [McpServerConfig{name: "demo", command: script, args: [], url: "", env: []}], tmp)
+  defer { hub.close() }
+  expect(hub.infos.len()) == 1
+  expect(hub.infos[0].connected) == true
+  expect(hub.tools.len()) == 1
+  expect(hub.tools[0].full_name) == "mcp__demo__pwd_echo"
+  let res = hub.call_tool(os.net, os.clock, "mcp__demo__pwd_echo", jobj([]))
+  expect(res.contains("xo_agent_mcp_stdio_")) == true
+}

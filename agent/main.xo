@@ -11,31 +11,124 @@ use std/json
 use std/path
 
 fn usage(os: Os) uses stdio {
-  os.stdio.println("xo-agent: native Xo agent daemon & harness")
+  os.stdio.println("xo-agent: general-purpose multi-turn coding agent harness & daemon")
   os.stdio.println("Usage:")
-  os.stdio.println("  xo-agent daemon [--addr 127.0.0.1:7780] [--llm URL] [--api anthropic|openai] [--model qwen3] [--effort STR] [--xo BIN] [--state DIR]")
-  os.stdio.println("  xo-agent run [--workspace DIR] [--llm URL] [--api anthropic|openai] [--model qwen3] [--effort STR] [--max-turns 24] [--xo BIN] <prompt>")
+  os.stdio.println("  xo-agent chat [--workspace DIR] [--session ID] [--llm URL] [--api anthropic|openai] [--model qwen4] [--effort STR] [--mcp NAME=CMD] [--max-turns 64]")
+  os.stdio.println("  xo-agent run [--workspace DIR] [--session ID] [--llm URL] [--api anthropic|openai] [--model qwen4] [--effort STR] [--mcp NAME=CMD] [--max-turns 64] <prompt>")
+  os.stdio.println("  xo-agent daemon [--addr 127.0.0.1:7780] [--llm URL] [--api anthropic|openai] [--model qwen4] [--effort STR] [--state DIR]")
   os.stdio.println("  xo-agent ask [--daemon http://127.0.0.1:7780] [--workspace DIR] [--session ID] <prompt>")
   os.stdio.println("  xo-agent sessions [--daemon http://127.0.0.1:7780]")
-  os.stdio.println("  xo-agent bench-swe --data FILE --out FILE [--llm URL] [--api anthropic|openai] [--model qwen3] [--effort STR] [--max-turns 20] [--xo BIN] [--limit N]")
+  os.stdio.println("  xo-agent bench-swe --data FILE --out FILE [--llm URL] [--api anthropic|openai] [--model qwen4] [--effort STR] [--max-turns 20] [--xo BIN] [--limit N]")
 }
 
 fn flag_val(args: List[Str], i: Int) -> Str {
   if i + 1 < args.len() { args[i + 1] } else { "" }
 }
 
-fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio) {
+/// Parse `--mcp name=cmd arg1 arg2` into an `McpServerConfig`.
+pub fn parse_cli_mcp_spec(spec: Str) -> McpServerConfig? {
+  let tr = spec.trim()
+  match tr.find("=") {
+    Some(eq) => {
+      let name = tr[0..eq].trim()
+      let rhs = tr[eq + 1..tr.len()].trim()
+      if name == "" || rhs == "" {
+        return None
+      }
+      if rhs.starts_with("http://") || rhs.starts_with("https://") {
+        return Some(McpServerConfig{name: name, command: "", args: [], url: rhs, env: []})
+      }
+      var toks: List[Str] = []
+      for p in rhs.split(" ") {
+        let pt = p.trim()
+        if pt != "" {
+          toks.push(pt)
+        }
+      }
+      if toks.is_empty() {
+        return None
+      }
+      let cmd = toks[0]
+      let cargs = if toks.len() > 1 { toks[1..toks.len()] } else { [] }
+      Some(McpServerConfig{name: name, command: cmd, args: cargs, url: "", env: []})
+    }
+    None => None
+  }
+}
+
+fn print_live_events(os: Os, evs: List[TurnEvent], var cursor: Int) uses stdio {
+  for ev in evs {
+    if ev.seq > cursor {
+      cursor = ev.seq
+    }
+    if ev.kind == "tool_start" || ev.kind == "tool_done" || ev.kind == "loop_warning" || ev.kind == "compacted" || ev.kind == "rolled_history" || ev.kind == "error" {
+      os.stdio.eprintln("[t${ev.turn} ${ev.kind}] ${ev.message}")
+    }
+  }
+}
+
+fn run_turn_live(
+  os: Os,
+  st: Store,
+  sid: Str,
+  prompt: Str,
+  cfg: AgentConfig,
+  mcp: McpHub,
+) -> RunOutcome uses (clock, fs, net.dial, proc, stdio) {
+  var init_seq = 0
+  match st.events_after(sid, 0) {
+    Some((evs, _)) => {
+      for ev in evs {
+        if ev.seq > init_seq {
+          init_seq = ev.seq
+        }
+      }
+    }
+    None => {}
+  }
+  let done = Atomic.new(false)
+  var out = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, canceled: false, error: ""}
+  scope sc {
+    sc.spawn(fn() {
+      var cursor = init_seq
+      while !done.get() {
+        match st.events_after(sid, cursor) {
+          Some((evs, _)) => print_live_events(os, evs, cursor)
+          None => {}
+        }
+        os.clock.sleep(120ms)
+      }
+      match st.events_after(sid, cursor) {
+        Some((evs, _)) => print_live_events(os, evs, cursor)
+        None => {}
+      }
+    })
+    out = run_session_turn(os, st, sid, prompt, cfg.xo_bin, cfg, mcp)
+    done.set(true)
+  }
+  out
+}
+
+fn parse_common_cli_flags(
+  os: Os,
+  args: List[Str],
+) -> (AgentConfig, Str, Str, List[McpServerConfig], List[Str]) uses env {
   var cfg = AgentConfig{}
   if (os.env.get("XO_AGENT_TRUST_WORKSPACE_MCP") ?? "") == "1" {
     cfg.trust_workspace_mcp = true
   }
   var workspace = "."
+  var session_id = ""
+  var cli_mcps: List[McpServerConfig] = []
   var prompt_parts: List[Str] = []
   var i = 0
   while i < args.len() {
     let a = args[i]
     if a == "--workspace" {
       workspace = flag_val(args, i)
+      i = i + 2
+    } else if a == "--session" {
+      session_id = flag_val(args, i)
       i = i + 2
     } else if a == "--llm" {
       cfg.llm_url = flag_val(args, i)
@@ -52,6 +145,9 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc,
     } else if a == "--fast" {
       cfg.effort = "none"
       i = i + 1
+    } else if a == "--temp" {
+      cfg.temp = Float.parse(flag_val(args, i)) ?? 0.0
+      i = i + 2
     } else if a == "--xo" {
       cfg.xo_bin = flag_val(args, i)
       i = i + 2
@@ -60,6 +156,12 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc,
       i = i + 2
     } else if a == "--skills-dir" {
       cfg.skills_dir = flag_val(args, i)
+      i = i + 2
+    } else if a == "--mcp" {
+      match parse_cli_mcp_spec(flag_val(args, i)) {
+        Some(mc) => cli_mcps.push(mc)
+        None => {}
+      }
       i = i + 2
     } else if a == "--tdd" {
       cfg.require_test_edit = true
@@ -77,6 +179,12 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc,
       i = i + 2
     } else if a == "--max-tokens" {
       cfg.max_tokens = Int.parse(flag_val(args, i)) ?? 8192
+      i = i + 2
+    } else if a == "--compact-budget" || a == "--compact-chars" {
+      cfg.compact_budget_chars = Int.parse(flag_val(args, i)) ?? 176000
+      i = i + 2
+    } else if a == "--bash-timeout" {
+      cfg.bash_timeout_s = Int.parse(flag_val(args, i)) ?? 60
       i = i + 2
     } else if a == "--read-lines" {
       cfg.read_max_lines = Int.parse(flag_val(args, i)) ?? 800
@@ -105,6 +213,9 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc,
     } else if a == "--strict-tools" {
       cfg.strict_tools = true
       i = i + 1
+    } else if a == "--no-cache" {
+      cfg.prompt_caching = false
+      i = i + 1
     } else if a == "--no-sandbox" {
       cfg.sandbox_bash = false
       i = i + 1
@@ -116,6 +227,32 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc,
       i = i + 1
     }
   }
+  (cfg, workspace, session_id, cli_mcps, prompt_parts)
+}
+
+fn connect_all_mcps(
+  os: Os,
+  workspace: Str,
+  cfg: AgentConfig,
+  cli_mcps: List[McpServerConfig],
+) -> McpHub uses (clock, fs.read, net.dial, proc, stdio) {
+  var mcp_cfgs = load_mcp_configs(os.fs, workspace, cfg.state_dir, cfg.trust_workspace_mcp)
+  for cm in cli_mcps {
+    mcp_cfgs.push(cm)
+  }
+  let hub = connect_mcp_hub(os.net, os.proc, os.clock, mcp_cfgs, workspace)
+  for info in hub.infos {
+    if info.connected {
+      os.stdio.eprintln("[mcp] ${info.name} (${info.transport}): ${info.tools} tools")
+    } else {
+      os.stdio.eprintln("[mcp] ${info.name} FAILED: ${info.error}")
+    }
+  }
+  hub
+}
+
+fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio) {
+  let (cfg, workspace, req_sid, cli_mcps, prompt_parts) = parse_common_cli_flags(os, args)
   let prompt = prompt_parts.join(" ").trim()
   if prompt == "" {
     os.stdio.eprintln("error: run requires a prompt")
@@ -125,30 +262,143 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc,
   defer {
     st.close()
   }
-  let mcp_cfgs = load_mcp_configs(os.fs, workspace, cfg.state_dir, cfg.trust_workspace_mcp)
-  let mcp = connect_mcp_hub(os.net, os.proc, os.clock, mcp_cfgs)
+  let mcp = connect_all_mcps(os, workspace, cfg, cli_mcps)
   defer {
     mcp.close()
   }
-  let sum = st.create_session(os.clock, workspace, cfg, "")
-  let out = run_session_turn(os, st, sum.id, prompt, cfg.xo_bin, cfg, mcp)
-  let evs = st.events_after(sum.id, 0)
-  match evs {
-    Some((list, _)) => {
-      for ev in list {
-        if ev.kind == "tool_start" || ev.kind == "loop_warning" || ev.kind == "compacted" || ev.kind == "error" {
-          os.stdio.eprintln("[t${ev.turn} ${ev.kind}] ${ev.message}")
-        }
+  let sid = if req_sid != "" {
+    match st.get_session(req_sid) {
+      Some(_) => req_sid
+      None => {
+        os.stdio.eprintln("error: session not found: ${req_sid}")
+        return 1
       }
     }
-    None => {}
+  } else {
+    st.create_session(os.clock, workspace, cfg, "").id
   }
+  let out = run_turn_live(os, st, sid, prompt, cfg, mcp)
   if out.error != "" {
     os.stdio.eprintln("error: ${out.error}")
     return 1
   }
   os.stdio.println(out.final_text)
-  os.stdio.eprintln("--- session=${sum.id} turns=${out.turns} tools=${out.tool_calls} in=${out.input_tokens}t out=${out.output_tokens}t ---")
+  os.stdio.eprintln("--- session=${sid} stopped=${out.stopped_by} turns=${out.turns} tools=${out.tool_calls} in=${out.input_tokens}t out=${out.output_tokens}t ---")
+  0
+}
+
+fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio) {
+  let (cfg, workspace, req_sid, cli_mcps, init_parts) = parse_common_cli_flags(os, args)
+  let st = open_store(os.net, os.fs, cfg.state_dir) ?? _ => new_store(cfg.state_dir)
+  defer {
+    st.close()
+  }
+  let mcp = connect_all_mcps(os, workspace, cfg, cli_mcps)
+  defer {
+    mcp.close()
+  }
+  let sid = if req_sid != "" {
+    match st.get_session(req_sid) {
+      Some(_) => {
+        os.stdio.eprintln("[chat] resumed session ${req_sid}")
+        req_sid
+      }
+      None => {
+        os.stdio.eprintln("error: session not found: ${req_sid}")
+        return 1
+      }
+    }
+  } else {
+    let s0 = st.create_session(os.clock, workspace, cfg, "")
+    os.stdio.eprintln("[chat] session=${s0.id} workspace=${workspace} model=${cfg.model} effort=${cfg.effort}")
+    os.stdio.eprintln("[chat] commands: /compact, /plan, /edit, /status, /quit")
+    s0.id
+  }
+
+  let init_prompt = init_parts.join(" ").trim()
+  if init_prompt != "" {
+    let out0 = run_turn_live(os, st, sid, init_prompt, cfg, mcp)
+    if out0.error != "" {
+      os.stdio.eprintln("error: ${out0.error}")
+    } else {
+      os.stdio.println(out0.final_text)
+    }
+    os.stdio.eprintln("--- stopped=${out0.stopped_by} turns=${out0.turns} tools=${out0.tool_calls} ---")
+  }
+
+  while true {
+    os.stdio.eprint("\n> ")
+    let line_opt = os.stdio.read_line() ?? _ => None
+    let raw_ln = match line_opt {
+      Some(s) => s.trim()
+      None => break
+    }
+    if raw_ln == "" {
+      continue
+    }
+    if raw_ln == "/quit" || raw_ln == "/exit" {
+      os.stdio.eprintln("[chat] saved session ${sid} (resume with --session ${sid})")
+      break
+    }
+    if raw_ln == "/plan" || raw_ln == "/edit" {
+      let ro = raw_ln == "/plan"
+      let _ = st.sessions.with(fn(var m) {
+        match m.get(sid) {
+          Some(s0) => {
+            var s = s0
+            s.read_only = ro
+            m.put(sid, s)
+          }
+          None => {}
+        }
+        0
+      })
+      os.stdio.eprintln(if ro { "[chat] switched to read-only /plan mode (mutating tools hidden)" } else { "[chat] switched to /edit mode (all tools enabled)" })
+      continue
+    }
+    if raw_ln == "/status" {
+      match st.get_session(sid) {
+        Some(s) => {
+          let chars = messages_char_len(s.messages)
+          let mode = if s.read_only { "plan(read-only)" } else { "edit" }
+          os.stdio.eprintln("[status] session=${s.id} mode=${mode} msgs=${s.messages.len()} (~${(chars + 3) / 4} tok) turns=${s.turns} tools=${s.tool_calls} mcp_tools=${mcp.tools.len()}")
+        }
+        None => os.stdio.eprintln("[status] session not found")
+      }
+      continue
+    }
+    if raw_ln == "/compact" {
+      match st.get_session(sid) {
+        Some(s0) => {
+          let before_c = messages_char_len(s0.messages)
+          os.stdio.eprintln("[compact] summarizing ${s0.messages.len()} messages (~${(before_c + 3) / 4} tok)...")
+          match summarize_session_for_compact(os.net, cfg, s0.messages, s0.scratchpad, s0.todos) {
+            Ok(summary) => {
+              var s = s0
+              apply_semantic_compaction(s, summary)
+              let snap = st.save_session_preserving_events(sid, s)
+              let after_c = messages_char_len(snap.messages)
+              os.stdio.eprintln("[compact] compacted ~${(before_c + 3) / 4} tok -> ~${(after_c + 3) / 4} tok")
+            }
+            Err(e) => os.stdio.eprintln("[compact] failed: ${e}")
+          }
+        }
+        None => os.stdio.eprintln("[compact] session not found")
+      }
+      continue
+    }
+    let out = run_turn_live(os, st, sid, raw_ln, cfg, mcp)
+    if out.error != "" {
+      os.stdio.eprintln("error: ${out.error}")
+    } else {
+      os.stdio.println(out.final_text)
+    }
+    if out.stopped_by == "max_turns" {
+      os.stdio.eprintln("[chat] hit max_turns (${cfg.max_turns}) — type 'continue' or a steering instruction")
+    } else {
+      os.stdio.eprintln("--- stopped=${out.stopped_by} turns=${out.turns} tools=${out.tool_calls} in=${out.input_tokens}t out=${out.output_tokens}t ---")
+    }
+  }
   0
 }
 
@@ -484,7 +734,7 @@ struct CandRunData {
 }
 
 fn cmd_bench_swe(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio) {
-  var cfg = AgentConfig{effort: "high", max_turns: 64, max_tokens: 8192, tool_profile: "coding", verify_xo: true, require_edit: true, require_test_edit: false, inject_symbol_map: true, escalate_thinking: true, compact_budget_chars: 176000, roll_max_msgs: 140, read_max_lines: 800, read_max_bytes: 46080, grep_max_bytes: 46080, bash_max_bytes: 46080}
+  var cfg = AgentConfig{effort: "high", max_turns: 64, max_tokens: 8192, xo_bin: "xo", tool_profile: "coding", verify_xo: true, auto_check_on_edit: true, require_edit: true, require_test_edit: false, inject_symbol_map: true, escalate_thinking: true, compact_budget_chars: 176000, roll_max_msgs: 140, read_max_lines: 800, read_max_bytes: 46080, grep_max_bytes: 46080, bash_max_bytes: 46080}
   var data_path = ""
   var out_path = ""
   var traj_path = ""
@@ -1065,6 +1315,9 @@ fn dispatch_cli(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc,
         return 1
       }
     }
+  }
+  if sub == "chat" {
+    return cmd_chat(os, rest)
   }
   if sub == "run" {
     return cmd_run(os, rest)

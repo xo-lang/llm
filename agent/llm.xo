@@ -41,8 +41,83 @@ fn msgs_with_turn_reminder(msgs: List[ChatMsg], turn_reminder: Str) -> List[json
   msg_vals
 }
 
+fn ephemeral_cache_control() -> json.Value {
+  jobj([("type", jstr("ephemeral"))])
+}
+
+fn with_cache_control_obj(v: json.Value) -> json.Value {
+  match v {
+    json.Value.Object(fs) => {
+      var out: List[(Str, json.Value)] = []
+      for (k, val) in fs {
+        if k != "cache_control" {
+          out.push((k, val))
+        }
+      }
+      out.push(("cache_control", ephemeral_cache_control()))
+      jobj(out)
+    }
+    other => other
+  }
+}
+
+fn mark_last_tool_cacheable(tools_v: json.Value) -> json.Value {
+  match tools_v {
+    json.Value.List(items) => {
+      if items.is_empty() {
+        return tools_v
+      }
+      var out: List[json.Value] = []
+      for (i, it) in items.indexed() {
+        if i == items.len() - 1 {
+          out.push(with_cache_control_obj(it))
+        } else {
+          out.push(it)
+        }
+      }
+      jlist(out)
+    }
+    other => other
+  }
+}
+
+fn mark_msg_cacheable(msg_v: json.Value) -> json.Value {
+  let role = get_str(msg_v, "role")
+  let content = msg_v.get("content") ?? jstr("")
+  let marked_content = match content {
+    json.Value.Str(txt) => jlist([
+      jobj([
+        ("type", jstr("text")),
+        ("text", jstr(txt)),
+        ("cache_control", ephemeral_cache_control()),
+      ]),
+    ])
+    json.Value.List(blocks) => {
+      if blocks.is_empty() {
+        content
+      } else {
+        var out: List[json.Value] = []
+        for (i, b) in blocks.indexed() {
+          if i == blocks.len() - 1 {
+            out.push(with_cache_control_obj(b))
+          } else {
+            out.push(b)
+          }
+        }
+        jlist(out)
+      }
+    }
+    other => other
+  }
+  jobj([
+    ("role", jstr(role)),
+    ("content", marked_content),
+  ])
+}
+
 /// Build the full Anthropic `/v1/messages` request JSON body with a stable
-/// KV-cacheable `system` prefix and dynamic `turn_reminder` on the latest turn.
+/// KV-cacheable `system` prefix, optional `cache_control: ephemeral` breakpoints,
+/// and dynamic `turn_reminder` on the latest turn.
 pub fn build_messages_payload_ext(
   cfg: AgentConfig,
   system_extra: Str,
@@ -56,12 +131,20 @@ pub fn build_messages_payload_ext(
   if system_extra != "" {
     sys = sys + "\n\n" + system_extra
   }
-  let msg_vals = msgs_with_turn_reminder(msgs, turn_reminder)
+  var msg_vals = msgs_with_turn_reminder(msgs, turn_reminder)
+  var tools_v = all_anthropic_tools(extra_mcp_tools, cfg.tool_profile)
+  if cfg.prompt_caching {
+    tools_v = mark_last_tool_cacheable(tools_v)
+    if msg_vals.len() >= 2 {
+      let bp = msg_vals.len() - 2
+      msg_vals[bp] = mark_msg_cacheable(msg_vals[bp])
+    }
+  }
   var fields: List[(Str, json.Value)] = [
     ("model", jstr(cfg.model)),
     ("system", jstr(sys)),
     ("messages", jlist(msg_vals)),
-    ("tools", all_anthropic_tools(extra_mcp_tools, cfg.tool_profile)),
+    ("tools", tools_v),
     ("max_tokens", jint(cfg.max_tokens)),
     ("temperature", json.Value.Num(cfg.temp)),
     ("seed", jint(seed)),
@@ -426,4 +509,34 @@ pub fn call_llm(
   } else {
     parse_messages_response(raw)
   }
+}
+
+/// Ask the configured LLM for a dense semantic handoff summary of the current session
+/// (used by `/compact` in interactive multi-turn sessions instead of blind clipping).
+pub fn summarize_session_for_compact(
+  net: Net,
+  cfg: AgentConfig,
+  msgs: List[ChatMsg],
+  sp: Scratchpad,
+  todos: List[TodoItem],
+) -> Str ! Str uses net.dial {
+  var scfg = cfg.clone_config()
+  scfg.max_tokens = 1536
+  scfg.temp = 0.0
+  scfg.effort = "none"
+  scfg.prompt_caching = false
+  var cmsgs: List[ChatMsg] = []
+  for m in msgs {
+    cmsgs.push(m)
+  }
+  let sp_txt = format_scratchpad(sp)
+  let td_txt = format_todos(todos)
+  let prompt = "Summarize this engineering session into a compact, factual handoff so work can continue seamlessly with zero lost context.\nInclude bullet sections for:\n1. Goal & constraints\n2. Files read and files modified (exact paths + key line ranges/symbols)\n3. Decisions made & bugs/pitfalls discovered\n4. Latest build/test status\n5. Exact next steps\nBe concise and preserve exact file paths, symbol names, and error messages.\n${sp_txt}\n${td_txt}"
+  cmsgs.push(ChatMsg{role: "user", content: jstr(prompt)})
+  let reply = call_llm(net, scfg, "You are summarizing a coding session for context compaction. Reply with plain markdown text only; do not call any tools.", "", cmsgs, cfg.seed + 999, [])?
+  let out = reply.text.trim()
+  if out == "" {
+    return Err("empty summary returned by LLM")
+  }
+  Ok(out)
 }
