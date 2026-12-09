@@ -225,6 +225,7 @@ pub struct Q4TrainModel {
   pub ple_host: Q4?
   // Activation checkpoints: h_ckpt[l] is H [T, hc, D] entering layer l (F32 or BF16 when bf16_ckpt=true); h_final is H after layer L-1
   pub bf16_ckpt: Bool
+  pub fast_sft: Bool
   pub s_h_cur: Int
   pub h_ckpt: List[Int]
   pub h_final: Int
@@ -365,12 +366,18 @@ pub struct Q4TrainModel {
   pub s_gnorm_sq: Int
 }
 
-fn q4_lin_fwd(fks: TrainFwdKernels, qks: TrainQ4Kernels, x: Int, w: Q4Weight, y: Int, t_len: Int, d_out: Int, d_in: Int, accum: Bool) uses ffi {
+fn q4_lin_fwd(fks: TrainFwdKernels, qks: TrainQ4Kernels, x: Int, w: Q4Weight, y: Int, t_len: Int, d_out: Int, d_in: Int, accum: Bool, fast_sft: Bool = false) uses ffi {
   let ps = [u(t_len), u(d_out), u(d_in), u(if accum { 1 } else { 0 })]
   match w {
     Q4Weight.F32(wb) => run_tile64(fks.linear_f32, [x, wb, y], t_len, d_out, ps)
     Q4Weight.BF16(wb) => run_tile64(fks.linear_bf16, [x, wb, y], t_len, d_out, ps)
-    Q4Weight.Q8(wb, sc, bi) => dispatch_fwd_q8(qks, x, wb, sc, bi, y, t_len, d_out, d_in, accum)
+    Q4Weight.Q8(wb, sc, bi) => {
+      if fast_sft {
+        dispatch_fwd_q8_f16(qks, x, wb, sc, bi, y, t_len, d_out, d_in, accum)
+      } else {
+        dispatch_fwd_q8(qks, x, wb, sc, bi, y, t_len, d_out, d_in, accum)
+      }
+    }
     Q4Weight.Q4(wb, sc, bi) => run_tile64(fks.linear_q4, [x, wb, sc, bi, y], t_len, d_out, ps)
     Q4Weight.Q5(wb, sc, bi) => dispatch_fwd_q5(qks, x, wb, sc, bi, y, t_len, d_out, d_in, accum)
     Q4Weight.Empty => {}
@@ -439,6 +446,7 @@ pub fn build_q4_train_model_ext(
   lm_chunk_cap: Int,
   moe_rank: Int,
   bf16_ckpt: Bool = false,
+  fast_sft: Bool = false,
 ) -> Q4TrainModel ! Str uses ffi {
   let fks = load_train_fwd_kernels()?
   let bks = load_train_bwd_kernels()?
@@ -489,6 +497,7 @@ pub fn build_q4_train_model_ext(
     layers: layers,
     ple_host: ple_host,
     bf16_ckpt: bf16_ckpt,
+    fast_sft: fast_sft,
     s_h_cur: s_h_cur,
     h_ckpt: h_ckpt,
     h_final: gpu_alloc_zero_f32(max_t * hc_dim)?,
@@ -704,9 +713,9 @@ fn (m: Q4TrainModel) encode_hc_fwd(
   let hc_dim = c.hc * c.hidden
   let rows = if has_inj { c.lowrank + c.hc } else { c.lowrank }
   dispatch_fwd_q4_grms(m.qks, h_in, hc_w.norm, b_norm, t_len, c.hidden, c.hc, c.eps)
-  q4_lin_fwd(m.fks, m.qks, b_norm, hc_w.down, b_raw, t_len, rows, hc_dim, false)
+  q4_lin_fwd(m.fks, m.qks, b_norm, hc_w.down, b_raw, t_len, rows, hc_dim, false, m.fast_sft)
   dispatch_fwd_q4_hc_down(m.qks, b_raw, b_low, b_inj, t_len, c.lowrank, rows, c.hc)
-  q4_lin_fwd(m.fks, m.qks, b_low, hc_w.up, b_up, t_len, hc_dim, c.lowrank, false)
+  q4_lin_fwd(m.fks, m.qks, b_low, hc_w.up, b_up, t_len, hc_dim, c.lowrank, false, m.fast_sft)
   dispatch_fwd_q4_hc_up(m.qks, b_up, b_norm, b_mixed, t_len, c.hidden, c.hc)
 }
 
@@ -731,8 +740,7 @@ fn (m: Q4TrainModel) encode_hc_bwd(
   dispatch_bwd_q4_hc_down(m.qks, b_raw, m.s_dlow, dinj, m.s_draw, t_len, c.lowrank, rows, c.hc)
   q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_draw, hc_w.down, m.s_dnorm, t_len, rows, hc_dim, true)
   if accum_dh {
-    dispatch_bwd_q4_grms(m.qks, h_in, hc_w.norm, m.s_dnorm, m.s_tmp_hc, t_len, c.hidden, c.hc, c.eps)
-    dispatch_vec_add_ip(m.fks, dh_dst, m.s_tmp_hc, t_len * hc_dim)
+    dispatch_bwd_q4_grms_add(m.qks, h_in, hc_w.norm, m.s_dnorm, dh_dst, t_len, c.hidden, c.hc, c.eps)
   } else {
     dispatch_bwd_q4_grms(m.qks, h_in, hc_w.norm, m.s_dnorm, dh_dst, t_len, c.hidden, c.hc, c.eps)
   }
@@ -754,17 +762,16 @@ fn (m: Q4TrainModel) encode_layer_fwd(l: Int, h_in: Int, h_out: Int, t_len: Int)
   // 1. Optional PLE block (Layer 1)
   var h_pre_attn = h_in
   if ly.has_ple {
-    q4_lin_fwd(m.fks, m.qks, m.s_ple_emb, ly.ple_k, m.s_ple_key, t_len, hc_dim, h, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_ple_emb, ly.ple_k, m.s_ple_key, t_len, hc_dim, h, false, m.fast_sft)
     q4_opt_lora_fwd(m.fks, m.bks, m.s_ple_emb, ly.l_pk, m.s_lora_h, m.s_ple_key, t_len)
-    q4_lin_fwd(m.fks, m.qks, m.s_ple_emb, ly.ple_v, m.s_ple_val, t_len, h, h, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_ple_emb, ly.ple_v, m.s_ple_val, t_len, h, h, false, m.fast_sft)
     q4_opt_lora_fwd(m.fks, m.bks, m.s_ple_emb, ly.l_pv, m.s_lora_h, m.s_ple_val, t_len)
     dispatch_fwd_q4_grms(m.qks, m.s_ple_key, ly.ple_nk, m.s_ple_keyn, t_len, h, hc, c.eps)
     dispatch_fwd_q4_grms(m.qks, h_in, ly.ple_nq, m.s_ple_qn, t_len, h, hc, c.eps)
     dispatch_fwd_q4_ple_gate(m.qks, m.s_ple_keyn, m.s_ple_qn, m.s_ple_val, m.s_ple_gated, t_len, h, hc)
     dispatch_fwd_q4_grms(m.qks, m.s_ple_gated, ly.ple_nc, m.s_ple_gnorm, t_len, h, hc, c.eps)
     dispatch_fwd_conv1d_silu(m.qks, m.s_ple_gnorm, ly.ple_conv, m.s_ple_cpre, m.s_ple_cout, t_len, hc_dim, 3)
-    dispatch_vec_add(m.fks, h_in, m.s_ple_gated, m.s_h_after_ple, t_len * hc_dim)
-    dispatch_vec_add_ip(m.fks, m.s_h_after_ple, m.s_ple_cout, t_len * hc_dim)
+    dispatch_fwd_q4_ple_res_add(m.qks, m.s_h_after_ple, h_in, m.s_ple_gated, m.s_ple_cout, t_len * hc_dim)
     h_pre_attn = m.s_h_after_ple
   }
 
@@ -773,47 +780,49 @@ fn (m: Q4TrainModel) encode_layer_fwd(l: Int, h_in: Int, h_out: Int, t_len: Int)
 
   // 3. Gated DeltaNet OR QSA Gated Attention
   if ly.linear {
-    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.qkv, m.s_qkv, t_len, cdim, h, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.qkv, m.s_qkv, t_len, cdim, h, false, m.fast_sft)
     q4_opt_lora_fwd(m.fks, m.bks, m.s_x, ly.l_qkv, m.s_lora_h, m.s_qkv, t_len)
-    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.z, m.s_z, t_len, vdim, h, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.z, m.s_z, t_len, vdim, h, false, m.fast_sft)
     q4_opt_lora_fwd(m.fks, m.bks, m.s_x, ly.l_z, m.s_lora_h, m.s_z, t_len)
-    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.a, m.s_a, t_len, c.hv, h, false)
-    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.b, m.s_b, t_len, c.hv, h, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.a, m.s_a, t_len, c.hv, h, false, m.fast_sft)
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.b, m.s_b, t_len, c.hv, h, false, m.fast_sft)
     dispatch_fwd_conv1d_silu(m.qks, m.s_qkv, ly.conv, m.s_conv_pre, m.s_c, t_len, cdim, 1)
     dispatch_fwd_qk_l2(m.qks, m.s_c, m.s_qn, m.s_kn, t_len, c.hk, c.dk, cdim, 0.000001)
     run_plain(m.qks.fwd_slice_v, [m.s_c, m.s_v_dn], t_len * vdim, [u(t_len), u(cdim), u(2 * c.hk * c.dk), u(vdim)])
     dispatch_fwd_deltanet(m.qks, m.s_qn, m.s_kn, m.s_v_dn, m.s_a, m.s_b, ly.alog, ly.dtb, m.s_delta_ckpt, m.s_delta_y, t_len, c.hk, c.hv, c.dk, c.dv, c.delta_chunk)
     dispatch_fwd_gnorm_gated(m.qks, m.s_delta_y, m.s_z, ly.gn, m.s_delta_g, t_len * c.hv, c.dv, c.eps, true)
-    q4_lin_fwd(m.fks, m.qks, m.s_delta_g, ly.outp, m.s_o_attn, t_len, h, vdim, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_delta_g, ly.outp, m.s_o_attn, t_len, h, vdim, false, m.fast_sft)
     q4_opt_lora_fwd(m.fks, m.bks, m.s_delta_g, ly.l_outp, m.s_lora_h, m.s_o_attn, t_len)
   } else {
-    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.q, m.s_qraw, t_len, 2 * q_dim, h, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.q, m.s_qraw, t_len, 2 * q_dim, h, false, m.fast_sft)
     q4_opt_lora_fwd(m.fks, m.bks, m.s_x, ly.l_q, m.s_lora_h, m.s_qraw, t_len)
-    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.k, m.s_kpre, t_len, kv_dim, h, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.k, m.s_kpre, t_len, kv_dim, h, false, m.fast_sft)
     q4_opt_lora_fwd(m.fks, m.bks, m.s_x, ly.l_k, m.s_lora_h, m.s_kpre, t_len)
-    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.v, m.s_vatt, t_len, kv_dim, h, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_x, ly.v, m.s_vatt, t_len, kv_dim, h, false, m.fast_sft)
     q4_opt_lora_fwd(m.fks, m.bks, m.s_x, ly.l_v, m.s_lora_h, m.s_vatt, t_len)
     run_plain(m.qks.fwd_split_qg, [m.s_qraw, m.s_qpre, m.s_qgate], t_len * q_dim, [u(t_len), u(c.heads), u(c.hd)])
     dispatch_fwd_rmsnorm(m.fks, m.s_qpre, ly.qn, m.s_qnorm, t_len * c.heads, c.hd, c.eps, false)
     dispatch_fwd_rmsnorm(m.fks, m.s_kpre, ly.kn, m.s_knorm, t_len * c.kvh, c.hd, c.eps, false)
     dispatch_fwd_rope(m.fks, m.s_qnorm, m.s_qrot, t_len, c.heads, c.hd, c.rot, c.theta)
     dispatch_fwd_rope(m.fks, m.s_knorm, m.s_krot, t_len, c.kvh, c.hd, c.rot, c.theta)
-    dispatch_fwd_attn(m.fks, m.s_qrot, m.s_krot, m.s_vatt, m.s_att, t_len, c.heads, c.kvh, c.hd, attn_scale)
+    if m.fast_sft {
+      dispatch_fwd_q4_attn(m.qks, m.fks, m.s_qrot, m.s_krot, m.s_vatt, m.s_att, m.s_lse, t_len, c.heads, c.kvh, c.hd, attn_scale, true)
+    } else {
+      dispatch_fwd_attn(m.fks, m.s_qrot, m.s_krot, m.s_vatt, m.s_att, t_len, c.heads, c.kvh, c.hd, attn_scale)
+    }
     run_plain(m.qks.fwd_sig_mul, [m.s_att, m.s_qgate, m.s_att_gated], t_len * q_dim, [u(t_len * q_dim)])
-    q4_lin_fwd(m.fks, m.qks, m.s_att_gated, ly.o, m.s_o_attn, t_len, h, q_dim, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_att_gated, ly.o, m.s_o_attn, t_len, h, q_dim, false, m.fast_sft)
     q4_opt_lora_fwd(m.fks, m.bks, m.s_att_gated, ly.l_o, m.s_lora_h, m.s_o_attn, t_len)
   }
 
-  // Copy h_pre_attn -> s_h_after_attn, then inject s_o_attn * s_hc_inj
-  dispatch_vec_zero(m.qks, m.s_h_after_attn, t_len * hc_dim)
-  dispatch_vec_add_ip(m.fks, m.s_h_after_attn, h_pre_attn, t_len * hc_dim)
-  run_plain(m.qks.fwd_inject, [m.s_h_after_attn, m.s_o_attn, m.s_hc_inj], t_len * hc_dim, [u(t_len), u(h), u(hc)])
+  // Fused out-of-place inject: s_h_after_attn = h_pre_attn + s_o_attn * s_hc_inj
+  dispatch_fwd_q4_inject_add(m.qks, m.s_h_after_attn, h_pre_attn, m.s_o_attn, m.s_hc_inj, t_len, h, hc)
 
   // 4. MLP hyper-connection mix
   m.encode_hc_fwd(ly.mhc, m.s_h_after_attn, m.s_mhc_norm, m.s_mhc_raw, m.s_mhc_low, m.s_mhc_inj, m.s_mhc_up, m.s_xm, t_len, true)
 
-  // 5. Top-K Sparse MoE + Gated Shared Expert
-  q4_lin_fwd(m.fks, m.qks, m.s_xm, ly.gate, m.s_rsc, t_len, c.experts, h, false)
+  // 5. Top-K Sparse MoE + Gated Shared Expert (router ALWAYS exact BF16/FP32)
+  q4_lin_fwd(m.fks, m.qks, m.s_xm, ly.gate, m.s_rsc, t_len, c.experts, h, false, false)
   run_simd1d(m.qks.fwd_topk_soft, [m.s_rsc, m.s_seli, m.s_selw], t_len, [u(t_len), u(c.experts), u(c.top_k)])
   match ly.moe {
     Q4TrainMoE.F32(eg, eu, ed) => {
@@ -821,9 +830,21 @@ fn (m: Q4TrainModel) encode_layer_fwd(l: Int, h_in: Int, h_out: Int, t_len: Int)
       run_plain(m.qks.fwd_moe_dn_f32, [m.s_mm, ed, m.s_seli, m.s_mpart], t_len * c.top_k * h, [u(t_len), u(h), u(c.inter), u(c.top_k)])
     }
     Q4TrainMoE.Q45(eg, eu, ed) => {
+      let use_m32 = t_len * c.top_k <= 24 * c.experts
       let _mg0 = mg.xg_add(m.qks.moe_group, view_of([m.s_seli, m.s_xoff, m.s_xcnt, m.s_xslot]), 256, 1, 256, view_of([u(c.experts), u(t_len * c.top_k)]))
-      let _mg1 = mg.xg_add(m.qks.fwd_moe_gu_q4, view_of([m.s_xm, eg.w, eg.s, eg.b, eu.w, eu.s, eu.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_mg, m.s_mu, m.s_mm]), ((c.inter + 63) / 64) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
-      let _mg2 = mg.xg_add(m.qks.fwd_moe_dn_q5, view_of([m.s_mm, ed.w, ed.s, ed.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_mpart]), ((h + 63) / 64) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
+      let gu_k = if m.fast_sft {
+        if use_m32 { m.qks.fwd_moe_gu_q4_f16_m32 } else { m.qks.fwd_moe_gu_q4_f16 }
+      } else {
+        m.qks.fwd_moe_gu_q4
+      }
+      let gu_gx = if m.fast_sft { ((c.inter + 31) / 32) * 128 } else { ((c.inter + 63) / 64) * 128 }
+      let _mg1 = mg.xg_add(gu_k, view_of([m.s_xm, eg.w, eg.s, eg.b, eu.w, eu.s, eu.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_mg, m.s_mu, m.s_mm]), gu_gx, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
+      let dn_k = if m.fast_sft {
+        if use_m32 { m.qks.fwd_moe_dn_q5_f16_m32 } else { m.qks.fwd_moe_dn_q5_f16 }
+      } else {
+        m.qks.fwd_moe_dn_q5
+      }
+      let _mg2 = mg.xg_add(dn_k, view_of([m.s_mm, ed.w, ed.s, ed.b, m.s_xoff, m.s_xcnt, m.s_xslot, m.s_mpart]), ((h + 63) / 64) * 128, c.experts, 128, view_of([u(t_len), u(h), u(c.inter), u(c.top_k)]))
     }
   }
   match ly.l_moe_dn {
@@ -837,21 +858,18 @@ fn (m: Q4TrainModel) encode_layer_fwd(l: Int, h_in: Int, h_out: Int, t_len: Int)
   run_plain(m.qks.fwd_moe_red, [m.s_mpart, m.s_selw, m.s_moe_out], t_len * h, [u(t_len), u(h), u(c.top_k)])
 
   // Shared expert (+ LoRA)
-  q4_lin_fwd(m.fks, m.qks, m.s_xm, ly.sgp, m.s_sgg, t_len, c.sinter, h, false)
+  q4_lin_fwd(m.fks, m.qks, m.s_xm, ly.sgp, m.s_sgg, t_len, c.sinter, h, false, m.fast_sft)
   dispatch_fwd_lora_add(m.fks, m.bks, m.s_xm, ly.l_sgp, m.s_lora_h, m.s_sgg, t_len)
-  q4_lin_fwd(m.fks, m.qks, m.s_xm, ly.sup, m.s_sgu, t_len, c.sinter, h, false)
+  q4_lin_fwd(m.fks, m.qks, m.s_xm, ly.sup, m.s_sgu, t_len, c.sinter, h, false, m.fast_sft)
   dispatch_fwd_lora_add(m.fks, m.bks, m.s_xm, ly.l_sup, m.s_lora_h, m.s_sgu, t_len)
   dispatch_fwd_swiglu(m.fks, m.s_sgg, m.s_sgu, m.s_sff, t_len * c.sinter)
-  q4_lin_fwd(m.fks, m.qks, m.s_sff, ly.sdp, m.s_sh_down, t_len, h, c.sinter, false)
+  q4_lin_fwd(m.fks, m.qks, m.s_sff, ly.sdp, m.s_sh_down, t_len, h, c.sinter, false, m.fast_sft)
   dispatch_fwd_lora_add(m.fks, m.bks, m.s_sff, ly.l_sdp, m.s_lora_h, m.s_sh_down, t_len)
-  q4_lin_fwd(m.fks, m.qks, m.s_xm, ly.sg, m.s_sg1, t_len, 1, h, false)
+  q4_lin_fwd(m.fks, m.qks, m.s_xm, ly.sg, m.s_sg1, t_len, 1, h, false, m.fast_sft)
   run_plain(m.qks.fwd_sh_gate, [m.s_sh_down, m.s_sg1, m.s_sh_out], t_len * h, [u(t_len), u(h)])
-  dispatch_vec_add(m.fks, m.s_moe_out, m.s_sh_out, m.s_tot_mlp, t_len * h)
 
-  // Output H_out = s_h_after_attn + inject(tot_mlp, mhc_inj)
-  dispatch_vec_zero(m.qks, h_out, t_len * hc_dim)
-  dispatch_vec_add_ip(m.fks, h_out, m.s_h_after_attn, t_len * hc_dim)
-  run_plain(m.qks.fwd_inject, [h_out, m.s_tot_mlp, m.s_mhc_inj], t_len * hc_dim, [u(t_len), u(h), u(hc)])
+  // Fused MoE+shared sum and HC inject -> s_tot_mlp + h_out
+  dispatch_fwd_q4_sum_inject(m.qks, h_out, m.s_h_after_attn, m.s_moe_out, m.s_sh_out, m.s_tot_mlp, m.s_mhc_inj, t_len, h, hc)
 }
 
 fn (m: Q4TrainModel) encode_body_fwd(t_len: Int) uses ffi {
@@ -932,7 +950,6 @@ fn (m: Q4TrainModel) encode_body_bwd(t_len: Int) uses ffi {
 
     // Frozen Top-K MoE backward (router + active K experts) -> += s_dx
     run_simd1d(m.qks.bwd_moe_dselw, [m.s_mpart, m.s_dtot, m.s_dselw], t_len * c.top_k, [u(t_len), u(h), u(c.top_k)])
-    dispatch_vec_zero(m.qks, m.s_drsc, t_len * c.experts)
     dispatch_bwd_q4_topk_softmax(m.qks, m.s_seli, m.s_selw, m.s_dselw, m.s_drsc, t_len, c.experts, c.top_k)
     q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_drsc, ly.gate, m.s_dx, t_len, c.experts, h, true)
     match ly.moe {
@@ -978,10 +995,7 @@ fn (m: Q4TrainModel) encode_body_bwd(t_len: Int) uses ffi {
       q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dtot, ly.outp, m.s_dg_dn, t_len, h, vdim, false)
       q4_opt_lora_bwd(m.bks, m.s_delta_g, m.s_dtot, ly.l_outp, m.s_lora_h, m.s_lora_dh, m.s_dg_dn, t_len)
       dispatch_bwd_gnorm_gated(m.qks, m.s_delta_y, m.s_z, ly.gn, m.s_dg_dn, m.s_dy_dn, m.s_dz_dn, t_len * c.hv, c.dv, c.eps, true)
-      dispatch_vec_zero(m.qks, m.s_dqn, t_len * c.hk * c.dk)
-      dispatch_vec_zero(m.qks, m.s_dkn, t_len * c.hk * c.dk)
-      dispatch_vec_zero(m.qks, m.s_da, t_len * c.hv)
-      dispatch_vec_zero(m.qks, m.s_db, t_len * c.hv)
+      dispatch_vec_zero_4(m.qks, m.s_dqn, t_len * c.hk * c.dk, m.s_dkn, t_len * c.hk * c.dk, m.s_da, t_len * c.hv, m.s_db, t_len * c.hv)
       dispatch_bwd_deltanet(m.qks, m.s_qn, m.s_kn, m.s_v_dn, m.s_a, m.s_b, ly.alog, ly.dtb, m.s_delta_ckpt, m.s_dy_dn, m.s_delta_chunk, m.s_dqn, m.s_dkn, m.s_dv_dn, m.s_da, m.s_db, t_len, c.hk, c.hv, c.dk, c.dv, c.delta_chunk)
       dispatch_bwd_qk_l2(m.qks, m.s_c, m.s_dqn, m.s_dkn, m.s_dc, t_len, c.hk, c.dk, cdim, 0.000001)
       run_plain(m.qks.bwd_scatter_v, [m.s_dv_dn, m.s_dc], t_len * vdim, [u(t_len), u(cdim), u(2 * c.hk * c.dk), u(vdim)])
@@ -996,7 +1010,11 @@ fn (m: Q4TrainModel) encode_body_bwd(t_len: Int) uses ffi {
       q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dtot, ly.o, m.s_datt_g, t_len, h, q_dim, false)
       q4_opt_lora_bwd(m.bks, m.s_att_gated, m.s_dtot, ly.l_o, m.s_lora_h, m.s_lora_dh, m.s_datt_g, t_len)
       dispatch_bwd_q4_sig_mul(m.qks, m.s_att, m.s_qgate, m.s_datt_g, m.s_datt, m.s_dqgate, t_len * q_dim)
-      dispatch_bwd_attn(m.bks, m.s_qrot, m.s_krot, m.s_vatt, m.s_att, m.s_datt, m.s_dqrot, m.s_dkrot, m.s_dvatt, m.s_dvec, m.s_lse, t_len, c.heads, c.kvh, c.hd, attn_scale)
+      if m.fast_sft {
+        dispatch_bwd_q4_attn(m.qks, m.bks, m.s_qrot, m.s_krot, m.s_vatt, m.s_att, m.s_datt, m.s_dqrot, m.s_dkrot, m.s_dvatt, m.s_dvec, m.s_lse, t_len, c.heads, c.kvh, c.hd, attn_scale, true)
+      } else {
+        dispatch_bwd_attn(m.bks, m.s_qrot, m.s_krot, m.s_vatt, m.s_att, m.s_datt, m.s_dqrot, m.s_dkrot, m.s_dvatt, m.s_dvec, m.s_lse, t_len, c.heads, c.kvh, c.hd, attn_scale)
+      }
       dispatch_bwd_rope(m.bks, m.s_dqrot, m.s_dqnorm, t_len, c.heads, c.hd, c.rot, c.theta)
       dispatch_bwd_rope(m.bks, m.s_dkrot, m.s_dknorm, t_len, c.kvh, c.hd, c.rot, c.theta)
       dispatch_bwd_rmsnorm(m.bks, m.s_qpre, ly.qn, m.s_dqnorm, m.s_dqpre, t_len * c.heads, c.hd, c.eps, false)
@@ -1023,8 +1041,7 @@ fn (m: Q4TrainModel) encode_body_bwd(t_len: Int) uses ffi {
       dispatch_bwd_q4_grms(m.qks, m.s_ple_key, ly.ple_nk, m.s_dple_keyn, m.s_dple_key, t_len, h, hc, c.eps)
       q4_opt_lora_bwd(m.bks, m.s_ple_emb, m.s_dple_key, ly.l_pk, m.s_lora_h, m.s_lora_dh, m.s_tmp_h, t_len)
       q4_opt_lora_bwd(m.bks, m.s_ple_emb, m.s_dple_val, ly.l_pv, m.s_lora_h, m.s_lora_dh, m.s_tmp_h, t_len)
-      dispatch_bwd_q4_grms(m.qks, h_layer_in, ly.ple_nq, m.s_dple_qn, m.s_tmp_hc, t_len, h, hc, c.eps)
-      dispatch_vec_add_ip(m.fks, m.s_dh, m.s_tmp_hc, t_len * hc_dim)
+      dispatch_bwd_q4_grms_add(m.qks, h_layer_in, ly.ple_nq, m.s_dple_qn, m.s_dh, t_len, h, hc, c.eps)
     }
 
     l = l - 1
@@ -1129,7 +1146,7 @@ pub fn (m: Q4TrainModel) eval_sft_loss(ids: List[Int], targets: List[Int], mask:
     mg.xg_begin()
     m.encode_body_fwd(t_len)
     run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], m_cnt * h, [u(m_cnt), u(h)])
-    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, m_cnt, m.cfg.vocab, h, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, m_cnt, m.cfg.vocab, h, false, m.fast_sft)
     dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, m_cnt, m.cfg.vocab, inv_sup)
     if mg.xg_commit() < 0 { return Err("q4 eval_sft_loss: ${mg.xg_last_error()}") }
     let ls = gpu_read_f32(m.s_losses, m_cnt)
@@ -1151,7 +1168,7 @@ pub fn (m: Q4TrainModel) eval_sft_loss(ids: List[Int], targets: List[Int], mask:
     mg.xg_write_at(m.s_mask, 0, f32_to_bytes(sup_msk[c0..c1]))
     mg.xg_begin()
     run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], cl * h, [u(cl), u(h)])
-    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, cl, m.cfg.vocab, h, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, cl, m.cfg.vocab, h, false, m.fast_sft)
     dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, cl, m.cfg.vocab, inv_sup)
     if mg.xg_commit() < 0 { return Err("q4 eval_sft_loss chunk: ${mg.xg_last_error()}") }
     let ls = gpu_read_f32(m.s_losses, cl)
@@ -1188,7 +1205,7 @@ pub fn (m: Q4TrainModel) backward_sft(ids: List[Int], targets: List[Int], mask: 
     mg.xg_begin()
     m.encode_body_fwd(t_len)
     run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], m_cnt * h, [u(m_cnt), u(h)])
-    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, m_cnt, m.cfg.vocab, h, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, m_cnt, m.cfg.vocab, h, false, m.fast_sft)
     dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, m_cnt, m.cfg.vocab, inv_sup)
     q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dlogits, m.head, m.s_dx_sup, m_cnt, m.cfg.vocab, h, false)
     dispatch_vec_zero(m.qks, m.s_dx, t_len * h)
@@ -1215,7 +1232,7 @@ pub fn (m: Q4TrainModel) backward_sft(ids: List[Int], targets: List[Int], mask: 
     mg.xg_write_at(m.s_mask, 0, f32_to_bytes(sup_msk[c0..c1]))
     mg.xg_begin()
     run_plain(m.qks.gather_rows, [m.s_x, m.s_sup_idx, m.s_x_sup], cl * h, [u(cl), u(h)])
-    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, cl, m.cfg.vocab, h, false)
+    q4_lin_fwd(m.fks, m.qks, m.s_x_sup, m.head, m.s_logits, cl, m.cfg.vocab, h, false, m.fast_sft)
     dispatch_bwd_ce(m.bks, m.s_logits, m.s_targets, m.s_mask, m.s_dlogits, m.s_losses, cl, m.cfg.vocab, inv_sup)
     q4_lin_bwd_dx(m.fks, m.bks, m.qks, m.s_dlogits, m.head, m.s_dx_sup, cl, m.cfg.vocab, h, false)
     run_plain(m.qks.scatter_rows, [m.s_dx_sup, m.s_sup_idx, m.s_dx], cl * h, [u(cl), u(h)])
@@ -1508,6 +1525,7 @@ pub fn wrap_q4_for_training_ext(
   moe_rank: Int,
   moe_experts: List[List[Int]],
   bf16_ckpt: Bool = false,
+  fast_sft: Bool = false,
 ) -> Q4TrainModel ! Str uses ffi {
   let qks = load_train_q4_kernels()?
   let h = q4.hidden
@@ -1689,7 +1707,7 @@ pub fn wrap_q4_for_training_ext(
     tlayers.push(tly)
   }
 
-  build_q4_train_model_ext(cfg, max_t, rank, qp_to_q8(q4.emb), fhc, qp_to_q8(q4.head), tlayers, Some(q4), lm_chunk_cap, moe_rank, bf16_ckpt)
+  build_q4_train_model_ext(cfg, max_t, rank, qp_to_q8(q4.emb), fhc, qp_to_q8(q4.head), tlayers, Some(q4), lm_chunk_cap, moe_rank, bf16_ckpt, fast_sft)
 }
 
 pub fn wrap_q4_for_training(q4: Q4, max_t: Int, rank: Int, alpha: Float) -> Q4TrainModel ! Str uses ffi {
@@ -2037,13 +2055,14 @@ pub fn cmd_train_q4_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   let use_rslora = parse_flag(args, "--rslora", "0") == "1"
   let do_prof    = parse_flag(args, "--prof", "0") == "1"
   let bf16_ckpt  = parse_flag(args, "--bf16-ckpt", "0") == "1"
+  let fast_sft   = parse_flag(args, "--fast-sft", "0") == "1"
 
   if model_dir.len() == 0 || data_path.len() == 0 {
-    return Err("usage: metal train-q4-lora --model DIR --data JSONL --out DIR [--val-data JSONL --rank 32 --alpha 64 --moe-rank 0 --moe-sieve FILE --lm-chunk 512 --lr 3e-5 --lora-plus 8.0 --rslora 0 --steps 50 --grad-accum 4 --max-len 512]")
+    return Err("usage: metal train-q4-lora --model DIR --data JSONL --out DIR [--val-data JSONL --rank 32 --alpha 64 --moe-rank 0 --moe-sieve FILE --lm-chunk 512 --lr 3e-5 --lora-plus 8.0 --rslora 0 --fast-sft 0 --steps 50 --grad-accum 4 --max-len 512]")
   }
 
   let eff_alpha = if use_rslora { alpha * Float(rank).sqrt() } else { alpha }
-  stdio.eprintln("[metal train-q4-lora] loading Qwen4 model ${model_dir} (rank=${rank}, alpha=${alpha}, eff_scale=${(eff_alpha / Float(rank)).to_fixed(3)}, lora_plus=${lora_plus.to_fixed(1)}x, moe_rank=${moe_rank}, lm_chunk=${lm_chunk}, max_len=${max_len})...")
+  stdio.eprintln("[metal train-q4-lora] loading Qwen4 model ${model_dir} (rank=${rank}, alpha=${alpha}, eff_scale=${(eff_alpha / Float(rank)).to_fixed(3)}, lora_plus=${lora_plus.to_fixed(1)}x, moe_rank=${moe_rank}, lm_chunk=${lm_chunk}, fast_sft=${fast_sft}, max_len=${max_len})...")
   let q4 = load_q4(fs, model_dir, max_len)?
   var moe_experts: List[List[Int]] = []
   if moe_rank > 0 {
@@ -2052,7 +2071,7 @@ pub fn cmd_train_q4_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
     }
     moe_experts = load_moe_sieve_json(fs, moe_sieve, q4.layers.len(), q4.experts)?
   }
-  let m = wrap_q4_for_training_ext(q4, max_len, rank, eff_alpha, lm_chunk, moe_rank, moe_experts, bf16_ckpt)?
+  let m = wrap_q4_for_training_ext(q4, max_len, rank, eff_alpha, lm_chunk, moe_rank, moe_experts, bf16_ckpt, fast_sft)?
   if init_ad.len() > 0 {
     let n = load_q4_lora_safetensors(fs, init_ad, m.all_loras(), m.all_moe_loras())?
     stdio.eprintln("[metal train-q4-lora] loaded ${n} adapter tensors from ${init_ad}")

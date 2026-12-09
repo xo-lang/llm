@@ -670,3 +670,477 @@ test "GPU Dk=128 Dv=4 C=16 Gated DeltaNet fwd/bwd fast path matches exact finite
     expect(abs_f(got_dv[idx] - (op - om) / (2.0 * eps)) < 0.001) == true
   }
 }
+
+test "GPU Dk=128 Dv=8 C=8 multi-SG bwd_gated_deltanet_128 matches exact finite-difference gradients" {
+  let ks = load_train_q4_kernels()?
+  let t_len = 19
+  let hk = 1
+  let hv = 2
+  let dk = 128
+  let dv = 8
+  let csz = 8
+  let num_chunks = (t_len + csz - 1) / csz
+
+  let qn = det_floats(t_len * hk * dk, 1101, 0.11)
+  let kn = det_floats(t_len * hk * dk, 1102, 0.11)
+  let v  = det_floats(t_len * hv * dv, 1103, 0.30)
+  let a  = det_floats(t_len * hv, 1104, 0.35)
+  let b  = det_floats(t_len * hv, 1105, 0.45)
+  let alog = [-0.35, -0.2]
+  let dtb  = [0.1, -0.15]
+  let dy   = det_floats(t_len * hv * dv, 1106, 0.35)
+
+  let b_qn   = gpu_alloc_f32(qn)?
+  let b_kn   = gpu_alloc_f32(kn)?
+  let b_v    = gpu_alloc_f32(v)?
+  let b_a    = gpu_alloc_f32(a)?
+  let b_b    = gpu_alloc_f32(b)?
+  let b_alog = gpu_alloc_f32(alog)?
+  let b_dtb  = gpu_alloc_f32(dtb)?
+  let b_sck  = gpu_alloc_zero_f32(num_chunks * hv * dv * dk)?
+  let b_y    = gpu_alloc_zero_f32(t_len * hv * dv)?
+  let b_dy   = gpu_alloc_f32(dy)?
+  let b_sch  = gpu_alloc_zero_f32(hv * dv * csz * dk)?
+  let b_dq   = gpu_alloc_zero_f32(qn.len())?
+  let b_dk   = gpu_alloc_zero_f32(kn.len())?
+  let b_dv   = gpu_alloc_zero_f32(v.len())?
+  let b_da   = gpu_alloc_zero_f32(a.len())?
+  let b_db   = gpu_alloc_zero_f32(b.len())?
+
+  mg.xg_begin()
+  dispatch_fwd_deltanet(ks, b_qn, b_kn, b_v, b_a, b_b, b_alog, b_dtb, b_sck, b_y, t_len, hk, hv, dk, dv, csz)
+  dispatch_bwd_deltanet(ks, b_qn, b_kn, b_v, b_a, b_b, b_alog, b_dtb, b_sck, b_dy, b_sch, b_dq, b_dk, b_dv, b_da, b_db, t_len, hk, hv, dk, dv, csz)
+  expect(mg.xg_commit() >= 0) == true
+
+  let got_dq = gpu_read_f32(b_dq, qn.len())
+  let got_dk = gpu_read_f32(b_dk, kn.len())
+  let got_dv = gpu_read_f32(b_dv, v.len())
+  let got_da = gpu_read_f32(b_da, a.len())
+  let got_db = gpu_read_f32(b_db, b.len())
+
+  let eval_obj = fn() -> Float uses ffi {
+    mg.xg_begin()
+    dispatch_fwd_deltanet(ks, b_qn, b_kn, b_v, b_a, b_b, b_alog, b_dtb, b_sck, b_y, t_len, hk, hv, dk, dv, csz)
+    let _ = mg.xg_commit()
+    dot_list(gpu_read_f32(b_y, t_len * hv * dv), dy)
+  }
+  let eps = 0.002
+  for idx in [0, 63, 512, 1999] {
+    var qp = qn.clone(); qp[idx] = qp[idx] + eps
+    mg.xg_write_at(b_qn, 0, f32_to_bytes(qp)); let op = eval_obj()
+    var qm = qn.clone(); qm[idx] = qm[idx] - eps
+    mg.xg_write_at(b_qn, 0, f32_to_bytes(qm)); let om = eval_obj()
+    mg.xg_write_at(b_qn, 0, f32_to_bytes(qn))
+    expect(abs_f(got_dq[idx] - (op - om) / (2.0 * eps)) < 0.001) == true
+
+    var kp = kn.clone(); kp[idx] = kp[idx] + eps
+    mg.xg_write_at(b_kn, 0, f32_to_bytes(kp)); let kop = eval_obj()
+    var km = kn.clone(); km[idx] = km[idx] - eps
+    mg.xg_write_at(b_kn, 0, f32_to_bytes(km)); let kom = eval_obj()
+    mg.xg_write_at(b_kn, 0, f32_to_bytes(kn))
+    expect(abs_f(got_dk[idx] - (kop - kom) / (2.0 * eps)) < 0.001) == true
+  }
+  for idx in [0, 5, 18, 34] {
+    var ap = a.clone(); ap[idx] = ap[idx] + eps
+    mg.xg_write_at(b_a, 0, f32_to_bytes(ap)); let op = eval_obj()
+    var am = a.clone(); am[idx] = am[idx] - eps
+    mg.xg_write_at(b_a, 0, f32_to_bytes(am)); let om = eval_obj()
+    mg.xg_write_at(b_a, 0, f32_to_bytes(a))
+    expect(abs_f(got_da[idx] - (op - om) / (2.0 * eps)) < 0.001) == true
+
+    var bp = b.clone(); bp[idx] = bp[idx] + eps
+    mg.xg_write_at(b_b, 0, f32_to_bytes(bp)); let bop = eval_obj()
+    var bm = b.clone(); bm[idx] = bm[idx] - eps
+    mg.xg_write_at(b_b, 0, f32_to_bytes(bm)); let bom = eval_obj()
+    mg.xg_write_at(b_b, 0, f32_to_bytes(b))
+    expect(abs_f(got_db[idx] - (bop - bom) / (2.0 * eps)) < 0.001) == true
+  }
+  for idx in [0, 7, 130, 295] {
+    var vp = v.clone(); vp[idx] = vp[idx] + eps
+    mg.xg_write_at(b_v, 0, f32_to_bytes(vp)); let op = eval_obj()
+    var vm = v.clone(); vm[idx] = vm[idx] - eps
+    mg.xg_write_at(b_v, 0, f32_to_bytes(vm)); let om = eval_obj()
+    mg.xg_write_at(b_v, 0, f32_to_bytes(v))
+    expect(abs_f(got_dv[idx] - (op - om) / (2.0 * eps)) < 0.001) == true
+  }
+}
+
+test "GPU NAX GQA FlashAttention (f32 and f16, split_t=1 and 4) matches baseline attention and FD gradients" {
+  let ks = load_train_q4_kernels()?
+  let fks = load_train_fwd_kernels()?
+  let bks = load_train_bwd_kernels()?
+  let hq = 8
+  let hkv = 1
+  let hd = 256
+  let scale = 0.0625
+
+  // Test both T=13 (split_t=1, partial tile) and T=135 (split_t=4 multi-slice atomic reduction)
+  for t_len in [13, 135] {
+    let q   = det_floats(t_len * hq * hd, 1201 + t_len, 0.25)
+    let k   = det_floats(t_len * hkv * hd, 1202 + t_len, 0.25)
+    let v   = det_floats(t_len * hkv * hd, 1203 + t_len, 0.25)
+    let d_o = det_floats(t_len * hq * hd, 1204 + t_len, 0.25)
+
+    let bq = gpu_alloc_f32(q)?
+    let bk = gpu_alloc_f32(k)?
+    let bv = gpu_alloc_f32(v)?
+    let bdo = gpu_alloc_f32(d_o)?
+    let bo_ref = gpu_alloc_zero_f32(q.len())?
+    let bo_q4  = gpu_alloc_zero_f32(q.len())?
+    let bo_f16 = gpu_alloc_zero_f32(q.len())?
+    let bdq_ref = gpu_alloc_zero_f32(q.len())?
+    let bdk_ref = gpu_alloc_zero_f32(k.len())?
+    let bdv_ref = gpu_alloc_zero_f32(v.len())?
+    let bdq_q4  = gpu_alloc_zero_f32(q.len())?
+    let bdk_q4  = gpu_alloc_zero_f32(k.len())?
+    let bdv_q4  = gpu_alloc_zero_f32(v.len())?
+    let bdq_f16 = gpu_alloc_zero_f32(q.len())?
+    let bdk_f16 = gpu_alloc_zero_f32(k.len())?
+    let bdv_f16 = gpu_alloc_zero_f32(v.len())?
+    let bdvec = gpu_alloc_zero_f32(t_len * hq)?
+    let blse_ref = gpu_alloc_zero_f32(t_len * hq)?
+    let blse_q4  = gpu_alloc_zero_f32(t_len * hq)?
+    let blse_f16 = gpu_alloc_zero_f32(t_len * hq)?
+
+    mg.xg_begin()
+    dispatch_fwd_attn(fks, bq, bk, bv, bo_ref, t_len, hq, hkv, hd, scale)
+    dispatch_bwd_attn(bks, bq, bk, bv, bo_ref, bdo, bdq_ref, bdk_ref, bdv_ref, bdvec, blse_ref, t_len, hq, hkv, hd, scale)
+    dispatch_fwd_q4_attn(ks, fks, bq, bk, bv, bo_q4, blse_q4, t_len, hq, hkv, hd, scale, false)
+    dispatch_bwd_q4_attn(ks, bks, bq, bk, bv, bo_q4, bdo, bdq_q4, bdk_q4, bdv_q4, bdvec, blse_q4, t_len, hq, hkv, hd, scale, false)
+    dispatch_fwd_q4_attn(ks, fks, bq, bk, bv, bo_f16, blse_f16, t_len, hq, hkv, hd, scale, true)
+    dispatch_bwd_q4_attn(ks, bks, bq, bk, bv, bo_f16, bdo, bdq_f16, bdk_f16, bdv_f16, bdvec, blse_f16, t_len, hq, hkv, hd, scale, true)
+    expect(mg.xg_commit() >= 0) == true
+
+    let o_ref = gpu_read_f32(bo_ref, q.len())
+    let o_q4  = gpu_read_f32(bo_q4, q.len())
+    let o_f16 = gpu_read_f32(bo_f16, q.len())
+    expect(max_abs_diff(o_ref, o_q4) < 0.0002) == true
+    expect(max_abs_diff(o_ref, o_f16) < 0.003) == true
+
+    let dq_ref = gpu_read_f32(bdq_ref, q.len())
+    let dk_ref = gpu_read_f32(bdk_ref, k.len())
+    let dv_ref = gpu_read_f32(bdv_ref, v.len())
+    let dq_q4  = gpu_read_f32(bdq_q4, q.len())
+    let dk_q4  = gpu_read_f32(bdk_q4, k.len())
+    let dv_q4  = gpu_read_f32(bdv_q4, v.len())
+    let dq_f16 = gpu_read_f32(bdq_f16, q.len())
+    let dk_f16 = gpu_read_f32(bdk_f16, k.len())
+    let dv_f16 = gpu_read_f32(bdv_f16, v.len())
+
+    expect(max_abs_diff(dq_ref, dq_q4) < 0.0002) == true
+    expect(max_abs_diff(dk_ref, dk_q4) < 0.0005) == true
+    expect(max_abs_diff(dv_ref, dv_q4) < 0.0005) == true
+    expect(max_abs_diff(dq_ref, dq_f16) < 0.005) == true
+    expect(max_abs_diff(dk_ref, dk_f16) < 0.005) == true
+    expect(max_abs_diff(dv_ref, dv_f16) < 0.005) == true
+
+    // Direct finite-difference gradient verification for T=13 across dQ, dK, dV (<1e-3)
+    if t_len == 13 {
+      let eps = 0.002
+      let eval_obj = fn() -> Float uses ffi {
+        mg.xg_begin()
+        dispatch_fwd_q4_attn(ks, fks, bq, bk, bv, bo_q4, blse_q4, t_len, hq, hkv, hd, scale, false)
+        let _ = mg.xg_commit()
+        dot_list(gpu_read_f32(bo_q4, q.len()), d_o)
+      }
+      for idx in [0, 300, 5000] {
+        var qp = q.clone(); qp[idx] = qp[idx] + eps
+        mg.xg_write_at(bq, 0, f32_to_bytes(qp)); let op = eval_obj()
+        var qm = q.clone(); qm[idx] = qm[idx] - eps
+        mg.xg_write_at(bq, 0, f32_to_bytes(qm)); let om = eval_obj()
+        mg.xg_write_at(bq, 0, f32_to_bytes(q))
+        expect(abs_f(dq_q4[idx] - (op - om) / (2.0 * eps)) < 0.001) == true
+      }
+      for idx in [0, 255, 1600] {
+        var kp = k.clone(); kp[idx] = kp[idx] + eps
+        mg.xg_write_at(bk, 0, f32_to_bytes(kp)); let kop = eval_obj()
+        var km = k.clone(); km[idx] = km[idx] - eps
+        mg.xg_write_at(bk, 0, f32_to_bytes(km)); let kom = eval_obj()
+        mg.xg_write_at(bk, 0, f32_to_bytes(k))
+        expect(abs_f(dk_q4[idx] - (kop - kom) / (2.0 * eps)) < 0.001) == true
+
+        var vp = v.clone(); vp[idx] = vp[idx] + eps
+        mg.xg_write_at(bv, 0, f32_to_bytes(vp)); let vop = eval_obj()
+        var vm = v.clone(); vm[idx] = vm[idx] - eps
+        mg.xg_write_at(bv, 0, f32_to_bytes(vm)); let vom = eval_obj()
+        mg.xg_write_at(bv, 0, f32_to_bytes(v))
+        expect(abs_f(dv_q4[idx] - (vop - vom) / (2.0 * eps)) < 0.001) == true
+      }
+    }
+  }
+}
+
+test "GPU fast-SFT kernels (fwd_lin_q8_f16, fwd_moe_gu_q4_f16, inject_add, sum_inject, ple_res_add, grms_add, vec_zero_4) match FP32" {
+  let ks = load_train_q4_kernels()?
+  let fks = load_train_fwd_kernels()?
+
+  // 1. fwd_lin_q8_f16 vs fwd_lin_q8 (non-64-aligned M=67, N=65, K=128; accum=false & true)
+  let m = 67
+  let n = 65
+  let k = 128
+  var w8: List[Int] = []
+  var sc8: List[Int] = []
+  var bi8: List[Int] = []
+  for r in 0..n {
+    for _ in 0..(k / 4) { w8.push(((r * 13 + 7) & 0x3F3F3F3F) + 0x01020304) }
+    for g in 0..(k / 64) {
+      sc8.push(f32_to_bf16_u16(0.015 + Float((r + g) % 5) * 0.004))
+      bi8.push(f32_to_bf16_u16(-0.5 + Float((r * 3 + g) % 7) * 0.12))
+    }
+  }
+  let x8 = det_floats(m * k, 1301, 0.4)
+  let bx8 = gpu_alloc_f32(x8)?
+  let bw8 = gpu_alloc_u32(w8)?
+  let bs8 = gpu_alloc_u16(sc8)?
+  let bb8 = gpu_alloc_u16(bi8)?
+  let by_f32 = gpu_alloc_f32(det_floats(m * n, 1302, 0.25))?
+  let by_f16 = gpu_alloc_f32(gpu_read_f32(by_f32, m * n))?
+  mg.xg_begin()
+  dispatch_fwd_q8(ks, bx8, bw8, bs8, bb8, by_f32, m, n, k, false)
+  dispatch_fwd_q8_f16(ks, bx8, bw8, bs8, bb8, by_f16, m, n, k, false)
+  expect(mg.xg_commit() >= 0) == true
+  expect(max_abs_diff(gpu_read_f32(by_f32, m * n), gpu_read_f32(by_f16, m * n)) < 0.05) == true
+  mg.xg_begin()
+  dispatch_fwd_q8(ks, bx8, bw8, bs8, bb8, by_f32, m, n, k, true)
+  dispatch_fwd_q8_f16(ks, bx8, bw8, bs8, bb8, by_f16, m, n, k, true)
+  expect(mg.xg_commit() >= 0) == true
+  expect(max_abs_diff(gpu_read_f32(by_f32, m * n), gpu_read_f32(by_f16, m * n)) < 0.1) == true
+
+  // 2. stacked fwd_moe_gu_q4_f16 vs fwd_moe_gu_q4 (T=9, H=128, I=64, E=4, K=2)
+  let mt = 9
+  let mh = 128
+  let mi = 64
+  let me = 4
+  let mk = 2
+  let mtk = mt * mk
+  var egw: List[Int] = []
+  var euw: List[Int] = []
+  var egs: List[Int] = []
+  var egb: List[Int] = []
+  var eus: List[Int] = []
+  var eub: List[Int] = []
+  for r in 0..(me * mi) {
+    for c in 0..(mh / 8) {
+      egw.push(0x13579BDF ^ (r * 257 + c * 17))
+      euw.push(0x2468ACE0 ^ (r * 131 + c * 29))
+    }
+    for g in 0..(mh / 64) {
+      egs.push(f32_to_bf16_u16(0.05 + Float((r + g) % 3) * 0.02))
+      egb.push(f32_to_bf16_u16(-0.3 + Float(r % 5) * 0.1))
+      eus.push(f32_to_bf16_u16(0.06 + Float((r + g) % 4) * 0.015))
+      eub.push(f32_to_bf16_u16(-0.25 + Float(r % 6) * 0.08))
+    }
+  }
+  var sel_i: List[Int] = []
+  for t in 0..mt {
+    sel_i.push(t % me)
+    sel_i.push((t + 1) % me)
+  }
+  let bx_moe = gpu_alloc_f32(det_floats(mt * mh, 1310, 0.35))?
+  let b_egw = gpu_alloc_u32(egw)?
+  let b_egs = gpu_alloc_u16(egs)?
+  let b_egb = gpu_alloc_u16(egb)?
+  let b_euw = gpu_alloc_u32(euw)?
+  let b_eus = gpu_alloc_u16(eus)?
+  let b_eub = gpu_alloc_u16(eub)?
+  let b_si  = gpu_alloc_u32(sel_i)?
+  let b_xo  = gpu_alloc_u32(List.filled(me, 0))?
+  let b_xc  = gpu_alloc_u32(List.filled(me, 0))?
+  let b_xs  = gpu_alloc_u32(List.filled(mtk, 0))?
+  let bg_32 = gpu_alloc_zero_f32(mtk * mi)?
+  let bu_32 = gpu_alloc_zero_f32(mtk * mi)?
+  let bm_32 = gpu_alloc_zero_f32(mtk * mi)?
+  let bg_16 = gpu_alloc_zero_f32(mtk * mi)?
+  let bu_16 = gpu_alloc_zero_f32(mtk * mi)?
+  let bm_16 = gpu_alloc_zero_f32(mtk * mi)?
+  let bg_m32 = gpu_alloc_zero_f32(mtk * mi)?
+  let bu_m32 = gpu_alloc_zero_f32(mtk * mi)?
+  let bm_m32 = gpu_alloc_zero_f32(mtk * mi)?
+  mg.xg_begin()
+  let _gm = mg.xg_add(ks.moe_group, view_of([b_si, b_xo, b_xc, b_xs]), 256, 1, 256, view_of([u(me), u(mtk)]))
+  let _g32 = mg.xg_add(ks.fwd_moe_gu_q4, view_of([bx_moe, b_egw, b_egs, b_egb, b_euw, b_eus, b_eub, b_xo, b_xc, b_xs, bg_32, bu_32, bm_32]), ((mi + 63) / 64) * 128, me, 128, view_of([u(mt), u(mh), u(mi), u(mk)]))
+  let _g16 = mg.xg_add(ks.fwd_moe_gu_q4_f16, view_of([bx_moe, b_egw, b_egs, b_egb, b_euw, b_eus, b_eub, b_xo, b_xc, b_xs, bg_16, bu_16, bm_16]), ((mi + 31) / 32) * 128, me, 128, view_of([u(mt), u(mh), u(mi), u(mk)]))
+  let _g16m = mg.xg_add(ks.fwd_moe_gu_q4_f16_m32, view_of([bx_moe, b_egw, b_egs, b_egb, b_euw, b_eus, b_eub, b_xo, b_xc, b_xs, bg_m32, bu_m32, bm_m32]), ((mi + 31) / 32) * 128, me, 128, view_of([u(mt), u(mh), u(mi), u(mk)]))
+  expect(mg.xg_commit() >= 0) == true
+  let g32_v = gpu_read_f32(bg_32, mtk * mi)
+  let u32_v = gpu_read_f32(bu_32, mtk * mi)
+  let m32_v = gpu_read_f32(bm_32, mtk * mi)
+  expect(max_abs_diff(g32_v, gpu_read_f32(bg_16, mtk * mi)) < 0.05) == true
+  expect(max_abs_diff(u32_v, gpu_read_f32(bu_16, mtk * mi)) < 0.05) == true
+  expect(max_abs_diff(m32_v, gpu_read_f32(bm_16, mtk * mi)) < 0.05) == true
+  expect(max_abs_diff(g32_v, gpu_read_f32(bg_m32, mtk * mi)) < 0.05) == true
+  expect(max_abs_diff(u32_v, gpu_read_f32(bu_m32, mtk * mi)) < 0.05) == true
+  expect(max_abs_diff(m32_v, gpu_read_f32(bm_m32, mtk * mi)) < 0.05) == true
+
+  // 2b. Verify fwd_moe_dn_q5_f16 / _m32 and bwd_moe_gu_q4 (exact adjoint identity!)
+  let ed_row_bytes = (mi / 8) * 5
+  var bb_ed = BytesBuilder.with_capacity(me * mh * ed_row_bytes)
+  for i in 0..(me * mh * ed_row_bytes) { bb_ed.write_byte(UInt8((i * 29 + 7) & 0xFF)) }
+  let b_edw = mg.xg_buffer(bb_ed.freeze())
+  var eds: List[Int] = []
+  var edb: List[Int] = []
+  for r in 0..(me * mh * (mi / 64)) {
+    eds.push(f32_to_bf16_u16(0.02 + Float(r % 5) * 0.006))
+    edb.push(f32_to_bf16_u16(-0.2 + Float(r % 7) * 0.05))
+  }
+  let b_eds = gpu_alloc_u16(eds)?
+  let b_edb = gpu_alloc_u16(edb)?
+  let bp_32 = gpu_alloc_zero_f32(mtk * mh)?
+  let bp_16 = gpu_alloc_zero_f32(mtk * mh)?
+  let bp_m32 = gpu_alloc_zero_f32(mtk * mh)?
+  let b_dmoe = gpu_alloc_f32(det_floats(mt * mh, 1315, 0.3))?
+  let b_msw = gpu_alloc_f32(det_floats(mtk, 1316, 0.4))?
+  let bdmg_64 = gpu_alloc_zero_f32(mtk * mi)?
+  let bdmu_64 = gpu_alloc_zero_f32(mtk * mi)?
+  let bdx_gu64 = gpu_alloc_zero_f32(mt * mh)?
+  mg.xg_begin()
+  let _dn0 = mg.xg_add(ks.fwd_moe_dn_q5, view_of([bm_32, b_edw, b_eds, b_edb, b_xo, b_xc, b_xs, bp_32]), ((mh + 63) / 64) * 128, me, 128, view_of([u(mt), u(mh), u(mi), u(mk)]))
+  let _dn1 = mg.xg_add(ks.fwd_moe_dn_q5_f16, view_of([bm_32, b_edw, b_eds, b_edb, b_xo, b_xc, b_xs, bp_16]), ((mh + 63) / 64) * 128, me, 128, view_of([u(mt), u(mh), u(mi), u(mk)]))
+  let _dn2 = mg.xg_add(ks.fwd_moe_dn_q5_f16_m32, view_of([bm_32, b_edw, b_eds, b_edb, b_xo, b_xc, b_xs, bp_m32]), ((mh + 63) / 64) * 128, me, 128, view_of([u(mt), u(mh), u(mi), u(mk)]))
+  let _bd0 = mg.xg_add(ks.bwd_moe_dn_q5, view_of([b_dmoe, b_edw, b_eds, b_edb, b_xo, b_xc, b_xs, b_msw, bg_32, bu_32, bdmg_64, bdmu_64]), ((mi + 63) / 64) * 128, me, 128, view_of([u(mt), u(mh), u(mi), u(mk)]))
+  let _bg0 = mg.xg_add(ks.bwd_moe_gu_q4, view_of([bdmg_64, bdmu_64, b_egw, b_egs, b_egb, b_euw, b_eus, b_eub, b_xo, b_xc, b_xs, bdx_gu64]), ((mh + 63) / 64) * 128, me, 128, view_of([u(mt), u(mh), u(mi), u(mk)]))
+  expect(mg.xg_commit() >= 0) == true
+  let p32_v = gpu_read_f32(bp_32, mtk * mh)
+  expect(max_abs_diff(p32_v, gpu_read_f32(bp_16, mtk * mh)) < 0.05) == true
+  expect(max_abs_diff(p32_v, gpu_read_f32(bp_m32, mtk * mh)) < 0.05) == true
+  let x_moe = gpu_read_f32(bx_moe, mt * mh)
+  let dx64_v = gpu_read_f32(bdx_gu64, mt * mh)
+  let adj_lhs = dot_list(dx64_v, x_moe)
+  let adj_rhs = dot_list(gpu_read_f32(bdmg_64, mtk * mi), g32_v) + dot_list(gpu_read_f32(bdmu_64, mtk * mi), u32_v)
+  expect(abs_f(adj_lhs - adj_rhs) < 0.05) == true
+
+  // 2c. Verify Q8 N==1 / K_out==1 specialized paths vs M-first 64x64 reference
+  let bdy1_in = gpu_alloc_f32(det_floats(m, 1318, 0.5))?
+  let by1_ref = gpu_alloc_zero_f32(m)?
+  let by1_n1  = gpu_alloc_zero_f32(m)?
+  let bdx1_ref = gpu_alloc_zero_f32(m * k)?
+  let bdx1_k1  = gpu_alloc_zero_f32(m * k)?
+  mg.xg_begin()
+  run_tile64(ks.fwd_lin_q8, [bx8, bw8, bs8, bb8, by1_ref], m, 1, [u(m), u(1), u(k), u(0)])
+  dispatch_fwd_q8_f16(ks, bx8, bw8, bs8, bb8, by1_n1, m, 1, k, false)
+  let _r1 = mg.xg_add(ks.bwd_q8_dx, view_of([bdy1_in, bw8, bs8, bb8, bdx1_ref]), ((m + 63) / 64) * 128, (k + 63) / 64, 128, view_of([u(m), u(1), u(k), u(0)]))
+  dispatch_bwd_q8_dx(ks, bdy1_in, bw8, bs8, bb8, bdx1_k1, m, 1, k, false)
+  expect(mg.xg_commit() >= 0) == true
+  expect(max_abs_diff(gpu_read_f32(by1_ref, m), gpu_read_f32(by1_n1, m)) < 0.001) == true
+  expect(max_abs_diff(gpu_read_f32(bdx1_ref, m * k), gpu_read_f32(bdx1_k1, m * k)) < 0.02) == true
+
+  // 2d. Verify Q8 n32 / k32 (N=24 <= 32, K=128) and m128 paths vs 64x64 reference
+  let bdy24_in = gpu_alloc_f32(det_floats(m * 24, 1319, 0.4))?
+  let by24_ref = gpu_alloc_zero_f32(m * 24)?
+  let by24_n32 = gpu_alloc_zero_f32(m * 24)?
+  let bdx24_ref = gpu_alloc_zero_f32(m * k)?
+  let bdx24_k32 = gpu_alloc_zero_f32(m * k)?
+  let by_m64  = gpu_alloc_zero_f32(m * n)?
+  let by_m128 = gpu_alloc_zero_f32(m * n)?
+  let bdy_m128 = gpu_alloc_f32(det_floats(m * n, 1327, 0.25))?
+  let bdx_m64  = gpu_alloc_zero_f32(m * k)?
+  let bdx_m128 = gpu_alloc_zero_f32(m * k)?
+  mg.xg_begin()
+  run_tile64(ks.fwd_lin_q8, [bx8, bw8, bs8, bb8, by24_ref], m, 24, [u(m), u(24), u(k), u(0)])
+  dispatch_fwd_q8_f16(ks, bx8, bw8, bs8, bb8, by24_n32, m, 24, k, false)
+  let _r24 = mg.xg_add(ks.bwd_q8_dx, view_of([bdy24_in, bw8, bs8, bb8, bdx24_ref]), ((m + 63) / 64) * 128, (k + 63) / 64, 128, view_of([u(m), u(24), u(k), u(0)]))
+  dispatch_bwd_q8_dx(ks, bdy24_in, bw8, bs8, bb8, bdx24_k32, m, 24, k, false)
+  dispatch_fwd_q8(ks, bx8, bw8, bs8, bb8, by_m64, m, n, k, false)
+  let _fm128 = mg.xg_add(ks.fwd_lin_q8_f16_m128, view_of([bx8, bw8, bs8, bb8, by_m128]), ((m + 127) / 128) * 256, (n + 63) / 64, 256, view_of([u(m), u(n), u(k), u(0)]))
+  let _bm64  = mg.xg_add(ks.bwd_q8_dx, view_of([bdy_m128, bw8, bs8, bb8, bdx_m64]), ((m + 63) / 64) * 128, (k + 63) / 64, 128, view_of([u(m), u(n), u(k), u(0)]))
+  let _bm128 = mg.xg_add(ks.bwd_q8_dx_m128, view_of([bdy_m128, bw8, bs8, bb8, bdx_m128]), ((m + 127) / 128) * 256, (k + 63) / 64, 256, view_of([u(m), u(n), u(k), u(0)]))
+  expect(mg.xg_commit() >= 0) == true
+  expect(max_abs_diff(gpu_read_f32(by24_ref, m * 24), gpu_read_f32(by24_n32, m * 24)) < 0.05) == true
+  expect(max_abs_diff(gpu_read_f32(bdx24_ref, m * k), gpu_read_f32(bdx24_k32, m * k)) < 0.05) == true
+  expect(max_abs_diff(gpu_read_f32(by_m64, m * n), gpu_read_f32(by_m128, m * n)) < 0.05) == true
+  expect(max_abs_diff(gpu_read_f32(bdx_m64, m * k), gpu_read_f32(bdx_m128, m * k)) < 0.05) == true
+
+  // 2e. Verify fwd_gated_deltanet_128 matches exact FP32 fwd_gated_deltanet (y and S_ckpt!)
+  let dt = 23
+  let dhk = 1
+  let dhv = 2
+  let ddk = 128
+  let ddv = 8
+  let dch = 8
+  let dnc = (dt + dch - 1) / dch
+  let b_dqn = gpu_alloc_f32(det_floats(dt * dhk * ddk, 1330, 0.2))?
+  let b_dkn = gpu_alloc_f32(det_floats(dt * dhk * ddk, 1331, 0.2))?
+  let b_dv  = gpu_alloc_f32(det_floats(dt * dhv * ddv, 1332, 0.3))?
+  let b_da  = gpu_alloc_f32(det_floats(dt * dhv, 1333, 0.5))?
+  let b_db  = gpu_alloc_f32(det_floats(dt * dhv, 1334, 0.5))?
+  let b_dal = gpu_alloc_f32(det_floats(dhv, 1335, 0.3))?
+  let b_ddb = gpu_alloc_f32(det_floats(dhv, 1336, 0.3))?
+  let b_sref = gpu_alloc_zero_f32(dnc * dhv * ddv * ddk)?
+  let b_yref = gpu_alloc_zero_f32(dt * dhv * ddv)?
+  let b_s128 = gpu_alloc_zero_f32(dnc * dhv * ddv * ddk)?
+  let b_y128 = gpu_alloc_zero_f32(dt * dhv * ddv)?
+  mg.xg_begin()
+  run_simd1d(ks.fwd_delta, [b_dqn, b_dkn, b_dv, b_da, b_db, b_dal, b_ddb, b_sref, b_yref], dhv * ddv, [u(dt), u(dhk), u(dhv), u(ddk), u(ddv), u(dch)])
+  dispatch_fwd_deltanet(ks, b_dqn, b_dkn, b_dv, b_da, b_db, b_dal, b_ddb, b_s128, b_y128, dt, dhk, dhv, ddk, ddv, dch)
+  expect(mg.xg_commit() >= 0) == true
+  expect(max_abs_diff(gpu_read_f32(b_yref, dt * dhv * ddv), gpu_read_f32(b_y128, dt * dhv * ddv)) < 0.00001) == true
+  expect(max_abs_diff(gpu_read_f32(b_sref, dnc * dhv * ddv * ddk), gpu_read_f32(b_s128, dnc * dhv * ddv * ddk)) < 0.00001) == true
+
+  // 3. Fused residual / grms_add / vec_zero_4 kernels
+  let zt = 5
+  let zd = 8
+  let zhc = 4
+  let hbase = det_floats(zt * zhc * zd, 1320, 0.3)
+  let xvec  = det_floats(zt * zd, 1321, 0.3)
+  let yvec  = det_floats(zt * zd, 1322, 0.3)
+  let inj   = det_floats(zt * zhc, 1323, 0.3)
+  let grmsw = det_floats(zhc * zd, 1324, 0.5)
+  let bh0 = gpu_alloc_f32(hbase)?
+  let bh_inj_exp = gpu_alloc_f32(hbase)?
+  let bh_add = gpu_alloc_zero_f32(zt * zhc * zd)?
+  let bh_sum = gpu_alloc_zero_f32(zt * zhc * zd)?
+  let bh_tot = gpu_alloc_zero_f32(zt * zd)?
+  let bx_f = gpu_alloc_f32(xvec)?
+  let by_f = gpu_alloc_f32(yvec)?
+  let binj_f = gpu_alloc_f32(inj)?
+  let bdy_grms = gpu_alloc_f32(det_floats(zt * zhc * zd, 1325, 0.25))?
+  let bw_grms = gpu_alloc_f32(grmsw)?
+  let bgrms_dx1 = gpu_alloc_f32(hbase)?
+  let bgrms_dx2 = gpu_alloc_f32(hbase)?
+  let bgrms_tmp = gpu_alloc_zero_f32(zt * zhc * zd)?
+  let bple_dst = gpu_alloc_zero_f32(zt * zd)?
+  let cvec = det_floats(zt * zd, 1326, 0.25)
+  let bple_cout = gpu_alloc_f32(cvec)?
+  mg.xg_begin()
+  run_plain(ks.fwd_inject, [bh_inj_exp, bx_f, binj_f], zt * zhc * zd, [u(zt), u(zd), u(zhc)])
+  dispatch_fwd_q4_inject_add(ks, bh_add, bh0, bx_f, binj_f, zt, zd, zhc)
+  dispatch_fwd_q4_sum_inject(ks, bh_sum, bh0, bx_f, by_f, bh_tot, binj_f, zt, zd, zhc)
+  dispatch_bwd_q4_grms(ks, bh0, bw_grms, bdy_grms, bgrms_tmp, zt, zd, zhc, 0.000001)
+  dispatch_vec_add_ip(fks, bgrms_dx1, bgrms_tmp, zt * zhc * zd)
+  dispatch_bwd_q4_grms_add(ks, bh0, bw_grms, bdy_grms, bgrms_dx2, zt, zd, zhc, 0.000001)
+  dispatch_fwd_q4_ple_res_add(ks, bple_dst, bx_f, by_f, bple_cout, zt * zd)
+  expect(mg.xg_commit() >= 0) == true
+  expect(max_abs_diff(gpu_read_f32(bh_inj_exp, zt * zhc * zd), gpu_read_f32(bh_add, zt * zhc * zd)) < 0.0001) == true
+  expect(max_abs_diff(gpu_read_f32(bgrms_dx1, zt * zhc * zd), gpu_read_f32(bgrms_dx2, zt * zhc * zd)) < 0.0001) == true
+  let got_pdst = gpu_read_f32(bple_dst, zt * zd)
+  for i in 0..(zt * zd) {
+    expect(abs_f(got_pdst[i] - (xvec[i] + yvec[i] + cvec[i])) < 0.0001) == true
+  }
+
+  // Check sum_inject exact CPU values + tot = x + y
+  let got_hsum = gpu_read_f32(bh_sum, zt * zhc * zd)
+  let got_tot  = gpu_read_f32(bh_tot, zt * zd)
+  for t in 0..zt {
+    for d in 0..zd {
+      let td = t * zd + d
+      let tot_exp = xvec[td] + yvec[td]
+      expect(abs_f(got_tot[td] - tot_exp) < 0.0001) == true
+      for s in 0..zhc {
+        let idx = (t * zhc + s) * zd + d
+        expect(abs_f(got_hsum[idx] - (hbase[idx] + tot_exp * inj[t * zhc + s])) < 0.0001) == true
+      }
+    }
+  }
+  // Check vec_zero_4 zeroes all 4 buffers cleanly (varying lengths)
+  let bz0 = gpu_alloc_f32(List.filled(7, 3.0))?
+  let bz1 = gpu_alloc_f32(List.filled(13, 4.0))?
+  let bz2 = gpu_alloc_f32(List.filled(5, 5.0))?
+  let bz3 = gpu_alloc_f32(List.filled(17, 6.0))?
+  mg.xg_begin()
+  dispatch_vec_zero_4(ks, bz0, 7, bz1, 13, bz2, 5, bz3, 17)
+  expect(mg.xg_commit() >= 0) == true
+  expect(max_abs_diff(gpu_read_f32(bz0, 7), List.filled(7, 0.0)) == 0.0) == true
+  expect(max_abs_diff(gpu_read_f32(bz1, 13), List.filled(13, 0.0)) == 0.0) == true
+  expect(max_abs_diff(gpu_read_f32(bz2, 5), List.filled(5, 0.0)) == 0.0) == true
+  expect(max_abs_diff(gpu_read_f32(bz3, 17), List.filled(17, 0.0)) == 0.0) == true
+}
