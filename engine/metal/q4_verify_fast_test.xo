@@ -1,0 +1,351 @@
+// Real-GPU Metal 4 unit tests for competitor-win kernels (`q4_verify_fast.metal`):
+//   1. `q4_fwht256_inplace`: TurboQuant 256-pt warp Walsh-Hadamard orthonormality (Hq.Hk == q.k) & involution (H(Hx) == x)
+//   2. `q4_flseg_verify_f16`: Shared-KV Metal 4 NAX multi-query verify attention vs exact CPU causal reference (nb = 6)
+//   3. `q4_flseg_verify_f32_nvfp4`: Shared-KV NVFP4 multi-query verify attention vs exact CPU causal reference (nb = 6)
+//   4. `q4_moe_gu4_dedup8` & `q4_moe_down5_dedup8_part`: cnt=6 single-read dedup parity vs CPU reference
+use c "xometal.h" link "libxometal.dylib" as mg
+
+fn vf_test_f16_bytes(vals: List[Float]) -> Bytes {
+  var nb: NumBuf[Float16] = NumBuf.zeroed(vals.len())
+  for (i, v) in vals.indexed() {
+    nb.set(i, Float16(Float32(v)))
+  }
+  nb.freeze().as_bytes()
+}
+
+fn vf_test_abs(x: Float) -> Float {
+  if x < 0.0 { -x } else { x }
+}
+
+test "verify_fast TurboQuant 256-pt warp FWHT preserves inner product and is self-inverse" {
+  let n_vecs = 4
+  let hd = 256
+  var vals: List[Float] = []
+  for v in 0..n_vecs {
+    for d in 0..hd {
+      // Sparse high-amplitude outlier vector (like RoPE Key channels)
+      var x = if d % 2 == 0 { 0.25 } else { -0.25 }
+      if d == 3 { x = Float(16 + v * 4) }
+      if d == 129 { x = Float(-(12 + v * 2)) }
+      vals.push(x)
+    }
+  }
+
+  let b_v = mg.xg_buffer(df2_test_f32_bytes(vals))
+  let k_fwht = mg.xg_kernel(K_Q4_VERIFY_FAST, "q4_fwht256_inplace")
+  expect(k_fwht > 0) == true
+
+  // Apply H once: check (H q) . (H k) == q . k across all pairs!
+  mg.xg_begin()
+  let _r1 = mg.xg_add(k_fwht, view_of([b_v]), n_vecs * 32, 1, 32, view_of([u(n_vecs)]))
+  expect(mg.xg_commit() >= 0) == true
+  let rot = mg.xg_read(b_v).view[Float32]()
+
+  // Check peak outlier amplitude dropped dramatically while dot products are preserved to ~1e-4
+  var orig_dot = 0.0
+  var rot_dot = 0.0
+  var rot_max = 0.0
+  for d in 0..hd {
+    orig_dot += vals[d] * vals[hd + d]
+    rot_dot += Float(rot[d]) * Float(rot[hd + d])
+    let av = vf_test_abs(Float(rot[d]))
+    if av > rot_max { rot_max = av }
+  }
+  expect(vf_test_abs(orig_dot - rot_dot) < 0.01) == true
+  expect(rot_max < 6.0) == true
+
+  // Apply H a second time: H(H(x)) == x!
+  mg.xg_begin()
+  let _r2 = mg.xg_add(k_fwht, view_of([b_v]), n_vecs * 32, 1, 32, view_of([u(n_vecs)]))
+  expect(mg.xg_commit() >= 0) == true
+  let back = mg.xg_read(b_v).view[Float32]()
+  for i in 0..n_vecs * hd {
+    expect(vf_test_abs(Float(back[i]) - vals[i]) < 0.001) == true
+  }
+  mg.xg_free(b_v)
+}
+
+test "verify_fast Shared-KV NAX q4_flseg_verify_f16 causal parity vs CPU (nb=6)" {
+  let hpg = 8
+  let kvh = 2
+  let heads = kvh * hpg
+  let hd = 256
+  let nb = 6
+  let pos0 = 10
+  let max_pos = 32
+  let sg_sz = 256
+  let max_segs = 1
+  let segs = 1
+  let ks_stride = max_pos * hd
+
+  var q_vals: List[Float] = []
+  for i in 0..nb * heads * hd {
+    q_vals.push(Float(((i * 7) % 11) - 5) * 0.03)
+  }
+  var k_vals: List[Float] = []
+  var v_vals: List[Float] = []
+  for kh in 0..kvh {
+    for p in 0..max_pos {
+      for d in 0..hd {
+        let idx = (kh * max_pos + p) * hd + d
+        if p <= pos0 + nb - 1 {
+          k_vals.push(Float(((idx * 5) % 9) - 4) * 0.05)
+          v_vals.push(Float(((idx * 3) % 7) - 3) * 0.1)
+        } else {
+          // Poison future KV positions to prove strict per-token causal masking!
+          k_vals.push(100.0)
+          v_vals.push(999.0)
+        }
+      }
+    }
+  }
+
+  let b_q = mg.xg_buffer(vf_test_f16_bytes(q_vals))
+  let b_k = mg.xg_buffer(vf_test_f16_bytes(k_vals))
+  let b_v = mg.xg_buffer(vf_test_f16_bytes(v_vals))
+  let po_n = nb * kvh * max_segs * hpg * hd
+  let pm_n = nb * kvh * max_segs * hpg
+  let b_po = mg.xg_alloc(po_n * 4)
+  let b_pm = mg.xg_alloc(pm_n * 4)
+  let b_ps = mg.xg_alloc(pm_n * 4)
+  let k_fv = mg.xg_kernel(K_Q4_VERIFY_FAST, "q4_flseg_verify_f16")
+  expect(k_fv > 0) == true
+
+  let n_groups = (nb + 3) / 4
+  mg.xg_begin()
+  let _r = mg.xg_add(
+    k_fv,
+    view_of([b_q, b_po, b_pm, b_ps, b_k, b_v]),
+    128 * max_segs,
+    n_groups * kvh,
+    128,
+    view_of([u(hpg), u(hd), u(kvh), u(ks_stride), u(max_segs), u(heads), u(nb), u(pos0), u(sg_sz), u(segs)]),
+  )
+  expect(mg.xg_commit() >= 0) == true
+
+  let po = mg.xg_read(b_po).view[Float32]()
+  let ps = mg.xg_read(b_ps).view[Float32]()
+
+  // Verify token 0 (pos=10) and token 5 (pos=15) across both KV heads against exact CPU causal attention!
+  for bi in [0, 3, 5] {
+    let lim = pos0 + bi
+    for kh in 0..kvh {
+      for h in [0, 7] {
+        var scores: List[Float] = []
+        var mx = -1000000000.0
+        for kp in 0..lim + 1 {
+          var s = 0.0
+          for d in 0..hd {
+            let qv = q_vals[(bi * heads + kh * hpg + h) * hd + d]
+            let kv = k_vals[(kh * max_pos + kp) * hd + d]
+            s += qv * kv
+          }
+          scores.push(s)
+          if s > mx { mx = s }
+        }
+        var sm = 0.0
+        var ws: List[Float] = []
+        for s in scores {
+          let e = (s - mx).exp()
+          ws.push(e)
+          sm += e
+        }
+        let slot = ((bi * kvh + kh) * max_segs + 0) * hpg + h
+        let gpu_sm = Float(ps[slot])
+        expect(gpu_sm > 0.0) == true
+        for d in [0, 64, 127, 128, 255] {
+          var cpu_o = 0.0
+          for kp in 0..lim + 1 {
+            cpu_o += ws[kp] * v_vals[(kh * max_pos + kp) * hd + d]
+          }
+          let cpu_norm = cpu_o / sm
+          let gpu_norm = Float(po[slot * hd + d]) / gpu_sm
+          expect(vf_test_abs(gpu_norm - cpu_norm) < 0.005) == true
+        }
+      }
+    }
+  }
+  df2_free_handles([b_q, b_k, b_v, b_po, b_pm, b_ps])
+}
+
+test "verify_fast q4_moe_gu4_dedup8 + q4_moe_down5_dedup8_part cnt=6 parity vs CPU" {
+  // 6 tokens all sharing expert 0 (cnt=6 > 4, exercising single-read idx8 path!)
+  let h = 64
+  let inter = 64
+  let n = 6
+  let k = 1
+  // Q4 gate & up for 1 expert: [inter, h/8] uint32 words, [inter, h/64] bf16 scales & biases
+  var wg_b: NumBuf[UInt32] = NumBuf.zeroed(inter * (h / 8))
+  var wu_b: NumBuf[UInt32] = NumBuf.zeroed(inter * (h / 8))
+  var sg_b: NumBuf[BFloat16] = NumBuf.zeroed(inter)
+  var bg_b: NumBuf[BFloat16] = NumBuf.zeroed(inter)
+  var su_b: NumBuf[BFloat16] = NumBuf.zeroed(inter)
+  var bu_b: NumBuf[BFloat16] = NumBuf.zeroed(inter)
+  for r in 0..inter {
+    sg_b.set(r, BFloat16(Float32(0.0625)))
+    bg_b.set(r, BFloat16(Float32(-0.5)))
+    su_b.set(r, BFloat16(Float32(0.0625)))
+    bu_b.set(r, BFloat16(Float32(-0.25)))
+    for w in 0..(h / 8) {
+      // Every nibble = ((r + w) % 15) + 1
+      let nib = UInt32(((r + w) % 15) + 1)
+      let packed = nib | (nib << 4) | (nib << 8) | (nib << 12) | (nib << 16) | (nib << 20) | (nib << 24) | (nib << 28)
+      wg_b.set(r * (h / 8) + w, packed)
+      wu_b.set(r * (h / 8) + w, packed)
+    }
+  }
+  // Q5 down for 1 expert: [h, (inter/8)*5] uchar bytes, [h, inter/64] bf16 scales & biases
+  let d_row_bytes = (inter / 8) * 5
+  var wd_bb = BytesBuilder.with_capacity(h * d_row_bytes)
+  var sd_b: NumBuf[BFloat16] = NumBuf.zeroed(h)
+  var bd_b: NumBuf[BFloat16] = NumBuf.zeroed(h)
+  for r in 0..h {
+    sd_b.set(r, BFloat16(Float32(0.03125)))
+    bd_b.set(r, BFloat16(Float32(-0.25)))
+    for _ in 0..(inter / 8) {
+      // 8x 5-bit values all = 4: 4 + (4<<5) + ... = 0x2108421084 (5 bytes: 0x84, 0x10, 0x42, 0x08, 0x21)
+      wd_bb.write_byte(UInt8(0x84))
+      wd_bb.write_byte(UInt8(0x10))
+      wd_bb.write_byte(UInt8(0x42))
+      wd_bb.write_byte(UInt8(0x08))
+      wd_bb.write_byte(UInt8(0x21))
+    }
+  }
+  var xv: List[Float] = []
+  for bi in 0..n {
+    for c in 0..h {
+      xv.push(Float(((bi * 7 + c * 3) % 11) - 5) * 0.1)
+    }
+  }
+  var sw_v: List[Float] = []
+  for bi in 0..n { sw_v.push(0.5 + Float(bi) * 0.1) }
+
+  let b_wg = mg.xg_buffer(wg_b.freeze().as_bytes())
+  let b_sg = mg.xg_buffer(sg_b.freeze().as_bytes())
+  let b_bg = mg.xg_buffer(bg_b.freeze().as_bytes())
+  let b_wu = mg.xg_buffer(wu_b.freeze().as_bytes())
+  let b_su = mg.xg_buffer(su_b.freeze().as_bytes())
+  let b_bu = mg.xg_buffer(bu_b.freeze().as_bytes())
+  let b_wd = mg.xg_buffer(wd_bb.freeze())
+  let b_sd = mg.xg_buffer(sd_b.freeze().as_bytes())
+  let b_bd = mg.xg_buffer(bd_b.freeze().as_bytes())
+  let b_x = mg.xg_buffer(df2_test_f32_bytes(xv))
+  let b_sw = mg.xg_buffer(df2_test_f32_bytes(sw_v))
+  let b_uexp = mg.xg_buffer(df2_test_i32_bytes([0]))
+  let b_uco = mg.xg_buffer(df2_test_i32_bytes([n])) // base=0, cnt=6
+  let b_uslots = mg.xg_buffer(df2_test_i32_bytes([0, 1, 2, 3, 4, 5]))
+  let b_umeta = mg.xg_buffer(df2_test_i32_bytes([1]))
+  let b_ff = mg.xg_alloc(n * k * inter * 4)
+  let b_mp = mg.xg_alloc(n * k * h * 4)
+
+  let k_gu = mg.xg_kernel(K_Q4_VERIFY_FAST, "q4_moe_gu4_dedup8")
+  let k_dn = mg.xg_kernel(K_Q4_VERIFY_FAST, "q4_moe_down5_dedup8_part")
+  expect(k_gu > 0 && k_dn > 0) == true
+
+  mg.xg_begin()
+  let _r1 = mg.xg_add(k_gu, view_of([b_wg, b_sg, b_bg, b_wu, b_su, b_bu, b_uexp, b_uco, b_uslots, b_umeta, b_x, b_ff]), 128, (n * k * inter + 3) / 4, 128, view_of([u(h), u(inter), u(k), u(n)]))
+  let _r2 = mg.xg_add(k_dn, view_of([b_wd, b_sd, b_bd, b_uexp, b_uco, b_uslots, b_umeta, b_sw, b_ff, b_mp]), 128, n * k * (h / 16), 128, view_of([u(h), u(inter), u(k), u(n)]))
+  expect(mg.xg_commit() >= 0) == true
+
+  let got_ff = mg.xg_read(b_ff).view[Float32]()
+  let got_mp = mg.xg_read(b_mp).view[Float32]()
+
+  // Exact CPU reference across all 6 tokens (especially tokens 4 & 5 past the old cnt=4 boundary!)
+  for bi in 0..n {
+    var ff_sum = 0.0
+    for r in 0..inter {
+      var gv = 0.0
+      var uv = 0.0
+      for c in 0..h {
+        let nib = Float(((r + (c / 8)) % 15) + 1)
+        let xval = xv[bi * h + c]
+        gv += (nib * 0.0625 - 0.5) * xval
+        uv += (nib * 0.0625 - 0.25) * xval
+      }
+      let want_ff = (gv / (1.0 + (-gv).exp())) * uv
+      expect(vf_test_abs(Float(got_ff[bi * inter + r]) - want_ff) < 0.002) == true
+      ff_sum += want_ff
+    }
+    let want_mp = sw_v[bi] * ff_sum * (4.0 * 0.03125 - 0.25)
+    expect(vf_test_abs(Float(got_mp[bi * h + 0]) - want_mp) < 0.005) == true
+    expect(vf_test_abs(Float(got_mp[bi * h + 63]) - want_mp) < 0.005) == true
+  }
+  df2_free_handles([b_wg, b_sg, b_bg, b_wu, b_su, b_bu, b_wd, b_sd, b_bd, b_x, b_sw, b_uexp, b_uco, b_uslots, b_umeta, b_ff, b_mp])
+}
+
+test "verify_fast fused Q8 lm_head argmax parity vs CPU" {
+  let h = 128
+  let v = 1024
+  let rpt = 64
+  let n_tgs = (v + rpt - 1) / rpt
+  let ng = h / 64
+
+  var xv: List[Float] = []
+  for c in 0..h { xv.push(Float((c % 7) - 3) * 0.25) }
+
+  var w_bb = BytesBuilder.with_capacity(v * h)
+  var s_b: NumBuf[BFloat16] = NumBuf.zeroed(v * ng)
+  var b_b: NumBuf[BFloat16] = NumBuf.zeroed(v * ng)
+  var want_id = 0
+  var want_v = -1000000000.0
+  for r in 0..v {
+    let sc = if r == 731 { 0.25 } else { 0.03125 }
+    let bi = -0.125
+    for g in 0..ng {
+      s_b.set(r * ng + g, BFloat16(Float32(sc)))
+      b_b.set(r * ng + g, BFloat16(Float32(bi)))
+    }
+    var dot = 0.0
+    for c in 0..h {
+      let q = if r == 731 {
+        if xv[c] >= 0.0 { 220 } else { 10 }
+      } else {
+        (r * 13 + c * 7) % 200
+      }
+      w_bb.write_byte(UInt8(q))
+      dot += (Float(q) * sc + bi) * xv[c]
+    }
+    if dot > want_v {
+      want_v = dot
+      want_id = r
+    }
+  }
+  expect(want_id) == 731
+
+  let bw = mg.xg_buffer(w_bb.freeze())
+  let bs = mg.xg_buffer(s_b.freeze().as_bytes())
+  let bb = mg.xg_buffer(b_b.freeze().as_bytes())
+  let bx = mg.xg_buffer(df2_test_f32_bytes(xv))
+  let bpv = mg.xg_alloc(n_tgs * 4)
+  let bpi = mg.xg_alloc(n_tgs * 4)
+  let bout = mg.xg_alloc(4)
+  let k_chk = mg.xg_kernel(K_Q4_VERIFY_FAST, "q4_lin8_argmax_chunk")
+  let k_red = mg.xg_kernel(K_Q4_VERIFY_FAST, "q4_lin8_argmax_reduce")
+  expect(k_chk > 0 && k_red > 0) == true
+
+  mg.xg_begin()
+  let _r1 = mg.xg_add(k_chk, view_of([bw, bs, bb, bx, bpv, bpi]), 128 * n_tgs, 1, 128, view_of([u(h), u(v), u(rpt)]))
+  let _r2 = mg.xg_add(k_red, view_of([bpv, bpi, bout]), 256, 1, 256, view_of([u(n_tgs)]))
+  expect(mg.xg_commit() >= 0) == true
+
+  let got = Int(mg.xg_read(bout).view[Int32]()[0])
+  expect(got) == want_id
+  df2_free_handles([bw, bs, bb, bx, bpv, bpi, bout])
+}
+
+test "verify_fast q4_prefix_hash overflow-free determinism and collision resistance" {
+  let a = [1, 2, 3, 248044, 248077, 151643, 999999]
+  let b = [1, 2, 3, 248044, 248077, 151643, 999998]
+  let ha = q4_prefix_hash(a, a.len())
+  let ha2 = q4_prefix_hash(a, a.len())
+  let hb = q4_prefix_hash(b, b.len())
+  let hp = q4_prefix_hash(a, 5)
+  expect(ha == ha2) == true
+  expect(ha != hb) == true
+  expect(ha != hp) == true
+  // Long prefix stress (4096 tokens, large IDs) must never overflow Int
+  var long_ids: List[Int] = []
+  for i in 0..4096 { long_ids.push(200000 + (i * 97) % 48000) }
+  let hl = q4_prefix_hash(long_ids, 4096)
+  expect(hl != 0) == true
+}

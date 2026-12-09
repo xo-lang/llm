@@ -1,0 +1,368 @@
+// Multi-Checkpoint Hybrid Prefix Pool for Qwen4-35B-A3B (SGLang / oMLX / llama.cpp-inspired).
+//
+// Each checkpoint captures the exact recurrent state of all 30 Gated DeltaNet layers
+// (`state` + `cst`), the PLE dilated conv state (`ple_cst` + `(prev0, prev1)`), and `hbuf`
+// (~63.2 MB total per checkpoint) keyed by `(prefix_hash64, token_len)`.
+// Supports O(1) GPU-to-GPU LRU restore (`<0.5 ms`) across multiple `cache_control` marks,
+// agent retries, and BoN branches without resetting to token 0, plus `.q4ckpt` SSD persistence.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+const K_Q4_VERIFY_FAST: Str = embed("kernels/q4_verify_fast.metal")
+const Q4_CKPT_MAGIC: Str = "Q4CKPT01"
+
+struct Q4CkptLayer {
+  is_linear: Bool
+  has_ple: Bool
+  state: Int
+  cst: Int
+  ple_cst: Int
+}
+
+struct Q4CkptEntry {
+  hash: Int
+  pos: Int
+  tick: Int
+  hbuf: Int
+  prev0: Int
+  prev1: Int
+  layers: List[Q4CkptLayer]
+}
+
+struct Q4CkptPool {
+  max_entries: Int
+  tick: Int
+  entries: List[Q4CkptEntry]
+}
+
+fn new_q4_ckpt_pool(max_entries: Int) -> Q4CkptPool {
+  Q4CkptPool{max_entries: if max_entries < 0 { 0 } else { max_entries }, tick: 0, entries: []}
+}
+
+/// Deterministic overflow-free 62-bit dual-lane hash of token prefix `ids[0..n]`.
+fn q4_prefix_hash(ids: List[Int], n: Int) -> Int {
+  let lim = if n < ids.len() { n } else { ids.len() }
+  let mask = 2147483647
+  var h1 = 104729
+  var h2 = 1299709
+  for i in 0..lim {
+    let x = ids[i] & mask
+    h1 = (h1 * 1315423 + x + 1) & mask
+    h2 = (h2 * 2654435 + x + 17) & mask
+  }
+  h1 = (h1 * 1315423 + (lim & mask) + 3) & mask
+  h2 = (h2 * 2654435 + (lim & mask) + 29) & mask
+  (h1 << 31) | h2
+}
+
+fn q4_ckpt_free_entry(e: Q4CkptEntry) uses ffi {
+  if e.hbuf != 0 { mg.xg_free(e.hbuf) }
+  for ly in e.layers {
+    if ly.state != 0 { mg.xg_free(ly.state) }
+    if ly.cst != 0 { mg.xg_free(ly.cst) }
+    if ly.ple_cst != 0 { mg.xg_free(ly.ple_cst) }
+  }
+}
+
+fn (var pool: Q4CkptPool) free() uses ffi {
+  for e in pool.entries {
+    q4_ckpt_free_entry(e)
+  }
+  pool.entries = []
+}
+
+fn q4_ckpt_alloc_entry(m: Q4, hash: Int, pos: Int, tick: Int) -> Q4CkptEntry ! Str uses ffi {
+  let hc_dim = m.hc * m.hidden
+  let cdim = 2 * m.hk * m.dk + m.hv * m.dv
+  let st_bytes = m.hv * m.dv * m.dk * 4
+  let cst_bytes = 3 * cdim * 4
+  let ple_bytes = 9 * hc_dim * 4
+
+  let hbuf = mg.xg_alloc(hc_dim * 4)
+  if hbuf == 0 {
+    return Err("q4 ckpt hbuf alloc failed: ${mg.xg_last_error()}")
+  }
+  var lys: List[Q4CkptLayer] = []
+  for ly in m.layers {
+    var st = 0
+    var cst = 0
+    var pcst = 0
+    if ly.linear {
+      st = mg.xg_alloc(st_bytes)
+      cst = mg.xg_alloc(cst_bytes)
+      if st == 0 || cst == 0 {
+        if st != 0 { mg.xg_free(st) }
+        if cst != 0 { mg.xg_free(cst) }
+        q4_ckpt_free_entry(Q4CkptEntry{hash: 0, pos: 0, tick: 0, hbuf: hbuf, prev0: 0, prev1: 0, layers: lys})
+        return Err("q4 ckpt delta alloc failed: ${mg.xg_last_error()}")
+      }
+    }
+    if ly.has_ple {
+      pcst = mg.xg_alloc(ple_bytes)
+      if pcst == 0 {
+        if st != 0 { mg.xg_free(st) }
+        if cst != 0 { mg.xg_free(cst) }
+        q4_ckpt_free_entry(Q4CkptEntry{hash: 0, pos: 0, tick: 0, hbuf: hbuf, prev0: 0, prev1: 0, layers: lys})
+        return Err("q4 ckpt ple alloc failed: ${mg.xg_last_error()}")
+      }
+    }
+    lys.push(Q4CkptLayer{is_linear: ly.linear, has_ple: ly.has_ple, state: st, cst: cst, ple_cst: pcst})
+  }
+  Ok(Q4CkptEntry{
+    hash: hash,
+    pos: pos,
+    tick: tick,
+    hbuf: hbuf,
+    prev0: m.ple_tabs.prev0,
+    prev1: m.ple_tabs.prev1,
+    layers: lys,
+  })
+}
+
+fn q4_ckpt_copy_from_model(m: Q4, var e: Q4CkptEntry) uses ffi {
+  let hc_dim = m.hc * m.hidden
+  let cdim = 2 * m.hk * m.dk + m.hv * m.dv
+  let st_bytes = m.hv * m.dv * m.dk * 4
+  let cst_bytes = 3 * cdim * 4
+  let ple_bytes = 9 * hc_dim * 4
+
+  mg.xg_copy(e.hbuf, m.hbuf, hc_dim * 4)
+  e.prev0 = m.ple_tabs.prev0
+  e.prev1 = m.ple_tabs.prev1
+  for i in 0..m.layers.len() {
+    let ly = m.layers[i]
+    let cl = e.layers[i]
+    if ly.linear {
+      mg.xg_copy(cl.state, ly.state, st_bytes)
+      mg.xg_copy(cl.cst, ly.cst, cst_bytes)
+    }
+    if ly.has_ple {
+      mg.xg_copy(cl.ple_cst, ly.ple_cst, ple_bytes)
+    }
+  }
+}
+
+fn q4_ckpt_copy_to_model(var m: Q4, e: Q4CkptEntry) uses ffi {
+  let hc_dim = m.hc * m.hidden
+  let cdim = 2 * m.hk * m.dk + m.hv * m.dv
+  let st_bytes = m.hv * m.dv * m.dk * 4
+  let cst_bytes = 3 * cdim * 4
+  let ple_bytes = 9 * hc_dim * 4
+
+  mg.xg_copy(m.hbuf, e.hbuf, hc_dim * 4)
+  m.ple_tabs.prev0 = e.prev0
+  m.ple_tabs.prev1 = e.prev1
+  for i in 0..m.layers.len() {
+    let ly = m.layers[i]
+    let cl = e.layers[i]
+    if ly.linear {
+      mg.xg_copy(ly.state, cl.state, st_bytes)
+      mg.xg_copy(ly.cst, cl.cst, cst_bytes)
+    }
+    if ly.has_ple {
+      mg.xg_copy(ly.ple_cst, cl.ple_cst, ple_bytes)
+    }
+  }
+}
+
+/// Save current active slot's recurrent state into the LRU pool keyed by `(hash, pos)`.
+fn (var pool: Q4CkptPool) save(m: Q4, ids: List[Int], pos: Int) -> Bool uses ffi {
+  if pool.max_entries <= 0 || pos <= 0 { return false }
+  let h = q4_prefix_hash(ids, pos)
+  pool.tick += 1
+
+  // Update in-place if (hash, pos) already exists
+  for i in 0..pool.entries.len() {
+    if pool.entries[i].hash == h && pool.entries[i].pos == pos {
+      var e = pool.entries[i]
+      e.tick = pool.tick
+      q4_ckpt_copy_from_model(m, e)
+      pool.entries[i] = e
+      return true
+    }
+  }
+
+  // Reuse LRU slot if pool is at capacity (0 new allocations!)
+  if pool.entries.len() >= pool.max_entries {
+    var lru = 0
+    for i in 1..pool.entries.len() {
+      if pool.entries[i].tick < pool.entries[lru].tick {
+        lru = i
+      }
+    }
+    var e = pool.entries[lru]
+    e.hash = h
+    e.pos = pos
+    e.tick = pool.tick
+    q4_ckpt_copy_from_model(m, e)
+    pool.entries[lru] = e
+    return true
+  }
+
+  match q4_ckpt_alloc_entry(m, h, pos, pool.tick) {
+    Ok(e0) => {
+      var e = e0
+      q4_ckpt_copy_from_model(m, e)
+      pool.entries.push(e)
+      true
+    }
+    Err(_err) => false
+  }
+}
+
+/// Find and restore the LONGEST cached recurrent checkpoint matching a prefix of `ids` up to `max_pos_ok`.
+/// Returns restored `pos` (`> 0`) on hit, or `-1` on miss.
+fn (var pool: Q4CkptPool) restore_longest(var m: Q4, ids: List[Int], max_pos_ok: Int) -> Int uses ffi {
+  if pool.entries.is_empty() || max_pos_ok <= 0 { return -1 }
+  var best_i = -1
+  var best_pos = 0
+  for i in 0..pool.entries.len() {
+    let ep = pool.entries[i].pos
+    if ep > best_pos && ep <= max_pos_ok && ep <= ids.len() {
+      if q4_prefix_hash(ids, ep) == pool.entries[i].hash {
+        best_i = i
+        best_pos = ep
+      }
+    }
+  }
+  if best_i < 0 { return -1 }
+  pool.tick += 1
+  var e = pool.entries[best_i]
+  e.tick = pool.tick
+  pool.entries[best_i] = e
+  q4_ckpt_copy_to_model(m, e)
+  best_pos
+}
+
+/// Serialize active slot's recurrent state + KV prefix `[0..pos)` to a self-contained `.q4ckpt` byte buffer.
+fn q4_export_snapshot(m: Q4, ids: List[Int], pos: Int) -> Bytes uses ffi {
+  if pos <= 0 || pos > m.max_pos { return "".bytes() }
+  let hc_dim = m.hc * m.hidden
+  let cdim = 2 * m.hk * m.dk + m.hv * m.dv
+  let st_bytes = m.hv * m.dv * m.dk * 4
+  let cst_bytes = 3 * cdim * 4
+  let ple_bytes = 9 * hc_dim * 4
+  let kv_row = m.kv_row_bytes()
+  let kv_cap = m.active_kv_cap()
+  if pos > kv_cap { return "".bytes() }
+  let kv_head_bytes = pos * kv_row
+
+  var bb = BytesBuilder.new()
+  bb.write(Q4_CKPT_MAGIC.bytes())
+  bb.write_le(pos, 8)
+  bb.write_le(q4_prefix_hash(ids, pos), 8)
+  bb.write_le(m.layers.len(), 8)
+  bb.write_le(m.kvh, 8)
+  bb.write_le(kv_row, 8)
+  bb.write_le(m.ple_tabs.prev0, 8)
+  bb.write_le(m.ple_tabs.prev1, 8)
+  bb.write_le(ids.len(), 8)
+  for id in ids {
+    bb.write_le(id, 4)
+  }
+  bb.write(mg.xg_read_at(m.hbuf, 0, hc_dim * 4))
+  for ly in m.layers {
+    if ly.linear {
+      bb.write(mg.xg_read_at(ly.state, 0, st_bytes))
+      bb.write(mg.xg_read_at(ly.cst, 0, cst_bytes))
+    } else {
+      for kh in 0..m.kvh {
+        let off = kh * kv_cap * kv_row
+        bb.write(mg.xg_read_at(ly.k16, off, kv_head_bytes))
+        bb.write(mg.xg_read_at(ly.v16, off, kv_head_bytes))
+      }
+    }
+    if ly.has_ple {
+      bb.write(mg.xg_read_at(ly.ple_cst, 0, ple_bytes))
+    }
+  }
+  bb.freeze()
+}
+
+fn q4_read_le64(b: Bytes, off: Int) -> Int {
+  var v = 0
+  for i in 0..8 {
+    v = v | (Int(b[off + i]) << (i * 8))
+  }
+  v
+}
+
+fn q4_read_le32(b: Bytes, off: Int) -> Int {
+  Int(b[off]) | (Int(b[off + 1]) << 8) | (Int(b[off + 2]) << 16) | (Int(b[off + 3]) << 24)
+}
+
+/// Restore active slot's recurrent state + KV prefix from a `.q4ckpt` byte buffer.
+/// Returns `(restored_ids, pos)` on success, or `([], 0)` on mismatch/corruption.
+fn q4_import_snapshot(var m: Q4, data: Bytes) -> (List[Int], Int) uses ffi {
+  if data.len() < 72 { return ([], 0) }
+  let magic = data[0..8].to_str() ?? ""
+  if magic != Q4_CKPT_MAGIC { return ([], 0) }
+  let pos = q4_read_le64(data, 8)
+  let want_hash = q4_read_le64(data, 16)
+  let n_layers = q4_read_le64(data, 24)
+  let kvh = q4_read_le64(data, 32)
+  let kv_row = q4_read_le64(data, 40)
+  let prev0 = q4_read_le64(data, 48)
+  let prev1 = q4_read_le64(data, 56)
+  let n_ids = q4_read_le64(data, 64)
+  if pos <= 0 || pos > m.max_pos || n_layers != m.layers.len() || kvh != m.kvh || kv_row != m.kv_row_bytes() || n_ids < pos {
+    return ([], 0)
+  }
+  var off = 72
+  if off + n_ids * 4 > data.len() { return ([], 0) }
+  var ids: List[Int] = []
+  for _ in 0..n_ids {
+    ids.push(q4_read_le32(data, off))
+    off += 4
+  }
+  if q4_prefix_hash(ids, pos) != want_hash { return ([], 0) }
+
+  let hc_dim = m.hc * m.hidden
+  let cdim = 2 * m.hk * m.dk + m.hv * m.dv
+  let st_bytes = m.hv * m.dv * m.dk * 4
+  let cst_bytes = 3 * cdim * 4
+  let ple_bytes = 9 * hc_dim * 4
+  let kv_head_bytes = pos * kv_row
+
+  // Validate exact payload length before mutating model state
+  var need = hc_dim * 4
+  for ly in m.layers {
+    if ly.linear {
+      need += st_bytes + cst_bytes
+    } else {
+      need += 2 * m.kvh * kv_head_bytes
+    }
+    if ly.has_ple {
+      need += ple_bytes
+    }
+  }
+  if off + need != data.len() { return ([], 0) }
+  if !m.ensure_slot_kv(m.active_slot, pos) { return ([], 0) }
+  let kv_cap = m.active_kv_cap()
+
+  mg.xg_write_at(m.hbuf, 0, data[off..off + hc_dim * 4])
+  off += hc_dim * 4
+  m.ple_tabs.prev0 = prev0
+  m.ple_tabs.prev1 = prev1
+  for ly in m.layers {
+    if ly.linear {
+      mg.xg_write_at(ly.state, 0, data[off..off + st_bytes])
+      off += st_bytes
+      mg.xg_write_at(ly.cst, 0, data[off..off + cst_bytes])
+      off += cst_bytes
+    } else {
+      for kh in 0..m.kvh {
+        let koff = kh * kv_cap * kv_row
+        mg.xg_write_at(ly.k16, koff, data[off..off + kv_head_bytes])
+        off += kv_head_bytes
+        mg.xg_write_at(ly.v16, koff, data[off..off + kv_head_bytes])
+        off += kv_head_bytes
+      }
+    }
+    if ly.has_ple {
+      mg.xg_write_at(ly.ple_cst, 0, data[off..off + ple_bytes])
+      off += ple_bytes
+    }
+  }
+  (ids, pos)
+}

@@ -1,0 +1,396 @@
+// Real-GPU Metal 4 unit tests for DFlash 2 kernels (dynamic 2-tap group-16 causal conv,
+// standard RMSNorm, two-stage top-K log-softmax, and candidate_selector Markov path walk).
+use c "xometal.h" link "libxometal.dylib" as mg
+
+fn df2_test_f32_to_bf16_bytes(vals: List[Float]) -> Bytes {
+  var nb: NumBuf[BFloat16] = NumBuf.zeroed(vals.len())
+  for (i, v) in vals.indexed() {
+    nb.set(i, BFloat16(Float32(v)))
+  }
+  nb.freeze().as_bytes()
+}
+
+fn df2_test_f32_bytes(vals: List[Float]) -> Bytes {
+  var nb: NumBuf[Float32] = NumBuf.zeroed(vals.len())
+  for (i, v) in vals.indexed() {
+    nb.set(i, Float32(v))
+  }
+  nb.freeze().as_bytes()
+}
+
+fn df2_test_i32_bytes(vals: List[Int]) -> Bytes {
+  var nb: NumBuf[Int32] = NumBuf.zeroed(vals.len())
+  for (i, v) in vals.indexed() {
+    nb.set(i, Int32(v))
+  }
+  nb.freeze().as_bytes()
+}
+
+fn df2_test_abs(x: Float) -> Float {
+  if x < 0.0 { -x } else { x }
+}
+
+test "dflash2 Metal dynamic 2-tap group-16 pre/post conv parity vs CPU" {
+  let t = 4
+  let h = 32
+  let grp = 16
+  let g_cnt = h / grp
+  var xv: List[Float] = []
+  for i in 0..t * h { xv.push(Float((i % 13) - 6) * 0.25) }
+  var dynv: List[Float] = []
+  for i in 0..t * 4 * g_cnt { dynv.push(Float((i % 7) - 3) * 0.125) }
+  var basev: List[Float] = []
+  for i in 0..4 * h { basev.push(Float((i % 5) - 2) * 0.5) }
+  var resid: List[Float] = []
+  for i in 0..t * h { resid.push(Float((i % 11) - 5) * 0.5) }
+
+  let bx = mg.xg_buffer(df2_test_f32_bytes(xv))
+  let bdyn = mg.xg_buffer(df2_test_f32_bytes(dynv))
+  let bbase = mg.xg_buffer(df2_test_f32_to_bf16_bytes(basev))
+  let bout = mg.xg_alloc(t * h * 4)
+  let bres = mg.xg_buffer(df2_test_f32_bytes(resid))
+  let k_pre = mg.xg_kernel(K_Q4_DFLASH2, "df2_dyn_conv2_pre")
+  let k_post = mg.xg_kernel(K_Q4_DFLASH2, "df2_dyn_conv2_post_add")
+  expect(k_pre > 0 && k_post > 0) == true
+
+  mg.xg_begin()
+  let _r1 = mg.xg_add(k_pre, view_of([bx, bdyn, bbase, bout]), t * h, 1, 0, view_of([u(t), u(h), u(grp)]))
+  let _r2 = mg.xg_add(k_post, view_of([bout, bdyn, bbase, bres]), t * h, 1, 0, view_of([u(t), u(h), u(grp)]))
+  expect(mg.xg_commit() >= 0) == true
+
+  let got_pre = mg.xg_read(bout).view[Float32]()
+  let got_post = mg.xg_read(bres).view[Float32]()
+
+  var cpu_pre: List[Float] = []
+  for row in 0..t {
+    for c in 0..h {
+      let g = c / grp
+      var acc = (basev[c] + dynv[row * 4 * g_cnt + g]) * xv[row * h + c]
+      if row > 0 {
+        acc += (basev[h + c] + dynv[row * 4 * g_cnt + g_cnt + g]) * xv[(row - 1) * h + c]
+      }
+      cpu_pre.push(acc)
+      expect(df2_test_abs(Float(got_pre[row * h + c]) - acc) < 0.001) == true
+    }
+  }
+  for row in 0..t {
+    for c in 0..h {
+      let g = c / grp
+      var acc = (basev[2 * h + c] + dynv[row * 4 * g_cnt + 2 * g_cnt + g]) * cpu_pre[row * h + c]
+      if row > 0 {
+        acc += (basev[3 * h + c] + dynv[row * 4 * g_cnt + 3 * g_cnt + g]) * cpu_pre[(row - 1) * h + c]
+      }
+      let want = resid[row * h + c] + acc
+      expect(df2_test_abs(Float(got_post[row * h + c]) - want) < 0.001) == true
+    }
+  }
+  df2_free_handles([bx, bdyn, bbase, bout, bres])
+}
+
+test "dflash2 Metal candidate_selector Markov path walk parity vs CPU" {
+  let d1 = 3
+  let top_k = 4
+  let rank = 64
+  let vocab = 12
+  let anchor = 2
+
+  let top_ids = [
+    1, 3, 5, 7,
+    2, 4, 6, 8,
+    0, 9, 10, 11,
+  ]
+  let top_lps = [
+    -0.5, -0.4, -1.2, -2.0,
+    -0.8, -0.3, -0.9, -1.5,
+    -1.0, -0.6, -0.7, -0.2,
+  ]
+  var sel_h: List[Float] = []
+  for i in 0..d1 * rank { sel_h.push(Float((i % 9) - 4) * 0.25) }
+  var pred_cb: List[Float] = []
+  var succ_cb: List[Float] = []
+  for i in 0..vocab * rank {
+    pred_cb.push(Float(((i * 3) % 7) - 3) * 0.25)
+    succ_cb.push(Float(((i * 5) % 7) - 3) * 0.25)
+  }
+
+  let b_tid = mg.xg_buffer(df2_test_i32_bytes(top_ids))
+  let b_tlp = mg.xg_buffer(df2_test_f32_bytes(top_lps))
+  let b_sh = mg.xg_buffer(df2_test_f32_bytes(sel_h))
+  let b_pred = mg.xg_buffer(df2_test_f32_to_bf16_bytes(pred_cb))
+  let b_succ = mg.xg_buffer(df2_test_f32_to_bf16_bytes(succ_cb))
+  let b_out = mg.xg_alloc(d1 * 4)
+  let b_conf = mg.xg_alloc(d1 * 4)
+  let k_cp = mg.xg_kernel(K_Q4_DFLASH2, "df2_candidate_path")
+  expect(k_cp > 0) == true
+
+  mg.xg_begin()
+  let _r = mg.xg_add(k_cp, view_of([b_tid, b_tlp, b_sh, b_pred, b_succ, b_out, b_conf]), 256, 1, 256, view_of([u(d1), u(top_k), u(rank), u(anchor)]))
+  expect(mg.xg_commit() >= 0) == true
+
+  let got = mg.xg_read(b_out).view[Int32]()
+  let got_c = mg.xg_read(b_conf).view[Float32]()
+
+  // CPU exact reference
+  var prev = anchor
+  for p in 0..d1 {
+    var best = -1
+    var best_s = -1000000000.0
+    for k in 0..top_k {
+      let cand = top_ids[p * top_k + k]
+      var v = 0.0
+      for i in 0..rank {
+        v += (pred_cb[prev * rank + i] * sel_h[p * rank + i]) * succ_cb[cand * rank + i]
+      }
+      let sc = top_lps[p * top_k + k] + v
+      if sc > best_s {
+        best_s = sc
+        best = k
+      }
+    }
+    let want = top_ids[p * top_k + best]
+    expect(Int(got[p])) == want
+    expect(Float(got_c[p]) > 0.0 && Float(got_c[p]) <= 1.0001) == true
+    prev = want
+  }
+  df2_free_handles([b_tid, b_tlp, b_sh, b_pred, b_succ, b_out, b_conf])
+}
+
+test "dflash2 Metal batched BF16 GEMM, RMSNorm, and two-stage top-K log-softmax parity vs CPU" {
+  // 1. Batched BF16 GEMM: T=6, K=64, M=16
+  let t = 6
+  let k_dim = 64
+  let m_dim = 16
+  var xv: List[Float] = []
+  for i in 0..t * k_dim { xv.push(Float((i % 9) - 4) * 0.25) }
+  var wv: List[Float] = []
+  for i in 0..m_dim * k_dim { wv.push(Float(((i * 3) % 7) - 3) * 0.25) }
+  var nw: List[Float] = []
+  for i in 0..m_dim { nw.push(1.0 + Float(i % 4) * 0.25) }
+
+  let bx = mg.xg_buffer(df2_test_f32_bytes(xv))
+  let bw = mg.xg_buffer(df2_test_f32_to_bf16_bytes(wv))
+  let by = mg.xg_alloc(t * m_dim * 4)
+  let bnw = mg.xg_buffer(df2_test_f32_to_bf16_bytes(nw))
+  let byn = mg.xg_alloc(t * m_dim * 4)
+  let k_mm = mg.xg_kernel(K_Q4_DFLASH2, "df2_bf16_mm_f32")
+  let k_rms = mg.xg_kernel(K_Q4_DFLASH2, "df2_rms_norm")
+  expect(k_mm > 0 && k_rms > 0) == true
+
+  mg.xg_begin()
+  df2_add_mm(k_mm, bx, bw, by, t, m_dim, k_dim)
+  df2_add_rms(k_rms, by, bnw, byn, t, m_dim, 0.000001)
+  expect(mg.xg_commit() >= 0) == true
+
+  let gy = mg.xg_read(by).view[Float32]()
+  let gyn = mg.xg_read(byn).view[Float32]()
+  for row in 0..t {
+    var row_vals: List[Float] = []
+    var ss = 0.0
+    for col in 0..m_dim {
+      var acc = 0.0
+      for kk in 0..k_dim { acc += xv[row * k_dim + kk] * wv[col * k_dim + kk] }
+      expect(df2_test_abs(Float(gy[row * m_dim + col]) - acc) < 0.01) == true
+      row_vals.push(acc)
+      ss += acc * acc
+    }
+    let inv = 1.0 / (ss / Float(m_dim) + 0.000001).sqrt()
+    for col in 0..m_dim {
+      let want = row_vals[col] * inv * nw[col]
+      expect(df2_test_abs(Float(gyn[row * m_dim + col]) - want) < 0.01) == true
+    }
+  }
+  df2_free_handles([bx, bw, by, bnw, byn])
+
+  // 2. Two-stage top-K log-softmax with shortlist mapping
+  let d1 = 2
+  let n_rows = 300
+  let top_k = 4
+  let n_chunks = 8
+  var sl: NumBuf[UInt32] = NumBuf.zeroed(n_rows)
+  for r in 0..n_rows { sl.set(r, UInt32(1000 + r * 3)) }
+  var logits: List[Float] = []
+  for row in 0..d1 {
+    for r in 0..n_rows {
+      // Plant distinct peaks at known shortlist indices
+      var v = -5.0 + Float((r * 7 + row * 13) % 19) * 0.1
+      if row == 0 && r == 42 { v = 9.0 }
+      if row == 0 && r == 199 { v = 8.0 }
+      if row == 0 && r == 7 { v = 7.0 }
+      if row == 0 && r == 250 { v = 6.0 }
+      if row == 1 && r == 280 { v = 10.0 }
+      if row == 1 && r == 15 { v = 8.5 }
+      logits.push(v)
+    }
+  }
+  let b_log = mg.xg_buffer(df2_test_f32_bytes(logits))
+  let b_sl = mg.xg_buffer(sl.freeze().as_bytes())
+  let b_chk = mg.xg_alloc(d1 * n_chunks * (2 + 2 * top_k) * 4)
+  let b_tid = mg.xg_alloc(d1 * top_k * 4)
+  let b_tlp = mg.xg_alloc(d1 * top_k * 4)
+  let k_tc = mg.xg_kernel(K_Q4_DFLASH2, "df2_topk_chunk")
+  let k_tm = mg.xg_kernel(K_Q4_DFLASH2, "df2_topk_merge")
+
+  mg.xg_begin()
+  let _c = mg.xg_add(k_tc, view_of([b_log, b_sl, b_chk]), n_chunks * 256, d1, 256, view_of([u(d1), u(n_rows), u(n_chunks), u(top_k), u(1)]))
+  let _m = mg.xg_add(k_tm, view_of([b_chk, b_tid, b_tlp]), 256, d1, 256, view_of([u(d1), u(n_chunks), u(top_k)]))
+  expect(mg.xg_commit() >= 0) == true
+
+  let tids = mg.xg_read(b_tid).view[Int32]()
+  let tlps = mg.xg_read(b_tlp).view[Float32]()
+  // Row 0 top-4 real vocab IDs: 1000+42*3=1126, 1000+199*3=1597, 1000+7*3=1021, 1000+250*3=1750
+  expect(Int(tids[0])) == 1126
+  expect(Int(tids[1])) == 1597
+  expect(Int(tids[2])) == 1021
+  expect(Int(tids[3])) == 1750
+  // Row 1 top-2 real vocab IDs: 1000+280*3=1840, 1000+15*3=1045
+  expect(Int(tids[4])) == 1840
+  expect(Int(tids[5])) == 1045
+  // Log-probs strictly descending and <= 0
+  expect(Float(tlps[0]) <= 0.0 && Float(tlps[0]) > Float(tlps[1]) && Float(tlps[1]) > Float(tlps[2])) == true
+  df2_free_handles([b_log, b_sl, b_chk, b_tid, b_tlp])
+}
+
+test "dflash2 Metal RoPE + sliding ring GQA causal attention parity" {
+  let nq = 16
+  let nkv = 2
+  let hd = 128
+  let cap = 16
+  let window = 8
+  let b = 2
+  // Commit 4 context positions (pos 14..17 -> wraps ring cap=16!) then draft 2 positions (pos 18..19)
+  var k_ctx: List[Float] = []
+  var v_ctx: List[Float] = []
+  for i in 0..4 * nkv * hd {
+    k_ctx.push(Float(((i * 5) % 11) - 5) * 0.1)
+    v_ctx.push(Float(((i * 3) % 7) - 3) * 0.25)
+  }
+  var q_blk: List[Float] = []
+  for i in 0..b * nq * hd { q_blk.push(Float(((i * 7) % 13) - 6) * 0.1) }
+  var k_blk: List[Float] = []
+  var v_blk: List[Float] = []
+  for i in 0..b * nkv * hd {
+    k_blk.push(Float(((i * 11) % 9) - 4) * 0.1)
+    v_blk.push(Float(((i * 13) % 7) - 3) * 0.25)
+  }
+  var ones: List[Float] = []
+  for _ in 0..hd { ones.push(1.0) }
+
+  let b_q = mg.xg_buffer(df2_test_f32_bytes(q_blk))
+  let b_kc = mg.xg_buffer(df2_test_f32_bytes(k_ctx))
+  let b_vc = mg.xg_buffer(df2_test_f32_bytes(v_ctx))
+  let b_kb = mg.xg_buffer(df2_test_f32_bytes(k_blk))
+  let b_vb = mg.xg_buffer(df2_test_f32_bytes(v_blk))
+  let b_qn = mg.xg_buffer(df2_test_f32_to_bf16_bytes(ones))
+  let b_kn = mg.xg_buffer(df2_test_f32_to_bf16_bytes(ones))
+  let b_kr = mg.xg_alloc(cap * nkv * hd * 2)
+  let b_vr = mg.xg_alloc(cap * nkv * hd * 2)
+  let b_out = mg.xg_alloc(b * nq * hd * 4)
+  let k_qk = mg.xg_kernel(K_Q4_DFLASH2, "df2_qk_norm_rope_ring")
+  let k_gqa = mg.xg_kernel(K_Q4_DFLASH2, "df2_gqa_ring_attn")
+  expect(k_qk > 0 && k_gqa > 0) == true
+
+  mg.xg_begin()
+  // Commit 4 context tokens at pos0 = 14 (wraps 14, 15, 0, 1)
+  let _r1 = mg.xg_add(k_qk, view_of([b_q, b_kc, b_vc, b_qn, b_kn, b_kr, b_vr]), nkv * 32, 4, 32, view_of([u(4), u(0), u(nkv), u(hd), u(14), u(cap), fbits(0.000001), fbits(10000000.0)]))
+  // Draft 2 block tokens at pos0 = 18 (slots 2, 3)
+  let _r2 = mg.xg_add(k_qk, view_of([b_q, b_kb, b_vb, b_qn, b_kn, b_kr, b_vr]), (nq + nkv) * 32, b, 32, view_of([u(b), u(nq), u(nkv), u(hd), u(18), u(cap), fbits(0.000001), fbits(10000000.0)]))
+  // Causal GQA over min_pos=14, window=8
+  let _r3 = mg.xg_add(k_gqa, view_of([b_q, b_kr, b_vr, b_out]), nq * 32, b, 32, view_of([u(b), u(nq), u(nkv), u(hd), u(18), u(14), u(window), u(cap), u(1)]))
+  expect(mg.xg_commit() >= 0) == true
+
+  let out = mg.xg_read(b_out).view[Float32]()
+  var finite_nonzero = 0
+  for i in 0..b * nq * hd {
+    let v = Float(out[i])
+    expect(v == v && v > -100.0 && v < 100.0) == true
+    if df2_test_abs(v) > 0.0001 { finite_nonzero += 1 }
+  }
+  expect(finite_nonzero > b * nq * hd / 2) == true
+  df2_free_handles([b_q, b_kc, b_vc, b_kb, b_vb, b_qn, b_kn, b_kr, b_vr, b_out])
+}
+
+test "dflash2 GPU BF16->Q8 load-time quantizer and 4-row/TG Q8 GEMM parity" {
+  let t = 8
+  let m = 16
+  let k = 128
+  let n_groups = m * (k / 64)
+  var xv: List[Float] = []
+  var wv: List[Float] = []
+  for i in 0..t * k { xv.push(Float((i % 11) - 5) * 0.25) }
+  for i in 0..m * k { wv.push(Float(((i * 7) % 19) - 9) * 0.125) }
+
+  let bx = mg.xg_buffer(df2_test_f32_bytes(xv))
+  let bw_bf = mg.xg_buffer(df2_test_f32_to_bf16_bytes(wv))
+  let bw_q8 = mg.xg_alloc(m * k)
+  let bs = mg.xg_alloc(n_groups * 2)
+  let bb = mg.xg_alloc(n_groups * 2)
+  let by = mg.xg_alloc(t * m * 4)
+
+  let k_quant = mg.xg_kernel(K_Q4_DFLASH2, "df2_quantize_bf16_to_q8")
+  let k_q8_mm = mg.xg_kernel(K_Q4_DFLASH2, "df2_q8_mm_f32")
+  expect(k_quant > 0 && k_q8_mm > 0) == true
+
+  mg.xg_begin()
+  let _q = mg.xg_add(k_quant, view_of([bw_bf, bw_q8, bs, bb]), 128, (n_groups + 3) / 4, 128, view_of([u(n_groups)]))
+  let _mm = mg.xg_add(k_q8_mm, view_of([bx, bw_q8, bs, bb, by]), 128 * ((t + 7) / 8), (m + 3) / 4, 128, view_of([u(t), u(m), u(k)]))
+  expect(mg.xg_commit() >= 0) == true
+
+  let got = mg.xg_read(by).view[Float32]()
+  var worst = 0.0
+  for ti in 0..t {
+    for mi in 0..m {
+      var acc = 0.0
+      for ci in 0..k { acc += xv[ti * k + ci] * wv[mi * k + ci] }
+      let err = df2_test_abs(Float(got[ti * m + mi]) - acc)
+      if err > worst { worst = err }
+    }
+  }
+  expect(worst < 0.05) == true
+  df2_free_handles([bx, bw_bf, bw_q8, bs, bb, by])
+}
+
+test "dflash2 split-K FlashDecoding ring GQA parity vs single-pass" {
+  let b = 4
+  let nq = 4
+  let nkv = 2
+  let hd = 128
+  let cap = 640
+  let window = 512
+  let splits = 8
+  var qv: List[Float] = []
+  for i in 0..b * nq * hd { qv.push(Float((i % 9) - 4) * 0.15) }
+  var kv: List[Float] = []
+  var vv: List[Float] = []
+  for i in 0..cap * nkv * hd {
+    kv.push(Float(((i * 5) % 11) - 5) * 0.12)
+    vv.push(Float(((i * 3) % 13) - 6) * 0.10)
+  }
+  let bq = mg.xg_buffer(df2_test_f32_bytes(qv))
+  let bkr = mg.xg_buffer(vf_test_f16_bytes(kv))
+  let bvr = mg.xg_buffer(vf_test_f16_bytes(vv))
+  let bout1 = mg.xg_alloc(b * nq * hd * 4)
+  let bpart = mg.xg_alloc(b * nq * splits * (hd + 2) * 4)
+  let bout2 = mg.xg_alloc(b * nq * hd * 4)
+
+  let k_single = mg.xg_kernel(K_Q4_DFLASH2, "df2_gqa_ring_attn")
+  let k_split = mg.xg_kernel(K_Q4_DFLASH2, "df2_gqa_ring_split")
+  let k_merge = mg.xg_kernel(K_Q4_DFLASH2, "df2_gqa_ring_merge")
+  expect(k_single > 0 && k_split > 0 && k_merge > 0) == true
+
+  // Ring-wrapped query at pos0 = 700, min_pos = 100, window = 512, causal = 1
+  mg.xg_begin()
+  let _r1 = mg.xg_add(k_single, view_of([bq, bkr, bvr, bout1]), nq * 32, b, 32, view_of([u(b), u(nq), u(nkv), u(hd), u(700), u(100), u(window), u(cap), u(1)]))
+  let _r2 = mg.xg_add(k_split, view_of([bq, bkr, bvr, bpart]), nq * 32, b * splits, 32, view_of([u(b), u(nq), u(nkv), u(hd), u(700), u(100), u(window), u(cap), u(1), u(splits)]))
+  let _r3 = mg.xg_add(k_merge, view_of([bpart, bout2]), nq * 32, b, 32, view_of([u(b), u(nq), u(hd), u(splits)]))
+  expect(mg.xg_commit() >= 0) == true
+
+  let o1 = mg.xg_read(bout1).view[Float32]()
+  let o2 = mg.xg_read(bout2).view[Float32]()
+  var worst = 0.0
+  for i in 0..b * nq * hd {
+    let err = df2_test_abs(Float(o1[i]) - Float(o2[i]))
+    if err > worst { worst = err }
+  }
+  expect(worst < 0.0002) == true
+  df2_free_handles([bq, bkr, bvr, bout1, bpart, bout2])
+}

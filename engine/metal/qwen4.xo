@@ -143,7 +143,7 @@ struct Q4Slot {
   swapped: Bool = false
 }
 
-/// @kernel_source: K_Q4, K_Q35, K_QWEN, K_GEMMA
+/// @kernel_source: K_Q4, K_Q35, K_QWEN, K_GEMMA, K_Q4_VERIFY_FAST
 struct Q4 {
   hidden: Int
   hc: Int
@@ -425,6 +425,13 @@ struct Q4 {
   // Native MTP (Multi-Token Prediction) & speculative verification state
   mtp: List[Q4MTP] = []
   vt: List[Q4Verify] = []
+  df2: List[Q4DFlash2] = []
+  ckpt_pool: Q4CkptPool = Q4CkptPool{max_entries: 0, tick: 0, entries: []}
+  k_moe_gu4_dedup8: Int = 0
+  k_moe_down5_dedup8_part: Int = 0
+  k_flseg_verify_f16: Int = 0
+  k_flseg_verify_f32_nvfp4: Int = 0
+  use_verify_shared_kv: Bool = true
   spec_rounds: Int = 0
   spec_drafted: Int = 0
   spec_accepted: Int = 0
@@ -1042,6 +1049,12 @@ fn load_q4_opts_ext(fs: Fs, dir: Str, max_pos: Int, kv_nvfp4: Bool, dense_fa: Bo
     k_moe_red_mv: mk_kernel(src, "q4_moe_red_mv")?,
     k_moe_down5_add_inject: mk_kernel(src, "q4_moe_down5_add_inject")?,
     use_moe_dedup: false,
+    k_moe_gu4_dedup8: mk_kernel(K_Q4_VERIFY_FAST, "q4_moe_gu4_dedup8")?,
+    k_moe_down5_dedup8_part: mk_kernel(K_Q4_VERIFY_FAST, "q4_moe_down5_dedup8_part")?,
+    k_flseg_verify_f16: mk_kernel(K_Q4_VERIFY_FAST, "q4_flseg_verify_f16")?,
+    k_flseg_verify_f32_nvfp4: mk_kernel(K_Q4_VERIFY_FAST, "q4_flseg_verify_f32_nvfp4")?,
+    use_verify_shared_kv: false,
+    ckpt_pool: new_q4_ckpt_pool(8),
     k_bflin_mv: mk_kernel(src, "q4_bflin_mv")?,
     k_ple_conv_batch: mk_kernel(src, "q4_ple_conv_batch")?,
     k_conv_batch: mk_kernel(src, "q4_conv_batch")?,
@@ -1312,6 +1325,11 @@ fn (var m: Q4) reset() {
   m.ple_tabs.prev1 = m.ple_tabs.eos
   m.mark = -1
   m.mtp_reset_shortlist()
+  if !m.df2.is_empty() {
+    var df = m.df2[0]
+    df.reset_slot(m.active_slot, 0)
+    m.df2[0] = df
+  }
 }
 
 fn (var m: Q4) save_mark(pos: Int) {
@@ -2178,6 +2196,10 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
     let _an = kadd(m.k_grms, [m.hbuf, ly.ahc.norm, m.normed], 32, hc, 32, [u(h), u(hc), eps])
     let _ad = kadd(m.k_hc_down_mv, [ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, m.normed, m.hc_low, m.inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(1)])
     let _au = kadd(m.k_hc_up_mix, [ly.ahc.up.w, ly.ahc.up.s, ly.ahc.up.b, m.hc_low, m.normed, m.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
+    if !m.df2.is_empty() {
+      let ti = m.df2[0].tap_index_for_layer(li)
+      if ti >= 0 { m.df2[0].record_tap_in_batch(m.x, 1, ti) }
+    }
 
     if ly.linear {
       let tot4 = cdim + m.hv * m.dv + 2 * m.hv
@@ -2287,6 +2309,12 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
   m.gpu_us += mg.xg_last_gpu_us()
   m.runs += 1
   let tok = Int(mg.xg_read_at(m.arg_pick, 0, 4).view[UInt32]()[0])
+  if !m.df2.is_empty() {
+    var df = m.df2[0]
+    let _ = df.commit_taps(m.active_slot, 1, pos)
+    if tok >= 0 { df.note_token(tok) }
+    m.df2[0] = df
+  }
   if tok >= 0 { m.mtp_observe([tok]) }
   tok
 }
@@ -2331,6 +2359,12 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
   for id in ids { idb.write_le(id, 4) }
   mg.xg_write_at(m.b_ids, 0, idb.freeze())
   m.ple_fill(ids, m.b_ple_emb)
+  if !m.df2.is_empty() {
+    var df = m.df2[0]
+    let _ = df.ensure_tap_rows(n)
+    df.note_tokens(ids)
+    m.df2[0] = df
+  }
 
   mg.xg_begin()
   run_plain(m.k_emb8b, [m.emb.w, m.emb.s, m.emb.b, m.b_ids, m.b_h], n * h, [u(h), u(n), u(hc)])
@@ -2358,6 +2392,10 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
     run_plain(m.k_f2h4, [m.b_hc_low, m.b_xh], (n * lr) / 4, none)
     m.lin8_mm(ly.ahc.up, m.b_xh, m.b_up_raw, n, hc_dim, lr)
     run_plain(m.k_hc_up_mixb, [m.b_up_raw, m.b_norm, m.b_x], n * h, [u(h), u(hc)])
+    if !m.df2.is_empty() {
+      let ti = m.df2[0].tap_index_for_layer(li)
+      if ti >= 0 { m.df2[0].record_tap_in_batch(m.b_x, n, ti) }
+    }
     run_plain(m.k_f2h4, [m.b_x, m.b_xh], (n * h) / 4, none)
 
     if ly.linear {
@@ -2496,6 +2534,12 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
   if mg.xg_commit() < 0 { return -1 }
   m.b_gpu_us += mg.xg_last_gpu_us()
   let tok = Int(mg.xg_read_at(m.arg_pick, 0, 4).view[UInt32]()[0])
+  if !m.df2.is_empty() {
+    var df = m.df2[0]
+    let _ = df.commit_taps(m.active_slot, n, p0)
+    if tok >= 0 { df.note_token(tok) }
+    m.df2[0] = df
+  }
   if tok >= 0 { m.mtp_observe([tok]) }
   tok
 }
@@ -2737,9 +2781,11 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
     }
     let _shd = kadd(m.k_lin8_mv, [ly.sdp.w, ly.sdp.s, ly.sdp.b, m.b_sff, m.b_o], 128, (h + 3) / 4, 128, [u(m.sinter), u(h), u(n)])
     if m.use_moe_dedup {
+      let k_gu = if m.k_moe_gu4_dedup8 != 0 { m.k_moe_gu4_dedup8 } else { m.k_moe_gu4_dedup }
+      let k_dn = if m.k_moe_down5_dedup8_part != 0 { m.k_moe_down5_dedup8_part } else { m.k_moe_down5_dedup_part }
       let _rk = kadd(m.k_top8_dedup, [m.b_rsc, m.b_seli, m.b_selw, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv], 256, 1, 256, [u(m.experts), u(m.top_k), u(n)])
-      let _gu = kadd(m.k_moe_gu4_dedup, [ly.eg.w, ly.eg.s, ly.eg.b, ly.eu.w, ly.eu.s, ly.eu.b, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv, m.b_x, m.b_ff], 128, (n * m.top_k * m.inter + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(n)])
-      let _dn1 = kadd(m.k_moe_down5_dedup_part, [ly.ed.w, ly.ed.s, ly.ed.b, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv, m.b_selw, m.b_ff, m.b_mpart], 128, (n * m.top_k * (h / 4) + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(n)])
+      let _gu = kadd(k_gu, [ly.eg.w, ly.eg.s, ly.eg.b, ly.eu.w, ly.eu.s, ly.eu.b, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv, m.b_x, m.b_ff], 128, (n * m.top_k * m.inter + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(n)])
+      let _dn1 = kadd(k_dn, [ly.ed.w, ly.ed.s, ly.ed.b, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv, m.b_selw, m.b_ff, m.b_mpart], 128, (n * m.top_k * (h / 4) + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(n)])
       run_plain(m.k_moe_red_mv, [m.b_mpart, m.b_o, m.b_sg1, m.b_inj, m.b_h], n * h, [u(h), u(m.top_k), u(hc)])
     } else {
       let _rk = kadd(m.k_top8, [m.b_rsc, m.b_seli, m.b_selw], 32, n, 32, [u(m.experts), u(m.top_k)])
@@ -2910,6 +2956,12 @@ fn (var m: Q4) load_lora(fs: Fs, dir: Str) -> Int ! Str {
 
 fn (m: Q4) free() {
   for mtp in m.mtp { mtp.free() }
+  for df0 in m.df2 {
+    var df = df0
+    df.free()
+  }
+  var cp = m.ckpt_pool
+  cp.free()
   for v in m.vt { v.free() }
   if m.slots.is_empty() {
     for ly in m.layers {
@@ -2996,7 +3048,7 @@ fn q4_ids(os: Os, dir: Str, list: Str, max_tokens: Int) -> () ! Str {
   let use_nvfp4 = q4_kv_nvfp4_from_env(os)?
   let dense_fa = q4_dense_fa_from_env(os, mp)
   var m = load_q4_opts(os.fs, dir, mp, use_nvfp4, dense_fa)?
-  m.use_moe_dedup = os.env.get("XO_Q4_DEDUP").is_some()
+  m.use_moe_dedup = (os.env.get("XO_Q4_DEDUP") ?? "0") == "1"
   let lora_dir = os.env.get("XO_Q4_LORA") ?? ""
   if !lora_dir.is_empty() {
     let np = m.load_lora(os.fs, lora_dir)?
@@ -3101,7 +3153,7 @@ fn q4_bench(os: Os, dir: Str) -> () ! Str {
   let use_nvfp4 = q4_kv_nvfp4_from_env(os)?
   let dense_fa = q4_dense_fa_from_env(os, mp)
   var m = load_q4_opts(os.fs, dir, mp, use_nvfp4, dense_fa)?
-  m.use_moe_dedup = os.env.get("XO_Q4_DEDUP").is_some()
+  m.use_moe_dedup = (os.env.get("XO_Q4_DEDUP") ?? "0") == "1"
   os.stdio.println("q4bench: loaded ${m.bytes / 1048576} MB in-place (kv=${m.kv_mode_name()}, kv_slot=${m.kv_slot_bytes() / 1048576} MB, max_pos=${m.max_pos}, PLE tables mmap CPU-only)")
   // Warmup decode + prefill (pages in mmap'd weights just like llama-bench's warmup)
   let _w = m.step(0, 0)
@@ -3250,7 +3302,7 @@ fn q4_batch_bench(os: Os, dir: Str) -> () ! Str {
   let use_nvfp4 = q4_kv_nvfp4_from_env(os)?
   let dense_fa = q4_dense_fa_from_env(os, mp)
   var m = load_q4_opts(os.fs, dir, mp, use_nvfp4, dense_fa)?
-  m.use_moe_dedup = os.env.get("XO_Q4_DEDUP").is_some()
+  m.use_moe_dedup = (os.env.get("XO_Q4_DEDUP") ?? "0") == "1"
   let lora_dir = os.env.get("XO_Q4_LORA") ?? ""
   if !lora_dir.is_empty() {
     let np = m.load_lora(os.fs, lora_dir)?

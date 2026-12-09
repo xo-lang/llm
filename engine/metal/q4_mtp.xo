@@ -1380,6 +1380,10 @@ fn (var m: Q4) step_verify_ex(ids: List[Int], pos: Int, temp: Float, top_p: Floa
     let _an = kadd(m.k_grms, [m.b_h, ly.ahc.norm, m.b_norm], 32, nb * hc, 32, [u(h), u(hc), eps])
     let _ad = kadd(m.k_hc_down_mv, [ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(nb)])
     let _au = kadd(m.k_hc_up_mix_mv, [ly.ahc.up.w, ly.ahc.up.s, ly.ahc.up.b, m.b_hc_low, m.b_norm, m.b_x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc), u(nb)])
+    if !m.df2.is_empty() {
+      let ti = m.df2[0].tap_index_for_layer(li)
+      if ti >= 0 { m.df2[0].record_tap_in_batch(m.b_x, nb, ti) }
+    }
 
     if ly.linear {
       // Non-destructive Gated DeltaNet: caches vqkv/va/vb and writes post-nb state to vstate/vcst!
@@ -1420,14 +1424,31 @@ fn (var m: Q4) step_verify_ex(ids: List[Int], pos: Int, temp: Float, top_p: Floa
         // Bit-exact causal FlashAttention matching single-token step()'s flseg + flmerge (float Q for NVFP4, half Q for FP16)
         let k0 = ly.k16
         let v0 = ly.v16
-        if m.kv_nvfp4 {
-          run(v.k_qkv_batch_f32_nvfp4_el, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qb, m.b_gate, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], nb * (m.heads + 2 * m.kvh), qkv_ps)
-          let _f = kadd(v.k_flseg_batch_f32_nvfp4_el, [m.b_qb, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], 32 * hpg * max_segs, nb * m.kvh, 32 * hpg, fls_ps)
+        let use_shared = m.use_verify_shared_kv && m.k_flseg_verify_f16 != 0 && m.k_flseg_verify_f32_nvfp4 != 0 && hpg <= 8 && nb <= 8 && (m.kv_nvfp4 || (kv_cap >= 128 && (kv_cap % 128) == 0))
+        if use_shared {
+          let pos_end = pos + nb - 1
+          let v_sg = if pos_end < 6144 { 256 } else { 512 }
+          let v_segs = pos_end / v_sg + 1
+          let v_flm_ps: List[UInt32] = [u(m.heads), u(hd), u(hpg), u(v_segs), u(nb), u(v_segs), u(v_segs), u(v_segs), u(v_segs), u(v_segs), u(v_segs), u(v_segs), u(v_segs)]
+          if m.kv_nvfp4 {
+            run(v.k_qkv_batch_f32_nvfp4_el, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qb, m.b_gate, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], nb * (m.heads + 2 * m.kvh), qkv_ps)
+            let _f = kadd(m.k_flseg_verify_f32_nvfp4, [m.b_qb, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, v0], 32 * hpg * v_segs, m.kvh, 32 * hpg, [u(hpg), u(hd), u(m.kvh), u(kv_cap), u(v_segs), u(m.heads), u(nb), u(pos), u(v_sg), u(v_segs)])
+          } else {
+            run(m.k_qkv_batch_el, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qh_all, m.b_gate, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], nb * (m.heads + 2 * m.kvh), qkv_ps)
+            let n_grp = (nb + 3) / 4
+            let _f = kadd(m.k_flseg_verify_f16, [m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, v0], 128 * v_segs, n_grp * m.kvh, 128, [u(hpg), u(hd), u(m.kvh), u(fls_stride), u(v_segs), u(m.heads), u(nb), u(pos), u(v_sg), u(v_segs)])
+          }
+          run_plain(m.k_flmerge_batch, [m.b_fpo_all, m.b_fpm_all, m.b_fps_all, m.b_att], (nb * qw) / 4, v_flm_ps)
         } else {
-          run(m.k_qkv_batch_el, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qh_all, m.b_gate, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], nb * (m.heads + 2 * m.kvh), qkv_ps)
-          let _f = kadd(m.k_flseg_batch_el, [m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], 128 * max_segs, nb * m.kvh, 128, fls_ps)
+          if m.kv_nvfp4 {
+            run(v.k_qkv_batch_f32_nvfp4_el, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qb, m.b_gate, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], nb * (m.heads + 2 * m.kvh), qkv_ps)
+            let _f = kadd(v.k_flseg_batch_f32_nvfp4_el, [m.b_qb, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], 32 * hpg * max_segs, nb * m.kvh, 32 * hpg, fls_ps)
+          } else {
+            run(m.k_qkv_batch_el, [m.b_qraw, m.b_kraw, m.b_vraw, ly.qn, ly.kn, m.b_qh_all, m.b_gate, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], nb * (m.heads + 2 * m.kvh), qkv_ps)
+            let _f = kadd(m.k_flseg_batch_el, [m.b_qh_all, m.b_fpo_all, m.b_fpm_all, m.b_fps_all, k0, k0, k0, k0, k0, k0, k0, k0, v0, v0, v0, v0, v0, v0, v0, v0], 128 * max_segs, nb * m.kvh, 128, fls_ps)
+          }
+          run_plain(m.k_flmerge_batch, [m.b_fpo_all, m.b_fpm_all, m.b_fps_all, m.b_att], (nb * qw) / 4, flm_ps)
         }
-        run_plain(m.k_flmerge_batch, [m.b_fpo_all, m.b_fpm_all, m.b_fps_all, m.b_att], (nb * qw) / 4, flm_ps)
       } else {
         // Causal QSA sparse attention past idx_budget
         let qkvb_k = if m.kv_nvfp4 { m.k_qkvb_nvfp4 } else { m.k_qkvb }
@@ -1468,9 +1489,11 @@ fn (var m: Q4) step_verify_ex(ids: List[Int], pos: Int, temp: Float, top_p: Floa
     }
     let _shd = kadd(m.k_lin8_mv, [ly.sdp.w, ly.sdp.s, ly.sdp.b, m.b_sff, m.b_o], 128, (h + 3) / 4, 128, [u(m.sinter), u(h), u(nb)])
     if m.use_moe_dedup {
+      let k_gu = if m.k_moe_gu4_dedup8 != 0 { m.k_moe_gu4_dedup8 } else { m.k_moe_gu4_dedup }
+      let k_dn = if m.k_moe_down5_dedup8_part != 0 { m.k_moe_down5_dedup8_part } else { m.k_moe_down5_dedup_part }
       let _rk = kadd(m.k_top8_dedup, [m.b_rsc, m.b_seli, m.b_selw, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv], 256, 1, 256, [u(m.experts), u(m.top_k), u(nb)])
-      let _gu = kadd(m.k_moe_gu4_dedup, [ly.eg.w, ly.eg.s, ly.eg.b, ly.eu.w, ly.eu.s, ly.eu.b, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv, m.b_x, m.b_ff], 128, (nb * m.top_k * m.inter + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(nb)])
-      let _dn1 = kadd(m.k_moe_down5_dedup_part, [ly.ed.w, ly.ed.s, ly.ed.b, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv, m.b_selw, m.b_ff, m.b_mpart], 128, (nb * m.top_k * (h / 4) + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(nb)])
+      let _gu = kadd(k_gu, [ly.eg.w, ly.eg.s, ly.eg.b, ly.eu.w, ly.eu.s, ly.eu.b, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv, m.b_x, m.b_ff], 128, (nb * m.top_k * m.inter + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(nb)])
+      let _dn1 = kadd(k_dn, [ly.ed.w, ly.ed.s, ly.ed.b, m.b_xoff, m.b_xcnt, m.b_xslot, m.b_xinv, m.b_selw, m.b_ff, m.b_mpart], 128, (nb * m.top_k * (h / 4) + 3) / 4, 128, [u(h), u(m.inter), u(m.top_k), u(nb)])
       run_plain(m.k_moe_red_mv, [m.b_mpart, m.b_o, m.b_sg1, m.b_inj, m.b_h], nb * h, [u(h), u(m.top_k), u(hc)])
     } else {
       let _rk = kadd(m.k_top8, [m.b_rsc, m.b_seli, m.b_selw], 32, nb, 32, [u(m.experts), u(m.top_k)])
@@ -1781,7 +1804,8 @@ fn q4_mtp_bench_with_opts(os: Os, dir: Str, mtp_arg: Str, mtp_window: Int, short
   let sl_n = if shortlist_n >= 0 { shortlist_n } else { Int.parse(os.env.get("XO_Q4_MTP_SHORTLIST") ?? "") ?? 16384 }
   let sl_file = os.env.get("XO_Q4_MTP_VOCAB_FILE") ?? ""
   var m = load_q4_opts_ext(os.fs, dir, mp, use_nvfp4, dense_fa, init_kv, sw_dir)?
-  m.use_moe_dedup = os.env.get("XO_Q4_DEDUP").is_some()
+  m.use_moe_dedup = (os.env.get("XO_Q4_DEDUP") ?? "0") == "1"
+  m.use_verify_shared_kv = (os.env.get("XO_Q4_VERIFY_SHARED_KV") ?? "0") == "1"
   m.mtp_pos_shift = Int.parse(os.env.get("XO_Q4_MTP_SHIFT") ?? "") ?? 0
   let env_mtp = if mtp_arg != "" { mtp_arg } else { os.env.get("XO_Q4_MTP") ?? "1" }
   let mtp_path = q4_resolve_mtp_path(os.fs, dir, env_mtp)

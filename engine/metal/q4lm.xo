@@ -29,8 +29,9 @@ fn (var r: Q4Run) clear_pend(slot: Int) {
   }
 }
 
-// Reconcile a slot's GPU + held token state back to `want_len` (dropping any unconsumed MTP
+// Reconcile a slot's GPU + held token state back to `want_len` (dropping any unconsumed
 // speculative lookahead tokens when a turn ends on EOS/stop/max_tokens or switches paths).
+// Uses the multi-checkpoint recurrent pool (`Q4CkptPool`) before falling back to token 0!
 fn (var r: Q4Run) reconcile_slot(slot: Int, want_len: Int, chunk: Int) -> Bool {
   if slot < 0 || slot >= r.held.len() || want_len < 0 || want_len > r.held[slot].len() {
     return false
@@ -40,14 +41,32 @@ fn (var r: Q4Run) reconcile_slot(slot: Int, want_len: Int, chunk: Int) -> Bool {
   if want_len == r.held[slot].len() {
     return true
   }
-  let from = if r.m.mark >= 0 && want_len >= r.m.mark {
-    r.m.restore_mark()
-    r.m.mark
-  } else {
-    r.m.reset()
-    0
-  }
   let keep = r.held[slot][0..want_len]
+  let had_len = r.held[slot].len()
+  var from = 0
+  if r.m.mark >= 0 && want_len >= r.m.mark {
+    r.m.restore_mark()
+    from = r.m.mark
+  }
+  // Check multi-checkpoint LRU pool for a deeper matching recurrent state (`hit > from`)
+  if want_len > from {
+    var cp = r.m.ckpt_pool
+    let hit = cp.restore_longest(r.m, keep, want_len)
+    r.m.ckpt_pool = cp
+    if hit > from {
+      from = hit
+    }
+  }
+  if from == 0 {
+    r.m.reset()
+  } else if !r.m.df2.is_empty() {
+    // If ring KV wrapped past `from`, reset DFlash 2 min_pos to `from` so stale wrapped taps are masked out
+    var df = r.m.df2[0]
+    if had_len - from > df.window {
+      df.reset_slot(slot, from)
+    }
+    r.m.df2[0] = df
+  }
   var ok = true
   if want_len > from {
     if !r.m.mtp.is_empty() {
@@ -75,10 +94,11 @@ struct Q4Lm {
   name: Str
   mtp_k: Int
   swap_dir: Str = ""
+  suffix_spec: Bool = true
 }
 
 fn load_q4lm(os: Os, dir: Str, req_slots: Int) -> Q4Lm ! Str {
-  load_q4lm_opts(os, dir, req_slots, -1, -1, -1, "")
+  load_q4lm_opts(os, dir, req_slots, -1, -1, -1, "", "")
 }
 
 fn load_q4lm_opts(
@@ -89,6 +109,7 @@ fn load_q4lm_opts(
   mtp_shortlist_n: Int,
   slot_init_kv: Int,
   swap_dir: Str,
+  dflash2_dir: Str = "",
 ) -> Q4Lm ! Str {
   if os.env.get("XO_METAL_CONC").is_none() {
     mg.xg_conc_set(7)
@@ -107,6 +128,19 @@ fn load_q4lm_opts(
     let _ = os.fs.create_dir_all(sw_dir).ignore_err("mkdir q4 swap")
   }
   var m = load_q4_opts_ext(os.fs, dir, mp, use_nvfp4, dense_fa, init_kv, sw_dir)?
+  m.use_moe_dedup = (os.env.get("XO_Q4_DEDUP") ?? "0") == "1"
+  m.use_verify_shared_kv = (os.env.get("XO_Q4_VERIFY_SHARED_KV") ?? "0") == "1"
+  let ckpt_max = Int.parse(os.env.get("XO_Q4_CKPT_POOL") ?? "") ?? 8
+  m.ckpt_pool.max_entries = if ckpt_max < 0 { 0 } else { ckpt_max }
+  let suffix_spec = (os.env.get("XO_Q4_SUFFIX_SPEC") ?? "1") != "0"
+
+  let df2_env = if dflash2_dir != "" { dflash2_dir } else { os.env.get("XO_Q4_DFLASH2") ?? "" }
+  if !df2_env.is_empty() && df2_env != "0" && df2_env != "off" && df2_env != "none" {
+    let df = load_q4_dflash2(os.fs, os.env, m, df2_env)?
+    let sl_desc = if df.use_shortlist { "${df.shortlist_base}+${DF2_CTX_RING}/${m.vocab}" } else { "full(${m.vocab})" }
+    os.stdio.eprintln("q4: loaded RadixArk DFlash 2 from ${df2_env} (${df.bytes / 1048576} MB, block=${df.block_size}, win=${df.window}, shortlist=${sl_desc}, p_min=${df.p_min}, kv=${m.kv_mode_name()})")
+    m.df2.push(df)
+  }
   let mtp_env = os.env.get("XO_Q4_MTP") ?? ""
   let mtp_path = if mtp_env == "0" || mtp_env == "off" || mtp_env == "none" {
     ""
@@ -165,6 +199,7 @@ fn load_q4lm_opts(
     name: "qwen4",
     mtp_k: mtp_k,
     swap_dir: sw_dir,
+    suffix_spec: suffix_spec,
   })
 }
 
@@ -333,11 +368,60 @@ fn (n: Q4Lm) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) {
   (t >= 0, c)
 }
 
-fn (n: Q4Lm) snapshot(ids: List[Int], cache: Cache, part: Int) -> Bytes { Bytes.zeroed(0) }
+fn (n: Q4Lm) snapshot(ids: List[Int], cache: Cache, part: Int) -> Bytes {
+  if part != 0 || cache.keys.is_empty() || cache.len <= 0 {
+    return Bytes.zeroed(0)
+  }
+  let slot = cache.keys[0]
+  n.cell.with(fn(var r) {
+    if !n.ensure_slot_resident(r, slot) || !r.reconcile_slot(slot, cache.len, n.chunk) {
+      return Bytes.zeroed(0)
+    }
+    r.m.bind(slot)
+    q4_export_snapshot(r.m, ids, cache.len)
+  })
+}
 
-fn (n: Q4Lm) key() -> Int { 0 }
+fn (n: Q4Lm) key() -> Int { 1 }
 
-fn (n: Q4Lm) load(fs: Fs, path: Str) -> (List[Int], Cache) { ([], Cache{keys: [], values: [], len: 0}) }
+fn (n: Q4Lm) load(fs: Fs, path: Str) -> (List[Int], Cache) {
+  let data = match fs.read(path) {
+    Ok(b) => b
+    Err(_) => return ([], Cache{keys: [], values: [], len: 0})
+  }
+  let slot = n.take()
+  if slot < 0 {
+    return ([], Cache{keys: [], values: [], len: 0})
+  }
+  let (ids, pos) = n.cell.with(fn(var r) {
+    if !r.m.shrink_slot(slot) {
+      return ([], 0)
+    }
+    r.m.bind(slot)
+    r.clear_pend(slot)
+    r.m.reset()
+    let (rids, rpos) = q4_import_snapshot(r.m, data)
+    if rpos <= 0 || rids.len() < rpos {
+      return ([], 0)
+    }
+    let keep = rids[0..rpos]
+    r.held[slot] = keep
+    r.m.save_mark(rpos)
+    let _ = r.m.ckpt_pool.save(r.m, keep, rpos)
+    if !r.m.df2.is_empty() {
+      var df = r.m.df2[0]
+      df.reset_slot(slot, rpos)
+      df.note_tokens(keep)
+      r.m.df2[0] = df
+    }
+    (keep, rpos)
+  })
+  if pos <= 0 {
+    n.give(slot)
+    return ([], Cache{keys: [], values: [], len: 0})
+  }
+  (ids, Cache{keys: [slot], values: [], len: pos})
+}
 
 fn (n: Q4Lm) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cache]) {
   if toks.len() <= 1 {
@@ -420,8 +504,78 @@ fn (n: Q4Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
     if !r.reconcile_slot(slot, start, n.chunk) {
       return -1
     }
+    let df2_on = !r.m.df2.is_empty()
     let mtp_on = !r.m.mtp.is_empty() && n.mtp_k > 0
     let rem = r.m.max_pos - start
+
+    // Tier 1 (0 ms draft): verify O(1) SuffixIndex guesses from chat/serve when >= 2 guess tokens exist!
+    if n.suffix_spec && toks.len() >= 3 && rem >= 2 && start > 0 {
+      let max_b = if rem < 8 { rem } else { 8 }
+      let nb = if toks.len() < max_b { toks.len() } else { max_b }
+      let batch = toks[0..nb]
+      let acc = r.m.step_verify(batch, start)
+      if acc.is_empty() {
+        return -1
+      }
+      let kept = acc.len()
+      if df2_on {
+        var df = r.m.df2[0]
+        let _ct = df.commit_taps(slot, kept, start)
+        for j in 0..kept { df.note_token(acc[j]) }
+        r.m.df2[0] = df
+      }
+      if mtp_on && kept > 1 {
+        let _f1 = r.m.mtp_feed_true(acc[0..(kept - 1)], r.m.b_h, start)
+      }
+      for j in 0..kept {
+        r.held[slot].push(batch[j])
+      }
+      if kept > 1 {
+        r.pend_pos[slot] = start + 1
+        for j in 1..kept {
+          r.pend_in[slot].push(batch[j])
+          r.pend_out[slot].push(acc[j])
+        }
+      }
+      return acc[0]
+    }
+
+    // Tier 2 (RadixArk DFlash 2 block-diffusion, up to 7 parallel draft tokens in ~1.5 ms)
+    if df2_on && rem >= 2 && start > 0 {
+      var draft = r.m.df2_replay_commit_draft(0, 0, 0, 0, toks[0], start)
+      if draft.len() > rem - 1 {
+        draft = draft[0..(rem - 1)]
+      }
+      if !draft.is_empty() {
+        var batch: List[Int] = [toks[0]]
+        for dt in draft { batch.push(dt) }
+        let acc = r.m.step_verify(batch, start)
+        if acc.is_empty() {
+          return -1
+        }
+        let kept = acc.len()
+        var df = r.m.df2[0]
+        let _ct = df.commit_taps(slot, kept, start)
+        for j in 0..kept { df.note_token(acc[j]) }
+        r.m.df2[0] = df
+        if mtp_on && kept > 1 {
+          let _f1 = r.m.mtp_feed_true(acc[0..(kept - 1)], r.m.b_h, start)
+        }
+        for j in 0..kept {
+          r.held[slot].push(batch[j])
+        }
+        if kept > 1 {
+          r.pend_pos[slot] = start + 1
+          for j in 1..kept {
+            r.pend_in[slot].push(batch[j])
+            r.pend_out[slot].push(acc[j])
+          }
+        }
+        return acc[0]
+      }
+    }
+
+    // Tier 3 (Native MTP) / Fallback single-token decode
     if !mtp_on || rem < 2 || start <= 0 {
       if mtp_on && start > 0 {
         let _f0 = r.m.mtp_feed_true([toks[0]], r.m.hbuf, start - 1)
@@ -716,6 +870,7 @@ fn (n: Q4Lm) mark(cache: Cache) {
     if n.ensure_slot_resident(r, slot) && r.reconcile_slot(slot, cache.len, n.chunk) {
       r.m.bind(slot)
       r.m.save_mark(cache.len)
+      let _ = r.m.ckpt_pool.save(r.m, r.held[slot], cache.len)
     }
     0
   })
@@ -756,11 +911,11 @@ fn (n: Q4Lm) kv_desc() -> Str {
 }
 
 fn (n: Q4Lm) stats() -> Str {
-  let (lr, ldir, kv_mode, kv_slot_bytes, mtp_on, rnds, dr, ac, init_kv, mtp_win) = n.cell.with(fn(var r) {
-    (r.m.lora_rank, r.m.lora_dir, r.m.kv_mode_name(), r.m.kv_slot_bytes(), !r.m.mtp.is_empty(), r.m.spec_rounds, r.m.spec_drafted, r.m.spec_accepted, r.m.init_slot_cap(), r.m.mtp_kv_cap())
+  let (lr, ldir, kv_mode, kv_slot_bytes, mtp_on, df2_on, dedup, shared_kv, ckpt_n, rnds, dr, ac, init_kv, mtp_win) = n.cell.with(fn(var r) {
+    (r.m.lora_rank, r.m.lora_dir, r.m.kv_mode_name(), r.m.kv_slot_bytes(), !r.m.mtp.is_empty(), !r.m.df2.is_empty(), r.m.use_moe_dedup, r.m.use_verify_shared_kv, r.m.ckpt_pool.entries.len(), r.m.spec_rounds, r.m.spec_drafted, r.m.spec_accepted, r.m.init_slot_cap(), r.m.mtp_kv_cap())
   })
   let kv_total_mb = (n.slots * kv_slot_bytes) / 1048576
-  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"slots\":${n.slots},\"kv_mode\":${json.encode_str(kv_mode)},\"kv_slot_bytes\":${kv_slot_bytes},\"kv_total_mb\":${kv_total_mb},\"slot_init_kv\":${init_kv},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)},\"mtp\":${mtp_on},\"mtp_k\":${n.mtp_k},\"mtp_window\":${mtp_win},\"spec_rounds\":${rnds},\"spec_drafted\":${dr},\"spec_accepted\":${ac}"
+  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"slots\":${n.slots},\"kv_mode\":${json.encode_str(kv_mode)},\"kv_slot_bytes\":${kv_slot_bytes},\"kv_total_mb\":${kv_total_mb},\"slot_init_kv\":${init_kv},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)},\"mtp\":${mtp_on},\"mtp_k\":${n.mtp_k},\"mtp_window\":${mtp_win},\"dflash2\":${df2_on},\"suffix_spec\":${n.suffix_spec},\"moe_dedup\":${dedup},\"verify_shared_kv\":${shared_kv},\"ckpt_pool_entries\":${ckpt_n},\"spec_rounds\":${rnds},\"spec_drafted\":${dr},\"spec_accepted\":${ac}"
 }
 
 fn (n: Q4Lm) id() -> Str { n.name }
