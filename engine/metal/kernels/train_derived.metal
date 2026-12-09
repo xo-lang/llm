@@ -61,26 +61,52 @@ kernel void fwd_softmax(
   uint D = p[1];
   if (row >= T_cnt || D == 0u) return;
   ulong base = ulong(row) * ulong(D);
-  float acc_1 = -INFINITY;
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = x[base + d];
-    acc_1 = max(acc_1, v_0);
-  }
-  float s_1 = wg_max_fwd_softmax(acc_1, s_red, lid, lane, sidx, n_sg);
-  float acc_4 = 0.0f;
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = x[base + d];
-    float v_2 = (v_0 - s_1);
-    float v_3 = exp(v_2);
-    acc_4 += v_3;
-  }
-  float s_4 = wg_sum_fwd_softmax(acc_4, s_red, lid, lane, sidx, n_sg);
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = x[base + d];
-    float v_2 = (v_0 - s_1);
-    float v_3 = exp(v_2);
-    float v_5 = (v_3 / s_4);
-    out[base + d] = v_5;
+  if ((D & 3u) == 0u) {
+    float4 acc4_1 = float4(-INFINITY);
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(x + base))[d4];
+      acc4_1 = max(acc4_1, float4(v_0));
+    }
+    float acc_1 = max(max(acc4_1.x, acc4_1.y), max(acc4_1.z, acc4_1.w));
+    float s_1 = wg_max_fwd_softmax(acc_1, s_red, lid, lane, sidx, n_sg);
+    float4 acc4_4 = float4(0.0f);
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(x + base))[d4];
+      float4 v_2 = (v_0 - s_1);
+      float4 v_3 = exp(v_2);
+      acc4_4 += v_3;
+    }
+    float acc_4 = (acc4_4.x + acc4_4.y) + (acc4_4.z + acc4_4.w);
+    float s_4 = wg_sum_fwd_softmax(acc_4, s_red, lid, lane, sidx, n_sg);
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(x + base))[d4];
+      float4 v_2 = (v_0 - s_1);
+      float4 v_3 = exp(v_2);
+      float4 v_5 = (v_3 / s_4);
+      ((device float4 *)(out + base))[d4] = float4(v_5);
+    }
+  } else {
+    float acc_1 = -INFINITY;
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = x[base + d];
+      acc_1 = max(acc_1, v_0);
+    }
+    float s_1 = wg_max_fwd_softmax(acc_1, s_red, lid, lane, sidx, n_sg);
+    float acc_4 = 0.0f;
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = x[base + d];
+      float v_2 = (v_0 - s_1);
+      float v_3 = exp(v_2);
+      acc_4 += v_3;
+    }
+    float s_4 = wg_sum_fwd_softmax(acc_4, s_red, lid, lane, sidx, n_sg);
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = x[base + d];
+      float v_2 = (v_0 - s_1);
+      float v_3 = exp(v_2);
+      float v_5 = (v_3 / s_4);
+      out[base + d] = v_5;
+    }
   }
 }
 
@@ -106,42 +132,85 @@ kernel void bwd_softmax(
   uint D = p[1];
   if (row >= T_cnt || D == 0u) return;
   ulong base = ulong(row) * ulong(D);
-  float acc_1 = -INFINITY;
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = x[base + d];
-    acc_1 = max(acc_1, v_0);
-  }
-  float s_1 = wg_max_fwd_softmax(acc_1, s_red, lid, lane, sidx, n_sg);
-  float acc_4 = 0.0f;
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = x[base + d];
-    float v_2 = (v_0 - s_1);
-    float v_3 = exp(v_2);
-    acc_4 += v_3;
-  }
-  float s_4 = wg_sum_fwd_softmax(acc_4, s_red, lid, lane, sidx, n_sg);
-  float acc_11 = 0.0f;
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = x[base + d];
-    float v_2 = (v_0 - s_1);
-    float v_3 = exp(v_2);
-    float v_5 = (v_3 / s_4);
-    float v_6 = dy[base + d];
-    float v_8 = (v_6 * v_5);
-    float v_9 = (v_8 / s_4);
-    float v_10 = (-v_9);
-    acc_11 += v_10;
-  }
-  float s_11 = wg_sum_fwd_softmax(acc_11, s_red, lid, lane, sidx, n_sg);
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = x[base + d];
-    float v_2 = (v_0 - s_1);
-    float v_3 = exp(v_2);
-    float v_6 = dy[base + d];
-    float v_7 = (v_6 / s_4);
-    float v_12 = (v_7 + s_11);
-    float v_13 = (v_12 * v_3);
-    dx[base + d] = v_13;
+  if ((D & 3u) == 0u) {
+    float4 acc4_1 = float4(-INFINITY);
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(x + base))[d4];
+      acc4_1 = max(acc4_1, float4(v_0));
+    }
+    float acc_1 = max(max(acc4_1.x, acc4_1.y), max(acc4_1.z, acc4_1.w));
+    float s_1 = wg_max_fwd_softmax(acc_1, s_red, lid, lane, sidx, n_sg);
+    float4 acc4_4 = float4(0.0f);
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(x + base))[d4];
+      float4 v_2 = (v_0 - s_1);
+      float4 v_3 = exp(v_2);
+      acc4_4 += v_3;
+    }
+    float acc_4 = (acc4_4.x + acc4_4.y) + (acc4_4.z + acc4_4.w);
+    float s_4 = wg_sum_fwd_softmax(acc_4, s_red, lid, lane, sidx, n_sg);
+    float4 acc4_11 = float4(0.0f);
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(x + base))[d4];
+      float4 v_2 = (v_0 - s_1);
+      float4 v_3 = exp(v_2);
+      float4 v_5 = (v_3 / s_4);
+      float4 v_6 = ((device const float4 *)(dy + base))[d4];
+      float4 v_8 = (v_6 * v_5);
+      float4 v_9 = (v_8 / s_4);
+      float4 v_10 = (-v_9);
+      acc4_11 += v_10;
+    }
+    float acc_11 = (acc4_11.x + acc4_11.y) + (acc4_11.z + acc4_11.w);
+    float s_11 = wg_sum_fwd_softmax(acc_11, s_red, lid, lane, sidx, n_sg);
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(x + base))[d4];
+      float4 v_2 = (v_0 - s_1);
+      float4 v_3 = exp(v_2);
+      float4 v_6 = ((device const float4 *)(dy + base))[d4];
+      float4 v_7 = (v_6 / s_4);
+      float4 v_12 = (v_7 + s_11);
+      float4 v_13 = (v_12 * v_3);
+      ((device float4 *)(dx + base))[d4] = float4(v_13);
+    }
+  } else {
+    float acc_1 = -INFINITY;
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = x[base + d];
+      acc_1 = max(acc_1, v_0);
+    }
+    float s_1 = wg_max_fwd_softmax(acc_1, s_red, lid, lane, sidx, n_sg);
+    float acc_4 = 0.0f;
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = x[base + d];
+      float v_2 = (v_0 - s_1);
+      float v_3 = exp(v_2);
+      acc_4 += v_3;
+    }
+    float s_4 = wg_sum_fwd_softmax(acc_4, s_red, lid, lane, sidx, n_sg);
+    float acc_11 = 0.0f;
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = x[base + d];
+      float v_2 = (v_0 - s_1);
+      float v_3 = exp(v_2);
+      float v_5 = (v_3 / s_4);
+      float v_6 = dy[base + d];
+      float v_8 = (v_6 * v_5);
+      float v_9 = (v_8 / s_4);
+      float v_10 = (-v_9);
+      acc_11 += v_10;
+    }
+    float s_11 = wg_sum_fwd_softmax(acc_11, s_red, lid, lane, sidx, n_sg);
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = x[base + d];
+      float v_2 = (v_0 - s_1);
+      float v_3 = exp(v_2);
+      float v_6 = dy[base + d];
+      float v_7 = (v_6 / s_4);
+      float v_12 = (v_7 + s_11);
+      float v_13 = (v_12 * v_3);
+      dx[base + d] = v_13;
+    }
   }
 }
 

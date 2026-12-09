@@ -2216,27 +2216,53 @@ kernel void fwd_gnorm_gated(
   uint D = p[1];
   if (row >= T_cnt || D == 0u) return;
   ulong base = ulong(row) * ulong(D);
-  float acc_6 = 0.0f;
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = y[base + d];
-    float v_5 = (v_0 * v_0);
-    acc_6 += v_5;
-  }
-  float s_6 = wg_sum_q4_ad(acc_6, s_red, lid, lane, sidx, n_sg);
-  float s_8 = (s_6 / float(D));
-  float s_9 = (s_8 + as_type<float>(p[2]));
-  float s_10 = rsqrt(s_9);
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = y[base + d];
-    float v_1 = z[base + d];
-    float v_2 = w[d];
-    float v_11 = (1.0f / (1.0f + exp(-v_1)));
-    float v_12 = (v_1 * v_11);
-    float v_13 = ((p[3] != 0u) ? v_11 : v_12);
-    float v_14 = (v_0 * s_10);
-    float v_15 = (v_14 * v_2);
-    float v_16 = (v_15 * v_13);
-    out[base + d] = v_16;
+  if ((D & 3u) == 0u) {
+    float4 acc4_6 = float4(0.0f);
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(y + base))[d4];
+      float4 v_5 = (v_0 * v_0);
+      acc4_6 += v_5;
+    }
+    float acc_6 = (acc4_6.x + acc4_6.y) + (acc4_6.z + acc4_6.w);
+    float s_6 = wg_sum_q4_ad(acc_6, s_red, lid, lane, sidx, n_sg);
+    float s_8 = (s_6 / float(D));
+    float s_9 = (s_8 + as_type<float>(p[2]));
+    float s_10 = rsqrt(s_9);
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(y + base))[d4];
+      float4 v_1 = ((device const float4 *)(z + base))[d4];
+      float4 v_2 = ((device const float4 *)w)[d4];
+      float4 v_11 = (1.0f / (1.0f + exp(-v_1)));
+      float4 v_12 = (v_1 * v_11);
+      float4 v_13 = ((p[3] != 0u) ? float4(v_11) : float4(v_12));
+      float4 v_14 = (v_0 * s_10);
+      float4 v_15 = (v_14 * v_2);
+      float4 v_16 = (v_15 * v_13);
+      ((device float4 *)(out + base))[d4] = float4(v_16);
+    }
+  } else {
+    float acc_6 = 0.0f;
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = y[base + d];
+      float v_5 = (v_0 * v_0);
+      acc_6 += v_5;
+    }
+    float s_6 = wg_sum_q4_ad(acc_6, s_red, lid, lane, sidx, n_sg);
+    float s_8 = (s_6 / float(D));
+    float s_9 = (s_8 + as_type<float>(p[2]));
+    float s_10 = rsqrt(s_9);
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = y[base + d];
+      float v_1 = z[base + d];
+      float v_2 = w[d];
+      float v_11 = (1.0f / (1.0f + exp(-v_1)));
+      float v_12 = (v_1 * v_11);
+      float v_13 = ((p[3] != 0u) ? v_11 : v_12);
+      float v_14 = (v_0 * s_10);
+      float v_15 = (v_14 * v_2);
+      float v_16 = (v_15 * v_13);
+      out[base + d] = v_16;
+    }
   }
 }
 
@@ -2262,61 +2288,122 @@ kernel void bwd_gnorm_gated(
   uint D = p[1];
   if (row >= T_cnt || D == 0u) return;
   ulong base = ulong(row) * ulong(D);
-  float acc_6 = 0.0f;
-  float acc_22 = 0.0f;
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = y[base + d];
-    float v_1 = z[base + d];
-    float v_2 = w[d];
-    float v_5 = (v_0 * v_0);
-    float v_11 = (1.0f / (1.0f + exp(-v_1)));
-    float v_12 = (v_1 * v_11);
-    float v_13 = ((p[3] != 0u) ? v_11 : v_12);
-    float v_16 = dout[base + d];
-    float v_17 = (v_16 * v_13);
-    float v_19 = (v_17 * v_2);
-    float v_21 = (v_19 * v_0);
-    acc_6 += v_5;
-    acc_22 += v_21;
-  }
-  float s_6 = wg_sum_q4_ad(acc_6, s_red, lid, lane, sidx, n_sg);
-  float s_22 = wg_sum_q4_ad(acc_22, s_red, lid, lane, sidx, n_sg);
-  float s_8 = (s_6 / float(D));
-  float s_9 = (s_8 + as_type<float>(p[2]));
-  float s_10 = rsqrt(s_9);
-  float s_35 = (s_10 * s_10);
-  float s_36 = (s_35 * s_10);
-  float s_37 = (-0.5f * s_36);
-  float s_38 = (s_22 * s_37);
-  float s_39 = (s_38 / float(D));
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = y[base + d];
-    float v_1 = z[base + d];
-    float v_2 = w[d];
-    float v_11 = (1.0f / (1.0f + exp(-v_1)));
-    float v_12 = (v_1 * v_11);
-    float v_13 = ((p[3] != 0u) ? v_11 : v_12);
-    float v_14 = (v_0 * s_10);
-    float v_15 = (v_14 * v_2);
-    float v_16 = dout[base + d];
-    float v_17 = (v_16 * v_13);
-    float v_18 = (v_16 * v_15);
-    float v_19 = (v_17 * v_2);
-    float v_20 = (v_19 * s_10);
-    float v_24 = ((p[3] != 0u) ? v_18 : 0.0f);
-    float v_25 = ((p[3] != 0u) ? 0.0f : v_18);
-    float v_26 = (v_25 * v_11);
-    float v_27 = (v_25 * v_1);
-    float v_28 = (v_24 + v_27);
-    float v_30 = (1.0f - v_11);
-    float v_31 = (v_11 * v_30);
-    float v_32 = (v_28 * v_31);
-    float v_33 = (v_26 + v_32);
-    float v_40 = (s_39 * v_0);
-    float v_41 = (v_20 + v_40);
-    float v_42 = (v_41 + v_40);
-    dy[base + d] = v_42;
-    dz[base + d] = v_33;
+  if ((D & 3u) == 0u) {
+    float4 acc4_6 = float4(0.0f);
+    float4 acc4_22 = float4(0.0f);
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(y + base))[d4];
+      float4 v_1 = ((device const float4 *)(z + base))[d4];
+      float4 v_2 = ((device const float4 *)w)[d4];
+      float4 v_5 = (v_0 * v_0);
+      float4 v_11 = (1.0f / (1.0f + exp(-v_1)));
+      float4 v_12 = (v_1 * v_11);
+      float4 v_13 = ((p[3] != 0u) ? float4(v_11) : float4(v_12));
+      float4 v_16 = ((device const float4 *)(dout + base))[d4];
+      float4 v_17 = (v_16 * v_13);
+      float4 v_19 = (v_17 * v_2);
+      float4 v_21 = (v_19 * v_0);
+      acc4_6 += v_5;
+      acc4_22 += v_21;
+    }
+    float acc_6 = (acc4_6.x + acc4_6.y) + (acc4_6.z + acc4_6.w);
+    float acc_22 = (acc4_22.x + acc4_22.y) + (acc4_22.z + acc4_22.w);
+    float s_6 = wg_sum_q4_ad(acc_6, s_red, lid, lane, sidx, n_sg);
+    float s_22 = wg_sum_q4_ad(acc_22, s_red, lid, lane, sidx, n_sg);
+    float s_8 = (s_6 / float(D));
+    float s_9 = (s_8 + as_type<float>(p[2]));
+    float s_10 = rsqrt(s_9);
+    float s_35 = (s_10 * s_10);
+    float s_36 = (s_35 * s_10);
+    float s_37 = (-0.5f * s_36);
+    float s_38 = (s_22 * s_37);
+    float s_39 = (s_38 / float(D));
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(y + base))[d4];
+      float4 v_1 = ((device const float4 *)(z + base))[d4];
+      float4 v_2 = ((device const float4 *)w)[d4];
+      float4 v_11 = (1.0f / (1.0f + exp(-v_1)));
+      float4 v_12 = (v_1 * v_11);
+      float4 v_13 = ((p[3] != 0u) ? float4(v_11) : float4(v_12));
+      float4 v_14 = (v_0 * s_10);
+      float4 v_15 = (v_14 * v_2);
+      float4 v_16 = ((device const float4 *)(dout + base))[d4];
+      float4 v_17 = (v_16 * v_13);
+      float4 v_18 = (v_16 * v_15);
+      float4 v_19 = (v_17 * v_2);
+      float4 v_20 = (v_19 * s_10);
+      float4 v_24 = ((p[3] != 0u) ? float4(v_18) : float4(0.0f));
+      float4 v_25 = ((p[3] != 0u) ? float4(0.0f) : float4(v_18));
+      float4 v_26 = (v_25 * v_11);
+      float4 v_27 = (v_25 * v_1);
+      float4 v_28 = (v_24 + v_27);
+      float4 v_30 = (1.0f - v_11);
+      float4 v_31 = (v_11 * v_30);
+      float4 v_32 = (v_28 * v_31);
+      float4 v_33 = (v_26 + v_32);
+      float4 v_40 = (s_39 * v_0);
+      float4 v_41 = (v_20 + v_40);
+      float4 v_42 = (v_41 + v_40);
+      ((device float4 *)(dy + base))[d4] = float4(v_42);
+      ((device float4 *)(dz + base))[d4] = float4(v_33);
+    }
+  } else {
+    float acc_6 = 0.0f;
+    float acc_22 = 0.0f;
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = y[base + d];
+      float v_1 = z[base + d];
+      float v_2 = w[d];
+      float v_5 = (v_0 * v_0);
+      float v_11 = (1.0f / (1.0f + exp(-v_1)));
+      float v_12 = (v_1 * v_11);
+      float v_13 = ((p[3] != 0u) ? v_11 : v_12);
+      float v_16 = dout[base + d];
+      float v_17 = (v_16 * v_13);
+      float v_19 = (v_17 * v_2);
+      float v_21 = (v_19 * v_0);
+      acc_6 += v_5;
+      acc_22 += v_21;
+    }
+    float s_6 = wg_sum_q4_ad(acc_6, s_red, lid, lane, sidx, n_sg);
+    float s_22 = wg_sum_q4_ad(acc_22, s_red, lid, lane, sidx, n_sg);
+    float s_8 = (s_6 / float(D));
+    float s_9 = (s_8 + as_type<float>(p[2]));
+    float s_10 = rsqrt(s_9);
+    float s_35 = (s_10 * s_10);
+    float s_36 = (s_35 * s_10);
+    float s_37 = (-0.5f * s_36);
+    float s_38 = (s_22 * s_37);
+    float s_39 = (s_38 / float(D));
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = y[base + d];
+      float v_1 = z[base + d];
+      float v_2 = w[d];
+      float v_11 = (1.0f / (1.0f + exp(-v_1)));
+      float v_12 = (v_1 * v_11);
+      float v_13 = ((p[3] != 0u) ? v_11 : v_12);
+      float v_14 = (v_0 * s_10);
+      float v_15 = (v_14 * v_2);
+      float v_16 = dout[base + d];
+      float v_17 = (v_16 * v_13);
+      float v_18 = (v_16 * v_15);
+      float v_19 = (v_17 * v_2);
+      float v_20 = (v_19 * s_10);
+      float v_24 = ((p[3] != 0u) ? v_18 : 0.0f);
+      float v_25 = ((p[3] != 0u) ? 0.0f : v_18);
+      float v_26 = (v_25 * v_11);
+      float v_27 = (v_25 * v_1);
+      float v_28 = (v_24 + v_27);
+      float v_30 = (1.0f - v_11);
+      float v_31 = (v_11 * v_30);
+      float v_32 = (v_28 * v_31);
+      float v_33 = (v_26 + v_32);
+      float v_40 = (s_39 * v_0);
+      float v_41 = (v_20 + v_40);
+      float v_42 = (v_41 + v_40);
+      dy[base + d] = v_42;
+      dz[base + d] = v_33;
+    }
   }
 }
 
@@ -2346,22 +2433,43 @@ kernel void fwd_q4_grms(
   if (row >= T_cnt * HC || D == 0u) return;
   ulong base = ulong(row) * ulong(D);
   ulong wbase = ulong(row % HC) * ulong(D);
-  float acc_4 = 0.0f;
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = x[base + d];
-    float v_3 = (v_0 * v_0);
-    acc_4 += v_3;
-  }
-  float s_4 = wg_sum_q4_ad(acc_4, s_red, lid, lane, sidx, n_sg);
-  float s_6 = (s_4 / float(D));
-  float s_7 = (s_6 + as_type<float>(p[3]));
-  float s_8 = rsqrt(s_7);
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = x[base + d];
-    float v_1 = w[wbase + d];
-    float v_9 = (v_0 * s_8);
-    float v_10 = (v_9 * v_1);
-    out[base + d] = v_10;
+  if ((D & 3u) == 0u) {
+    float4 acc4_4 = float4(0.0f);
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(x + base))[d4];
+      float4 v_3 = (v_0 * v_0);
+      acc4_4 += v_3;
+    }
+    float acc_4 = (acc4_4.x + acc4_4.y) + (acc4_4.z + acc4_4.w);
+    float s_4 = wg_sum_q4_ad(acc_4, s_red, lid, lane, sidx, n_sg);
+    float s_6 = (s_4 / float(D));
+    float s_7 = (s_6 + as_type<float>(p[3]));
+    float s_8 = rsqrt(s_7);
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(x + base))[d4];
+      float4 v_1 = ((device const float4 *)(w + wbase))[d4];
+      float4 v_9 = (v_0 * s_8);
+      float4 v_10 = (v_9 * v_1);
+      ((device float4 *)(out + base))[d4] = float4(v_10);
+    }
+  } else {
+    float acc_4 = 0.0f;
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = x[base + d];
+      float v_3 = (v_0 * v_0);
+      acc_4 += v_3;
+    }
+    float s_4 = wg_sum_q4_ad(acc_4, s_red, lid, lane, sidx, n_sg);
+    float s_6 = (s_4 / float(D));
+    float s_7 = (s_6 + as_type<float>(p[3]));
+    float s_8 = rsqrt(s_7);
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = x[base + d];
+      float v_1 = w[wbase + d];
+      float v_9 = (v_0 * s_8);
+      float v_10 = (v_9 * v_1);
+      out[base + d] = v_10;
+    }
   }
 }
 
@@ -2387,38 +2495,76 @@ kernel void bwd_q4_grms(
   if (row >= T_cnt * HC || D == 0u) return;
   ulong base = ulong(row) * ulong(D);
   ulong wbase = ulong(row % HC) * ulong(D);
-  float acc_4 = 0.0f;
-  float acc_13 = 0.0f;
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = x[base + d];
-    float v_1 = w[wbase + d];
-    float v_3 = (v_0 * v_0);
-    float v_9 = dy[base + d];
-    float v_10 = (v_9 * v_1);
-    float v_12 = (v_10 * v_0);
-    acc_4 += v_3;
-    acc_13 += v_12;
-  }
-  float s_4 = wg_sum_q4_ad(acc_4, s_red, lid, lane, sidx, n_sg);
-  float s_13 = wg_sum_q4_ad(acc_13, s_red, lid, lane, sidx, n_sg);
-  float s_6 = (s_4 / float(D));
-  float s_7 = (s_6 + as_type<float>(p[3]));
-  float s_8 = rsqrt(s_7);
-  float s_15 = (s_8 * s_8);
-  float s_16 = (s_15 * s_8);
-  float s_17 = (-0.5f * s_16);
-  float s_18 = (s_13 * s_17);
-  float s_19 = (s_18 / float(D));
-  for (uint d = lid; d < D; d += tg_w) {
-    float v_0 = x[base + d];
-    float v_1 = w[wbase + d];
-    float v_9 = dy[base + d];
-    float v_10 = (v_9 * v_1);
-    float v_11 = (v_10 * s_8);
-    float v_20 = (s_19 * v_0);
-    float v_21 = (v_11 + v_20);
-    float v_22 = (v_21 + v_20);
-    dx[base + d] = v_22;
+  if ((D & 3u) == 0u) {
+    float4 acc4_4 = float4(0.0f);
+    float4 acc4_13 = float4(0.0f);
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(x + base))[d4];
+      float4 v_1 = ((device const float4 *)(w + wbase))[d4];
+      float4 v_3 = (v_0 * v_0);
+      float4 v_9 = ((device const float4 *)(dy + base))[d4];
+      float4 v_10 = (v_9 * v_1);
+      float4 v_12 = (v_10 * v_0);
+      acc4_4 += v_3;
+      acc4_13 += v_12;
+    }
+    float acc_4 = (acc4_4.x + acc4_4.y) + (acc4_4.z + acc4_4.w);
+    float acc_13 = (acc4_13.x + acc4_13.y) + (acc4_13.z + acc4_13.w);
+    float s_4 = wg_sum_q4_ad(acc_4, s_red, lid, lane, sidx, n_sg);
+    float s_13 = wg_sum_q4_ad(acc_13, s_red, lid, lane, sidx, n_sg);
+    float s_6 = (s_4 / float(D));
+    float s_7 = (s_6 + as_type<float>(p[3]));
+    float s_8 = rsqrt(s_7);
+    float s_15 = (s_8 * s_8);
+    float s_16 = (s_15 * s_8);
+    float s_17 = (-0.5f * s_16);
+    float s_18 = (s_13 * s_17);
+    float s_19 = (s_18 / float(D));
+    for (uint d4 = lid; d4 < (D >> 2); d4 += tg_w) {
+      float4 v_0 = ((device const float4 *)(x + base))[d4];
+      float4 v_1 = ((device const float4 *)(w + wbase))[d4];
+      float4 v_9 = ((device const float4 *)(dy + base))[d4];
+      float4 v_10 = (v_9 * v_1);
+      float4 v_11 = (v_10 * s_8);
+      float4 v_20 = (s_19 * v_0);
+      float4 v_21 = (v_11 + v_20);
+      float4 v_22 = (v_21 + v_20);
+      ((device float4 *)(dx + base))[d4] = float4(v_22);
+    }
+  } else {
+    float acc_4 = 0.0f;
+    float acc_13 = 0.0f;
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = x[base + d];
+      float v_1 = w[wbase + d];
+      float v_3 = (v_0 * v_0);
+      float v_9 = dy[base + d];
+      float v_10 = (v_9 * v_1);
+      float v_12 = (v_10 * v_0);
+      acc_4 += v_3;
+      acc_13 += v_12;
+    }
+    float s_4 = wg_sum_q4_ad(acc_4, s_red, lid, lane, sidx, n_sg);
+    float s_13 = wg_sum_q4_ad(acc_13, s_red, lid, lane, sidx, n_sg);
+    float s_6 = (s_4 / float(D));
+    float s_7 = (s_6 + as_type<float>(p[3]));
+    float s_8 = rsqrt(s_7);
+    float s_15 = (s_8 * s_8);
+    float s_16 = (s_15 * s_8);
+    float s_17 = (-0.5f * s_16);
+    float s_18 = (s_13 * s_17);
+    float s_19 = (s_18 / float(D));
+    for (uint d = lid; d < D; d += tg_w) {
+      float v_0 = x[base + d];
+      float v_1 = w[wbase + d];
+      float v_9 = dy[base + d];
+      float v_10 = (v_9 * v_1);
+      float v_11 = (v_10 * s_8);
+      float v_20 = (s_19 * v_0);
+      float v_21 = (v_11 + v_20);
+      float v_22 = (v_21 + v_20);
+      dx[base + d] = v_22;
+    }
   }
 }
 
