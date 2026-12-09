@@ -1,6 +1,6 @@
 # Zero-Python ML: Training a 35B MoE LLM 4.6× Faster Than `mlx_lm` in a Language Built for AI
 
-> **Companion Post (v1.1 — Ready to Publish)** — Designed for **Hacker News (`Show HN`)**, **Lobsters**, and an engineering blog post linking to the full technical white paper ([zero-python-ml-xo.md](zero-python-ml-xo.md)) and reproducibility repo (`xo-lang/research-zero-python-ml`). Updated with all Phase 6 (`p6-moe-unified`, public `xo-lang/x` monorepo, `SWE-20` thinking-effort A/B + Bo4) and Metal 4 engine receipts (MTP speculative decoding, `1,383×` RL parity fix, `42.9×` GPU sampler, NVFP4 KV + MTP, and NAX training speedups).
+> **Companion Post (v1.1 — Draft for Launch)** — Designed for **Hacker News (`Show HN`)**, **Lobsters**, and an engineering blog post linking to the full technical white paper ([zero-python-ml-xo.md](zero-python-ml-xo.md)). All code and receipts live in `xo-lang/llm` (standalone release archive `xo-lang/research-zero-python-ml` planned at launch). Updated with Phase 6 (`p6-moe-unified`, public `xo-lang/x` monorepo, `SWE-20` thinking-effort A/B + Bo4) and Metal 4 engine receipts.
 
 ---
 
@@ -31,8 +31,9 @@ Over the last few months, we built [xo-lang/llm](https://github.com/xo-lang/llm)
 | Warm SFT step (`T=512`) | `10.04s` | **`2.19s`** | **`4.6×` faster** |
 | Peak GPU memory (35B GRPO / `T=2048` CPT) | `38.8 GB` (GRPO) / `36.01 GB` (`T=512` SFT) | **`22.7 GB`** (GRPO) / **`23.4 GB`** (`T=2048` `--bf16-ckpt 1`) | **`1.71×` less peak RAM** (GRPO) |
 | Gradient parity (504 LoRA tensors) | `gnorm=5.7765` (BF16) | **`gnorm=5.801` (F32)** | **`0.42%` parity** |
-| 35B GRPO run (`8–10` steps) | `12.3 min` (`38.8 GB`) | **`70.4s` (`22.7 GB`)** | **`~10×` faster** |
-| Single-pass 64B-aligned GPU LoRA fuse | `~3–5 min` (2-step) | **`67–94s`** | **`~2–3×` faster** |
+| 35B GRPO run (`8–10` steps, 2 epochs) | `12.3 min` (`8` st, `38.8 GB`) | **`70.4s` (`10` st, `22.7 GB`)** | **`~10×` shorter wall time** *(archived Dec 4–5)* |
+
+*(Archived single-run head-to-head `mlx_lm` receipt recorded before retiring the Python venv: `bench/results/qwen4-35b-train-vs-mlx-lm-2026-12-05.md`; single-pass 64B-aligned GPU LoRA fuse in `bin/metal` takes `65–94s` across 7 shards.)*
 
 And for our pure-Xo Metal 4 serving & training engine (`bin/metal`, Apple Silicon M5 Ultra):
 - **Prefill & continuous batching:** M5 NAX `matmul2d` prefill hits **`3,141–3,229 tok/s`** (`pp512`); continuous batched decode scales **`136.3 → 355.6 → 418.5 agg tok/s`** (`B=1 → 4 → 8`, **`3.07×`**), cutting the full 98-task eval + SWE-20 from `34.3 min` (`S=1`) to **`11.8 min`** (`S=4`, **`2.90×`**).
@@ -48,13 +49,12 @@ And for our pure-Xo Metal 4 serving & training engine (`bin/metal`, Apple Silico
 
 ### Closing the Loop: Teaching a 35B Model a Language It Never Saw
 
-Can a brand-new language bootstrap its own local coding models? Using **only** our zero-Python stack (`bin/metal` + `bin/train` + `bin/agent`)—plus 30 verified Go→Xo open-source ports we published in **[github.com/xo-lang/x](https://github.com/xo-lang/x)** (`112,531` lines, `893` passing tests)—we took `Qwen4-35B-A3B` from almost unable to write Xo 0.58 to a **single unified Phase 6 MoE-Sieve checkpoint (`p6-moe-unified` = `0.50·p6-moe-soup + 0.50·p6-moe-sapo`)**:
+Can a brand-new language bootstrap its own local coding models? Using **only** our zero-Python stack (`bin/metal` + `bin/train` + `bin/agent`)—plus 30 verified Go→Xo open-source ports we published in **[github.com/xo-lang/x](https://github.com/xo-lang/x)** (`112,531` lines, `893` passing tests)—we adapted `Qwen4-35B-A3B` to Xo 0.58 across two key checkpoints (all rows single greedy runs):
 
-- **Strictly-Blind Go-vs-Xo Twin Benchmark (20 unseen tasks written after Phase 5):** Base `Qwen4-35B-A3B` scores **`19/20` Pass@1 / `20/20` Pass@2 in Go** vs. only **`1/20` Pass@1 / `5/20` Pass@2 in Xo 0.58**. Phase 6 (`p6-moe-soup` / `p6-moe-unified`) lifts blind Xo **14×** on Pass@1 (**`1/20 → 14/20` = `70.0%`, `14/14` compile→pass**) and to **`17–18/20` (`85%–90%`; `19/20` on `p5-moe-sapo`)** on Pass@2 with `xo explain` + `xo query api`—while **`p6-moe-soup` preserves `19/20 → 20/20` in Go (`0.0%` catastrophic forgetting!)** because MoE-Sieve leaves 192/256 routed experts per layer bit-exact untouched.
-- **Real `xo/std/` SWE-20 (`--tdd`):** `2/20` (`10%`) → **`12/20` (`60.0%` — 6× lift, strictly blind on `p4-moe-soup`, `322` tools)** → **`14/20` (`70.0%` greedy, `19/20` compile, `0` length truncs, `0` errors on `p6-moe-unified` full-stdlib)**; `16/20` (`80%`) distinct commits solved across `p6-moe-unified` runs (`13/20` Selected = `13/20` Oracle with **`100%` blind TDD selector precision** under NVFP4 `fast 8` Bo4) and **`18/20` (`90%`)** across all rounds.
-- **Compiler-repair (`eval_xo_repair` Pass@2):** `15/28` → **`26/28` (`92.9%`, `27/28` compile)**
-- **Single-shot `eval_xo` Pass@1 & Holdout:** `9/28` → **`20/28` (`71.4%`)**; `eval_holdout` `6/16` → **`12/16` (`75%`) Pass@1 / `16/16` (`100%`) Pass@2 w/ hints**
-- **Multi-turn agent (`eval_xo_agent`):** `4/6` → **`6/6` (`100%`, `32–43` tools)**
+- **Strictly-Blind SWE Champion (`p4-moe-soup`, `xo/std/` held out from CPT):** Lifts real `xo/std/` **`SWE-20 --tdd`** **6×** from **`2/20` (`10%`) → `12/20` (`60.0%`, `19/20` compile, `322` tools, `0` errors)**, alongside `18/28` `eval_xo`, **`26/28` (`92.9%`)** `eval_xo_repair`, `6/6` `eval_xo_agent`, and `9/20 → 17/20` on strictly-blind Xo-20 (`18/20 → 20/20` in Go).
+- **Phase 6 Unified Checkpoint (`p6-moe-unified` = `0.50·p6-moe-soup + 0.50·p6-moe-sapo`, full `xo/std/` + `xo-lang/x` CPT):**
+  - **Strictly-Blind Go-vs-Xo Twin Benchmark (20 unseen tasks, verified zero overlap with Phase 6 data):** Lifts blind Xo Pass@1 from **`1/20` (`5%`) → `14/20` (`70.0%`, `+65 pp`, `14/14` compile→pass)** and **`17/20` (`85%`)** with `xo explain` + `xo query api` (`p6-moe-soup`: `14/20 → 18/20` Xo and `19/20 → 20/20` Go = no measurable Go forgetting; `p6-moe-unified`: `18/20 → 19/20` Go with `20/20` compile, `-1` on `n=20`).
+  - **Core suites (`p6-moe-unified`):** `17/28 → 23/28` `eval_xo`, **`12/16` (`75%`) → `16/16` (`100%`)** dev `eval_holdout`, **`6/6` (`100%`, `43` tools)** `eval_xo_agent`, and `14/20` (`70.0%`, non-blind full-stdlib CPT, `0` length truncs, `0` errors) on `SWE-20 --tdd` (`13/20` Selected = `13/20` Oracle with **`100%` blind TDD selector precision** under NVFP4 `fast 8` Bo4).
 - **Surprising thinking-mode lesson:** On single-shot blind Xo, **`effort=none` (`14/20 → 18/20`, `4.1s`)** beats `high`/`xhigh` (`10–11/20`). On 28-turn `SWE-20`, the exact opposite holds: **`effort=high` (`14/20`) crushes `effort=none` (`6/20`, `-8` tasks)** and out-of-distribution `effort=xhigh` (`7/20`).
 
 ### What Actually Makes a Language "AI-Optimized"
@@ -63,7 +63,7 @@ It isn't quirky syntax—it's **compiler-as-oracle tooling**, **MoE-aware post-t
 - **Sub-second `xo check` + `xo test`** fast enough to run automatically inside every `Edit` tool call (saving 6–12 wasted turns per SWE task), plus default-on OS-level workspace write-confined + network-denied sandboxing (`sandbox-exec` Seatbelt on macOS, fail-closed `unshare -r --net` on Linux) across `exec_bash`, test verification, and eval harnesses.
 - **`xo explain XO####` + `xo query api --text std/<mod>`** printing the exact rule, minimal fix, and compact stdlib signatures straight from the compiler on disk—zero staleness, lifting unseen holdout repair **`13/16 → 16/16` (`100.0%`)** on identical weights.
 - **MoE-Sieve Top-64 Routed-Expert LoRA (`bin/metal profile-moe` + 3D Q5 GPU fusion):** Profiling `171,962` Xo tokens showed **just 25% of routed experts (64 / 256 per layer) capture `72.3%` of all routing mass**. Adapting only those Top-64 `switch_mlp.down_proj` experts (`r=8`) matched 300-step dense-spine CPT (`0.8256`) within `0.0004` at step 180 (`0.8260`), beat it decisively by step 240 (`val_loss = 0.8164`, **`≥1.25×` sample efficiency**), and drove strictly held-out `val_loss` down to **`0.7754`** in Phase 6 (`22.5 GB` peak GPU RAM, `--bf16-ckpt 1`), with zero inference overhead after single-GPU 2D Q8 + 3D Q5 fusion (`65–76s`, `3,173–3,229 tok/s` NAX prefill, `135–137 tok/s` decode).
-- **Exact FP32 Dual-Branch LoRA Souping (`bin/metal soup-lora`) & New Xo Native Primitives:** Co-evolving Xo itself added `std/ndarray` + static `@shape` checking, `std/simd` + `Float16`/`BFloat16` arithmetic (**`19.6×`** faster `soup-lora`, **`8.4×`** faster BPE ASCII scan, **`3.3×`** faster Q4 PLE dequant, **`20.6×`** faster CPU `matmul_nt`), ADR 0770 compile-time GLSL/SPIR-V shader verification, and **compiler-derived GPU forward+backward kernels (`compiler/autodiff` → MSL & SPIR-V)** verified side-by-side against hand-written kernels (`32/32` PASS at `max_abs_diff <= 3e-7` in `bench/results/derived_vs_handwritten_m5.txt`, with automated drift checking in `scripts/check_autodiff.sh`).
+- **Exact FP32 Dual-Branch LoRA Souping (`bin/metal soup-lora`) & New Xo Native Primitives:** Co-evolving Xo itself added `std/ndarray` + static `@shape` checking, `std/simd` + `Float16`/`BFloat16` arithmetic (**`19.6×`** faster `soup-lora`, **`8.4×`** faster BPE ASCII scan, **`3.3×`** faster Q4 PLE dequant, **`20.6×`** faster CPU `matmul_nt`), ADR 0770 compile-time GLSL/SPIR-V shader verification, and **compiler-derived GPU forward+backward kernels (`compiler/autodiff` → MSL & SPIR-V)** verified side-by-side against hand-written kernels (`32/32` PASS at `max_abs_diff <= 3e-7`, 19/32 within 5% or faster including `fwd/bwd_matmul` `1.00×`/`0.98×` and `bwd_rmsnorm` `0.66×`, with `fwd_rmsnorm` `2.97×` slower as an open codegen item in `bench/results/derived_vs_handwritten_m5.txt`, plus automated drift checking in `scripts/check_autodiff.sh`).
 
 ### Try It in 60 Seconds (macOS Apple Silicon)
 
@@ -81,10 +81,10 @@ Full technical report & methodology: [docs/whitepaper/zero-python-ml-xo.md](zero
 
 ---
 
-## Launch & Distribution Checklist (`xo-lang/research-zero-python-ml`)
+## Pre-Launch & Distribution Checklist (Planned Repo: `xo-lang/research-zero-python-ml`)
 
-1. **Numbers verified:** All Phases 2–6 (through `p6-moe-unified`, `xo-lang/x`, `14/20` blind Xo Pass@1 with `0%` Go forgetting, `14/20` SWE-20, `none`/`high`/`xhigh` effort A/B, and Bo4 `100%` TDD selector precision) plus all 6 Metal 4 engine upgrades (MTP, `1,383×` RL parity, `42.9×` GPU sampler, NVFP4 KV + MTP, NAX training speedup) are backed by committed receipts in `bench/results/`.
-2. **Package dedicated reproducibility repo (`xo-lang/research-zero-python-ml`):**
+1. **Numbers & receipts audited:** All Phases 2–6 (`p4-moe-soup` `12/20` strictly-blind SWE-20, `p6-moe-unified` `14/20` blind Xo Pass@1 with zero Phase 6 blind leakage, `14/20` non-blind full-stdlib SWE-20, `none`/`high`/`xhigh` effort A/B, Bo4 `100%` TDD selector precision) and all 6 Metal 4 engine upgrades are backed by committed receipts in `bench/results/` (including archived `bench/results/qwen4-35b-train-vs-mlx-lm-2026-12-05.md`; optional pre-launch item: 3-round re-benchmark against current `mlx_lm` in a throwaway env).
+2. **Create & package reproducibility repo (`xo-lang/research-zero-python-ml`, owner's call):**
    - Structure: `README.md`, `paper/` (Markdown + Typst/LaTeX + `zero-python-ml-xo.pdf`), `blog/` (`hn-blog-post.md`), `figures/` (SVG/PNG charts), `results/` (frozen raw eval JSONs + `mlx_lm` parity logs), `suites/` (frozen eval suites), `scripts/reproduce.sh` (pinned to exact `xo-lang/xo` and `xo-lang/llm` tags/SHAs), and `CITATION.bib`.
    - Generate 2–3 crisp SVG/PNG charts (1: `mlx_lm` vs Pure-Xo speed/RAM bar chart; 2: Base → R8 → Phase 2 → Phase 3 SWE-20/repair/holdout progression; 3: `XoLookup` A/B lift).
    - Compile `zero-python-ml-xo.md` into an arXiv-ready PDF (Typst or LaTeX) and submit to **arXiv (`cs.SE`, cross-list `cs.LG`, `cs.PL`)** so it lands on **Hugging Face Daily Papers** and **AlphaXiv**.
