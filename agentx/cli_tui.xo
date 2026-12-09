@@ -24,6 +24,8 @@ pub fn cli_tui_plugin() -> ambient.PluginSpec {
 pub enum KeyEvent {
   Char(s: Str)
   Enter
+  Newline
+  Paste(text: Str)
   Backspace
   Delete
   Left
@@ -38,6 +40,7 @@ pub enum KeyEvent {
   CtrlE
   CtrlK
   CtrlU
+  CtrlV
   CtrlW
   Tab
   ShiftTab
@@ -45,16 +48,76 @@ pub enum KeyEvent {
   Unknown
 }
 
-/// Decode a single raw read chunk (from `os.stdio.read_bytes`) into zero or more
-/// `KeyEvent`s, handling ANSI escape sequences (`\x1b[A/B/C/D/H/F/3~`) and UTF-8.
-pub fn decode_raw_keys(bs: Bytes) -> List[KeyEvent] {
+fn normalize_newlines(s: Str) -> Str {
+  s.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+/// Stateful raw terminal input decoder supporting ANSI CSI keys, Shift/Alt+Enter,
+/// Ctrl+J newlines, Ctrl+V, UTF-8, and multi-chunk Bracketed Paste (`\x1b[200~`..`\x1b[201~`).
+pub struct RawKeyParser {
+  in_paste: Bool = false
+  paste_buf: Str = ""
+  pending: Bytes = "".bytes()
+}
+
+fn find_bytes_seq(hay: Bytes, needle: Bytes, start: Int) -> Int? {
+  let hn = hay.len()
+  let nn = needle.len()
+  if nn == 0 || start + nn > hn { return None }
+  var i = start
+  while i + nn <= hn {
+    var ok = true
+    var j = 0
+    while j < nn {
+      if hay[i + j] != needle[j] {
+        ok = false
+        break
+      }
+      j = j + 1
+    }
+    if ok { return Some(i) }
+    i = i + 1
+  }
+  None
+}
+
+pub fn (var p: RawKeyParser) feed(chunk: Bytes) -> List[KeyEvent] {
   var out: List[KeyEvent] = []
+  let bs = if p.pending.is_empty() { chunk } else { Bytes.join([p.pending, chunk], "".bytes()) }
+  p.pending = "".bytes()
+  let paste_start = "\x1b[200~".bytes()
+  let paste_end = "\x1b[201~".bytes()
   let n = bs.len()
   var i = 0
   while i < n {
+    if p.in_paste {
+      match find_bytes_seq(bs, paste_end, i) {
+        Some(end_pos) => {
+          p.paste_buf = p.paste_buf + bs[i..end_pos].to_str_lossy()
+          out.push(KeyEvent.Paste(text: normalize_newlines(p.paste_buf)))
+          p.paste_buf = ""
+          p.in_paste = false
+          i = end_pos + paste_end.len()
+          continue
+        }
+        None => {
+          // Hold back up to 5 trailing bytes in case `\x1b[201~` is split across reads.
+          let keep = if n - i >= 5 { 5 } else { n - i }
+          let split_at = n - keep
+          if split_at > i {
+            p.paste_buf = p.paste_buf + bs[i..split_at].to_str_lossy()
+          }
+          p.pending = bs[split_at..n]
+          return out
+        }
+      }
+    }
     let b = Int(bs[i])
-    if b == 13 || b == 10 {
+    if b == 13 {
       out.push(KeyEvent.Enter)
+      i = i + 1
+    } else if b == 10 {
+      out.push(KeyEvent.Newline)
       i = i + 1
     } else if b == 9 {
       out.push(KeyEvent.Tab)
@@ -80,36 +143,61 @@ pub fn decode_raw_keys(bs: Bytes) -> List[KeyEvent] {
     } else if b == 21 {
       out.push(KeyEvent.CtrlU)
       i = i + 1
+    } else if b == 22 {
+      out.push(KeyEvent.CtrlV)
+      i = i + 1
     } else if b == 23 {
       out.push(KeyEvent.CtrlW)
       i = i + 1
     } else if b == 27 {
-      if i + 2 < n && Int(bs[i + 1]) == 91 {
-        let code = Int(bs[i + 2])
-        if code == 65 {
-          out.push(KeyEvent.Up); i = i + 3; continue
-        } else if code == 66 {
-          out.push(KeyEvent.Down); i = i + 3; continue
-        } else if code == 67 {
-          out.push(KeyEvent.Right); i = i + 3; continue
-        } else if code == 68 {
-          out.push(KeyEvent.Left); i = i + 3; continue
-        } else if code == 72 {
-          out.push(KeyEvent.Home); i = i + 3; continue
-        } else if code == 70 {
-          out.push(KeyEvent.End); i = i + 3; continue
-        } else if code == 90 {
-          out.push(KeyEvent.ShiftTab); i = i + 3; continue
-        } else if code == 51 && i + 3 < n && Int(bs[i + 3]) == 126 {
-          out.push(KeyEvent.Delete); i = i + 4; continue
-        } else if (code == 49 || code == 55) && i + 3 < n && Int(bs[i + 3]) == 126 {
-          out.push(KeyEvent.Home); i = i + 4; continue
-        } else if (code == 52 || code == 56) && i + 3 < n && Int(bs[i + 3]) == 126 {
-          out.push(KeyEvent.End); i = i + 4; continue
+      // Alt/Option + Enter (`\x1b\r` or `\x1b\n`) inserts a newline.
+      if i + 1 < n && (Int(bs[i + 1]) == 13 || Int(bs[i + 1]) == 10) {
+        out.push(KeyEvent.Newline)
+        i = i + 2
+        continue
+      }
+      if i + 1 < n && Int(bs[i + 1]) == 91 {
+        // Bracketed paste start (`\x1b[200~`)
+        if i + paste_start.len() <= n && find_bytes_seq(bs, paste_start, i) == Some(i) {
+          p.in_paste = true
+          p.paste_buf = ""
+          i = i + paste_start.len()
+          continue
         }
+        // Check if CSI sequence is complete (`final` byte in 64..126).
         var j = i + 2
         while j < n && !(Int(bs[j]) >= 64 && Int(bs[j]) <= 126) { j = j + 1 }
-        i = if j < n { j + 1 } else { n }
+        if j >= n {
+          // Incomplete CSI split across reads (hold if short, else drop).
+          if n - i <= 12 {
+            p.pending = bs[i..n]
+            return out
+          }
+          i = n
+          continue
+        }
+        let seq = bs[i..j + 1].to_str_lossy()
+        if seq == "\x1b[A" {
+          out.push(KeyEvent.Up)
+        } else if seq == "\x1b[B" {
+          out.push(KeyEvent.Down)
+        } else if seq == "\x1b[C" {
+          out.push(KeyEvent.Right)
+        } else if seq == "\x1b[D" {
+          out.push(KeyEvent.Left)
+        } else if seq == "\x1b[H" || seq == "\x1b[1~" || seq == "\x1b[7~" {
+          out.push(KeyEvent.Home)
+        } else if seq == "\x1b[F" || seq == "\x1b[4~" || seq == "\x1b[8~" {
+          out.push(KeyEvent.End)
+        } else if seq == "\x1b[Z" {
+          out.push(KeyEvent.ShiftTab)
+        } else if seq == "\x1b[3~" {
+          out.push(KeyEvent.Delete)
+        } else if seq == "\x1b[13;2u" || seq == "\x1b[13;5u" || seq == "\x1b[27;2;13~" {
+          out.push(KeyEvent.Newline)
+        }
+        i = j + 1
+        continue
       } else {
         out.push(KeyEvent.Esc)
         i = i + 1
@@ -139,31 +227,79 @@ pub fn decode_raw_keys(bs: Bytes) -> List[KeyEvent] {
   out
 }
 
-/// Pure single-line interactive composer state (editing + Up/Down history).
+/// Decode a single raw read chunk (stateless convenience wrapper over `RawKeyParser`).
+pub fn decode_raw_keys(bs: Bytes) -> List[KeyEvent] {
+  var p = RawKeyParser{}
+  p.feed(bs)
+}
+
+/// Submitted prompt payload separating the compact transcript display (with
+/// `[Pasted text #N +M lines]` & `[Image #N]` chips) from the full expanded
+/// text and attached image paths sent to the model.
+pub struct SubmittedPrompt {
+  pub display: Str
+  pub expanded: Str
+  pub image_paths: List[Str] = []
+}
+
+/// Interactive multiline composer state (editing, Up/Down line + history
+/// navigation, collapsed pasted text chips, and dragged/pasted image chips).
 pub struct LineEditor {
   pub buf: List[Str] = []
   pub cursor: Int = 0
   pub history: List[Str] = []
   pub hist_idx: Int = -1
   pub saved_draft: List[Str] = []
+  pub pastes: Map[Str, Str] = {}
+  pub images: Map[Str, Str] = {}
+  pub next_paste_id: Int = 1
+  pub next_image_id: Int = 1
+  pub last_paste_chip: Str = ""
+  pub last_paste_raw: Str = ""
 }
 
 pub fn (ed: LineEditor) text() -> Str {
   ed.buf.join("")
 }
 
-pub fn (var ed: LineEditor) set_text(s: Str) {
-  ed.buf = []
+pub fn (ed: LineEditor) expand_prompt() -> SubmittedPrompt {
+  let display = ed.buf.join("")
+  var exp = StrBuilder.new()
+  var imgs: List[Str] = []
+  for tok in ed.buf {
+    match ed.pastes.get(tok) {
+      Some(full) => exp.write(full)
+      None => match ed.images.get(tok) {
+        Some(p) => {
+          imgs.push(p)
+          exp.write(tok)
+        }
+        None => exp.write(tok)
+      }
+    }
+  }
+  SubmittedPrompt{display: display, expanded: exp.freeze(), image_paths: imgs}
+}
+
+fn split_utf8_tokens(s: Str) -> List[Str] {
+  var out: List[Str] = []
   let bs = s.bytes()
   var i = 0
   while i < bs.len() {
     let b = Int(bs[i])
     let step = if b < 128 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
     let end_i = if i + step <= bs.len() { i + step } else { bs.len() }
-    ed.buf.push(bs[i..end_i].to_str_lossy())
+    out.push(bs[i..end_i].to_str_lossy())
     i = end_i
   }
+  out
+}
+
+pub fn (var ed: LineEditor) set_text(s: Str) {
+  ed.buf = split_utf8_tokens(normalize_newlines(s))
   ed.cursor = ed.buf.len()
+  ed.last_paste_chip = ""
+  ed.last_paste_raw = ""
 }
 
 pub fn (var ed: LineEditor) clear() {
@@ -171,6 +307,96 @@ pub fn (var ed: LineEditor) clear() {
   ed.cursor = 0
   ed.hist_idx = -1
   ed.saved_draft = []
+  ed.pastes = {}
+  ed.images = {}
+  ed.last_paste_chip = ""
+  ed.last_paste_raw = ""
+}
+
+pub fn (var ed: LineEditor) insert_token(tok: Str) {
+  var next: List[Str] = []
+  var i = 0
+  while i < ed.cursor { next.push(ed.buf[i]); i = i + 1 }
+  next.push(tok)
+  while i < ed.buf.len() { next.push(ed.buf[i]); i = i + 1 }
+  ed.buf = next
+  ed.cursor = ed.cursor + 1
+}
+
+pub fn (var ed: LineEditor) insert_tokens(toks: List[Str]) {
+  if toks.is_empty() { return }
+  var next: List[Str] = []
+  var i = 0
+  while i < ed.cursor { next.push(ed.buf[i]); i = i + 1 }
+  for t in toks { next.push(t) }
+  while i < ed.buf.len() { next.push(ed.buf[i]); i = i + 1 }
+  ed.buf = next
+  ed.cursor = ed.cursor + toks.len()
+}
+
+/// Insert a pasted text payload: short pastes go inline; long or multi-line
+/// pastes (> 3 lines or > 200 bytes) collapse into `[Pasted text #N +M lines]`
+/// with `"paste again to expand"` returned as the footer hint. Pasting the
+/// exact same payload again immediately expands the chip inline!
+pub fn (var ed: LineEditor) insert_paste(raw: Str) -> Str {
+  let norm = normalize_newlines(raw)
+  if norm == "" { return "" }
+  if ed.last_paste_chip != "" && norm == ed.last_paste_raw {
+    var chip_idx = -1
+    var k = 0
+    while k < ed.buf.len() {
+      if ed.buf[k] == ed.last_paste_chip {
+        chip_idx = k
+        break
+      }
+      k = k + 1
+    }
+    if chip_idx >= 0 {
+      let expanded_toks = split_utf8_tokens(norm)
+      var next: List[Str] = []
+      var i = 0
+      while i < chip_idx { next.push(ed.buf[i]); i = i + 1 }
+      for t in expanded_toks { next.push(t) }
+      i = chip_idx + 1
+      while i < ed.buf.len() { next.push(ed.buf[i]); i = i + 1 }
+      ed.buf = next
+      ed.cursor = chip_idx + expanded_toks.len()
+      ed.last_paste_chip = ""
+      ed.last_paste_raw = ""
+      return ""
+    }
+  }
+  let lines = norm.split("\n")
+  if lines.len() > 3 || norm.len() > 200 {
+    let pid = ed.next_paste_id
+    ed.next_paste_id = pid + 1
+    let chip = if lines.len() > 1 {
+      "[Pasted text #${pid} +${lines.len() - 1} lines]"
+    } else {
+      "[Pasted text #${pid} (${norm.len()} chars)]"
+    }
+    ed.pastes.put(chip, norm)
+    ed.insert_token(chip)
+    ed.last_paste_chip = chip
+    ed.last_paste_raw = norm
+    return "paste again to expand"
+  }
+  ed.last_paste_chip = ""
+  ed.last_paste_raw = ""
+  ed.insert_tokens(split_utf8_tokens(norm))
+  ""
+}
+
+/// Attach an image file path as an atomic `[Image #N]` chip in the composer.
+pub fn (var ed: LineEditor) insert_image(img_path: Str) -> Str {
+  let iid = ed.next_image_id
+  ed.next_image_id = iid + 1
+  let chip = "[Image #${iid}]"
+  ed.images.put(chip, img_path)
+  ed.insert_token(chip)
+  ed.last_paste_chip = ""
+  ed.last_paste_raw = ""
+  chip
 }
 
 pub fn (var ed: LineEditor) push_history(line: Str) {
@@ -183,20 +409,64 @@ pub fn (var ed: LineEditor) push_history(line: Str) {
   ed.saved_draft = []
 }
 
+fn (ed: LineEditor) has_newline() -> Bool {
+  for tok in ed.buf {
+    if tok == "\n" { return true }
+  }
+  false
+}
+
+/// Move cursor up/down one logical line inside a multiline buffer; returns true
+/// if moved within the buffer, false if already on the first/last line.
+fn (var ed: LineEditor) move_vertical(delta: Int) -> Bool {
+  if !ed.has_newline() { return false }
+  // Compute line start indices.
+  var starts: List[Int] = [0]
+  var i = 0
+  while i < ed.buf.len() {
+    if ed.buf[i] == "\n" { starts.push(i + 1) }
+    i = i + 1
+  }
+  var cur_line = 0
+  var j = 0
+  while j < starts.len() {
+    if starts[j] <= ed.cursor { cur_line = j }
+    j = j + 1
+  }
+  let target_line = cur_line + delta
+  if target_line < 0 || target_line >= starts.len() {
+    return false
+  }
+  let col_off = ed.cursor - starts[cur_line]
+  let t_start = starts[target_line]
+  let t_end = if target_line + 1 < starts.len() { starts[target_line + 1] - 1 } else { ed.buf.len() }
+  let t_len = t_end - t_start
+  ed.cursor = t_start + (if col_off < t_len { col_off } else { t_len })
+  true
+}
+
 /// Apply one `KeyEvent` to `LineEditor`. Returns `Some(submitted_line)` on Enter.
 pub fn (var ed: LineEditor) handle_key(k: KeyEvent) -> Str? {
   match k {
     KeyEvent.Char(s: ch) => {
-      var next: List[Str] = []
-      var i = 0
-      while i < ed.cursor { next.push(ed.buf[i]); i = i + 1 }
-      next.push(ch)
-      while i < ed.buf.len() { next.push(ed.buf[i]); i = i + 1 }
-      ed.buf = next
-      ed.cursor = ed.cursor + 1
+      ed.last_paste_chip = ""
+      ed.last_paste_raw = ""
+      ed.insert_token(ch)
+      None
+    }
+    KeyEvent.Newline => {
+      ed.last_paste_chip = ""
+      ed.last_paste_raw = ""
+      ed.insert_token("\n")
+      None
+    }
+    KeyEvent.Paste(text: t) => {
+      let _ = ed.insert_paste(t)
       None
     }
     KeyEvent.Backspace => {
+      ed.last_paste_chip = ""
+      ed.last_paste_raw = ""
       if ed.cursor > 0 {
         var next: List[Str] = []
         var i = 0
@@ -210,6 +480,8 @@ pub fn (var ed: LineEditor) handle_key(k: KeyEvent) -> Str? {
       None
     }
     KeyEvent.Delete => {
+      ed.last_paste_chip = ""
+      ed.last_paste_raw = ""
       if ed.cursor < ed.buf.len() {
         var next: List[Str] = []
         var i = 0
@@ -230,26 +502,50 @@ pub fn (var ed: LineEditor) handle_key(k: KeyEvent) -> Str? {
       None
     }
     KeyEvent.Home | KeyEvent.CtrlA => {
-      ed.cursor = 0
+      var c = ed.cursor
+      while c > 0 && ed.buf[c - 1] != "\n" { c = c - 1 }
+      ed.cursor = c
       None
     }
     KeyEvent.End | KeyEvent.CtrlE => {
-      ed.cursor = ed.buf.len()
+      var c = ed.cursor
+      while c < ed.buf.len() && ed.buf[c] != "\n" { c = c + 1 }
+      ed.cursor = c
       None
     }
     KeyEvent.CtrlU => {
-      ed.buf = if ed.cursor < ed.buf.len() { ed.buf[ed.cursor..ed.buf.len()] } else { [] }
-      ed.cursor = 0
+      ed.last_paste_chip = ""
+      ed.last_paste_raw = ""
+      var c = ed.cursor
+      while c > 0 && ed.buf[c - 1] != "\n" { c = c - 1 }
+      var next: List[Str] = []
+      var i = 0
+      while i < c { next.push(ed.buf[i]); i = i + 1 }
+      var j = ed.cursor
+      while j < ed.buf.len() { next.push(ed.buf[j]); j = j + 1 }
+      ed.buf = next
+      ed.cursor = c
       None
     }
     KeyEvent.CtrlK => {
-      ed.buf = if ed.cursor > 0 { ed.buf[0..ed.cursor] } else { [] }
+      ed.last_paste_chip = ""
+      ed.last_paste_raw = ""
+      var c = ed.cursor
+      while c < ed.buf.len() && ed.buf[c] != "\n" { c = c + 1 }
+      var next: List[Str] = []
+      var i = 0
+      while i < ed.cursor { next.push(ed.buf[i]); i = i + 1 }
+      var j = c
+      while j < ed.buf.len() { next.push(ed.buf[j]); j = j + 1 }
+      ed.buf = next
       None
     }
     KeyEvent.CtrlW => {
+      ed.last_paste_chip = ""
+      ed.last_paste_raw = ""
       var c = ed.cursor
       while c > 0 && ed.buf[c - 1] == " " { c = c - 1 }
-      while c > 0 && ed.buf[c - 1] != " " { c = c - 1 }
+      while c > 0 && ed.buf[c - 1] != " " && ed.buf[c - 1] != "\n" { c = c - 1 }
       var next: List[Str] = []
       var i = 0
       while i < c { next.push(ed.buf[i]); i = i + 1 }
@@ -260,6 +556,7 @@ pub fn (var ed: LineEditor) handle_key(k: KeyEvent) -> Str? {
       None
     }
     KeyEvent.Up => {
+      if ed.move_vertical(-1) { return None }
       if !ed.history.is_empty() {
         if ed.hist_idx == -1 {
           ed.saved_draft = ed.buf
@@ -272,6 +569,7 @@ pub fn (var ed: LineEditor) handle_key(k: KeyEvent) -> Str? {
       None
     }
     KeyEvent.Down => {
+      if ed.move_vertical(1) { return None }
       if ed.hist_idx != -1 {
         if ed.hist_idx + 1 < ed.history.len() {
           ed.hist_idx = ed.hist_idx + 1
@@ -285,12 +583,17 @@ pub fn (var ed: LineEditor) handle_key(k: KeyEvent) -> Str? {
       None
     }
     KeyEvent.Enter => {
+      // Backslash + Enter inserts a literal newline (Claude Code fallback for Terminal.app).
+      if ed.cursor > 0 && ed.buf[ed.cursor - 1] == "\\" {
+        ed.buf[ed.cursor - 1] = "\n"
+        return None
+      }
       let line = ed.text()
       ed.push_history(line)
       ed.clear()
       Some(line)
     }
-    KeyEvent.CtrlC | KeyEvent.CtrlD | KeyEvent.Tab | KeyEvent.ShiftTab | KeyEvent.Esc | KeyEvent.Unknown => None
+    KeyEvent.CtrlC | KeyEvent.CtrlD | KeyEvent.CtrlV | KeyEvent.Tab | KeyEvent.ShiftTab | KeyEvent.Esc | KeyEvent.Unknown => None
   }
 }
 
@@ -744,13 +1047,72 @@ fn active_slash_matches(st: TuiState) -> List[SlashCommand] {
   }
   match txt.find(" ") {
     Some(_) => []
-    None => filter_slash_commands(st.slash_cmds, txt)
+    None => match txt.find("\n") {
+      Some(_) => []
+      None => filter_slash_commands(st.slash_cmds, txt)
+    }
   }
+}
+
+/// Lay out the multiline composer buffer into wrapped visual rows (`max_rows`
+/// visible window scrolled to keep the cursor in view).
+/// Returns `(visible_rows, cursor_row_in_win, cursor_col_in_row, starts_at_zero)`.
+fn layout_composer_rows(ed: LineEditor, body_w: Int, max_rows: Int) -> (List[Str], Int, Int, Bool) {
+  let w = if body_w >= 12 { body_w } else { 12 }
+  var rows: List[Str] = []
+  var cur_line = StrBuilder.new()
+  var cur_cols = 0
+  var cursor_row = 0
+  var cursor_col = 0
+  var i = 0
+  while i < ed.buf.len() {
+    if i == ed.cursor {
+      cursor_row = rows.len()
+      cursor_col = cur_cols
+    }
+    let tok = ed.buf[i]
+    if tok == "\n" {
+      rows.push(cur_line.freeze())
+      cur_line = StrBuilder.new()
+      cur_cols = 0
+      i = i + 1
+      continue
+    }
+    let tw = utf8_col_len(tok)
+    if cur_cols > 0 && cur_cols + tw > w {
+      rows.push(cur_line.freeze())
+      cur_line = StrBuilder.new()
+      cur_cols = 0
+      if i == ed.cursor {
+        cursor_row = rows.len()
+        cursor_col = 0
+      }
+    }
+    let fit = if tw > w { utf8_clip_cols(tok, w) } else { tok }
+    cur_line.write(fit)
+    cur_cols = cur_cols + utf8_col_len(fit)
+    i = i + 1
+  }
+  if ed.cursor >= ed.buf.len() {
+    cursor_row = rows.len()
+    cursor_col = cur_cols
+  }
+  rows.push(cur_line.freeze())
+  let cap = if max_rows >= 2 { max_rows } else { 4 }
+  let win_start = if cursor_row >= cap { cursor_row - cap + 1 } else { 0 }
+  let win_end = if win_start + cap < rows.len() { win_start + cap } else { rows.len() }
+  var vis: List[Str] = []
+  var r = win_start
+  while r < win_end {
+    vis.push(rows[r])
+    r = r + 1
+  }
+  (vis, cursor_row - win_start, cursor_col, win_start == 0)
 }
 
 /// Return how many lines sit above the resting composer cursor line for `st`.
 pub fn footer_cursor_offset(st: TuiState) -> Int {
-  if st.activity_line != "" {
+  var above = if st.activity_line != "" {
     let lead = if st.last_was_blank { 0 } else { 1 }
     let tip = if st.tip_line != "" { 1 } else { 0 }
     // lead + activity_line + tip + trailing blank + top divider
@@ -758,12 +1120,19 @@ pub fn footer_cursor_offset(st: TuiState) -> Int {
   } else {
     1
   }
+  if st.approval_prompt == "" && !st.editor.buf.is_empty() {
+    let body_w = if st.cols > 4 { st.cols - 3 } else { 16 }
+    let max_comp = if st.rows > 14 { 8 } else { 4 }
+    let (_, cur_row, _, _) = layout_composer_rows(st.editor, body_w, max_comp)
+    above = above + cur_row
+  }
+  above
 }
 
 /// Build the ANSI sequence that paints the optional animated spinner/tip rows
-/// (with breathing space before the composer border) plus the bordered inline
+/// (with breathing space before the composer border) plus the multiline inline
 /// composer block and either the interactive `/` command popup or the 2-line
-/// footer, leaving the cursor on the input row.
+/// footer, leaving the cursor on the active composer row.
 pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
   let rule = repeat_str("─", st.cols)
   var sb = StrBuilder.new()
@@ -779,41 +1148,45 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
   }
   // Top divider
   sb.write("\r\x1b[2K${pal.muted}${rule}${pal.reset}\r\n")
-  // Inline approval prompt OR composer prompt + text (or dim placeholder)
-  sb.write("\r\x1b[2K")
+  // Inline approval prompt OR multiline composer rows (or dim placeholder)
   var col = 1
+  var comp_rows_below_cursor = 0
   if st.approval_prompt != "" {
+    sb.write("\r\x1b[2K")
     let ap_txt = utf8_clip_cols(st.approval_prompt, st.cols - 2)
     sb.write("${pal.warn}${pal.bold}${ap_txt}${pal.reset}")
     col = if st.cols > 2 { st.cols - 1 } else { 1 }
+    sb.write("\r\n")
   } else {
     let prefix_vis_len = 2 // "❯ "
     let max_vis = if st.cols > prefix_vis_len + 2 { st.cols - prefix_vis_len - 1 } else { 16 }
     if st.editor.buf.is_empty() {
       let ph = utf8_clip_cols("Try \"inspect tests\" or type / for commands...", max_vis)
-      sb.write("${pal.accent}${pal.bold}❯${pal.reset} ${pal.muted}${ph}${pal.reset}")
+      sb.write("\r\x1b[2K${pal.accent}${pal.bold}❯${pal.reset} ${pal.muted}${ph}${pal.reset}\r\n")
       col = prefix_vis_len + 1
     } else {
-      let cur = st.editor.cursor
-      let start = if cur >= max_vis { cur - max_vis + 1 } else { 0 }
-      let end_i = if start + max_vis <= st.editor.buf.len() { start + max_vis } else { st.editor.buf.len() }
-      var visible = ""
-      var i = start
-      while i < end_i {
-        visible = visible + st.editor.buf[i]
-        i = i + 1
+      let max_comp = if st.rows > 14 { 8 } else { 4 }
+      let (vis_rows, cur_row, cur_col, starts_zero) = layout_composer_rows(st.editor, max_vis, max_comp)
+      var ri = 0
+      while ri < vis_rows.len() {
+        let pfx = if ri == 0 && starts_zero {
+          "${pal.accent}${pal.bold}❯${pal.reset} "
+        } else {
+          "  "
+        }
+        sb.write("\r\x1b[2K${pfx}${vis_rows[ri]}\r\n")
+        ri = ri + 1
       }
-      sb.write("${pal.accent}${pal.bold}❯${pal.reset} ${visible}")
-      col = prefix_vis_len + (cur - start) + 1
+      col = prefix_vis_len + cur_col + 1
+      comp_rows_below_cursor = vis_rows.len() - 1 - cur_row
     }
   }
-  sb.write("\r\n")
   // Bottom divider
   sb.write("\r\x1b[2K${pal.muted}${rule}${pal.reset}\r\n")
 
   // Below the bottom divider: either Claude-style interactive slash popup OR 2-line footer.
   let matches = active_slash_matches(st)
-  var lines_below_input = 3
+  var tail_lines = 2
   if !matches.is_empty() {
     let max_rows = if st.rows > 16 { 10 } else if st.rows > 9 { st.rows - 6 } else { 4 }
     var sel = st.slash_sel
@@ -824,7 +1197,7 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
     let name_col = if st.cols > 56 { 22 } else { 14 }
     let desc_budget = if st.cols > name_col + 5 { st.cols - name_col - 5 } else { 0 }
     let hi = if pal.ansi { "\x1b[38;2;166;176;246m" } else { "" }
-    var tail_lines = 0
+    tail_lines = 0
     var idx = win_start
     while idx < win_end {
       if tail_lines > 0 { sb.write("\r\n") }
@@ -844,7 +1217,6 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
       sb.write("\r\n\r\x1b[2K   ${pal.muted}↓ ${rem} more${pal.reset}")
       tail_lines = tail_lines + 1
     }
-    lines_below_input = 1 + tail_lines
   } else {
     // Footer line 1: left = colored mode label (`▸▸ edit on` / `▸▸ plan on`) + cycle hint,
     // right = muted `Ctrl-C stop` flush right.
@@ -878,10 +1250,11 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
     } else {
       sb.write("\r\x1b[2K")
     }
-    lines_below_input = 3
+    tail_lines = 2
   }
-  // Move cursor back up to input row and across to `col`.
-  sb.write("\x1b[${lines_below_input}A\r")
+  let lines_below_cursor = comp_rows_below_cursor + 1 + tail_lines
+  // Move cursor back up to active composer row and across to `col`.
+  sb.write("\x1b[${lines_below_cursor}A\r")
   if col > 1 {
     sb.write("\x1b[${col - 1}C")
   }
@@ -903,7 +1276,8 @@ pub fn (tui: TuiScreen) start(io: Stdio, pal: CliPalette, banner: Str = "") uses
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
     st.active = true
     var sb = StrBuilder.new()
-    sb.write("\x1b[?25l")
+    // Enable bracketed paste (`\x1b[?2004h`) so pasted newlines never auto-submit.
+    sb.write("\x1b[?2004h\x1b[?25l")
     if banner != "" {
       for ln in banner.split("\n") {
         sb.write("\r")
@@ -926,7 +1300,7 @@ pub fn (tui: TuiScreen) stop(io: Stdio) uses (stdio, sync) {
     let clear = erase_footer_ansi(st)
     st.active = false
     st.footer_drawn = false
-    "${clear}\r\x1b[?25h"
+    "${clear}\r\x1b[?2004l\x1b[?25h"
   })
   if seq != "" {
     let _ = io.write(seq.bytes()).ignore_err("tui stop")
@@ -1037,12 +1411,137 @@ pub fn (tui: TuiScreen) slash_menu_open() -> Bool uses sync {
   tui.mu.with(fn(st: TuiState) -> Bool { !active_slash_matches(st).is_empty() })
 }
 
-pub fn (tui: TuiScreen) apply_key(io: Stdio, pal: CliPalette, k: KeyEvent) -> Str? uses (stdio, sync) {
-  let (submitted, seq) = tui.mu.with(fn(var st: TuiState) -> (Str?, Str) {
+fn has_image_ext(p: Str) -> Bool {
+  let lo = p.to_lower()
+  lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".gif") || lo.ends_with(".webp")
+}
+
+/// Split a shell-escaped paste (like Finder drag-and-drop into Terminal) into
+/// unescaped path tokens (handles `\ `, `'...'`, `"..."`).
+fn parse_shell_path_tokens(raw: Str) -> List[Str] {
+  let s = raw.trim()
+  if s == "" { return [] }
+  let bs = s.bytes()
+  let n = bs.len()
+  var out: List[Str] = []
+  var cur = StrBuilder.new()
+  var has_any = false
+  var quote = 0 // 0 = none, 39 = ', 34 = "
+  var i = 0
+  while i < n {
+    let b = Int(bs[i])
+    if quote == 0 {
+      if b == 39 || b == 34 {
+        quote = b
+        has_any = true
+        i = i + 1
+        continue
+      }
+      if b == 92 && i + 1 < n {
+        // Unescape `\x` -> `x`
+        let next_b = Int(bs[i + 1])
+        let step = if next_b < 128 { 1 } else if (next_b & 0xE0) == 0xC0 { 2 } else if (next_b & 0xF0) == 0xE0 { 3 } else if (next_b & 0xF8) == 0xF0 { 4 } else { 1 }
+        let end_i = if i + 1 + step <= n { i + 1 + step } else { n }
+        cur.write(s[i + 1..end_i])
+        has_any = true
+        i = end_i
+        continue
+      }
+      if b == 32 || b == 9 || b == 10 || b == 13 {
+        if has_any {
+          out.push(cur.freeze())
+          cur = StrBuilder.new()
+          has_any = false
+        }
+        i = i + 1
+        continue
+      }
+    } else if b == quote {
+      quote = 0
+      i = i + 1
+      continue
+    }
+    let step = if b < 128 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+    let end_i = if i + step <= n { i + step } else { n }
+    cur.write(s[i..end_i])
+    has_any = true
+    i = end_i
+  }
+  if has_any {
+    out.push(cur.freeze())
+  }
+  out
+}
+
+/// Detect whether a bracketed paste consists exclusively of one or more
+/// existing local image file paths (e.g. dragged from Finder into Terminal).
+pub fn detect_dragged_image_paths(fs: Fs, raw: Str) -> List[Str] uses fs.read {
+  let toks = parse_shell_path_tokens(raw)
+  if toks.is_empty() { return [] }
+  var imgs: List[Str] = []
+  for tok in toks {
+    if !has_image_ext(tok) {
+      return []
+    }
+    match fs.read(tok) {
+      Ok(_) => imgs.push(tok)
+      Err(_) => return []
+    }
+  }
+  imgs
+}
+
+pub fn (tui: TuiScreen) apply_paste(io: Stdio, pal: CliPalette, fs: Fs, raw: Str) uses (fs.read, stdio, sync) {
+  let imgs = detect_dragged_image_paths(fs, raw)
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    let erase = erase_footer_ansi(st)
+    if !imgs.is_empty() {
+      for (idx, ip) in imgs.indexed() {
+        if idx > 0 { st.editor.insert_token(" ") }
+        let _ = st.editor.insert_image(ip)
+      }
+      st.status_line2 = ""
+    } else {
+      let hint = st.editor.insert_paste(raw)
+      st.status_line2 = hint
+    }
+    st.slash_dismissed = false
+    st.slash_sel = 0
+    if !st.active { return "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
+    st.footer_drawn = true
+    st.cursor_from_top = footer_cursor_offset(st)
+    out
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui paste")
+  }
+}
+
+pub fn (tui: TuiScreen) attach_image(io: Stdio, pal: CliPalette, img_path: Str) uses (stdio, sync) {
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    let erase = erase_footer_ansi(st)
+    let _ = st.editor.insert_image(img_path)
+    st.status_line2 = ""
+    st.slash_dismissed = false
+    st.slash_sel = 0
+    if !st.active { return "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
+    st.footer_drawn = true
+    st.cursor_from_top = footer_cursor_offset(st)
+    out
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui image")
+  }
+}
+
+pub fn (tui: TuiScreen) apply_key(io: Stdio, pal: CliPalette, k: KeyEvent) -> SubmittedPrompt? uses (stdio, sync) {
+  let (submitted, seq) = tui.mu.with(fn(var st: TuiState) -> (SubmittedPrompt?, Str) {
     let erase = erase_footer_ansi(st)
     let cur_matches = active_slash_matches(st)
     let menu_open = !cur_matches.is_empty()
-    var sub: Str? = None
+    var sub: SubmittedPrompt? = None
     var handled = false
     if menu_open {
       var sel = st.slash_sel
@@ -1082,7 +1581,8 @@ pub fn (tui: TuiScreen) apply_key(io: Stdio, pal: CliPalette, k: KeyEvent) -> St
             st.editor.clear()
             st.slash_sel = 0
             st.slash_dismissed = false
-            sub = Some(chosen.name)
+            st.status_line2 = ""
+            sub = Some(SubmittedPrompt{display: chosen.name, expanded: chosen.name})
           }
           handled = true
         }
@@ -1091,7 +1591,26 @@ pub fn (tui: TuiScreen) apply_key(io: Stdio, pal: CliPalette, k: KeyEvent) -> St
     }
     if !handled {
       let before_txt = st.editor.text()
-      sub = st.editor.handle_key(k)
+      match k {
+        KeyEvent.Enter => {
+          if st.editor.cursor > 0 && st.editor.buf[st.editor.cursor - 1] == "\\" {
+            st.editor.buf[st.editor.cursor - 1] = "\n"
+            st.status_line2 = ""
+          } else {
+            let sp = st.editor.expand_prompt()
+            st.editor.push_history(sp.display)
+            st.editor.clear()
+            st.status_line2 = ""
+            sub = Some(sp)
+          }
+        }
+        _ => {
+          let _ = st.editor.handle_key(k)
+          if st.status_line2 == "paste again to expand" {
+            st.status_line2 = ""
+          }
+        }
+      }
       let after_txt = st.editor.text()
       if after_txt != before_txt {
         st.slash_dismissed = false

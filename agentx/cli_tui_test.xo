@@ -190,3 +190,88 @@ test "gutter wrapping keeps icon column reserved across wrapped lines and tool b
   expect(td_lines[0].contains("⎿")) == true
   expect(td_lines[1].starts_with("     ")) == true
 }
+
+test "multiline editor, bracketed paste collapse/expand, dragged images, and multimodal payloads" uses (clock, fs) {
+  // Multi-chunk bracketed paste + Shift+Enter / Option+Enter / Ctrl+V
+  var kp = RawKeyParser{}
+  let k1 = kp.feed("\x1b[200~line1\rline2\r\nline3\x1b[20".bytes())
+  expect(k1.len()) == 0
+  let k2 = kp.feed("1~\x1b[13;2u\x1b\r\x16".bytes())
+  expect(k2.len()) == 4
+  match k2[0] {
+    KeyEvent.Paste(text: t) => expect(t) == "line1\nline2\nline3"
+    _ => fault("expected Paste")
+  }
+  match k2[1] {
+    KeyEvent.Newline => {}
+    _ => fault("expected Shift+Enter Newline")
+  }
+  match k2[2] {
+    KeyEvent.Newline => {}
+    _ => fault("expected Alt+Enter Newline")
+  }
+  match k2[3] {
+    KeyEvent.CtrlV => {}
+    _ => fault("expected CtrlV")
+  }
+
+  // Long paste (> 3 lines) collapses into [Pasted text #1 +4 lines], expands on submit, and expands inline on second paste.
+  var ed = LineEditor{}
+  let big = "a\nb\nc\nd\ne"
+  let hint = ed.insert_paste(big)
+  expect(hint) == "paste again to expand"
+  expect(ed.text()) == "[Pasted text #1 +4 lines]"
+  let sp = ed.expand_prompt()
+  expect(sp.display) == "[Pasted text #1 +4 lines]"
+  expect(sp.expanded) == big
+
+  // Pasting the same text again expands the chip inline and clears the hint.
+  let hint2 = ed.insert_paste(big)
+  expect(hint2) == ""
+  expect(ed.text()) == big
+
+  // Multiline cursor movement & backslash+Enter newline
+  ed.clear()
+  for k in decode_raw_keys("abc\\".bytes()) { let _ = ed.handle_key(k) }
+  expect(ed.handle_key(KeyEvent.Enter).is_none()) == true
+  for k in decode_raw_keys("def".bytes()) { let _ = ed.handle_key(k) }
+  expect(ed.text()) == "abc\ndef"
+  let pal = CliPalette{ansi: true, accent: "\x1b[38;2;217;119;87m", bold: "\x1b[1m", muted: "\x1b[90m", ok: "\x1b[32m", warn: "\x1b[33m", reset: "\x1b[0m"}
+  var st = TuiState{rows: 24, cols: 80, mode: "edit", status_hint: "(shift+tab to cycle)", status_line2: "", activity_line: "", tip_line: "", approval_prompt: "", editor: ed, slash_cmds: default_slash_commands(), slash_sel: 0, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 1, last_was_blank: false}
+  // Cursor is on row 1 (second composer row): 1 top divider + 1 row above = 2.
+  expect(footer_cursor_offset(st)) == 2
+  let ml_out = build_footer_ansi(st, pal)
+  expect(ml_out.contains("abc")) == true
+  expect(ml_out.contains("def")) == true
+
+  // Dragged image detection (with shell-escaped space) + [Image #1] chip + multimodal payload serialization
+  let dir = "/tmp/hxo_img_test_${os.clock.now().unix_millis()}"
+  let _ = os.fs.create_dir_all(dir).ignore_err("mkdir img test")
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup img test") }
+  let img_path = "${dir}/my shot.png"
+  let _ = os.fs.write(img_path, b"\x89PNG\r\n\x1a\n").ignore_err("write png test")
+  let escaped = "${dir}/my\\ shot.png"
+  let found = detect_dragged_image_paths(os.fs, escaped)
+  expect(found.len()) == 1
+  expect(found[0]) == img_path
+
+  var ed2 = LineEditor{}
+  let chip = ed2.insert_image(img_path)
+  expect(chip) == "[Image #1]"
+  let _ = ed2.handle_key(KeyEvent.Char(s: " "))
+  for k in decode_raw_keys("what is this?".bytes()) { let _ = ed2.handle_key(k) }
+  let sp2 = ed2.expand_prompt()
+  expect(sp2.display) == "[Image #1] what is this?"
+  expect(sp2.image_paths.len()) == 1
+  expect(sp2.image_paths[0]) == img_path
+
+  let uc = build_user_content(os.fs, sp2.expanded, sp2.image_paths)
+  let msgs = [ChatMsg{role: "user", content: uc}]
+  let cfg = AgentxConfig{model: "m"}
+  let resp_body = build_responses_payload(cfg, "sys", "", msgs, [], false, "")
+  expect(resp_body.contains("\"type\":\"input_image\"")) == true
+  expect(resp_body.contains("data:image/png;base64,")) == true
+  let oa_body = build_openai_payload(cfg, "sys", "", msgs, [], 1, false)
+  expect(oa_body.contains("\"type\":\"image_url\"")) == true
+  expect(oa_body.contains("data:image/png;base64,")) == true
+}

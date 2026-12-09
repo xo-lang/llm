@@ -546,6 +546,27 @@ fn format_plugins_lines(rt: ambient.Ambient) -> Str uses sync {
   lines.join("\n")
 }
 
+/// Attempt to save an image from the macOS clipboard into `<state_dir>/clip-<ms>.png`.
+/// Returns `Some(path)` if the clipboard currently contains a PNG image, else `None`.
+fn try_read_clipboard_image(os: Os, state_dir: Str) -> Str? uses (clock, fs, proc) {
+  let dir = if state_dir != "" { state_dir } else { ".xo-agentx" }
+  let _ = os.fs.create_dir_all(dir).ignore_err("mkdir clip dir")
+  let out_path = "${dir}/clip-${os.clock.now().unix_millis()}.png"
+  let script = "try\nset d to the clipboard as «class PNGf»\nset f to open for access POSIX file \"${out_path}\" with write permission\nwrite d to f\nclose access f\nreturn \"ok\"\nend try\nreturn \"\""
+  match os.proc.cmd("osascript", ["-e", script]).output() {
+    Ok(res) => if res.stdout.to_str_lossy().trim() == "ok" { Some(out_path) } else { None }
+    Err(_) => None
+  }
+}
+
+/// Read plain text from the macOS clipboard via `pbpaste` (fallback for Ctrl+V).
+fn try_read_clipboard_text(os: Os) -> Str uses proc {
+  match os.proc.cmd("pbpaste", []).output() {
+    Ok(res) => res.stdout.to_str_lossy()
+    Err(_) => ""
+  }
+}
+
 fn emit_assistant_md_line(
   io: Stdio,
   tui: TuiScreen,
@@ -592,14 +613,15 @@ fn run_chat_tui(
   let banner = render_tui_banner(pal0, cfg.model, cfg.api_format, cfg.workspace, sid, active_tool_defs(rt).len(), rt.status().len())
   tui.start(os.stdio, pal0, banner)
 
-  let prompt_ch: Chan[Str] = Chan.new(16)
+  let prompt_ch: Chan[SubmittedPrompt] = Chan.new(16)
   let busy = Atomic.new(false)
+  let canceling = Atomic.new(false)
   let pending_ap: Mutex[(Str, Str)?] = Mutex.new(None)
   if init_prompt != "" {
     tui.println(os.stdio, pal0, "")
     tui.println(os.stdio, pal0, format_user_prompt_block(pal0, init_prompt, tui.cols()))
     tui.println(os.stdio, pal0, "")
-    let _ = prompt_ch.send(init_prompt)
+    let _ = prompt_ch.send(SubmittedPrompt{display: init_prompt, expanded: init_prompt})
   }
 
   scope sc {
@@ -607,11 +629,12 @@ fn run_chat_tui(
     sc.spawn(fn() {
       while true {
         let maybe_p = prompt_ch.recv()
-        let raw_ln = match maybe_p {
-          Some(s) => s.trim()
+        let sub_p = match maybe_p {
+          Some(sp) => sp
           None => break
         }
-        if raw_ln == "" { continue }
+        let raw_ln = sub_p.expanded.trim()
+        if raw_ln == "" && sub_p.image_paths.is_empty() { continue }
         let pal = active_cli_palette(rt)
         if raw_ln == "/plan" || raw_ln == "/edit" {
           let next_mode = if raw_ln == "/plan" { "plan" } else { "edit" }
@@ -699,6 +722,7 @@ fn run_chat_tui(
         }
 
         // Execute multi-turn agent loop while streaming events & animated shimmer spinner.
+        canceling.set(false)
         busy.set(true)
         let start_ms = os.clock.now().unix_millis()
         let word = pick_think_word(start_ms)
@@ -835,7 +859,7 @@ fn run_chat_tui(
             }
             if saw_stream { turn_streamed.set(true) }
           })
-          out = run_agentx_turn(os, rt, st, sid, raw_ln, cfg)
+          out = run_agentx_turn(os, rt, st, sid, raw_ln, cfg, sub_p.image_paths)
           turn_done.set(true)
         }
         let p_end = active_cli_palette(rt)
@@ -850,22 +874,24 @@ fn run_chat_tui(
         tui.println(os.stdio, p_end, "")
         tui.println(os.stdio, p_end, format_done_line(word, elapsed_total, out, p_end))
         tui.println(os.stdio, p_end, "")
+        canceling.set(false)
         busy.set(false)
       }
     })
 
-    // Main keyboard loop reads raw bytes and updates the pinned composer live.
+    // Main keyboard loop reads raw bytes (including bracketed pastes) and updates the composer live.
     let default_line2 = ""
     var last_ctrlc_ms = 0
+    var key_parser = RawKeyParser{}
     while true {
-      let maybe_bs = os.stdio.read_bytes(64) ?? _ => None
+      let maybe_bs = os.stdio.read_bytes(4096) ?? _ => None
       let bs = match maybe_bs {
         Some(b) => if b.is_empty() { break } else { b }
         None => break
       }
       let pal = active_cli_palette(rt)
       var should_quit = false
-      for k in decode_raw_keys(bs) {
+      for k in key_parser.feed(bs) {
         // Handle inline approval keystroke if an approval prompt is active.
         let ap_opt = pending_ap.with(fn(ap: (Str, Str)?) -> (Str, Str)? { ap })
         match ap_opt {
@@ -903,7 +929,9 @@ fn run_chat_tui(
             if busy.get() {
               let _ = st.cancel_session(sid)
               last_ctrlc_ms = 0
-              tui.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
+              if !canceling.swap(true) {
+                tui.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
+              }
             } else if !tui.editor_is_empty() {
               tui.clear_editor(os.stdio, pal)
               last_ctrlc_ms = 0
@@ -915,6 +943,22 @@ fn run_chat_tui(
               }
               last_ctrlc_ms = now
               tui.set_status_line2(os.stdio, pal, "ctrl+c again to exit")
+            }
+          }
+          KeyEvent.Paste(text: ptxt) => {
+            last_ctrlc_ms = 0
+            tui.apply_paste(os.stdio, pal, os.fs, ptxt)
+          }
+          KeyEvent.CtrlV => {
+            last_ctrlc_ms = 0
+            match try_read_clipboard_image(os, cfg.state_dir) {
+              Some(img_path) => tui.attach_image(os.stdio, pal, img_path)
+              None => {
+                let txt = try_read_clipboard_text(os)
+                if txt != "" {
+                  tui.apply_paste(os.stdio, pal, os.fs, txt)
+                }
+              }
             }
           }
           KeyEvent.ShiftTab => {
@@ -940,7 +984,9 @@ fn run_chat_tui(
               let _ = tui.apply_key(os.stdio, pal, KeyEvent.Esc)
             } else if busy.get() {
               let _ = st.cancel_session(sid)
-              tui.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
+              if !canceling.swap(true) {
+                tui.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
+              }
             }
           }
           KeyEvent.CtrlD => {
@@ -955,17 +1001,18 @@ fn run_chat_tui(
               tui.set_status_line2(os.stdio, pal, default_line2)
             }
             match tui.apply_key(os.stdio, pal, k) {
-              Some(line) => {
-                let tr = line.trim()
-                if tr == "/quit" || tr == "/exit" {
+              Some(sp) => {
+                let tr_disp = sp.display.trim()
+                let tr_exp = sp.expanded.trim()
+                if tr_exp == "/quit" || tr_exp == "/exit" {
                   should_quit = true
                   break
                 }
-                if tr != "" {
+                if tr_exp != "" || !sp.image_paths.is_empty() {
                   tui.println(os.stdio, pal, "")
-                  tui.println(os.stdio, pal, format_user_prompt_block(pal, tr, tui.cols()))
+                  tui.println(os.stdio, pal, format_user_prompt_block(pal, if tr_disp != "" { tr_disp } else { "[Image]" }, tui.cols()))
                   tui.println(os.stdio, pal, "")
-                  let _ = prompt_ch.send(tr)
+                  let _ = prompt_ch.send(sp)
                 }
               }
               None => {}

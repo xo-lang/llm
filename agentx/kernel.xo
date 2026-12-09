@@ -4,6 +4,7 @@
 // auto-continue, verification nudges, and `/rewind` are ALL composed via
 // `github.com/xo-lang/ambient` services, reactive coeffects, and pipelines.
 use github.com/xo-lang/ambient
+use std/base64
 use std/json
 
 pub const TOOL_SCHEMA_PREFIX: Str = "tool_schema:"
@@ -89,6 +90,100 @@ pub fn base_system_prompt(workspace: Str, mode: Str, tools: List[ToolDef]) -> St
   header
 }
 
+fn image_media_type(p: Str) -> Str {
+  let lo = p.to_lower()
+  if lo.ends_with(".jpg") || lo.ends_with(".jpeg") {
+    "image/jpeg"
+  } else if lo.ends_with(".gif") {
+    "image/gif"
+  } else if lo.ends_with(".webp") {
+    "image/webp"
+  } else {
+    "image/png"
+  }
+}
+
+/// Build a canonical user `ChatMsg.content` value: plain string when there are
+/// no image attachments, or a multimodal block list (`text` + base64 `image`).
+pub fn build_user_content(fs: Fs, prompt: Str, image_paths: List[Str]) -> json.Value uses fs.read {
+  if image_paths.is_empty() {
+    return ambient.jstr(prompt)
+  }
+  var blocks: List[json.Value] = []
+  if prompt.trim() != "" {
+    blocks.push(ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr(prompt))]))
+  }
+  for p in image_paths {
+    match fs.read(p) {
+      Ok(raw) => {
+        let mt = image_media_type(p)
+        let b64 = base64.encode(raw)
+        blocks.push(ambient.jobj([
+          ("type", ambient.jstr("image")),
+          ("source", ambient.jobj([
+            ("type", ambient.jstr("base64")),
+            ("media_type", ambient.jstr(mt)),
+            ("data", ambient.jstr(b64)),
+          ])),
+        ]))
+      }
+      Err(_) => {}
+    }
+  }
+  if blocks.is_empty() {
+    return ambient.jstr(prompt)
+  }
+  ambient.jlist(blocks)
+}
+
+/// Invoke `call_llm` inside a cancellable child scope watched by `cancel_flag`
+/// so pressing Ctrl-C / Esc / Stop aborts in-flight HTTP & SSE reads immediately.
+fn call_llm_cancellable(
+  os: Os,
+  st: SessionStore,
+  sid: Str,
+  cur_turn: Int,
+  cancel_flag: Atomic[Bool],
+  cfg: AgentxConfig,
+  sys_prompt: Str,
+  reminder: Str,
+  msgs: List[ChatMsg],
+  tools: List[ToolDef],
+  seed: Int,
+  prev_rid: Str,
+) -> LlmReply ! Str uses (clock, net.dial, sync) {
+  if cancel_flag.get() {
+    return Err("canceled")
+  }
+  let res_box: Mutex[Result[LlmReply, Str]] = Mutex.new(Err("canceled"))
+  let done = Atomic.new(false)
+  scope lsc {
+    lsc.spawn(fn() uses (clock, sync) {
+      while !done.get() {
+        if cancel_flag.get() {
+          lsc.cancel()
+          break
+        }
+        os.clock.sleep(20ms)
+      }
+    })
+    lsc.spawn(fn() uses (clock, net.dial, sync) {
+      let r = call_llm(os.net, cfg, sys_prompt, reminder, msgs, tools, seed, fn(dk: Str, dv: Str) {
+        if dk == "text" && !cancel_flag.get() {
+          st.push_event(os.clock, sid, "text_delta", cur_turn, dv)
+        }
+      }, prev_rid)
+      let _ = res_box.with(fn(var v: Result[LlmReply, Str]) -> Int { v = r; 0 })
+      done.set(true)
+    })
+  }
+  if cancel_flag.get() {
+    return Err("canceled")
+  }
+  let out_r: Result[LlmReply, Str] = res_box.with(fn(v: Result[LlmReply, Str]) -> Result[LlmReply, Str] { v })
+  out_r
+}
+
 /// Execute one multi-turn prompt inside session `sid`, delegating tool discovery,
 /// tool execution, compaction, policy, loop guards, auto-continue, and finish
 /// nudges to the live `ambient.Ambient` runtime!
@@ -99,6 +194,7 @@ pub fn run_agentx_turn(
   sid: Str,
   user_prompt: Str,
   cfg: AgentxConfig,
+  image_paths: List[Str] = [],
 ) -> RunOutcome uses (clock, fs, net.dial, sync) {
   let s0 = match st.get_session(sid) {
     Some(s) => s
@@ -110,7 +206,8 @@ pub fn run_agentx_turn(
   let turn_start_offset = s.messages.len()
   let next_user_turn = s.turns + 1
   s.turn_msg_offsets.put(next_user_turn, turn_start_offset)
-  s.messages.push(ChatMsg{role: "user", content: ambient.jstr(user_prompt)})
+  let ucontent = build_user_content(os.fs, user_prompt, image_paths)
+  s.messages.push(ChatMsg{role: "user", content: ucontent})
   let _ = st.save_session_preserving_live(sid, s)
   st.push_event(os.clock, sid, "user", next_user_turn, truncate_head_tail(user_prompt, 400))
 
@@ -193,24 +290,21 @@ pub fn run_agentx_turn(
     let use_delta = call_cfg.api_format == "responses" && call_cfg.responses_stateful && s.last_response_id != "" && s.synced_msg_count > 0 && s.synced_msg_count < s.messages.len()
     let send_msgs = if use_delta { s.messages[s.synced_msg_count..s.messages.len()] } else { s.messages }
     let prev_rid = if use_delta { s.last_response_id } else { "" }
-    let call_res = call_llm(os.net, call_cfg, sys_prompt, reminder, send_msgs, tools, cfg.seed + s.turns, fn(dk: Str, dv: Str) {
-      if dk == "text" {
-        st.push_event(os.clock, sid, "text_delta", cur_turn, dv)
-      }
-    }, prev_rid)
+    let call_res = call_llm_cancellable(os, st, sid, cur_turn, s.cancel_flag, call_cfg, sys_prompt, reminder, send_msgs, tools, cfg.seed + s.turns, prev_rid)
     let call_res2 = match call_res {
       Ok(r) => Ok(r)
-      Err(e) => if use_delta && (e.contains("404") || e.contains("previous_response_id")) {
+      Err(e) => if !s.cancel_flag.get() && use_delta && (e.contains("404") || e.contains("previous_response_id")) {
         s.last_response_id = ""
         s.synced_msg_count = 0
-        call_llm(os.net, call_cfg, sys_prompt, reminder, s.messages, tools, cfg.seed + s.turns, fn(dk: Str, dv: Str) {
-          if dk == "text" {
-            st.push_event(os.clock, sid, "text_delta", cur_turn, dv)
-          }
-        }, "")
+        call_llm_cancellable(os, st, sid, cur_turn, s.cancel_flag, call_cfg, sys_prompt, reminder, s.messages, tools, cfg.seed + s.turns, "")
       } else {
         Err(e)
       }
+    }
+    if s.cancel_flag.get() {
+      stopped_by = "canceled"
+      st.push_event(os.clock, sid, "canceled", s.turns, "Canceled by caller")
+      break
     }
     let reply = match call_res2 {
       Ok(r) => r
