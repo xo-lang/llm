@@ -241,19 +241,33 @@ const THINK_WORDS = [
   'Warping', 'Whirring', 'Wrangling', 'Zesting', 'Zigzagging',
 ];
 let thinkTimer = null;
+let thinkWordCur = 'Working';
+let thinkStartMs = 0;
+
+function pastTenseWord(w) {
+  if (w === 'Thinking') return 'Thought';
+  if (w === 'Doing') return 'Did';
+  if (w === 'Spinning') return 'Spun';
+  if (w.endsWith("in'")) return `${w.slice(0, -3)}ed`;
+  if (!w.endsWith('ing')) return `${w}ed`;
+  const stem = w.slice(0, -3);
+  if (stem.endsWith('é')) return `${stem}d`;
+  if (stem.endsWith('y')) return `${stem.slice(0, -1)}ied`;
+  return `${stem}ed`;
+}
 
 function showThinking() {
   hideThinking();
-  const word = THINK_WORDS[Math.floor(Math.random() * THINK_WORDS.length)];
-  const started = Date.now();
+  thinkWordCur = THINK_WORDS[Math.floor(Math.random() * THINK_WORDS.length)];
+  thinkStartMs = Date.now();
   let frame = 0;
   const d = document.createElement('div');
   d.className = 'pending-think';
   const renderFrame = () => {
     const icon = THINK_ICONS[frame % THINK_ICONS.length];
-    const secs = Math.floor((Date.now() - started) / 1000);
+    const secs = Math.floor((Date.now() - thinkStartMs) / 1000);
     const meta = secs >= 1 ? ` <span style="color:var(--muted)">(${secs}s)</span>` : '';
-    d.innerHTML = `<span class="shimmer-text">${icon} ${esc(word)}...</span>${meta}`;
+    d.innerHTML = `<span class="shimmer-text">${icon} ${esc(thinkWordCur)}...</span>${meta}`;
     frame++;
   };
   renderFrame();
@@ -727,6 +741,15 @@ function renderEvent(ev) {
     chat.appendChild(d);
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled') {
     hideThinking();
+    if (thinkStartMs > 0) {
+      const secs = Math.max(1, Math.floor((Date.now() - thinkStartMs) / 1000));
+      const label = ev.kind === 'canceled' ? `Canceled after ${secs}s` : `${pastTenseWord(thinkWordCur)} for ${secs}s`;
+      const doneEl = document.createElement('div');
+      doneEl.className = 'turn-bar';
+      doneEl.textContent = `✻ ${label}`;
+      chat.appendChild(doneEl);
+      thinkStartMs = 0;
+    }
     loadSessions();
   }
   chat.scrollTop = chat.scrollHeight;
