@@ -1,0 +1,120 @@
+// Unit tests for eval_suite.xo (diagnostic extraction, code fences, seatbelt
+// profile, outcome JSON, CLI flag errors, and a mock-HTTP end-to-end eval).
+use std/http
+use std/json
+use std/path
+use std/testing
+
+test "extract_diag_codes keeps unique codes in order" {
+  expect(extract_diag_codes("XO0601 at a.xo:1 and XO0601 again, then XO0401") == ["XO0601", "XO0401"]) == true
+  expect(extract_diag_codes("no codes here").len()) == 0
+}
+
+test "sanitize_compiler_err strips temp paths and caps at 18 lines" {
+  let dirty = "/tmp/xo_eval_1/solution.xo:2:5: XO0601 bad\n/tmp/xo_eval_1/eval_test.xo:9:1: XO0401 also bad"
+  let clean = sanitize_compiler_err(dirty)
+  expect(clean.contains("/tmp/xo_eval_1/")) == false
+  expect(clean.contains("solution.xo:2:5")) == true
+  expect(clean.contains("eval_test.xo:9:1")) == true
+  var many: List[Str] = []
+  for i in 0..30 {
+    many.push("line ${i}")
+  }
+  expect(sanitize_compiler_err(many.join("\n")).split("\n").len()) == 18
+}
+
+test "extract_code_for_lang picks xo or go fences and falls back to raw text" {
+  let xo_reply = "Sure!\n```xo\nfn add(a: Int, b: Int) -> Int { a + b }\n```\nDone."
+  expect(extract_code_for_lang(xo_reply, "xo")) == "fn add(a: Int, b: Int) -> Int { a + b }"
+  let go_reply = "Here:\n```go\nfunc add(a, b int) int { return a + b }\n```\n"
+  expect(extract_code_for_lang(go_reply, "go")) == "func add(a, b int) int { return a + b }"
+  expect(extract_code_for_lang("  plain code  ", "xo")) == "plain code"
+}
+
+test "eval_sandbox_profile escapes quotes and backslashes" {
+  let prof = eval_sandbox_profile("/tmp/a\"b\\c")
+  expect(prof.starts_with("(version 1)")) == true
+  expect(prof.contains("/tmp/a\\\"b\\\\c")) == true
+}
+
+test "outcome_to_json encodes pass flags and diagnostics" {
+  let t = EvalTask{id: "t1", category: "core", difficulty: "easy", system: "s", prompt: "p", test_code: "", ref_code: ""}
+  let ev = EvalOutcome{compile_pass: true, test_pass: false, diags: ["XO0601"], error: "boom"}
+  let v = outcome_to_json(t, ev, 1.23456)
+  expect(get_str(v, "id")) == "t1"
+  expect(get_str(v, "category")) == "core"
+  let enc = v.encode()
+  expect(enc.contains("\"compile_pass\":true")) == true
+  expect(enc.contains("\"test_pass\":false")) == true
+  expect(get_str(v, "error")) == "boom"
+  expect(get_list(v, "diags").len()) == 1
+}
+
+test "cmd_eval rejects a missing suite and an empty suite file" uses (stdio, fs, env, clock, proc, net.dial) {
+  let rc_missing = testing.run_main(fn(o: Os) -> () ! Error {
+    expect(cmd_eval(o, [])) == 2
+    Ok(())
+  }, os)
+  expect(rc_missing) == 0
+
+  let td = path.join(host_temp_dir(os.env), "xo_eval_suite_${os.clock.now().unix_millis()}")
+  defer { let _ = os.fs.remove_all(td).ignore_err("cleanup temp") }
+  let _ = os.fs.create_dir_all(td).ignore_err("mkdir temp")
+  let _ = os.fs.write(path.join(td, "empty.jsonl"), b"\n").ignore_err("write empty suite")
+  let rc_empty = testing.run_main(fn(o: Os) -> () ! Error {
+    expect(cmd_eval(o, ["--suite", path.join(td, "empty.jsonl")])) == 1
+    Ok(())
+  }, os)
+  expect(rc_empty) == 0
+}
+
+test "cmd_eval runs one task against a mock chat server and writes a report" uses (stdio, fs, env, clock, proc, net.dial, net.listen) {
+  let td = path.join(host_temp_dir(os.env), "xo_eval_e2e_${os.clock.now().unix_millis()}")
+  defer { let _ = os.fs.remove_all(td).ignore_err("cleanup temp") }
+  let _ = os.fs.create_dir_all(td).ignore_err("mkdir temp")
+  let suite_p = path.join(td, "suite.jsonl")
+  let out_p = path.join(td, "report.json")
+  let row = jobj([
+    ("id", jstr("add")),
+    ("category", jstr("core")),
+    ("difficulty", jstr("easy")),
+    ("system", jstr("You write Xo.")),
+    ("prompt", jstr("Write add.")),
+    ("test_code", jstr("test \"add\" {\n  expect(add(2, 3)) == 5\n}")),
+    ("ref_code", jstr("")),
+  ]).encode()
+  let _ = os.fs.write(suite_p, (row + "\n").bytes()).ignore_err("write suite")
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    var r = http.router()
+    r.handle("POST /v1/chat/completions", fn(_req: http.Request) -> http.Response ! Str {
+      let body = jobj([
+        ("choices", jlist([
+          jobj([
+            ("message", jobj([
+              ("role", jstr("assistant")),
+              ("content", jstr("```xo\npub fn add(a: Int, b: Int) -> Int { a + b }\n```")),
+            ])),
+          ]),
+        ])),
+      ]).encode()
+      Ok(http.text(200, body))
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let base = "http://${ln.addr()}/v1"
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() {
+        let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock eval server stop")
+      })
+      defer { stopper.stop() }
+      let xo_bin = o.env.get("XO") ?? "xo"
+      expect(cmd_eval(o, ["--suite", suite_p, "--base-url", base, "--model", "mock", "--xo", xo_bin, "--out", out_p])) == 0
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+  let rep = json.parse_value(os.fs.read_text(out_p) ?? _ => "{}") ?? _ => jobj([])
+  expect(get_int(rep, "pass")) == 1
+  expect(get_int(rep, "total")) == 1
+}

@@ -1,0 +1,143 @@
+// Unit tests for eval_agent.xo (tool schema, workspace path sandbox,
+// tool execution, mock agent loop, and CLI flag validation).
+use std/http
+use std/json
+use std/path
+use std/testing
+
+test "agent_eval_tools exposes Read, Write, Edit, and Bash" {
+  let tools = agent_eval_tools()
+  let arr = match tools {
+    json.Value.List(xs) => xs
+    _ => []
+  }
+  expect(arr.len()) == 4
+  var names: List[Str] = []
+  for t in arr {
+    names.push(get_str(t, "name"))
+  }
+  expect(names) == ["Read", "Write", "Edit", "Bash"]
+}
+
+test "resolve_eval_workspace_path stays inside the workspace" uses (fs, env, clock) {
+  let td = path.join(host_temp_dir(os.env), "xo_agent_ws_${os.clock.now().unix_millis()}")
+  defer { let _ = os.fs.remove_all(td).ignore_err("cleanup ws") }
+  let _ = os.fs.create_dir_all(td).ignore_err("mkdir ws")
+  let _ = os.fs.write(path.join(td, "a.txt"), b"hi").ignore_err("write a")
+  let ok = resolve_eval_workspace_path(os.fs, td, "a.txt") ?? e => fault(e)
+  expect(path.base(ok)) == "a.txt"
+  let root = resolve_eval_workspace_path(os.fs, td, ".") ?? e => fault(e)
+  expect(path.base(root)) == path.base(td)
+  let esc = resolve_eval_workspace_path(os.fs, td, "../etc/passwd")
+  expect(esc.is_err()) == true
+}
+
+test "eval_agent_exec_tool reads, writes, edits, and rejects unknown tools" uses (fs, env, clock, proc) {
+  let td = path.join(host_temp_dir(os.env), "xo_agent_tools_${os.clock.now().unix_millis()}")
+  defer { let _ = os.fs.remove_all(td).ignore_err("cleanup td") }
+  let _ = os.fs.create_dir_all(td).ignore_err("mkdir td")
+  let _ = os.fs.write(path.join(td, "a.txt"), b"hello").ignore_err("write a")
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let (r_txt, _, _) = eval_agent_exec_tool(o, td, "xo", "Read", jobj([("file_path", jstr("a.txt"))]))
+    expect(r_txt) == "hello"
+
+    let (w_msg, _, _) = eval_agent_exec_tool(o, td, "xo", "Write", jobj([("file_path", jstr("sub/b.txt")), ("content", jstr("world"))]))
+    expect(w_msg.contains("Wrote sub/b.txt")) == true
+    expect(o.fs.read_text(path.join(td, "sub/b.txt")) ?? _ => "") == "world"
+
+    let (e_msg, _, _) = eval_agent_exec_tool(o, td, "xo", "Edit", jobj([("file_path", jstr("a.txt")), ("old_string", jstr("hel")), ("new_string", jstr("HEL"))]))
+    expect(e_msg) == "Edited a.txt"
+    expect(o.fs.read_text(path.join(td, "a.txt")) ?? _ => "") == "HELlo"
+
+    let (u_msg, _, _) = eval_agent_exec_tool(o, td, "xo", "Unknown", jobj([]))
+    expect(u_msg.contains("unknown tool")) == true
+
+    let (r_err, _, _) = eval_agent_exec_tool(o, td, "xo", "Read", jobj([("file_path", jstr("../outside"))]))
+    expect(r_err.starts_with("error:")) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "cmd_eval_agent rejects missing suite and empty suite" uses (stdio, fs, env, clock, proc, net.dial) {
+  let rc_missing = testing.run_main(fn(o: Os) -> () ! Error {
+    expect(cmd_eval_agent(o, [])) == 2
+    Ok(())
+  }, os)
+  expect(rc_missing) == 0
+
+  let td = path.join(host_temp_dir(os.env), "xo_agent_cli_${os.clock.now().unix_millis()}")
+  defer { let _ = os.fs.remove_all(td).ignore_err("cleanup td") }
+  let _ = os.fs.create_dir_all(td).ignore_err("mkdir td")
+  let _ = os.fs.write(path.join(td, "empty.jsonl"), b"\n").ignore_err("write empty")
+  let rc_empty = testing.run_main(fn(o: Os) -> () ! Error {
+    expect(cmd_eval_agent(o, ["--suite", path.join(td, "empty.jsonl")])) == 1
+    Ok(())
+  }, os)
+  expect(rc_empty) == 0
+}
+
+test "cmd_eval_agent runs a scripted tool-use agent against a mock server" uses (stdio, fs, env, clock, proc, net.dial, net.listen) {
+  let td = path.join(host_temp_dir(os.env), "xo_agent_e2e_${os.clock.now().unix_millis()}")
+  defer { let _ = os.fs.remove_all(td).ignore_err("cleanup td") }
+  let _ = os.fs.create_dir_all(td).ignore_err("mkdir td")
+  let suite_p = path.join(td, "suite.jsonl")
+  let out_p = path.join(td, "report.json")
+  let row = jobj([
+    ("id", jstr("agent_add")),
+    ("system", jstr("You are a coding agent.")),
+    ("prompt", jstr("Write main.xo with fn add and run xo check .")),
+    ("hidden_test", jstr("test \"add\" {\n  expect(add(2, 3)) == 5\n}")),
+    ("initial_files", jobj([])),
+  ]).encode()
+  let _ = os.fs.write(suite_p, (row + "\n").bytes()).ignore_err("write suite")
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let step = Atomic.new(0)
+    var r = http.router()
+    r.handle("POST /v1/messages", fn(_req: http.Request) -> http.Response ! Str {
+      let turn1 = jobj([
+        ("content", jlist([
+          jobj([
+            ("type", jstr("tool_use")),
+            ("id", jstr("tu_1")),
+            ("name", jstr("Write")),
+            ("input", jobj([("file_path", jstr("main.xo")), ("content", jstr("pub fn add(a: Int, b: Int) -> Int { a + b }\n"))])),
+          ]),
+        ])),
+      ]).encode()
+      let turn2 = jobj([
+        ("content", jlist([
+          jobj([
+            ("type", jstr("tool_use")),
+            ("id", jstr("tu_2")),
+            ("name", jstr("Bash")),
+            ("input", jobj([("command", jstr("xo check ."))])),
+          ]),
+        ])),
+      ]).encode()
+      let turn3 = jobj([("content", jlist([jobj([("type", jstr("text")), ("text", jstr("Done."))])]))]).encode()
+      let cur = step.add(1) - 1
+      let body = if cur == 0 { turn1 } else if cur == 1 { turn2 } else { turn3 }
+      Ok(http.text(200, body))
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let base = "http://${ln.addr()}/v1"
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() {
+        let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock agent eval server stop")
+      })
+      defer { stopper.stop() }
+      let xo_bin = o.env.get("XO") ?? "xo"
+      expect(cmd_eval_agent(o, ["--suite", suite_p, "--base-url", base, "--xo", xo_bin, "--max-turns", "3", "--out", out_p])) == 0
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+  let rep = json.parse_value(os.fs.read_text(out_p) ?? _ => "{}") ?? _ => jobj([])
+  expect(get_int(rep, "total")) == 1
+  expect(get_int(rep, "tool_calls")) == 2
+  expect(get_int(rep, "verified")) == 1
+}
