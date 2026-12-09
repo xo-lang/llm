@@ -1,0 +1,914 @@
+// OpenAI Responses API (`POST /v1/responses`, `GET /v1/responses/{id}`,
+// `DELETE /v1/responses/{id}`) over any `Backend`.
+//
+// Supports both stateless full-input calls and stateful delta chains via
+// `previous_response_id` + in-memory bounded `ResponseStore`, with buffered JSON
+// and semantic SSE streaming (`response.created`, `response.output_text.delta`,
+// `response.reasoning_summary_text.delta`, `response.function_call_arguments.*`,
+// `response.completed` / `response.incomplete`).
+use std/http
+use std/json
+use std/sse
+
+struct StoredResponse {
+  id: Str
+  msgs: List[json.Value]
+  body_json: Str
+}
+
+struct ResponseStore {
+  items: Map[Str, StoredResponse] = {}
+  order: List[Str] = []
+  max_entries: Int = 256
+  seq: Int = 0
+}
+
+fn new_response_store(max_entries: Int = 256) -> Mutex[ResponseStore] {
+  Mutex.new(ResponseStore{max_entries: if max_entries > 0 { max_entries } else { 256 }})
+}
+
+fn response_store_next_id(store: Mutex[ResponseStore], now_ms: Int) -> Str uses sync {
+  store.with(fn(var s: ResponseStore) -> Str {
+    s.seq = s.seq + 1
+    "${now_ms}_${s.seq}"
+  })
+}
+
+fn response_store_put(store: Mutex[ResponseStore], entry: StoredResponse) uses sync {
+  let _ = store.with(fn(var s: ResponseStore) -> Int {
+    if s.items.get(entry.id).is_none() {
+      s.order.push(entry.id)
+    }
+    s.items.put(entry.id, entry)
+    while s.order.len() > s.max_entries {
+      let oldest = s.order[0]
+      s.order = s.order[1..s.order.len()]
+      let _ = s.items.remove(oldest)
+    }
+    0
+  })
+}
+
+fn response_store_get(store: Mutex[ResponseStore], id: Str) -> StoredResponse? uses sync {
+  store.with(fn(s: ResponseStore) -> StoredResponse? {
+    s.items.get(id)
+  })
+}
+
+fn response_store_delete(store: Mutex[ResponseStore], id: Str) -> Bool uses sync {
+  store.with(fn(var s: ResponseStore) -> Bool {
+    if s.items.get(id).is_none() {
+      return false
+    }
+    let _ = s.items.remove(id)
+    var kept: List[Str] = []
+    for k in s.order {
+      if k != id {
+        kept.push(k)
+      }
+    }
+    s.order = kept
+    true
+  })
+}
+
+struct ResponsesReq {
+  model: Str
+  instructions: Str
+  previous_response_id: Str
+  store: Bool
+  msgs: List[json.Value]
+  tools: List[json.Value]
+  max_tokens: Int
+  stream: Bool
+  effort: Str
+  pick: Pick
+}
+
+fn responses_content_text(v: json.Value?) -> Str ! Str {
+  match v {
+    None => Ok("")
+    Some(json.Value.Str(s)) => Ok(s)
+    Some(json.Value.List(parts)) => {
+      var out: List[Str] = []
+      for p in parts {
+        let pt = str_field(p, "type")
+        if pt == "input_image" || pt == "image" || pt == "input_audio" {
+          return Err("input content block of type ${pt} is not supported by this server")
+        }
+        let txt = str_field(p, "text")
+        if txt != "" {
+          out.push(txt)
+        }
+      }
+      Ok(out.join("\n"))
+    }
+    Some(other) => Ok(other.encode())
+  }
+}
+
+fn responses_reasoning_text(item: json.Value) -> Str {
+  var parts: List[Str] = []
+  match item.get("summary") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        let t = str_field(x, "text")
+        if t != "" {
+          parts.push(t)
+        }
+      }
+    }
+    Some(json.Value.Str(s)) => if s != "" { parts.push(s) }
+    _ => {}
+  }
+  if parts.is_empty() {
+    match item.get("content") {
+      Some(json.Value.List(xs)) => {
+        for x in xs {
+          let t = str_field(x, "text")
+          if t != "" {
+            parts.push(t)
+          }
+        }
+      }
+      Some(json.Value.Str(s)) => if s != "" { parts.push(s) }
+      _ => {}
+    }
+  }
+  parts.join("\n")
+}
+
+fn flush_pending_asst(
+  var out: List[json.Value],
+  var has_asst: Bool,
+  var a_think: List[Str],
+  var a_text: List[Str],
+  var a_calls: List[json.Value],
+) {
+  if !has_asst {
+    return
+  }
+  var fields: List[(Str, json.Value)] = [
+    ("role", jtext("assistant")),
+    ("content", jtext(a_text.join("\n"))),
+  ]
+  if !a_think.is_empty() {
+    fields.push(("reasoning_content", jtext(a_think.join("\n"))))
+  }
+  if !a_calls.is_empty() {
+    fields.push(("tool_calls", json.Value.List(items: a_calls)))
+  }
+  out.push(jobj(fields))
+  has_asst = false
+  a_think = []
+  a_text = []
+  a_calls = []
+}
+
+fn parse_responses_input_items(v: json.Value?) -> List[json.Value] ! Str {
+  match v {
+    None => return Err("missing input")
+    Some(json.Value.Str(s)) => {
+      return Ok([jobj([("role", jtext("user")), ("content", jtext(s))])])
+    }
+    Some(json.Value.List(items)) => {
+      var out: List[json.Value] = []
+      var has_asst = false
+      var a_think: List[Str] = []
+      var a_text: List[Str] = []
+      var a_calls: List[json.Value] = []
+      for (i, it) in items.indexed() {
+        let kind = str_field(it, "type")
+        if kind == "function_call_output" {
+          flush_pending_asst(out, has_asst, a_think, a_text, a_calls)
+          let cid = str_field(it, "call_id")
+          let out_txt = responses_content_text(it.get("output"))?
+          out.push(jobj([
+            ("role", jtext("tool")),
+            ("tool_call_id", jtext(cid)),
+            ("content", jtext(out_txt)),
+          ]))
+        } else if kind == "function_call" {
+          has_asst = true
+          let cid0 = str_field(it, "call_id")
+          let cid = if cid0 != "" { cid0 } else { str_field(it, "id") }
+          let name = str_field(it, "name")
+          let args_str = match it.get("arguments") {
+            Some(json.Value.Str(s)) => s
+            Some(other) => other.encode()
+            None => "{}"
+          }
+          a_calls.push(jobj([
+            ("id", jtext(if cid != "" { cid } else { "call_in_${i + 1}" })),
+            ("type", jtext("function")),
+            ("function", jobj([
+              ("name", jtext(name)),
+              ("arguments", jtext(args_str)),
+            ])),
+          ]))
+        } else if kind == "reasoning" {
+          has_asst = true
+          let rt = responses_reasoning_text(it)
+          if rt != "" {
+            a_think.push(rt)
+          }
+        } else if kind == "message" || kind == "" {
+          let role0 = str_field(it, "role")
+          let role = if role0 == "developer" { "system" } else if role0 == "" { "user" } else { role0 }
+          let txt = responses_content_text(it.get("content"))?
+          if role == "assistant" {
+            has_asst = true
+            if txt != "" {
+              a_text.push(txt)
+            }
+          } else {
+            flush_pending_asst(out, has_asst, a_think, a_text, a_calls)
+            out.push(jobj([("role", jtext(role)), ("content", jtext(txt))]))
+          }
+        } else if kind == "item_reference" {
+          // Ignored gracefully when prior state is already loaded via previous_response_id.
+          continue
+        } else {
+          return Err("input.${i}: unsupported item type ${kind}")
+        }
+      }
+      flush_pending_asst(out, has_asst, a_think, a_text, a_calls)
+      Ok(out)
+    }
+    _ => Err("input: expected string or list")
+  }
+}
+
+fn parse_responses_tools(v: json.Value?) -> List[json.Value] {
+  var out: List[json.Value] = []
+  match v {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        let kind = str_field(it, "type")
+        if kind != "" && kind != "function" {
+          continue
+        }
+        match it.get("function") {
+          Some(json.Value.Object(_)) => out.push(it)
+          _ => {
+            let name = str_field(it, "name")
+            if name == "" {
+              continue
+            }
+            let desc = str_field(it, "description")
+            let params = it.get("parameters") ?? jobj([("type", jtext("object")), ("properties", jobj([]))])
+            out.push(jobj([
+              ("type", jtext("function")),
+              ("function", jobj([
+                ("name", jtext(name)),
+                ("description", jtext(desc)),
+                ("parameters", params),
+              ])),
+            ]))
+          }
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+fn parse_responses_req(
+  raw_body: Str,
+  reply_cap: Int,
+  store: Mutex[ResponseStore],
+) -> ResponsesReq ! (Int, Str) uses sync {
+  let v = json.parse_value(raw_body) ?? e => return Err((400, "invalid JSON: ${e}"))
+  let prev_id = str_field(v, "previous_response_id")
+  var prior_msgs: List[json.Value] = []
+  if prev_id != "" {
+    match response_store_get(store, prev_id) {
+      Some(entry) => {
+        for m in entry.msgs {
+          prior_msgs.push(m)
+        }
+      }
+      None => return Err((404, "previous_response_id not found: ${prev_id}"))
+    }
+  }
+  let new_msgs = parse_responses_input_items(v.get("input")) ?? e => return Err((400, e))
+  let instructions = str_field(v, "instructions")
+  var msgs: List[json.Value] = []
+  if instructions != "" {
+    msgs.push(jobj([("role", jtext("system")), ("content", jtext(instructions))]))
+    for (i, m) in prior_msgs.indexed() {
+      if i == 0 && str_field(m, "role") == "system" {
+        continue
+      }
+      msgs.push(m)
+    }
+  } else {
+    for m in prior_msgs {
+      msgs.push(m)
+    }
+  }
+  for m in new_msgs {
+    msgs.push(m)
+  }
+  let model0 = str_field(v, "model")
+  let model = if model0 != "" { model0 } else { "xo" }
+  let max_raw = match v.get("max_output_tokens") {
+    Some(json.Value.Int(n)) => n
+    _ => match v.get("max_tokens") {
+      Some(json.Value.Int(n)) => n
+      _ => reply_cap
+    }
+  }
+  let max_tokens = if max_raw <= 0 {
+    reply_cap
+  } else if max_raw > reply_cap {
+    reply_cap
+  } else {
+    max_raw
+  }
+  let stream = match v.get("stream") {
+    Some(json.Value.Bool(b)) => b
+    _ => false
+  }
+  let do_store = match v.get("store") {
+    Some(json.Value.Bool(b)) => b
+    _ => true
+  }
+  var effort = ""
+  match v.get("reasoning") {
+    Some(r) => effort = str_field(r, "effort")
+    None => {}
+  }
+  if effort == "" {
+    effort = str_field(v, "reasoning_effort")
+  }
+  if effort == "" {
+    effort = str_field(v, "xo_effort")
+  }
+  Ok(ResponsesReq{
+    model: model,
+    instructions: instructions,
+    previous_response_id: prev_id,
+    store: do_store,
+    msgs: msgs,
+    tools: parse_responses_tools(v.get("tools")),
+    max_tokens: max_tokens,
+    stream: stream,
+    effort: effort,
+    pick: pick_of(v),
+  })
+}
+
+fn reply_as_openai_msg(id: Str, v: InkReply) -> json.Value {
+  var fields: List[(Str, json.Value)] = [
+    ("role", jtext("assistant")),
+    ("content", jtext(v.text)),
+  ]
+  if v.thinking != "" {
+    fields.push(("reasoning_content", jtext(v.thinking)))
+  }
+  if !v.calls.is_empty() {
+    var tcs: List[json.Value] = []
+    for (i, c) in v.calls.indexed() {
+      tcs.push(jobj([
+        ("id", jtext("call_${id}_${i + 1}")),
+        ("type", jtext("function")),
+        ("function", jobj([
+          ("name", jtext(c.name)),
+          ("arguments", jtext(call_input(c))),
+        ])),
+      ]))
+    }
+    fields.push(("tool_calls", json.Value.List(items: tcs)))
+  }
+  jobj(fields)
+}
+
+fn encode_responses_output_items(id: Str, v: InkReply) -> List[json.Value] {
+  var items: List[json.Value] = []
+  if v.thinking != "" {
+    items.push(jobj([
+      ("id", jtext("rs_${id}")),
+      ("type", jtext("reasoning")),
+      ("status", jtext("completed")),
+      ("summary", json.Value.List(items: [
+        jobj([
+          ("type", jtext("summary_text")),
+          ("text", jtext(v.thinking)),
+        ]),
+      ])),
+    ]))
+  }
+  if v.text != "" || v.calls.is_empty() {
+    items.push(jobj([
+      ("id", jtext("msg_${id}")),
+      ("type", jtext("message")),
+      ("status", jtext("completed")),
+      ("role", jtext("assistant")),
+      ("content", json.Value.List(items: [
+        jobj([
+          ("type", jtext("output_text")),
+          ("text", jtext(v.text)),
+          ("annotations", json.Value.List(items: [])),
+        ]),
+      ])),
+    ]))
+  }
+  for (i, c) in v.calls.indexed() {
+    items.push(jobj([
+      ("id", jtext("fc_${id}_${i + 1}")),
+      ("type", jtext("function_call")),
+      ("status", jtext("completed")),
+      ("call_id", jtext("call_${id}_${i + 1}")),
+      ("name", jtext(c.name)),
+      ("arguments", jtext(call_input(c))),
+    ]))
+  }
+  items
+}
+
+fn encode_responses_obj(
+  id: Str,
+  created: Int,
+  model: Str,
+  prev_id: Str,
+  status: Str,
+  output: List[json.Value],
+  output_text: Str,
+  g: Gen?,
+) -> Str {
+  let prev_v = if prev_id != "" { jtext(prev_id) } else { json.Value.Null }
+  let incomp_v = if status == "incomplete" {
+    jobj([("reason", jtext("max_output_tokens"))])
+  } else {
+    json.Value.Null
+  }
+  var fields: List[(Str, json.Value)] = [
+    ("id", jtext("resp_${id}")),
+    ("object", jtext("response")),
+    ("created_at", json.Value.Int(n: created)),
+    ("status", jtext(status)),
+    ("model", jtext(model)),
+    ("previous_response_id", prev_v),
+    ("output", json.Value.List(items: output)),
+    ("output_text", jtext(output_text)),
+    ("incomplete_details", incomp_v),
+  ]
+  match g {
+    Some(gen) => {
+      fields.push(("usage", jobj([
+        ("input_tokens", json.Value.Int(n: gen.prompt_tokens)),
+        ("input_tokens_details", jobj([("cached_tokens", json.Value.Int(n: gen.cached_tokens))])),
+        ("output_tokens", json.Value.Int(n: gen.tokens)),
+        ("output_tokens_details", jobj([("reasoning_tokens", json.Value.Int(n: 0))])),
+        ("total_tokens", json.Value.Int(n: gen.prompt_tokens + gen.tokens)),
+      ])))
+    }
+    None => fields.push(("usage", json.Value.Null))
+  }
+  jobj(fields).encode()
+}
+
+fn responses_final_view(format: Str, effort: Str, g: Gen) -> InkReply {
+  let q4_in_think = format == "qwen4" && !(effort is "off" | "none")
+  match g.parsed {
+    Some(pv) => if q4_in_think && pv.thinking == "" && pv.calls.is_empty() && !g.text.contains("</think>") {
+      InkReply{text: "", thinking: pv.text, calls: []}
+    } else {
+      pv
+    }
+    None => if q4_in_think {
+      qwen4_view_live(g.text, true, true)
+    } else {
+      format_view_effort(format, g.text, true, effort)
+    }
+  }
+}
+
+fn responses_to_ask(req: ResponsesReq) -> Ask {
+  Ask{
+    model: req.model,
+    msgs: req.msgs,
+    tools: req.tools,
+    max_tokens: req.max_tokens,
+    stream: req.stream,
+    pick: req.pick,
+    marks: [],
+    stops: [],
+    want_ids: false,
+    effort: req.effort,
+  }
+}
+
+fn answer_responses(
+  b: Backend,
+  req: ResponsesReq,
+  id: Str,
+  created: Int,
+  store: Mutex[ResponseStore],
+) -> (Gen, Str) uses (ffi, clock, fs.read, fs.write, net.dial, sync) {
+  let ask = responses_to_ask(req)
+  let prompt = ask_prompt(b, ask)
+  let format = b.format()
+  var pick = req.pick
+  let (pre_ids, pre_stops) = b.pre_encode(ask)
+  pick.pre_ids = pre_ids
+  pick.pre_stops = pre_stops
+  var g = b.generate(prompt, [], req.max_tokens, pick, fn(_piece) { true })
+  if g.err != "" {
+    return (g, "")
+  }
+  let v = responses_final_view(format, req.effort, g)
+  g.how = g.how + calls_note(v)
+  let status = if g.finish == "length" { "incomplete" } else { "completed" }
+  let body = encode_responses_obj(id, created, req.model, req.previous_response_id, status, encode_responses_output_items(id, v), v.text, Some(g))
+  if req.store {
+    var hist: List[json.Value] = []
+    for m in req.msgs {
+      hist.push(m)
+    }
+    hist.push(reply_as_openai_msg(id, v))
+    response_store_put(store, StoredResponse{id: "resp_${id}", msgs: hist, body_json: body})
+  }
+  (g, body)
+}
+
+struct ResponsesStream {
+  id: Str
+  seq: Int = 0
+  out_idx: Int = 0
+  open: Str = ""
+  thinking_sent: Int = 0
+  text_sent: Int = 0
+  calls_sent: Int = 0
+  reasoning_acc: Str = ""
+  text_acc: Str = ""
+  items_emitted: Int = 0
+}
+
+fn (var s: ResponsesStream) emit_ev(kind: Str, fields: List[(Str, json.Value)], var out: List[Str]) {
+  var fs: List[(Str, json.Value)] = [
+    ("type", jtext(kind)),
+    ("sequence_number", json.Value.Int(n: s.seq)),
+  ]
+  for kv in fields {
+    fs.push(kv)
+  }
+  s.seq = s.seq + 1
+  out.push(ev(kind, jobj(fs).encode()))
+}
+
+fn (var s: ResponsesStream) close_open(var out: List[Str]) {
+  if s.open == "" {
+    return
+  }
+  if s.open == "reasoning" {
+    let rs_id = "rs_${s.id}"
+    s.emit_ev("response.reasoning_summary_text.done", [
+      ("item_id", jtext(rs_id)),
+      ("output_index", json.Value.Int(n: s.out_idx)),
+      ("summary_index", json.Value.Int(n: 0)),
+      ("text", jtext(s.reasoning_acc)),
+    ], out)
+    let item = jobj([
+      ("id", jtext(rs_id)),
+      ("type", jtext("reasoning")),
+      ("status", jtext("completed")),
+      ("summary", json.Value.List(items: [jobj([("type", jtext("summary_text")), ("text", jtext(s.reasoning_acc))])])),
+    ])
+    s.emit_ev("response.output_item.done", [
+      ("output_index", json.Value.Int(n: s.out_idx)),
+      ("item", item),
+    ], out)
+  } else if s.open == "message" {
+    let msg_id = "msg_${s.id}"
+    let part = jobj([
+      ("type", jtext("output_text")),
+      ("text", jtext(s.text_acc)),
+      ("annotations", json.Value.List(items: [])),
+    ])
+    s.emit_ev("response.output_text.done", [
+      ("item_id", jtext(msg_id)),
+      ("output_index", json.Value.Int(n: s.out_idx)),
+      ("content_index", json.Value.Int(n: 0)),
+      ("text", jtext(s.text_acc)),
+    ], out)
+    s.emit_ev("response.content_part.done", [
+      ("item_id", jtext(msg_id)),
+      ("output_index", json.Value.Int(n: s.out_idx)),
+      ("content_index", json.Value.Int(n: 0)),
+      ("part", part),
+    ], out)
+    let item = jobj([
+      ("id", jtext(msg_id)),
+      ("type", jtext("message")),
+      ("status", jtext("completed")),
+      ("role", jtext("assistant")),
+      ("content", json.Value.List(items: [part])),
+    ])
+    s.emit_ev("response.output_item.done", [
+      ("output_index", json.Value.Int(n: s.out_idx)),
+      ("item", item),
+    ], out)
+  }
+  s.open = ""
+  s.out_idx = s.out_idx + 1
+}
+
+fn (var s: ResponsesStream) say(kind: Str, delta: Str, var out: List[Str]) {
+  if s.open != kind {
+    s.close_open(out)
+    if kind == "reasoning" {
+      let item = jobj([
+        ("id", jtext("rs_${s.id}")),
+        ("type", jtext("reasoning")),
+        ("status", jtext("in_progress")),
+        ("summary", json.Value.List(items: [])),
+      ])
+      s.emit_ev("response.output_item.added", [
+        ("output_index", json.Value.Int(n: s.out_idx)),
+        ("item", item),
+      ], out)
+    } else {
+      let msg_id = "msg_${s.id}"
+      let item = jobj([
+        ("id", jtext(msg_id)),
+        ("type", jtext("message")),
+        ("status", jtext("in_progress")),
+        ("role", jtext("assistant")),
+        ("content", json.Value.List(items: [])),
+      ])
+      s.emit_ev("response.output_item.added", [
+        ("output_index", json.Value.Int(n: s.out_idx)),
+        ("item", item),
+      ], out)
+      let part = jobj([
+        ("type", jtext("output_text")),
+        ("text", jtext("")),
+        ("annotations", json.Value.List(items: [])),
+      ])
+      s.emit_ev("response.content_part.added", [
+        ("item_id", jtext(msg_id)),
+        ("output_index", json.Value.Int(n: s.out_idx)),
+        ("content_index", json.Value.Int(n: 0)),
+        ("part", part),
+      ], out)
+    }
+    s.open = kind
+    s.items_emitted = s.items_emitted + 1
+  }
+  if delta == "" {
+    return
+  }
+  if kind == "reasoning" {
+    s.reasoning_acc = s.reasoning_acc + delta
+    s.emit_ev("response.reasoning_summary_text.delta", [
+      ("item_id", jtext("rs_${s.id}")),
+      ("output_index", json.Value.Int(n: s.out_idx)),
+      ("summary_index", json.Value.Int(n: 0)),
+      ("delta", jtext(delta)),
+    ], out)
+  } else {
+    s.text_acc = s.text_acc + delta
+    s.emit_ev("response.output_text.delta", [
+      ("item_id", jtext("msg_${s.id}")),
+      ("output_index", json.Value.Int(n: s.out_idx)),
+      ("content_index", json.Value.Int(n: 0)),
+      ("delta", jtext(delta)),
+    ], out)
+  }
+}
+
+fn (var s: ResponsesStream) update(v: InkReply) -> List[Str] {
+  var out: List[Str] = []
+  if v.thinking.len() > s.thinking_sent {
+    if s.text_sent == 0 && s.calls_sent == 0 {
+      s.say("reasoning", v.thinking[s.thinking_sent..v.thinking.len()], out)
+    }
+    s.thinking_sent = v.thinking.len()
+  }
+  if v.text.len() > s.text_sent {
+    let delta = v.text[s.text_sent..v.text.len()]
+    if s.open == "message" || s.text_sent > 0 || delta.trim() != "" {
+      s.say("message", delta, out)
+      s.text_sent = v.text.len()
+    }
+  }
+  while s.calls_sent < v.calls.len() {
+    let c = v.calls[s.calls_sent]
+    s.close_open(out)
+    let fc_id = "fc_${s.id}_${s.calls_sent + 1}"
+    let call_id = "call_${s.id}_${s.calls_sent + 1}"
+    let args = call_input(c)
+    let added = jobj([
+      ("id", jtext(fc_id)),
+      ("type", jtext("function_call")),
+      ("status", jtext("in_progress")),
+      ("call_id", jtext(call_id)),
+      ("name", jtext(c.name)),
+      ("arguments", jtext("")),
+    ])
+    s.emit_ev("response.output_item.added", [
+      ("output_index", json.Value.Int(n: s.out_idx)),
+      ("item", added),
+    ], out)
+    s.emit_ev("response.function_call_arguments.delta", [
+      ("item_id", jtext(fc_id)),
+      ("output_index", json.Value.Int(n: s.out_idx)),
+      ("delta", jtext(args)),
+    ], out)
+    s.emit_ev("response.function_call_arguments.done", [
+      ("item_id", jtext(fc_id)),
+      ("output_index", json.Value.Int(n: s.out_idx)),
+      ("arguments", jtext(args)),
+    ], out)
+    let done_item = jobj([
+      ("id", jtext(fc_id)),
+      ("type", jtext("function_call")),
+      ("status", jtext("completed")),
+      ("call_id", jtext(call_id)),
+      ("name", jtext(c.name)),
+      ("arguments", jtext(args)),
+    ])
+    s.emit_ev("response.output_item.done", [
+      ("output_index", json.Value.Int(n: s.out_idx)),
+      ("item", done_item),
+    ], out)
+    s.out_idx = s.out_idx + 1
+    s.calls_sent = s.calls_sent + 1
+    s.items_emitted = s.items_emitted + 1
+  }
+  out
+}
+
+fn (var s: ResponsesStream) finish(v: InkReply) -> List[Str] {
+  var out = s.update(v)
+  if s.items_emitted == 0 {
+    s.say("message", "", out)
+  }
+  s.close_open(out)
+  out
+}
+
+fn answer_responses_stream(
+  b: Backend,
+  req: ResponsesReq,
+  id: Str,
+  created: Int,
+  store: Mutex[ResponseStore],
+  send: fn(Str) -> Bool uses sync,
+) -> Gen uses (ffi, clock, fs.read, fs.write, net.dial, sync) {
+  let format = b.format()
+  let live = format_live(format)
+  let init_resp = encode_responses_obj(id, created, req.model, req.previous_response_id, "in_progress", [], "", None)
+  let st = Mutex.new((ResponsesStream{id: id}, ""))
+  let init_evs = st.with(fn(var pair) -> List[Str] {
+    var (s, raw) = pair
+    var out: List[Str] = []
+    let rv = json.parse_value(init_resp) ?? _ => jobj([])
+    s.emit_ev("response.created", [("response", rv)], out)
+    s.emit_ev("response.in_progress", [("response", rv)], out)
+    pair = (s, raw)
+    out
+  })
+  for e in init_evs {
+    if !send(e) {
+      return Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "stop", prefill_us: 0, how: "client gone", emitted: false, err: ""}
+    }
+  }
+  let gone = Mutex.new(false)
+  let ask = responses_to_ask(req)
+  let prompt = ask_prompt(b, ask)
+  var pick = req.pick
+  let (pre_ids, pre_stops) = b.pre_encode(ask)
+  pick.pre_ids = pre_ids
+  pick.pre_stops = pre_stops
+  var g = b.generate(prompt, [], req.max_tokens, pick, fn(piece) {
+    let events = st.with(fn(var pair) -> List[Str] {
+      var (s, raw) = pair
+      var out: List[Str] = []
+      if live {
+        raw = raw + piece
+        out = s.update(format_view_effort(format, raw, false, req.effort))
+      } else {
+        s.say("message", piece, out)
+        s.text_sent = s.text_sent + piece.len()
+      }
+      pair = (s, raw)
+      out
+    })
+    for e in events {
+      if !send(e) {
+        gone.with(fn(var x) { x = true })
+        return false
+      }
+    }
+    true
+  })
+  if gone.with_read(fn(x) { x }) {
+    return g
+  }
+  if g.err != "" {
+    let err_evs = st.with(fn(var pair) -> List[Str] {
+      var (s, raw) = pair
+      var out: List[Str] = []
+      s.emit_ev("response.failed", [("error", jobj([("message", jtext(g.err)), ("type", jtext("server_error"))]))], out)
+      pair = (s, raw)
+      out
+    })
+    for e in err_evs {
+      let _ = send(e)
+    }
+    return g
+  }
+  let v = responses_final_view(format, req.effort, g)
+  g.how = g.how + calls_note(v)
+  let status = if g.finish == "length" { "incomplete" } else { "completed" }
+  let final_resp = encode_responses_obj(id, created, req.model, req.previous_response_id, status, encode_responses_output_items(id, v), v.text, Some(g))
+  if req.store {
+    var hist: List[json.Value] = []
+    for m in req.msgs {
+      hist.push(m)
+    }
+    hist.push(reply_as_openai_msg(id, v))
+    response_store_put(store, StoredResponse{id: "resp_${id}", msgs: hist, body_json: final_resp})
+  }
+  let tail_evs = st.with(fn(var pair) -> List[Str] {
+    var (s, raw) = pair
+    if !live {
+      s.text_sent = v.text.len()
+    }
+    var out = s.finish(v)
+    let rv = json.parse_value(final_resp) ?? _ => jobj([])
+    let done_ev = if status == "incomplete" { "response.incomplete" } else { "response.completed" }
+    s.emit_ev(done_ev, [("response", rv)], out)
+    pair = (s, raw)
+    out
+  })
+  for e in tail_evs {
+    if !send(e) {
+      return g
+    }
+  }
+  g
+}
+
+// Mount OpenAI Responses API routes on `r`:
+//   POST   /v1/responses
+//   GET    /v1/responses/{id}
+//   DELETE /v1/responses/{id}
+fn responses_routes(
+  clock: Clock,
+  stdio: Stdio,
+  var r: http.Router,
+  be: Backend,
+  reply_cap: Int,
+  store: Mutex[ResponseStore],
+) uses (clock, ffi, fs.read, fs.write, net.dial, stdio) {
+  r.handle("POST /v1/responses", fn(req) {
+    let rreq = match parse_responses_req(req.body.to_str_lossy(), reply_cap, store) {
+      Ok(parsed) => parsed
+      Err((code, msg)) => return api_error(code, msg)
+    }
+    let now = clock.now()
+    let id = response_store_next_id(store, now.unix_millis())
+    let created = now.unix()
+    stdio.eprintln("responses: model ${rreq.model}, ${rreq.msgs.len()} messages, ${rreq.tools.len()} tools, prev ${if rreq.previous_response_id != "" { rreq.previous_response_id } else { "none" }}, stream ${rreq.stream}, max_tokens ${rreq.max_tokens}")
+    if rreq.stream {
+      return http.stream(200, fn(w) -> () ! IoErr {
+        w.set_header("Content-Type", "text/event-stream")
+        w.set_header("Cache-Control", "no-cache")
+        let g = answer_responses_stream(be, rreq, id, created, store, fn(e) { sse.send(w, e).is_ok() })
+        report_to(stdio, g)
+        Ok(())
+      })
+    }
+    let (g, body) = answer_responses(be, rreq, id, created, store)
+    report_to(stdio, g)
+    if g.err != "" {
+      let code = if g.err.starts_with("llguidance:") { 400 } else { 500 }
+      return api_error(code, g.err)
+    }
+    http.text(200, body).with_header("Content-Type", "application/json")
+  })
+  r.handle("GET /v1/responses/{id}", fn(req) {
+    let rid = req.param("id")
+    match response_store_get(store, rid) {
+      Some(entry) => http.text(200, entry.body_json).with_header("Content-Type", "application/json")
+      None => api_error(404, "response not found: ${rid}")
+    }
+  })
+  r.handle("DELETE /v1/responses/{id}", fn(req) {
+    let rid = req.param("id")
+    if !response_store_delete(store, rid) {
+      return api_error(404, "response not found: ${rid}")
+    }
+    let body = jobj([
+      ("id", jtext(rid)),
+      ("object", jtext("response")),
+      ("deleted", json.Value.Bool(b: true)),
+    ]).encode()
+    http.text(200, body).with_header("Content-Type", "application/json")
+  })
+}

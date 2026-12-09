@@ -1,0 +1,125 @@
+// Unit & router tests for OpenAI Responses API (/v1/responses) over FakeBackend.
+use std/http
+use std/json
+use std/testing
+
+fn mk_req(method: Str, path: Str, body: Str) -> http.Request {
+  http.new_request(method, path, {"Content-Type": "application/json"}, body.bytes())
+}
+
+test "responses api: stateless text + thinking + function_call and stateful previous_response_id chain" {
+  let b = fake_backend("qwen4", [
+    "<think>inspect file</think>Let me check.",
+    "<tool_call><function=Read><parameter=file_path>a.xo</parameter></function></tool_call>",
+  ])
+  let store = new_response_store(4)
+  let r1 = parse_responses_req(
+    "{\"model\":\"qwen4\",\"instructions\":\"Be concise.\",\"input\":\"Inspect a.xo\",\"tools\":[{\"type\":\"function\",\"name\":\"Read\",\"description\":\"Read file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\"}}}}],\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":256}",
+    4096,
+    store,
+  ) ?? e => fault("parse r1: ${e.1}")
+  expect(r1.msgs.len()) == 2
+  expect(r1.tools.len()) == 1
+  expect(r1.effort) == "high"
+  let (g1, body1) = answer_responses(b, r1, "100_1", 1700000000, store)
+  expect(g1.err) == ""
+  let v1 = json.parse_value(body1) ?? e => fault("json1: ${e}")
+  expect(str_field(v1, "id")) == "resp_100_1"
+  expect(str_field(v1, "object")) == "response"
+  expect(str_field(v1, "status")) == "completed"
+  expect(str_field(v1, "output_text")) == "Let me check."
+  expect(body1.contains("\"type\":\"reasoning\"")) == true
+  expect(body1.contains("\"type\":\"function_call\"")) == true
+  expect(body1.contains("\"call_id\":\"call_100_1_1\"")) == true
+  expect(body1.contains("\"name\":\"Read\"")) == true
+
+  // Turn 2 sends ONLY the function_call_output delta + previous_response_id!
+  let r2 = parse_responses_req(
+    "{\"model\":\"qwen4\",\"previous_response_id\":\"resp_100_1\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call_100_1_1\",\"output\":\"fn main() {}\"}]}",
+    4096,
+    store,
+  ) ?? e => fault("parse r2: ${e.1}")
+  // Prior: [system, user, assistant(thinking+text+tool_call)] + new [tool] = 4 msgs
+  expect(r2.msgs.len()) == 4
+  expect(str_field(r2.msgs[0], "role")) == "system"
+  expect(str_field(r2.msgs[2], "role")) == "assistant"
+  expect(str_field(r2.msgs[3], "role")) == "tool"
+  expect(str_field(r2.msgs[3], "tool_call_id")) == "call_100_1_1"
+  expect(str_field(r2.msgs[3], "content")) == "fn main() {}"
+
+  // Unknown previous_response_id yields 404.
+  match parse_responses_req("{\"model\":\"qwen4\",\"previous_response_id\":\"resp_missing\",\"input\":\"hi\"}", 4096, store) {
+    Ok(_) => fault("expected 404 for unknown previous_response_id")
+    Err((code, msg)) => {
+      expect(code) == 404
+      expect(msg.contains("not found")) == true
+    }
+  }
+}
+
+test "responses api: live SSE streaming emits reasoning, output_text, function_call, completed, and stores state" {
+  let b = fake_backend("qwen4", [
+    "<think>plan ",
+    "step</think>",
+    "Hi ",
+    "there!",
+    "<tool_call><function=Glob><parameter=pattern>*.xo</parameter></function></tool_call>",
+  ])
+  let store = new_response_store(8)
+  let req = parse_responses_req(
+    "{\"model\":\"qwen4\",\"input\":\"find xo files\",\"stream\":true,\"max_output_tokens\":256}",
+    4096,
+    store,
+  ) ?? e => fault("parse: ${e.1}")
+  let init_sent: List[Str] = []
+  let sent = Mutex.new(init_sent)
+  let g = answer_responses_stream(b, req, "200_1", 1700000100, store, fn(ev_str) {
+    let _ = sent.with(fn(var xs: List[Str]) -> Int { xs.push(ev_str); 0 })
+    true
+  })
+  expect(g.err) == ""
+  let all = sent.with(fn(xs: List[Str]) -> Str { xs.join("") })
+  expect(all.contains("event: response.created")) == true
+  expect(all.contains("event: response.in_progress")) == true
+  expect(all.contains("event: response.reasoning_summary_text.delta")) == true
+  expect(all.contains("event: response.output_text.delta")) == true
+  expect(all.contains("event: response.function_call_arguments.done")) == true
+  expect(all.contains("event: response.completed")) == true
+  expect(all.contains("\"id\":\"resp_200_1\"")) == true
+  // Verify stored in ResponseStore after stream finishes
+  expect(response_store_get(store, "resp_200_1").is_some()) == true
+}
+
+test "responses api: HTTP router POST, GET, DELETE, and error handling" {
+  let rc = testing.run_main(fn(os: Os) -> () ! Error {
+    let b = fake_backend("qwen4", ["<think>ok</think>Done."])
+    let store = new_response_store(4)
+    var r = http.router()
+    responses_routes(os.clock, os.stdio, r, b, 4096, store)
+
+    let bad = r.call(mk_req("POST", "/v1/responses", "{bad"))
+    expect(bad.status) == 400
+
+    let missing_in = r.call(mk_req("POST", "/v1/responses", "{\"model\":\"qwen4\"}"))
+    expect(missing_in.status) == 400
+
+    let ok1 = r.call(mk_req("POST", "/v1/responses", "{\"model\":\"qwen4\",\"input\":\"hello\"}"))
+    expect(ok1.status) == 200
+    let v1 = json.parse_value(ok1.body.to_str_lossy()) ?? e => fault("json: ${e}")
+    let rid = str_field(v1, "id")
+    expect(rid.starts_with("resp_")) == true
+
+    let got = r.call(mk_req("GET", "/v1/responses/${rid}", ""))
+    expect(got.status) == 200
+    expect(got.body.to_str_lossy().contains(rid)) == true
+
+    let del = r.call(mk_req("DELETE", "/v1/responses/${rid}", ""))
+    expect(del.status) == 200
+    expect(del.body.to_str_lossy().contains("\"deleted\":true")) == true
+
+    let gone = r.call(mk_req("GET", "/v1/responses/${rid}", ""))
+    expect(gone.status) == 404
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
