@@ -217,32 +217,14 @@ fn print_plugins_table(os: Os, rt: ambient.Ambient) uses (stdio, sync) {
   }
 }
 
-struct CliPalette {
-  accent: Str = ""
-  bold: Str = ""
-  muted: Str = ""
-  ok: Str = ""
-  warn: Str = ""
-  err: Str = ""
-  reset: Str = ""
+fn active_cli_palette(rt: ambient.Ambient) -> CliPalette uses sync {
+  palette_from_theme_json(rt.get_service("ui:cli_theme"))
 }
 
-fn active_cli_palette(rt: ambient.Ambient) -> CliPalette uses sync {
-  match rt.get_service("ui:cli_theme") {
-    Some(v) => if ambient.get_bool(v, "ansi", false) {
-      CliPalette{
-        accent: ambient.get_str(v, "accent"),
-        bold: ambient.get_str(v, "bold"),
-        muted: ambient.get_str(v, "muted"),
-        ok: ambient.get_str(v, "ok"),
-        warn: ambient.get_str(v, "warn"),
-        err: ambient.get_str(v, "err"),
-        reset: ambient.get_str(v, "reset"),
-      }
-    } else {
-      CliPalette{}
-    }
-    None => CliPalette{}
+fn flush_cli_md(os: Os, pal: CliPalette, var md_buf: Str, var in_code: Bool) uses stdio {
+  if md_buf != "" {
+    os.stdio.println(render_cli_markdown_line(md_buf, pal, in_code))
+    md_buf = ""
   }
 }
 
@@ -254,21 +236,34 @@ fn print_live_events(
   evs: List[TurnEvent],
   var cursor: Int,
   var streamed_turn: Int,
+  var md_buf: Str,
+  var in_code: Bool,
   interactive_approvals: Bool,
 ) uses (stdio, sync) {
   let pal = active_cli_palette(rt)
   for ev in evs {
     if ev.seq > cursor { cursor = ev.seq }
     if ev.kind == "text_delta" {
-      os.stdio.print(ev.message)
       streamed_turn = ev.turn
+      md_buf = md_buf + ev.message
+      while true {
+        match md_buf.find("\n") {
+          Some(nl) => {
+            let ln = md_buf[0..nl]
+            md_buf = if nl + 1 < md_buf.len() { md_buf[nl + 1..md_buf.len()] } else { "" }
+            os.stdio.println(render_cli_markdown_line(ln, pal, in_code))
+          }
+          None => break
+        }
+      }
     } else if ev.kind == "approval_required" {
+      flush_cli_md(os, pal, md_buf, in_code)
       if interactive_approvals {
         let av = json.parse_value(ev.message) ?? _ => ambient.jobj([])
         let aid = ambient.get_str(av, "id")
         let tool = ambient.get_str(av, "tool")
         let summary = ambient.get_str(av, "summary")
-        if streamed_turn > 0 { os.stdio.println(""); streamed_turn = 0 }
+        streamed_turn = 0
         os.stdio.eprintln("\n${pal.warn}${pal.bold}[approval required]${pal.reset} ${summary}")
         os.stdio.eprint("${pal.accent}Allow '${tool}'? [y]es / [n]o / [a]lways this session:${pal.reset} ")
         let raw_ans = match (os.stdio.read_line() ?? _ => None) {
@@ -282,16 +277,20 @@ fn print_live_events(
         os.stdio.eprintln("${pal.warn}[t${ev.turn} approval_required]${pal.reset} ${ev.message}")
       }
     } else if ev.kind == "tool_start" {
-      if streamed_turn > 0 { os.stdio.println(""); streamed_turn = 0 }
+      flush_cli_md(os, pal, md_buf, in_code)
+      streamed_turn = 0
       os.stdio.eprintln("${pal.accent}⚙ [t${ev.turn}]${pal.reset} ${ev.message}")
     } else if ev.kind == "tool_done" {
-      if streamed_turn > 0 { os.stdio.println(""); streamed_turn = 0 }
+      flush_cli_md(os, pal, md_buf, in_code)
+      streamed_turn = 0
       os.stdio.eprintln("${pal.ok}✓ [t${ev.turn}]${pal.reset} ${pal.muted}${ev.message}${pal.reset}")
     } else if ev.kind == "error" || ev.kind == "policy_denied" {
-      if streamed_turn > 0 { os.stdio.println(""); streamed_turn = 0 }
+      flush_cli_md(os, pal, md_buf, in_code)
+      streamed_turn = 0
       os.stdio.eprintln("${pal.err}✕ [t${ev.turn} ${ev.kind}]${pal.reset} ${ev.message}")
     } else if ev.kind == "compacted" || ev.kind == "auto_continue" || ev.kind == "verify_nudge" {
-      if streamed_turn > 0 { os.stdio.println(""); streamed_turn = 0 }
+      flush_cli_md(os, pal, md_buf, in_code)
+      streamed_turn = 0
       os.stdio.eprintln("${pal.muted}✳ [t${ev.turn} ${ev.kind}] ${ev.message}${pal.reset}")
     }
   }
@@ -322,17 +321,20 @@ fn run_turn_live(
     sc.spawn(fn() {
       var cursor = init_seq
       var sturn = 0
+      var md_buf = ""
+      var in_code = false
       while !done.get() {
         match st.events_after(sid, cursor) {
-          Some((evs, _)) => print_live_events(os, rt, st, sid, evs, cursor, sturn, interactive_approvals)
+          Some((evs, _)) => print_live_events(os, rt, st, sid, evs, cursor, sturn, md_buf, in_code, interactive_approvals)
           None => {}
         }
-        os.clock.sleep(60ms)
+        os.clock.sleep(30ms)
       }
       match st.events_after(sid, cursor) {
-        Some((evs, _)) => print_live_events(os, rt, st, sid, evs, cursor, sturn, interactive_approvals)
+        Some((evs, _)) => print_live_events(os, rt, st, sid, evs, cursor, sturn, md_buf, in_code, interactive_approvals)
         None => {}
       }
+      flush_cli_md(os, active_cli_palette(rt), md_buf, in_code)
       if sturn > 0 { streamed.set(true) }
     })
     out = run_agentx_turn(os, rt, st, sid, prompt, cfg)
@@ -463,7 +465,7 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
       os.stdio.eprintln("error: ${out.error}")
       return 1
     }
-    if streamed { os.stdio.println("") } else if out.final_text != "" { os.stdio.println(out.final_text) }
+    if streamed { os.stdio.println("") } else if out.final_text != "" { os.stdio.println(render_cli_markdown(out.final_text, active_cli_palette(rt))) }
     os.stdio.eprintln("--- session=${sid} stopped=${out.stopped_by} turns=${out.turns} tools=${out.tool_calls} in=${out.input_tokens}t out=${out.output_tokens}t ---")
     0
   })
@@ -508,7 +510,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
       } else if str0 {
         os.stdio.println("")
       } else if out0.final_text != "" {
-        os.stdio.println(out0.final_text)
+        os.stdio.println(render_cli_markdown(out0.final_text, active_cli_palette(rt)))
       }
       os.stdio.eprintln("--- stopped=${out0.stopped_by} turns=${out0.turns} tools=${out0.tool_calls} ---")
     }
@@ -589,7 +591,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
       } else if streamed {
         os.stdio.println("")
       } else if out.final_text != "" {
-        os.stdio.println(out.final_text)
+        os.stdio.println(render_cli_markdown(out.final_text, active_cli_palette(rt)))
       }
       os.stdio.eprintln("--- stopped=${out.stopped_by} turns=${out.turns} tools=${out.tool_calls} in=${out.input_tokens}t out=${out.output_tokens}t ---")
     }
