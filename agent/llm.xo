@@ -268,6 +268,7 @@ pub fn build_openai_chat_payload_ext(
   seed: Int,
   extra_mcp_tools: List[json.Value],
   edit_files: Map[Str, Str] = {},
+  stream: Bool = false,
 ) -> Str {
   var sys = system_prompt_for_profile(cfg.tool_profile)
   if system_extra != "" {
@@ -375,6 +376,10 @@ pub fn build_openai_chat_payload_ext(
     ("temperature", json.Value.Num(cfg.temp)),
     ("seed", jint(seed)),
   ]
+  if stream {
+    fields.push(("stream", jbool(true)))
+    fields.push(("stream_options", jobj([("include_usage", jbool(true))])))
+  }
   if cfg.temp > 0.0 {
     fields.push(("top_p", json.Value.Num(0.95)))
   }
@@ -683,9 +688,156 @@ fn header_ci(headers: Map[Str, Str], target_lower: Str) -> Str {
   ""
 }
 
-/// Stream an Anthropic `/v1/messages` response over SSE (`Client.open`), invoking
-/// `on_delta(kind, chunk)` as tokens arrive. Falls back cleanly to buffered JSON
-/// when `api_format == "openai"`, `!cfg.stream`, or the server returns `application/json`.
+/// Accumulated state for one streamed OpenAI `tool_calls[index]` entry.
+pub struct OpenAiSseToolAcc {
+  pub id: Str = ""
+  pub name: Str = ""
+  pub args_json: Str = ""
+}
+
+/// Streaming parser for OpenAI `/v1/chat/completions` SSE (`text/event-stream`).
+/// Handles `reasoning_content`/`reasoning`, `content`, incremental `tool_calls`,
+/// `finish_reason`, `usage`, and SSE `error` payloads.
+pub struct OpenAiSseParser {
+  pub thinking: Str = ""
+  pub text: Str = ""
+  pub tools: Map[Int, OpenAiSseToolAcc] = {}
+  pub tool_order: List[Int] = []
+  pub input_tokens: Int = 0
+  pub output_tokens: Int = 0
+  pub stop_reason: Str = ""
+}
+
+pub fn new_openai_sse_parser() -> OpenAiSseParser {
+  OpenAiSseParser{}
+}
+
+/// Feed one OpenAI SSE line (without trailing `\r`/`\n`). Returns a list of
+/// `(delta_kind, delta_text)` pairs (`"thinking"`, `"text"`, or `"tool_start"`).
+pub fn (var p: OpenAiSseParser) feed_line(line: Str) -> List[(Str, Str)] ! Str {
+  let tr = line.trim()
+  if !tr.starts_with("data:") {
+    return Ok([])
+  }
+  let payload = tr[5..tr.len()].trim()
+  if payload == "" || payload == "[DONE]" {
+    return Ok([])
+  }
+  let v = json.parse_value(payload) ?? _ => return Ok([])
+  match v.get("error") {
+    Some(err_v) => return Err("LLM SSE error: ${err_v.encode()}")
+    None => {}
+  }
+  match v.get("usage") {
+    Some(u) => {
+      let pt = get_int(u, "prompt_tokens", 0)
+      let ct = get_int(u, "completion_tokens", 0)
+      if pt > 0 { p.input_tokens = pt }
+      if ct > 0 { p.output_tokens = ct }
+    }
+    None => {}
+  }
+  var choice = jobj([])
+  match v.get("choices") {
+    Some(json.Value.List(items)) => {
+      if !items.is_empty() {
+        choice = items[0]
+      }
+    }
+    _ => return Ok([])
+  }
+  let fin = get_str(choice, "finish_reason")
+  if fin != "" {
+    p.stop_reason = if fin == "length" { "max_tokens" } else if fin == "tool_calls" { "tool_use" } else { fin }
+  }
+  let delta = choice.get("delta") ?? jobj([])
+  var emitted: List[(Str, Str)] = []
+  var rchunk = get_str(delta, "reasoning_content")
+  if rchunk == "" {
+    rchunk = get_str(delta, "reasoning")
+  }
+  if rchunk != "" {
+    p.thinking = p.thinking + rchunk
+    emitted.push(("thinking", rchunk))
+  }
+  let cchunk = get_str(delta, "content")
+  if cchunk != "" {
+    p.text = p.text + cchunk
+    emitted.push(("text", cchunk))
+  }
+  match delta.get("tool_calls") {
+    Some(json.Value.List(tcs)) => {
+      for (pos, tc) in tcs.indexed() {
+        let idx = get_int(tc, "index", pos)
+        var acc = p.tools.get(idx) ?? OpenAiSseToolAcc{}
+        if p.tools.get(idx).is_none() {
+          p.tool_order.push(idx)
+        }
+        let id_part = get_str(tc, "id")
+        if id_part != "" {
+          acc.id = id_part
+        }
+        let fn_obj = tc.get("function") ?? jobj([])
+        let name_part = get_str(fn_obj, "name")
+        let had_name = acc.name != ""
+        if name_part != "" {
+          acc.name = acc.name + name_part
+          if !had_name {
+            emitted.push(("tool_start", acc.name))
+          }
+        }
+        let arg_part = get_str(fn_obj, "arguments")
+        if arg_part != "" {
+          acc.args_json = acc.args_json + arg_part
+        }
+        p.tools.put(idx, acc)
+      }
+    }
+    _ => {}
+  }
+  Ok(emitted)
+}
+
+/// Finalize the OpenAI SSE stream into a canonical `LlmReply`.
+pub fn (p: OpenAiSseParser) finish() -> LlmReply {
+  var thinking = p.thinking.trim()
+  var text = p.text
+  if thinking == "" && text.trim().starts_with("<think>") {
+    let (th, rest) = split_inline_think(text)
+    thinking = th
+    text = rest
+  }
+  var calls: List[ToolUse] = []
+  for (ord_i, idx) in p.tool_order.indexed() {
+    match p.tools.get(idx) {
+      Some(acc) => {
+        let input_v = if acc.args_json.trim() != "" {
+          json.parse_value(acc.args_json) ?? _ => jobj([])
+        } else {
+          jobj([])
+        }
+        calls.push(ToolUse{
+          id: if acc.id != "" { acc.id } else { "tc_${ord_i + 1}" },
+          name: acc.name,
+          input: input_v,
+        })
+      }
+      None => {}
+    }
+  }
+  LlmReply{
+    thinking: thinking,
+    text: text,
+    calls: calls,
+    input_tokens: p.input_tokens,
+    output_tokens: p.output_tokens,
+    stop_reason: p.stop_reason,
+  }
+}
+
+/// Stream an Anthropic `/v1/messages` or OpenAI `/v1/chat/completions` response over SSE
+/// (`Client.open`), invoking `on_delta(kind, chunk)` as tokens arrive. Falls back cleanly
+/// to buffered JSON when `!cfg.stream` or the server returns `application/json`.
 pub fn call_llm_stream[fx: Effects](
   net: Net,
   cfg: AgentConfig,
@@ -697,16 +849,21 @@ pub fn call_llm_stream[fx: Effects](
   edit_files: Map[Str, Str],
   on_delta: fn(Str, Str) uses fx,
 ) -> LlmReply ! Str uses (net.dial, fx) {
-  if cfg.api_format == "openai" || !cfg.stream {
+  if !cfg.stream {
     return call_llm(net, cfg, system_extra, turn_reminder, msgs, seed, extra_mcp_tools, edit_files)
   }
   let base = if cfg.llm_url.ends_with("/") { cfg.llm_url[0..cfg.llm_url.len() - 1] } else { cfg.llm_url }
-  let url = "${base}/messages"
-  let body = build_messages_payload_ext(cfg, system_extra, turn_reminder, msgs, seed, extra_mcp_tools, edit_files, true)
-  let headers = {
-    "Content-Type": "application/json",
-    "Accept": "text/event-stream",
-    "anthropic-version": "2023-06-01",
+  let is_openai = cfg.api_format == "openai"
+  let url = if is_openai { "${base}/chat/completions" } else { "${base}/messages" }
+  let body = if is_openai {
+    build_openai_chat_payload_ext(cfg, system_extra, turn_reminder, msgs, seed, extra_mcp_tools, edit_files, true)
+  } else {
+    build_messages_payload_ext(cfg, system_extra, turn_reminder, msgs, seed, extra_mcp_tools, edit_files, true)
+  }
+  let headers = if is_openai {
+    {"Content-Type": "application/json", "Accept": "text/event-stream"}
+  } else {
+    {"Content-Type": "application/json", "Accept": "text/event-stream", "anthropic-version": "2023-06-01"}
   }
   let req = http.new_request("POST", url, headers, body.bytes())
   let cli = http.client(net, 600s)
@@ -722,11 +879,46 @@ pub fn call_llm_stream[fx: Effects](
   let ctype = header_ci(head.headers, "content-type").to_lower()
   if ctype != "" && !ctype.contains("text/event-stream") {
     let raw = (stream.read_all(33554432) ?? e => return Err("HTTP read body failed: ${e}")).to_str_lossy()
-    return parse_messages_response(raw)
+    return if is_openai { parse_openai_chat_response(raw) } else { parse_messages_response(raw) }
   }
-  var parser = new_anthropic_sse_parser()
   let nl = "\n".bytes()
   var buf = "".bytes()
+  if is_openai {
+    var oa_parser = new_openai_sse_parser()
+    while true {
+      let maybe_chunk = stream.read(8192) ?? e => return Err("LLM SSE read failed: ${e}")
+      match maybe_chunk {
+        None => break
+        Some(chunk) => {
+          buf = Bytes.join([buf, chunk], "".bytes())
+          while true {
+            match buf.cut(nl) {
+              Some((line_b, rest)) => {
+                buf = rest
+                let raw_ln = line_b.to_str_lossy()
+                let ln = if raw_ln.ends_with("\r") { raw_ln[0..raw_ln.len() - 1] } else { raw_ln }
+                let deltas = oa_parser.feed_line(ln)?
+                for d in deltas {
+                  on_delta(d.0, d.1)
+                }
+              }
+              None => break
+            }
+          }
+        }
+      }
+    }
+    if !buf.is_empty() {
+      let raw_ln = buf.to_str_lossy()
+      let ln = if raw_ln.ends_with("\r") { raw_ln[0..raw_ln.len() - 1] } else { raw_ln }
+      let deltas = oa_parser.feed_line(ln)?
+      for d in deltas {
+        on_delta(d.0, d.1)
+      }
+    }
+    return Ok(oa_parser.finish())
+  }
+  var parser = new_anthropic_sse_parser()
   while true {
     let maybe_chunk = stream.read(8192) ?? e => return Err("LLM SSE read failed: ${e}")
     match maybe_chunk {

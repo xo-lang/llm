@@ -1634,3 +1634,78 @@ test "call_llm_stream receives live SSE deltas and run_session_turn pause-approv
   }, os)
   expect(rc) == 0
 }
+
+test "OpenAiSseParser and call_llm_stream stream OpenAI chat completions over SSE" uses clock, fs, net.dial, net.listen {
+  var p = new_openai_sse_parser()
+  let d1 = p.feed_line("data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think \"}}]}")?
+  expect(d1.len()) == 1
+  expect(d1[0]) == ("thinking", "think ")
+  let d2 = p.feed_line("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Ans\"}}]}")?
+  expect(d2.len()) == 1
+  expect(d2[0]) == ("text", "Ans")
+  let d3 = p.feed_line("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"wer\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"file_path\\\":\"}}]}}]}")?
+  expect(d3.len()) == 2
+  let _ = p.feed_line("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.xo\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":33,\"completion_tokens\":9}}")?
+  let _ = p.feed_line("data: [DONE]")?
+  let rep = p.finish()
+  expect(rep.thinking) == "think"
+  expect(rep.text) == "Answer"
+  expect(rep.calls.len()) == 1
+  expect(rep.calls[0].id) == "call_1"
+  expect(rep.calls[0].name) == "Read"
+  expect(get_str(rep.calls[0].input, "file_path")) == "a.xo"
+  expect(rep.input_tokens) == 33
+  expect(rep.output_tokens) == 9
+  expect(rep.stop_reason) == "tool_use"
+
+  var ep = new_openai_sse_parser()
+  expect(ep.feed_line("data: {\"error\":{\"message\":\"rate_limit\"}}").is_err()) == true
+
+  // End-to-end HTTP SSE test for api_format="openai".
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    var r = http.router()
+    r.handle("POST /v1/chat/completions", fn(_req: http.Request) -> http.Response ! Str {
+      http.stream(200, fn(w) -> () ! IoErr {
+        w.set_header("Content-Type", "text/event-stream")
+        let _ = w.write("data: {\"choices\":[{\"delta\":{\"reasoning\":\"step1\"}}]}\n\n".bytes())?
+        w.flush()?
+        let _ = w.write("data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\n".bytes())?
+        let _ = w.write("data: {\"choices\":[{\"delta\":{\"content\":\"there\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":5}}\n\n".bytes())?
+        let _ = w.write("data: [DONE]\n\n".bytes())?
+        w.flush()?
+        Ok(())
+      })
+    })
+    let listener = o.net.listen("127.0.0.1:0")?
+    let addr = listener.addr()
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() {
+        let _ = http.server(listener, r).with_stopper(stopper).serve().ignore_err("mock openai sse stop")
+      })
+      defer { stopper.stop() }
+      let cfg = AgentConfig{
+        llm_url: "http://${addr}/v1",
+        api_format: "openai",
+        model: "qwen4",
+        stream: true,
+      }
+      let seen = Mutex.new("")
+      let r_out = call_llm_stream(o.net, cfg, "", "", [ChatMsg{role: "user", content: jstr("hi")}], 1, [], {}, fn(k: Str, v: Str) {
+        let _ = seen.with(fn(var acc: Str) {
+          acc = acc + "${k}:${v}|"
+          0
+        })
+      }) ?? e => return Err(e)
+      expect(r_out.thinking) == "step1"
+      expect(r_out.text) == "Hi there"
+      expect(r_out.input_tokens) == 14
+      expect(r_out.output_tokens) == 5
+      let log = seen.with(fn(acc: Str) -> Str { acc })
+      expect(log.contains("thinking:step1|")) == true
+      expect(log.contains("text:Hi |text:there|")) == true
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
