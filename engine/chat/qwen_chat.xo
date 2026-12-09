@@ -664,6 +664,138 @@ pub fn qwen4_train_spans(
   spans
 }
 
+fn q4_trim_leading_ws(s: Str) -> Str {
+  let bs = s.bytes()
+  var i = 0
+  while i < bs.len() && (Int(bs[i]) == 32 || Int(bs[i]) == 10 || Int(bs[i]) == 13 || Int(bs[i]) == 9) {
+    i = i + 1
+  }
+  s[i..s.len()]
+}
+
+fn q4_trim_trailing_ws(s: Str) -> Str {
+  let bs = s.bytes()
+  var n = bs.len()
+  while n > 0 && (Int(bs[n - 1]) == 32 || Int(bs[n - 1]) == 10 || Int(bs[n - 1]) == 13 || Int(bs[n - 1]) == 9) {
+    n = n - 1
+  }
+  s[0..n]
+}
+
+const Q4_THINK_MARKS: List[Str] = ["</think>", "<|im_end|>"]
+const Q4_BODY_MARKS: List[Str] = ["<tool_call>", "<function=", "<|im_end|>"]
+
+// Streaming Qwen4/Coder body parser: with whole=false, emits only monotonic
+// confirmed prose before any `<tool_call>`/`<function=` and only fully closed
+// tool calls so raw XML never leaks into live `text_delta` SSE events.
+fn qwen_coder_reply_live(raw: Str, whole: Bool) -> Reply {
+  if whole {
+    return qwen_coder_reply(raw)
+  }
+  var calls: List[Call] = []
+  var text = StrBuilder.new()
+  var rest = q4_trim_leading_ws(raw)
+  while rest != "" {
+    let tc_pos = rest.find("<tool_call>")
+    let fn_pos = rest.find("<function=")
+    let first_tag = match (tc_pos, fn_pos) {
+      (Some(a), Some(b)) => if a <= b { (a, true) } else { (b, false) }
+      (Some(a), None) => (a, true)
+      (None, Some(b)) => (b, false)
+      (None, None) => (-1, false)
+    }
+    if first_tag.0 < 0 {
+      let cut = rest.len() - mark_tail(rest, Q4_BODY_MARKS)
+      let safe = q4_trim_trailing_ws(rest[0..cut])
+      if safe != "" {
+        text.write(safe)
+      }
+      break
+    }
+    let pre = q4_trim_trailing_ws(rest[0..first_tag.0])
+    if pre != "" {
+      text.write(pre)
+    }
+    let after_open = rest[first_tag.0..rest.len()]
+    let f0 = match after_open.find("<function=") {
+      Some(idx) => idx
+      None => break
+    }
+    let fb = after_open[f0 + "<function=".len()..after_open.len()]
+    let closed = qc_find_balanced_close(fb, "<function=", "</function>")
+    match closed {
+      None => break
+      Some(e) => {
+        let body = fb[0..e]
+        let tail = fb[e + "</function>".len()..fb.len()]
+        if first_tag.1 {
+          let tail_tr = q4_trim_leading_ws(tail)
+          if !tail_tr.starts_with("</tool_call>") {
+            // Wait until the enclosing `</tool_call>` arrives before emitting or scanning past it.
+            break
+          }
+          rest = q4_trim_leading_ws(tail_tr["</tool_call>".len()..tail_tr.len()])
+        } else {
+          rest = q4_trim_leading_ws(tail.trim_prefix("\n").trim_prefix("</tool_call>"))
+        }
+        let (name, param_body) = match body.find(">") {
+          Some(g) => (body[0..g].trim(), body[g + 1..body.len()])
+          None => ("", "")
+        }
+        if name != "" {
+          let args = qc_parse_params(param_body)
+          calls.push(Call{name: name, args: json.Value.Object(fields: args)})
+        }
+      }
+    }
+  }
+  Reply{text: text.freeze().trim(), calls: calls}
+}
+
+/// Live streaming Qwen4 view (`whole = false` while tokens arrive, `whole = true` at end).
+/// Preserves strict prefix monotonicity for `thinking` and `text` so `BlockStream` emits
+/// clean Anthropic `thinking_delta`, `text_delta`, and `tool_use` SSE blocks in real time.
+fn qwen4_view_live(raw: Str, whole: Bool, in_think: Bool) -> InkReply {
+  let clean_raw = match raw.find("<|im_end|>") {
+    Some(end_i) => raw[0..end_i]
+    None => raw
+  }
+  if !in_think {
+    let r = qwen_coder_reply_live(clean_raw, whole)
+    return InkReply{text: r.text, thinking: "", calls: r.calls}
+  }
+  match clean_raw.find("</think>") {
+    Some(at) => {
+      var th = clean_raw[0..at]
+      match th.find("<think>") {
+        Some(ts) => th = th[ts + "<think>".len()..th.len()]
+        None => {}
+      }
+      let thinking = th.trim()
+      let rest = clean_raw[at + "</think>".len()..clean_raw.len()]
+      let r = qwen_coder_reply_live(rest, whole)
+      InkReply{text: r.text, thinking: thinking, calls: r.calls}
+    }
+    None => {
+      var th = clean_raw
+      match th.find("<think>") {
+        Some(ts) => th = th[ts + "<think>".len()..th.len()]
+        None => {
+          if !whole && mark_tail(q4_trim_leading_ws(th), ["<think>"]) == q4_trim_leading_ws(th).len() && q4_trim_leading_ws(th) != "" {
+            return InkReply{text: "", thinking: "", calls: []}
+          }
+        }
+      }
+      if whole {
+        return InkReply{text: "", thinking: th.trim(), calls: []}
+      }
+      let cut = th.len() - mark_tail(th, Q4_THINK_MARKS)
+      let safe_th = q4_trim_trailing_ws(q4_trim_leading_ws(th[0..cut]))
+      InkReply{text: "", thinking: safe_th, calls: []}
+    }
+  }
+}
+
 fn qwen4_view(raw: Str) -> InkReply {
   var thinking = ""
   var rest = raw
