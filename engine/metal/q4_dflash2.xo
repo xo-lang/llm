@@ -178,7 +178,8 @@ fn df2_build_shortlist(vocab: Int, base_req: Int, fs: Fs, vocab_file: Str) -> (L
         for line in txt.split("\n") {
           let tr = line.trim()
           if tr == "" || tr.starts_with("#") { continue }
-          for tok in tr.split(" ") {
+          for part in tr.replace(",", " ").replace("\t", " ").split(" ") {
+            let tok = part.trim()
             if tok == "" { continue }
             match Int.parse(tok) {
               Some(id) => {
@@ -201,14 +202,14 @@ fn df2_build_shortlist(vocab: Int, base_req: Int, fs: Fs, vocab_file: Str) -> (L
       mark[id] = 1
       base.push(id)
     }
-    // Always include Qwen4 control/special tokens (248044..248077) in base shortlist
-    let sp_lo = if 248044 < vocab { 248044 } else { vocab }
-    let sp_hi = if 248078 < vocab { 248078 } else { vocab }
-    for id in sp_lo..sp_hi {
-      if mark[id] == 0 {
-        mark[id] = 1
-        base.push(id)
-      }
+  }
+  // Always include Qwen4 control/special tokens (248044..248077) in base shortlist (even with vocab_file)
+  let sp_lo = if 248044 < vocab { 248044 } else { vocab }
+  let sp_hi = if 248078 < vocab { 248078 } else { vocab }
+  for id in sp_lo..sp_hi {
+    if mark[id] == 0 {
+      mark[id] = 1
+      base.push(id)
     }
   }
   (base, mark)
@@ -401,11 +402,11 @@ fn load_q4_dflash2(fs: Fs, env: Env, m: Q4, dir: Str) -> Q4DFlash2 ! Str uses (f
     })
   }
 
-  // Draft-vocabulary shortlist config (default: 65,536 base + 1,024 dynamic context ring; 0 = full vocab)
+  // Draft-vocabulary shortlist config (default: 65,536 base + 1,024 dynamic context ring; 0 or >= vocab = full vocab)
   let sl_env = env.get("XO_Q4_DF2_SHORTLIST") ?? "65536"
   let sl_req = Int.parse(sl_env) ?? 65536
   let sl_file = env.get("XO_Q4_DF2_VOCAB_FILE") ?? ""
-  let use_shortlist = sl_req > 0 || sl_file != ""
+  let use_shortlist = (sl_req > 0 && sl_req < vocab) || sl_file != ""
 
   var shortlist_ids: List[Int] = []
   var scored_mark: List[Int] = []
@@ -567,18 +568,38 @@ fn (var df: Q4DFlash2) reset_slot(slot: Int, min_pos: Int) {
     sl.min_pos = min_pos
     df.slots[slot] = sl
   }
-  if min_pos == 0 && df.use_shortlist {
-    for i in 0..DF2_CTX_RING {
-      let old = df.ctx_ring[i]
-      if old >= 0 && old < df.scored_mark.len() {
-        df.scored_mark[old] = 0
-      }
-      df.ctx_ring[i] = -1
+}
+
+/// Clear the dynamic 1,024-token context shortlist ring (only safe on single-slot full reset BEFORE noting prompt tokens).
+fn (var df: Q4DFlash2) reset_shortlist() {
+  if !df.use_shortlist { return }
+  for i in 0..DF2_CTX_RING {
+    let old = df.ctx_ring[i]
+    if old >= 0 && old < df.scored_mark.len() {
+      df.scored_mark[old] = 0
     }
-    df.ctx_at = 0
-    df.shortlist_n = df.shortlist_base
-    df.ctx_dirty = false
+    df.ctx_ring[i] = -1
   }
+  df.ctx_at = 0
+  df.shortlist_n = df.shortlist_base
+  df.ctx_dirty = false
+}
+
+/// GPU-to-GPU copy of a DFlash 2 slot's 5-layer ring KV cache and `min_pos` (`~10.8 MB` total).
+fn (var df: Q4DFlash2) copy_slot(src: Int, dst: Int) -> Bool uses ffi {
+  if src < 0 || dst < 0 || src >= df.slots.len() { return false }
+  if !df.ensure_slot(dst) { return false }
+  if src == dst { return true }
+  let ring_bytes = df.cap * df.n_kv * df.head_dim * 2
+  let ss = df.slots[src]
+  var ds = df.slots[dst]
+  for l in 0..df.n_layers {
+    mg.xg_copy(ds.k_rings[l], ss.k_rings[l], ring_bytes)
+    mg.xg_copy(ds.v_rings[l], ss.v_rings[l], ring_bytes)
+  }
+  ds.min_pos = ss.min_pos
+  df.slots[dst] = ds
+  true
 }
 
 /// Return tap index `0..n_taps-1` if target layer `layer_idx` is `target_layers[k] + 1`, else `-1`.
@@ -1035,6 +1056,12 @@ fn (var m: Q4) gen_dflash2_greedy(first_tok: Int, prompt_len: Int, max_tokens: I
 fn q4_dflash2_bench(os: Os, dir: Str, df2_dir: Str, slot_init_kv: Int, swap_dir: Str) -> () ! Str {
   if os.env.get("XO_METAL_CONC").is_none() {
     mg.xg_conc_set(7)
+  }
+  if os.env.get("XO_METAL_CHUNK").is_none() {
+    mg.xg_batch_chunk(0)
+  }
+  if os.env.get("XO_METAL_SPIN").is_none() {
+    mg.xg_batch_spin(1)
   }
   let mp = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 8192
   let use_nvfp4 = q4_kv_nvfp4_from_env(os)?

@@ -282,6 +282,8 @@ struct Queue {
   // chunked prefill chunks run and decode-interleave yields (for /stats)
   prefill_chunks: Int = 0
   prefill_yields: Int = 0
+  // requests currently anywhere inside generate() (prefill, decode, snapshot, teardown)
+  in_flight: Int = 0
 }
 
 // What the requests share: the kept conversations, the step queue, a
@@ -1267,6 +1269,14 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     }
   }
   let init_masked = !init_ban.is_empty() || !init_allow.is_empty() || init_mask.len() > 0
+  sh.q.with(fn(var s) {
+    s.in_flight = s.in_flight + 1
+  })
+  defer {
+    sh.q.with(fn(var s) {
+      s.in_flight = s.in_flight - 1
+    })
+  }
   // every call into the model happens in the model's turn (taking a
   // conversation may fork or cut one)
   var (cache, p, how) = sh.gpu.with(fn(var n) {
@@ -1489,7 +1499,32 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
         Some(s)
       }
       None => {
-        if utf8_pend.len() >= 6 {
+        // Scan back at most 3 bytes for an incomplete trailing UTF-8 sequence so valid multi-byte
+        // CJK/emoji prefixes aren't corrupted into U+FFFD when utf8_pend.len() >= 6!
+        let n_b = utf8_pend.len()
+        var cut = n_b
+        var k = 1
+        while k <= 3 && k <= n_b {
+          let b = Int(utf8_pend[n_b - k])
+          if (b & 0xC0) != 0x80 {
+            let need = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+            if need > k {
+              cut = n_b - k
+            }
+            break
+          }
+          k = k + 1
+        }
+        if cut > 0 && cut < n_b {
+          let prefix = utf8_pend[0..cut]
+          let tail = utf8_pend[cut..n_b]
+          let s = match Bytes.from_list(prefix).to_str() {
+            Some(v) => v
+            None => Bytes.from_list(prefix).to_str_lossy()
+          }
+          utf8_pend = tail
+          Some(s)
+        } else if n_b >= 6 {
           let s = Bytes.from_list(utf8_pend).to_str_lossy()
           utf8_pend = []
           Some(s)
@@ -1853,6 +1888,9 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   if cache.len > fed.len() {
     // picks made ahead and not used (the reply ended inside a batch)
     cache = gpu_truncate_cache(m, sh, cache, fed.len())
+  }
+  if fed.len() > cache.len {
+    fed = fed[0..cache.len]
   }
   if rounds > 0 {
     how = "${how}, ${held} of ${guessed} guesses held in ${rounds} batches"
@@ -2301,8 +2339,13 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
         for tc_json in tc_chunks {
           sse.send(w, sse.encode(tc_json))?
         }
-        let last = Chunk{id: cid, object: "chat.completion.chunk", created: created, model: mid, choices: [ChunkChoice{index: 0, delta: Delta{content: ""}, finish_reason: Some(fin)}]}
-        sse.send(w, sse.encode(json.encode_str(last)))?
+        if fin == "tool_calls" {
+          let last_tc = "{\"id\":${json.encode_str(cid)},\"object\":\"chat.completion.chunk\",\"created\":${created},\"model\":${json.encode_str(mid)},\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}"
+          sse.send(w, sse.encode(last_tc))?
+        } else {
+          let last = Chunk{id: cid, object: "chat.completion.chunk", created: created, model: mid, choices: [ChunkChoice{index: 0, delta: Delta{content: ""}, finish_reason: Some(fin)}]}
+          sse.send(w, sse.encode(json.encode_str(last)))?
+        }
         sse.send(w, sse.encode("[DONE]"))
       })
     }
@@ -2325,7 +2368,7 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
     let (status, info) = sh.gpu.with(fn(var n) {
       n = n + 1
       sh.q.with_read(fn(s) {
-        if s.active > 0 || !s.pending.is_empty() {
+        if s.in_flight > 0 || s.active > 0 || !s.pending.is_empty() {
           return (409, "cannot swap LoRA while requests are active")
         }
         sh.gate.with(fn(var store) {

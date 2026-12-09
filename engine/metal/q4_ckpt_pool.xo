@@ -9,7 +9,7 @@
 use c "xometal.h" link "libxometal.dylib" as mg
 
 const K_Q4_VERIFY_FAST: Str = embed("kernels/q4_verify_fast.metal")
-const Q4_CKPT_MAGIC: Str = "Q4CKPT01"
+const Q4_CKPT_MAGIC: Str = "Q4CKPT02"
 
 struct Q4CkptLayer {
   is_linear: Bool
@@ -234,9 +234,24 @@ fn (var pool: Q4CkptPool) restore_longest(var m: Q4, ids: List[Int], max_pos_ok:
   best_pos
 }
 
+/// Deterministic overflow-free 62-bit fingerprint for model dir + LoRA identity.
+fn q4_str_hash(s: Str) -> Int {
+  let mask = 2147483647
+  let bs = s.bytes()
+  var h1 = 104729
+  var h2 = 1299709
+  for i in 0..bs.len() {
+    let x = Int(bs[i]) & 255
+    h1 = (h1 * 1315423 + x + 1) & mask
+    h2 = (h2 * 2654435 + x + 17) & mask
+  }
+  let res = (h1 << 31) | h2
+  if res == 0 { 1 } else { res }
+}
+
 /// Serialize active slot's recurrent state + KV prefix `[0..pos)` to a self-contained `.q4ckpt` byte buffer.
-fn q4_export_snapshot(m: Q4, ids: List[Int], pos: Int) -> Bytes uses ffi {
-  if pos <= 0 || pos > m.max_pos { return "".bytes() }
+fn q4_export_snapshot(m: Q4, ids: List[Int], pos: Int, model_key: Int = 1) -> Bytes uses ffi {
+  if pos <= 0 || pos > m.max_pos || ids.len() < pos { return "".bytes() }
   let hc_dim = m.hc * m.hidden
   let cdim = 2 * m.hk * m.dk + m.hv * m.dv
   let st_bytes = m.hv * m.dv * m.dk * 4
@@ -256,9 +271,10 @@ fn q4_export_snapshot(m: Q4, ids: List[Int], pos: Int) -> Bytes uses ffi {
   bb.write_le(kv_row, 8)
   bb.write_le(m.ple_tabs.prev0, 8)
   bb.write_le(m.ple_tabs.prev1, 8)
-  bb.write_le(ids.len(), 8)
-  for id in ids {
-    bb.write_le(id, 4)
+  bb.write_le(pos, 8)
+  bb.write_le(model_key, 8)
+  for i in 0..pos {
+    bb.write_le(ids[i], 4)
   }
   bb.write(mg.xg_read_at(m.hbuf, 0, hc_dim * 4))
   for ly in m.layers {
@@ -293,8 +309,8 @@ fn q4_read_le32(b: Bytes, off: Int) -> Int {
 
 /// Restore active slot's recurrent state + KV prefix from a `.q4ckpt` byte buffer.
 /// Returns `(restored_ids, pos)` on success, or `([], 0)` on mismatch/corruption.
-fn q4_import_snapshot(var m: Q4, data: Bytes) -> (List[Int], Int) uses ffi {
-  if data.len() < 72 { return ([], 0) }
+fn q4_import_snapshot(var m: Q4, data: Bytes, want_model_key: Int = 1) -> (List[Int], Int) uses ffi {
+  if data.len() < 80 { return ([], 0) }
   let magic = data[0..8].to_str() ?? ""
   if magic != Q4_CKPT_MAGIC { return ([], 0) }
   let pos = q4_read_le64(data, 8)
@@ -305,10 +321,11 @@ fn q4_import_snapshot(var m: Q4, data: Bytes) -> (List[Int], Int) uses ffi {
   let prev0 = q4_read_le64(data, 48)
   let prev1 = q4_read_le64(data, 56)
   let n_ids = q4_read_le64(data, 64)
-  if pos <= 0 || pos > m.max_pos || n_layers != m.layers.len() || kvh != m.kvh || kv_row != m.kv_row_bytes() || n_ids < pos {
+  let file_key = q4_read_le64(data, 72)
+  if pos <= 0 || pos > m.max_pos || n_layers != m.layers.len() || kvh != m.kvh || kv_row != m.kv_row_bytes() || n_ids < pos || n_ids > m.max_pos || file_key != want_model_key {
     return ([], 0)
   }
-  var off = 72
+  var off = 80
   if off + n_ids * 4 > data.len() { return ([], 0) }
   var ids: List[Int] = []
   for _ in 0..n_ids {

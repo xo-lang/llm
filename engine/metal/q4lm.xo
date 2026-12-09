@@ -15,6 +15,15 @@ struct Q4Run {
   pend_pos: List[Int]
   pend_in: List[List[Int]]
   pend_out: List[List[Int]]
+  model_key: Int = 1
+  pend_rep_slot: Int = -1
+  pend_rep_kept: Int = 0
+  pend_rep_pos: Int = 0
+  pend_tap_slot: Int = -1
+  pend_tap_kept: Int = 0
+  pend_tap_pos: Int = 0
+  pend_hbuf_slot: Int = -1
+  pend_hbuf_kept: Int = 0
 }
 
 fn q4_opts_gpu_ok(o: SampleOpts) -> Bool {
@@ -29,6 +38,37 @@ fn (var r: Q4Run) clear_pend(slot: Int) {
   }
 }
 
+fn (var r: Q4Run) flush_deferred() {
+  if r.pend_rep_slot < 0 && r.pend_tap_slot < 0 && r.pend_hbuf_slot < 0 {
+    return
+  }
+  let saved_slot = r.m.active_slot
+  if r.pend_rep_slot >= 0 && r.pend_rep_kept > 0 {
+    r.m.bind(r.pend_rep_slot)
+    let _fr = r.m.flush_verify_replay(r.pend_rep_kept, r.pend_rep_pos)
+  }
+  if r.pend_hbuf_slot >= 0 && r.pend_hbuf_kept > 0 {
+    let hc_dim = r.m.hc * r.m.hidden
+    mg.xg_copy_at(r.m.hbuf, 0, r.m.b_h, (r.pend_hbuf_kept - 1) * hc_dim * 4, hc_dim * 4)
+  }
+  if r.pend_tap_slot >= 0 && r.pend_tap_kept > 0 && !r.m.df2.is_empty() {
+    var df = r.m.df2[0]
+    let _ct = df.commit_taps(r.pend_tap_slot, r.pend_tap_kept, r.pend_tap_pos)
+    r.m.df2[0] = df
+  }
+  r.pend_rep_slot = -1
+  r.pend_rep_kept = 0
+  r.pend_rep_pos = 0
+  r.pend_tap_slot = -1
+  r.pend_tap_kept = 0
+  r.pend_tap_pos = 0
+  r.pend_hbuf_slot = -1
+  r.pend_hbuf_kept = 0
+  if saved_slot >= 0 && saved_slot < r.m.slots.len() {
+    r.m.bind(saved_slot)
+  }
+}
+
 // Reconcile a slot's GPU + held token state back to `want_len` (dropping any unconsumed
 // speculative lookahead tokens when a turn ends on EOS/stop/max_tokens or switches paths).
 // Uses the multi-checkpoint recurrent pool (`Q4CkptPool`) before falling back to token 0!
@@ -36,6 +76,7 @@ fn (var r: Q4Run) reconcile_slot(slot: Int, want_len: Int, chunk: Int) -> Bool {
   if slot < 0 || slot >= r.held.len() || want_len < 0 || want_len > r.held[slot].len() {
     return false
   }
+  r.flush_deferred()
   r.m.bind(slot)
   r.clear_pend(slot)
   if want_len == r.held[slot].len() {
@@ -60,10 +101,14 @@ fn (var r: Q4Run) reconcile_slot(slot: Int, want_len: Int, chunk: Int) -> Bool {
   if from == 0 {
     r.m.reset()
   } else if !r.m.df2.is_empty() {
-    // If ring KV wrapped past `from`, reset DFlash 2 min_pos to `from` so stale wrapped taps are masked out
+    // If ring KV wrapped past valid positions `[min_pos..from)`, raise `min_pos` to mask out overwritten taps
     var df = r.m.df2[0]
-    if had_len - from > df.window {
-      df.reset_slot(slot, from)
+    if slot >= 0 && slot < df.slots.len() {
+      let safe_min = had_len + df.block_size - df.cap
+      if safe_min > df.slots[slot].min_pos {
+        let new_min = if from < safe_min { from } else { safe_min }
+        df.reset_slot(slot, new_min)
+      }
     }
     r.m.df2[0] = df
   }
@@ -95,6 +140,7 @@ struct Q4Lm {
   mtp_k: Int
   swap_dir: Str = ""
   suffix_spec: Bool = true
+  model_dir: Str = ""
 }
 
 fn load_q4lm(os: Os, dir: Str, req_slots: Int) -> Q4Lm ! Str {
@@ -113,6 +159,12 @@ fn load_q4lm_opts(
 ) -> Q4Lm ! Str {
   if os.env.get("XO_METAL_CONC").is_none() {
     mg.xg_conc_set(7)
+  }
+  if os.env.get("XO_METAL_CHUNK").is_none() {
+    mg.xg_batch_chunk(0)
+  }
+  if os.env.get("XO_METAL_SPIN").is_none() {
+    mg.xg_batch_spin(1)
   }
   let mp0 = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 16384
   let mp = if mp0 < 64 { 64 } else { mp0 }
@@ -136,7 +188,10 @@ fn load_q4lm_opts(
 
   let df2_env = if dflash2_dir != "" { dflash2_dir } else { os.env.get("XO_Q4_DFLASH2") ?? "" }
   if !df2_env.is_empty() && df2_env != "0" && df2_env != "off" && df2_env != "none" {
-    let df = load_q4_dflash2(os.fs, os.env, m, df2_env)?
+    let df = match load_q4_dflash2(os.fs, os.env, m, df2_env) {
+      Ok(v) => v
+      Err(e) => { m.free(); return Err(e) }
+    }
     let sl_desc = if df.use_shortlist { "${df.shortlist_base}+${DF2_CTX_RING}/${m.vocab}" } else { "full(${m.vocab})" }
     os.stdio.eprintln("q4: loaded RadixArk DFlash 2 from ${df2_env} (${df.bytes / 1048576} MB, block=${df.block_size}, win=${df.window}, shortlist=${sl_desc}, p_min=${df.p_min}, kv=${m.kv_mode_name()})")
     m.df2.push(df)
@@ -146,6 +201,9 @@ fn load_q4lm_opts(
     ""
   } else if !mtp_env.is_empty() {
     q4_resolve_mtp_path(os.fs, dir, mtp_env)
+  } else if !m.df2.is_empty() {
+    // Do not auto-load 1.6 GB MTP alongside DFlash 2 unless XO_Q4_MTP is explicitly requested
+    ""
   } else if os.fs.exists("${dir}/mtp.safetensors").ok() ?? false {
     "${dir}/mtp.safetensors"
   } else if os.fs.exists("${dir}/qwen4_mtp.safetensors").ok() ?? false {
@@ -155,25 +213,35 @@ fn load_q4lm_opts(
   }
   let mtp_k = Int.parse(os.env.get("XO_Q4_MTP_K") ?? "") ?? 2
   if !mtp_path.is_empty() && mtp_k > 0 {
-    let mtp = load_q4_mtp_opts(os.fs, m, mtp_path, mwin, sl_n, sl_file)?
+    let mtp = match load_q4_mtp_opts(os.fs, m, mtp_path, mwin, sl_n, sl_file) {
+      Ok(v) => v
+      Err(e) => { m.free(); return Err(e) }
+    }
     m.mtp.push(mtp)
     let sl_desc = if mtp.short_ids != 0 { "${mtp.short_n}/${m.vocab}" } else { "full(${m.vocab})" }
     os.stdio.eprintln("q4: loaded native MTP from ${mtp_path} (${mtp.bytes / 1048576} MB, K=${mtp_k}, win=${mtp.kv_cap}, shortlist=${sl_desc}, kv=${m.kv_mode_name()})")
   }
   let lora_dir = os.env.get("XO_Q4_LORA") ?? (os.env.get("XO_Q35_LORA") ?? "")
   if !lora_dir.is_empty() {
-    let np = m.load_lora(os.fs, lora_dir)?
+    let np = match m.load_lora(os.fs, lora_dir) {
+      Ok(v) => v
+      Err(e) => { m.free(); return Err(e) }
+    }
     os.stdio.eprintln("q4: loaded dynamic LoRA from ${lora_dir} (rank=${m.lora_rank}, scale=${m.lora_scale}, ${np} pairs)")
   }
   let c0 = Int.parse(os.env.get("XO_QWEN_BATCH") ?? "") ?? 512
   let chunk = if c0 < 64 { 64 } else { (c0 / 64) * 64 }
   // Warm up weights/pipelines on GPU
   if m.step(0, 0) < 0 {
-    return Err("q4 first run: ${mg.xg_last_error()}")
+    let em = mg.xg_last_error()
+    m.free()
+    return Err("q4 first run: ${em}")
   }
   m.reset()
   if !m.ensure_slots(slots) {
-    return Err("q4 allocate ${slots} slots: ${mg.xg_last_error()}")
+    let em = mg.xg_last_error()
+    m.free()
+    return Err("q4 allocate ${slots} slots: ${em}")
   }
   var all: List[Int] = []
   var held: List[List[Int]] = []
@@ -188,9 +256,13 @@ fn load_q4lm_opts(
     pend_out.push([])
   }
   let cap = m.max_pos
-  let sampler = new_gpu_sampler(if slots > 8 { slots } else { 8 })?
+  let sampler = match new_gpu_sampler(if slots > 8 { slots } else { 8 }) {
+    Ok(v) => v
+    Err(e) => { m.free(); return Err(e) }
+  }
+  let mkey = q4_str_hash("${dir}|${m.lora_dir}|${m.lora_rank}")
   Ok(Q4Lm{
-    cell: Mutex.new(Q4Run{m: m, sampler: sampler, held: held, pend_pos: pend_pos, pend_in: pend_in, pend_out: pend_out}),
+    cell: Mutex.new(Q4Run{m: m, sampler: sampler, held: held, pend_pos: pend_pos, pend_in: pend_in, pend_out: pend_out, model_key: mkey}),
     open: Mutex.new(all),
     slots: slots,
     eos: [248046, 248044],
@@ -200,6 +272,7 @@ fn load_q4lm_opts(
     mtp_k: mtp_k,
     swap_dir: sw_dir,
     suffix_spec: suffix_spec,
+    model_dir: dir,
   })
 }
 
@@ -236,6 +309,7 @@ fn (n: Q4Lm) swap_out(slot: Int) -> () ! Str uses ffi {
     if slot < 0 || slot >= r.held.len() {
       return "swap_out: invalid slot ${slot}"
     }
+    r.flush_deferred()
     match r.m.swap_out_slot_path(slot, r.held[slot].len(), path) {
       Ok(_) => ""
       Err(e) => e
@@ -251,6 +325,7 @@ fn (n: Q4Lm) swap_in(slot: Int) -> () ! Str uses ffi {
   }
   let path = n.swap_path(slot)
   let err_msg = n.cell.with(fn(var r) {
+    r.flush_deferred()
     match r.m.swap_in_slot_path(slot, path) {
       Ok(_) => ""
       Err(e) => e
@@ -289,6 +364,7 @@ fn (n: Q4Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
   }
   let tok = n.cell.with(fn(var r) {
     if is_new {
+      r.flush_deferred()
       if !r.m.shrink_slot(slot) {
         return -1
       }
@@ -369,6 +445,7 @@ fn (n: Q4Lm) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) {
 }
 
 fn (n: Q4Lm) snapshot(ids: List[Int], cache: Cache, part: Int) -> Bytes {
+  let _ = ids
   if part != 0 || cache.keys.is_empty() || cache.len <= 0 {
     return Bytes.zeroed(0)
   }
@@ -378,11 +455,13 @@ fn (n: Q4Lm) snapshot(ids: List[Int], cache: Cache, part: Int) -> Bytes {
       return Bytes.zeroed(0)
     }
     r.m.bind(slot)
-    q4_export_snapshot(r.m, ids, cache.len)
+    q4_export_snapshot(r.m, r.held[slot], cache.len, r.model_key)
   })
 }
 
-fn (n: Q4Lm) key() -> Int { 1 }
+fn (n: Q4Lm) key() -> Int {
+  n.cell.with(fn(r) { r.model_key })
+}
 
 fn (n: Q4Lm) load(fs: Fs, path: Str) -> (List[Int], Cache) {
   let data = match fs.read(path) {
@@ -394,13 +473,14 @@ fn (n: Q4Lm) load(fs: Fs, path: Str) -> (List[Int], Cache) {
     return ([], Cache{keys: [], values: [], len: 0})
   }
   let (ids, pos) = n.cell.with(fn(var r) {
+    r.flush_deferred()
     if !r.m.shrink_slot(slot) {
       return ([], 0)
     }
     r.m.bind(slot)
     r.clear_pend(slot)
     r.m.reset()
-    let (rids, rpos) = q4_import_snapshot(r.m, data)
+    let (rids, rpos) = q4_import_snapshot(r.m, data, r.model_key)
     if rpos <= 0 || rids.len() < rpos {
       return ([], 0)
     }
@@ -488,34 +568,43 @@ fn (n: Q4Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
   }
   let slot = cache.keys[0]
   let start = cache.len
-  let tok = n.cell.with(fn(var r) {
+  let out = n.cell.with(fn(var r) {
     if !n.ensure_slot_resident(r, slot) {
-      return -1
+      return []
     }
     r.m.bind(slot)
     let idx = start - r.pend_pos[slot]
     if idx >= 0 && idx < r.pend_out[slot].len() && r.pend_in[slot][idx] == toks[0] {
-      let p = r.pend_out[slot][idx]
-      if idx + 1 == r.pend_out[slot].len() {
+      var res: List[Int] = [r.pend_out[slot][idx]]
+      var j = 1
+      while j < toks.len() && idx + j < r.pend_out[slot].len() && res[j - 1] == toks[j] && r.pend_in[slot][idx + j] == toks[j] {
+        res.push(r.pend_out[slot][idx + j])
+        j += 1
+      }
+      if idx + res.len() >= r.pend_out[slot].len() {
         r.clear_pend(slot)
       }
-      return p
-    }
-    if !r.reconcile_slot(slot, start, n.chunk) {
-      return -1
+      return res
     }
     let df2_on = !r.m.df2.is_empty()
     let mtp_on = !r.m.mtp.is_empty() && n.mtp_k > 0
     let rem = r.m.max_pos - start
 
-    // Tier 1 (0 ms draft): verify O(1) SuffixIndex guesses from chat/serve when >= 2 guess tokens exist!
-    if n.suffix_spec && toks.len() >= 3 && rem >= 2 && start > 0 {
+    // Tier 1 (0 ms draft): verify O(1) SuffixIndex guesses from chat/serve whenever >= 1 guess token exists!
+    // Returns the full accepted slice `acc` (len = 1 + kept_guesses) directly so serve.xo ramps want: 1->3->7->15!
+    if n.suffix_spec && toks.len() >= 2 && rem >= 2 && start > 0 {
+      if !r.reconcile_slot(slot, start, n.chunk) {
+        return []
+      }
+      if mtp_on {
+        let _f0 = r.m.mtp_feed_true([toks[0]], r.m.hbuf, start - 1)
+      }
       let max_b = if rem < 8 { rem } else { 8 }
       let nb = if toks.len() < max_b { toks.len() } else { max_b }
       let batch = toks[0..nb]
-      let acc = r.m.step_verify(batch, start)
+      let acc = r.m.step_verify_ex(batch, start, 0.0, 1.0, 1, false, true)
       if acc.is_empty() {
-        return -1
+        return []
       }
       let kept = acc.len()
       if df2_on {
@@ -530,32 +619,66 @@ fn (n: Q4Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
       for j in 0..kept {
         r.held[slot].push(batch[j])
       }
-      if kept > 1 {
-        r.pend_pos[slot] = start + 1
-        for j in 1..kept {
-          r.pend_in[slot].push(batch[j])
-          r.pend_out[slot].push(acc[j])
-        }
-      }
-      return acc[0]
+      return acc
     }
 
-    // Tier 2 (RadixArk DFlash 2 block-diffusion, up to 7 parallel draft tokens in ~1.5 ms)
+    // Tier 2 (RadixArk DFlash 2 block-diffusion, fused 2-commit round with deferred replay + tap commit!)
     if df2_on && rem >= 2 && start > 0 {
-      var draft = r.m.df2_replay_commit_draft(0, 0, 0, 0, toks[0], start)
+      if start != r.held[slot].len() {
+        if !r.reconcile_slot(slot, start, n.chunk) {
+          return []
+        }
+      } else {
+        r.clear_pend(slot)
+        if (r.pend_rep_slot >= 0 && r.pend_rep_slot != slot) || (r.pend_tap_slot >= 0 && r.pend_tap_slot != slot) || (r.pend_hbuf_slot >= 0 && r.pend_hbuf_slot != slot) {
+          r.flush_deferred()
+        }
+      }
+      if mtp_on {
+        if r.pend_hbuf_slot == slot && r.pend_hbuf_kept > 0 {
+          let hc_dim = r.m.hc * r.m.hidden
+          mg.xg_copy_at(r.m.hbuf, 0, r.m.b_h, (r.pend_hbuf_kept - 1) * hc_dim * 4, hc_dim * 4)
+          r.pend_hbuf_slot = -1
+          r.pend_hbuf_kept = 0
+        }
+        let _f0 = r.m.mtp_feed_true([toks[0]], r.m.hbuf, start - 1)
+      }
+      let rk = if r.pend_rep_slot == slot { r.pend_rep_kept } else { 0 }
+      let rp = r.pend_rep_pos
+      let tk = if r.pend_tap_slot == slot { r.pend_tap_kept } else { 0 }
+      let tp = r.pend_tap_pos
+      r.pend_rep_slot = -1
+      r.pend_rep_kept = 0
+      r.pend_rep_pos = 0
+      r.pend_tap_slot = -1
+      r.pend_tap_kept = 0
+      r.pend_tap_pos = 0
+      r.pend_hbuf_slot = -1
+      r.pend_hbuf_kept = 0
+
+      var draft = r.m.df2_replay_commit_draft(rk, rp, tk, tp, toks[0], start)
       if draft.len() > rem - 1 {
         draft = draft[0..(rem - 1)]
       }
       if !draft.is_empty() {
         var batch: List[Int] = [toks[0]]
         for dt in draft { batch.push(dt) }
-        let acc = r.m.step_verify(batch, start)
+        let acc = r.m.step_verify_ex(batch, start, 0.0, 1.0, 1, true, true)
         if acc.is_empty() {
-          return -1
+          return []
         }
         let kept = acc.len()
+        if kept < batch.len() {
+          r.pend_rep_slot = slot
+          r.pend_rep_kept = kept
+          r.pend_rep_pos = start
+        }
+        r.pend_tap_slot = slot
+        r.pend_tap_kept = kept
+        r.pend_tap_pos = start
+        r.pend_hbuf_slot = slot
+        r.pend_hbuf_kept = kept
         var df = r.m.df2[0]
-        let _ct = df.commit_taps(slot, kept, start)
         for j in 0..kept { df.note_token(acc[j]) }
         r.m.df2[0] = df
         if mtp_on && kept > 1 {
@@ -571,33 +694,36 @@ fn (n: Q4Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
             r.pend_out[slot].push(acc[j])
           }
         }
-        return acc[0]
+        return [acc[0]]
       }
     }
 
+    if !r.reconcile_slot(slot, start, n.chunk) {
+      return []
+    }
     // Tier 3 (Native MTP) / Fallback single-token decode
     if !mtp_on || rem < 2 || start <= 0 {
       if mtp_on && start > 0 {
         let _f0 = r.m.mtp_feed_true([toks[0]], r.m.hbuf, start - 1)
       }
       let t = r.m.step(toks[0], start)
-      if t < 0 { return -1 }
+      if t < 0 { return [] }
       r.held[slot].push(toks[0])
-      return t
+      return [t]
     }
     let mk = if rem - 1 < n.mtp_k { rem - 1 } else { n.mtp_k }
     let draft = r.m.mtp_draft_k(toks[0], r.m.hbuf, 0, start - 1, mk)
     if draft.is_empty() {
       let t = r.m.step(toks[0], start)
-      if t < 0 { return -1 }
+      if t < 0 { return [] }
       r.held[slot].push(toks[0])
-      return t
+      return [t]
     }
     var batch: List[Int] = [toks[0]]
     for dt in draft { batch.push(dt) }
-    let acc = r.m.step_verify(batch, start)
+    let acc = r.m.step_verify_ex(batch, start, 0.0, 1.0, 1, false, true)
     if acc.is_empty() {
-      return -1
+      return []
     }
     let kept = acc.len()
     if kept > 1 {
@@ -613,10 +739,10 @@ fn (n: Q4Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
         r.pend_out[slot].push(acc[j])
       }
     }
-    acc[0]
+    [acc[0]]
   })
-  if tok < 0 { return ([], cache) }
-  ([tok], Cache{keys: cache.keys, values: [], len: start + 1})
+  if out.is_empty() { return ([], cache) }
+  (out, Cache{keys: cache.keys, values: [], len: start + out.len()})
 }
 
 fn (n: Q4Lm) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) {
@@ -783,18 +909,24 @@ fn (n: Q4Lm) sample_last(opts: SampleOpts) -> Int {
 fn (n: Q4Lm) truncate(cache: Cache, k: Int) -> Cache {
   if cache.keys.is_empty() { return cache }
   let slot = cache.keys[0]
-  let ok = n.cell.with(fn(var r) {
-    if slot < 0 || slot >= r.held.len() { return false }
-    if !n.ensure_slot_resident(r, slot) { return false }
-    if k >= r.held[slot].len() {
+  let new_len = n.cell.with(fn(var r) {
+    if slot < 0 || slot >= r.held.len() { return -1 }
+    if !n.ensure_slot_resident(r, slot) { return -1 }
+    let held_len = r.held[slot].len()
+    let clamped = if k < 0 { 0 } else if k > held_len { held_len } else { k }
+    if clamped == held_len {
+      r.flush_deferred()
       r.m.bind(slot)
       r.clear_pend(slot)
-      return true
+      return held_len
     }
-    r.reconcile_slot(slot, k, n.chunk)
+    if !r.reconcile_slot(slot, clamped, n.chunk) {
+      return -1
+    }
+    clamped
   })
-  if !ok { return cache }
-  Cache{keys: cache.keys, values: [], len: k}
+  if new_len < 0 { return cache }
+  Cache{keys: cache.keys, values: [], len: new_len}
 }
 
 fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache {
@@ -808,6 +940,7 @@ fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache {
   }
   let ok = n.cell.with(fn(var r) {
     if src < 0 || src >= r.held.len() || k > r.held[src].len() { return false }
+    r.flush_deferred()
     if !n.ensure_slot_resident(r, src) || !r.m.shrink_slot(dst) { return false }
     r.clear_pend(dst)
     let keep = r.held[src][0..k]
@@ -846,12 +979,30 @@ fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache {
     }
     r.m.bind(dst)
     r.m.reset()
-    let t = if !r.m.mtp.is_empty() {
-      r.m.prefill_with_mtp(keep, 0)
-    } else {
-      r.m.run_many(keep, 0, n.chunk)
+    var from = 0
+    var cp = r.m.ckpt_pool
+    let hit = cp.restore_longest(r.m, keep, k)
+    r.m.ckpt_pool = cp
+    if hit > 0 {
+      from = hit
+      if !r.m.df2.is_empty() {
+        var df = r.m.df2[0]
+        df.reset_slot(dst, from)
+        df.note_tokens(keep[0..from])
+        r.m.df2[0] = df
+      }
     }
-    if t < 0 { return false }
+    if k > from {
+      let t = if !r.m.mtp.is_empty() {
+        if from > 0 {
+          let _fb = r.m.mtp_feed_true([keep[from]], r.m.hbuf, from - 1)
+        }
+        r.m.prefill_with_mtp(keep[from..k], from)
+      } else {
+        r.m.run_many(keep[from..k], from, n.chunk)
+      }
+      if t < 0 { return false }
+    }
     r.m.save_mark(k)
     r.held[dst] = keep
     true
@@ -882,6 +1033,16 @@ fn (n: Q4Lm) free(cache: Cache) {
   if cache.keys.is_empty() { return }
   let slot = cache.keys[0]
   n.cell.with(fn(var r) {
+    if r.pend_rep_slot == slot || r.pend_tap_slot == slot || r.pend_hbuf_slot == slot {
+      r.pend_rep_slot = -1
+      r.pend_rep_kept = 0
+      r.pend_rep_pos = 0
+      r.pend_tap_slot = -1
+      r.pend_tap_kept = 0
+      r.pend_tap_pos = 0
+      r.pend_hbuf_slot = -1
+      r.pend_hbuf_kept = 0
+    }
     if slot >= 0 && slot < r.held.len() {
       r.held[slot] = []
       r.pend_pos[slot] = 0
@@ -923,12 +1084,16 @@ fn (n: Q4Lm) id() -> Str { n.name }
 fn (n: Q4Lm) room() -> Int { n.cap }
 
 fn (n: Q4Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str {
-  let (ok, msg) = n.cell.with(fn(var r) {
+  let (ok, changed, msg) = n.cell.with(fn(var r) {
+    r.flush_deferred()
     let was_rank = r.m.lora_rank
     let was_dir = r.m.lora_dir
     match r.m.load_lora(fs, dir) {
       Err(e) => {
-        if r.m.lora_rank != was_rank || r.m.lora_dir != was_dir {
+        let did_change = r.m.lora_rank != was_rank || r.m.lora_dir != was_dir
+        if did_change {
+          r.m.ckpt_pool.free()
+          r.model_key = q4_str_hash("${n.model_dir}|${r.m.lora_dir}|${r.m.lora_rank}")
           for s in 0..r.held.len() {
             r.m.bind(s)
             r.m.reset()
@@ -937,9 +1102,11 @@ fn (n: Q4Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str {
             r.clear_pend(s)
           }
         }
-        (false, e)
+        (false, did_change, e)
       }
       Ok(loaded) => {
+        r.m.ckpt_pool.free()
+        r.model_key = q4_str_hash("${n.model_dir}|${r.m.lora_dir}|${r.m.lora_rank}")
         for s in 0..r.held.len() {
           r.m.bind(s)
           r.m.reset()
@@ -948,13 +1115,18 @@ fn (n: Q4Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str {
           r.clear_pend(s)
         }
         if loaded == 0 {
-          (true, "unloaded LoRA adapter")
+          (true, true, "unloaded LoRA adapter")
         } else {
-          (true, "loaded rank=${r.m.lora_rank} scale=${r.m.lora_scale} pairs=${loaded}")
+          (true, true, "loaded rank=${r.m.lora_rank} scale=${r.m.lora_scale} pairs=${loaded}")
         }
       }
     }
   })
+  if changed && n.swap_dir != "" {
+    for s in 0..n.slots {
+      mg.xg_swap_remove(n.swap_path(s))
+    }
+  }
   if ok {
     n.open.with(fn(var l) {
       l = []
