@@ -1,0 +1,123 @@
+// llg_tools.xo: tool spec extraction and Lark grammar compilation tests.
+use std/json
+
+const LT_CLOSE = "</" + "tool_call>"
+
+fn lt_jv(s: Str) -> json.Value {
+  match json.parse_value(s) {
+    Ok(v) => v
+    Err(_) => fault("bad json")
+  }
+}
+
+fn lt_spec(name: Str, schema: Str) -> ToolSpec {
+  ToolSpec{name: name, schema: lt_jv(schema)}
+}
+
+fn lt_is_pass(a: SamplerAction) -> Bool {
+  match a {
+    SamplerAction.Pass => true
+    SamplerAction.Force(_) | SamplerAction.Ban(_) | SamplerAction.Allow(_) | SamplerAction.AllowMask(_) | SamplerAction.Stop(_) => false
+  }
+}
+
+test "extract_tool_specs openai anthropic and fallbacks" {
+  let oai = [lt_jv("{\"type\":\"function\",\"function\":{\"name\":\"get\",\"description\":\"d\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}")]
+  let specs = extract_tool_specs(oai)
+  expect(specs.len()) == 1
+  expect(specs[0].name) == "get"
+  expect(specs[0].schema.get("type")) == Some(json.Value.Str(s: "object"))
+
+  let ant = [lt_jv("{\"name\":\"a\",\"input_schema\":{\"type\":\"object\"}}")]
+  let s2 = extract_tool_specs(ant)
+  expect(s2.len()) == 1
+  expect(s2[0].name) == "a"
+
+  let ant2 = [lt_jv("{\"name\":\"b\",\"parameters\":{\"type\":\"object\"}}")]
+  let s3 = extract_tool_specs(ant2)
+  expect(s3.len()) == 1
+  expect(s3[0].name) == "b"
+  expect(s3[0].schema.get("type")) == Some(json.Value.Str(s: "object"))
+
+  let noname = [lt_jv("{\"type\":\"function\",\"function\":{\"parameters\":{}}}")]
+  expect(extract_tool_specs(noname).len()) == 0
+
+  let noschema = [lt_jv("{\"name\":\"c\"}")]
+  let s4 = extract_tool_specs(noschema)
+  expect(s4.len()) == 1
+  expect(s4[0].schema.get("additionalProperties")) == Some(json.Value.Bool(b: false))
+
+  expect(extract_tool_specs([]).len()) == 0
+}
+
+test "prop_type_str and lark_escape_str" {
+  expect(prop_type_str(lt_jv("{\"type\":\"STRING\"}"))) == "string"
+  expect(prop_type_str(lt_jv("{\"type\":[\"null\",\"integer\"]}"))) == "integer"
+  expect(prop_type_str(lt_jv("{\"type\":[\"null\"]}"))) == ""
+  expect(prop_type_str(lt_jv("{}"))) == ""
+  expect(lark_escape_str("plain")) == "\"plain\""
+  expect(lark_escape_str("a\"b").contains("\\\"")) == true
+}
+
+test "compile_qwen_tools_lark" {
+  let specs = [
+    lt_spec("get", "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}"),
+    lt_spec("put", "{\"type\":\"object\"}"),
+  ]
+  let g = compile_qwen_tools_lark(specs, LT_CLOSE)
+  expect(g.contains("start: /\\s*/ (call_0 | call_1) /\\s*/ " + LT_CLOSE)) == true
+  expect(g.contains("call_0: %json")) == true
+  expect(g.contains("\"const\":\"get\"")) == true
+  expect(g.contains("\"const\":\"put\"")) == true
+  expect(compile_qwen_tools_lark([], LT_CLOSE).contains("start: /\\s*/ () /\\s*/ ")) == true
+}
+
+test "compile_qwen_coder_tools_lark" {
+  let specs = [
+    lt_spec("get", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"},\"flag\":{\"type\":\"boolean\"}}}"),
+    lt_spec("noop", "{\"type\":\"object\",\"properties\":{}}"),
+  ]
+  let g = compile_qwen_coder_tools_lark(specs, LT_CLOSE)
+  expect(g.contains("fn_0: \"<function=get>\" (/\\s*/ fn_0_p)* /\\s*/ \"</function>\"")) == true
+  expect(g.contains("fn_0_p:")) == true
+  expect(g.contains("QC_INT")) == true
+  expect(g.contains("QC_BOOL")) == true
+  expect(g.contains("qc_val")) == true
+  expect(g.contains("fn_1: \"<function=noop>\" /\\s*/ \"</function>\"")) == true
+  expect(g.contains("fn_1_p:")) == false
+}
+
+test "compile_gemma4_tools_lark" {
+  let specs = [
+    lt_spec("search", "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"},\"b\":{\"type\":\"boolean\"}}}"),
+    lt_spec("noop", "{\"type\":\"object\",\"properties\":{}}"),
+  ]
+  let g = compile_gemma4_tools_lark(specs, GQ, G_CLOSE, true)
+  expect(g.contains("start: (gcall_0 | gcall_1) " + G_CLOSE)) == true
+  expect(g.contains("gcall_0: \"call:search{\" gcall_0_args? \"}\"")) == true
+  expect(g.contains("gcall_0_args: gcall_0_kv (\",\" gcall_0_kv)*")) == true
+  expect(g.contains("\"q:\" g4_str | \"n:\" G4_INT | \"b:\" G4_BOOL")) == true
+  expect(g.contains("g4_str: " + GQ + " G4_STR_BODY " + GQ)) == true
+  expect(g.contains("gcall_1: \"call:noop{")) == true
+  expect(g.contains("gcall_1_args:")) == false
+  let g2 = compile_gemma4_tools_lark(specs, GQ, G_CLOSE, false)
+  expect(g2.contains("g4_str: " + GQ + " g4_str_end")) == true
+  expect(g2.contains("g4_str_end[suffix=" + GQ + "]")) == true
+}
+
+test "tool_call_llg_plugin inert with zero matcher" {
+  let p = ToolCallLLGPlugin{
+    format: "gemma",
+    think_open_ids: [],
+    think_close_ids: [],
+    call_open_ids: [],
+    state: Mutex.new(ToolCallLLGState{matcher: 0, in_think: false, in_call: false, calls_constrained: 0, done: false}),
+  }
+  expect(p.name()) == "llg_tools"
+  expect(p.is_active()) == false
+  expect(lt_is_pass(p.initial_action())) == true
+  expect(lt_is_pass(p.on_token(5, [1, 2]))) == true
+  expect(lt_is_pass(p.on_forced([5], [1]))) == true
+  p.close()
+  expect(p.is_active()) == false
+}

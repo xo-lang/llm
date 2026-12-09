@@ -1,0 +1,272 @@
+// gemma_chat.xo: prompt building and reply parsing unit tests.
+use std/json
+
+const GQ = "<|\"|>"
+const G_OPEN = "<|tool_call>"
+const G_CLOSE = "<tool_call|>"
+
+fn gjv(s: Str) -> json.Value {
+  match json.parse_value(s) {
+    Ok(v) => v
+    Err(_) => fault("bad json")
+  }
+}
+
+fn gmsg(role: Str, content: json.Value) -> json.Value {
+  json.Value.Object(fields: [("role", json.Value.Str(s: role)), ("content", content)])
+}
+
+fn gtool_call(id: Str, name: Str, args: json.Value) -> json.Value {
+  json.Value.Object(fields: [
+    ("id", json.Value.Str(s: id)),
+    ("function", json.Value.Object(fields: [("name", json.Value.Str(s: name)), ("arguments", args)])),
+  ])
+}
+
+fn gtool_msg(id: Str, name: Str, content: Str) -> json.Value {
+  json.Value.Object(fields: [
+    ("role", json.Value.Str(s: "tool")),
+    ("tool_call_id", json.Value.Str(s: id)),
+    ("name", json.Value.Str(s: name)),
+    ("content", json.Value.Str(s: content)),
+  ])
+}
+
+test "truthy and jstr" {
+  expect(truthy(None)) == false
+  expect(truthy(Some(json.Value.Bool(b: true)))) == true
+  expect(truthy(Some(json.Value.Bool(b: false)))) == false
+  expect(truthy(Some(json.Value.Int(n: 0)))) == false
+  expect(truthy(Some(json.Value.Int(n: 1)))) == true
+  expect(truthy(Some(json.Value.Num(n: 0.0)))) == false
+  expect(truthy(Some(json.Value.Num(n: 0.5)))) == true
+  expect(truthy(Some(json.Value.Str(s: "")))) == false
+  expect(truthy(Some(json.Value.Str(s: "x")))) == true
+  expect(truthy(Some(json.Value.List(items: [])))) == false
+  expect(truthy(Some(json.Value.List(items: [json.Value.Int(n: 1)])))) == true
+  expect(truthy(Some(json.Value.Object(fields: [])))) == false
+  expect(truthy(Some(json.Value.Object(fields: [("a", json.Value.Int(n: 1))])))) == true
+  expect(truthy(Some(json.Value.Null))) == false
+  expect(jstr(Some(json.Value.Str(s: "hi")))) == "hi"
+  expect(jstr(Some(json.Value.Int(n: 3)))) == ""
+  expect(jstr(None)) == ""
+}
+
+test "sorted_fields and quoted_list and upper_type" {
+  let o = gjv("{\"b\":1,\"A\":2}")
+  let ks = sorted_fields(Some(o)).map(fn(e) { e.0 })
+  expect(ks) == ["A", "b"]
+  expect(sorted_fields(None).len()) == 0
+  expect(quoted_list(Some(json.Value.List(items: [json.Value.Str(s: "a"), json.Value.Str(s: "b")])))) == GQ + "a" + GQ + "," + GQ + "b" + GQ
+  expect(quoted_list(None)) == ""
+  expect(upper_type(gjv("{\"type\":\"string\"}"))) == "STRING"
+  expect(upper_type(gjv("{}"))) == ""
+}
+
+test "fmt_arg scalars containers and null" {
+  expect(fmt_arg(json.Value.Str(s: "a"), false)) == GQ + "a" + GQ
+  expect(fmt_arg(json.Value.Bool(b: true), false)) == "true"
+  expect(fmt_arg(json.Value.Bool(b: false), false)) == "false"
+  expect(fmt_arg(json.Value.Int(n: 5), false)) == "5"
+  expect(fmt_arg(json.Value.Num(n: 1.5), false)) == "1.5"
+  expect(fmt_arg(json.Value.Null, false)) == "None"
+  expect(fmt_arg(json.Value.List(items: [json.Value.Int(n: 1), json.Value.Bool(b: true)]), false)) == "[1,true]"
+  let o = gjv("{\"b\":1,\"a\":2}")
+  expect(fmt_arg(o, false)) == "{a:2,b:1}"
+  expect(fmt_arg(o, true)) == "{" + GQ + "a" + GQ + ":2," + GQ + "b" + GQ + ":1}"
+}
+
+test "fmt_items and fmt_params" {
+  let items = gjv("{\"type\":\"string\",\"required\":[\"a\"],\"description\":\"d\"}")
+  let fi = fmt_items(items)
+  expect(fi.contains("description:" + GQ + "d" + GQ)) == true
+  expect(fi.contains("required:[" + GQ + "a" + GQ + "]")) == true
+  expect(fi.contains("type:" + GQ + "STRING" + GQ)) == true
+  let li = gjv("{\"type\":[\"string\",\"null\"]}")
+  expect(fmt_items(li).contains("type:[" + GQ + "STRING" + GQ + "," + GQ + "NULL" + GQ + "]")) == true
+  let ni = gjv("{\"a\":null,\"b\":1}")
+  expect(fmt_items(ni)) == "b:1"
+  let props = gjv("{\"q\":{\"type\":\"string\",\"enum\":[\"a\",\"b\"],\"nullable\":true}}")
+  let fp = fmt_params(props, false)
+  expect(fp.contains("q:{")) == true
+  expect(fp.contains("enum:[" + GQ + "a" + GQ + "," + GQ + "b" + GQ + "]")) == true
+  expect(fp.contains("nullable:true")) == true
+  expect(fp.contains("type:" + GQ + "STRING" + GQ)) == true
+  let filt = gjv("{\"description\":\"x\",\"type\":\"string\",\"properties\":{},\"required\":[],\"nullable\":false,\"keep\":1}")
+  expect(fmt_params(filt, true)) == "keep:{type:" + GQ + GQ + "}"
+  let nested = gjv("{\"o\":{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"integer\"}},\"required\":[\"k\"]}}")
+  let fnp = fmt_params(nested, false)
+  expect(fnp.contains("properties:{k:{")) == true
+  expect(fnp.contains("required:[" + GQ + "k" + GQ + "]")) == true
+  let arr = gjv("{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}")
+  expect(fmt_params(arr, false).contains("items:{type:" + GQ + "STRING" + GQ + "}")) == true
+}
+
+test "fmt_declaration" {
+  let t = gjv("{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"city name\"}},\"required\":[\"city\"]}}}")
+  let d = fmt_declaration(t)
+  expect(d.starts_with("declaration:get_weather{description:" + GQ + "Get weather" + GQ)) == true
+  expect(d.contains("parameters:{properties:{city:{description:" + GQ + "city name" + GQ + ",type:" + GQ + "STRING" + GQ + "}}")) == true
+  expect(d.contains("required:[" + GQ + "city" + GQ + "]")) == true
+  expect(d.contains("type:" + GQ + "OBJECT" + GQ)) == true
+  expect(d.ends_with("}}")) == true
+  let bare = gjv("{\"function\":{\"name\":\"f\"}}")
+  expect(fmt_declaration(bare)) == "declaration:f{description:" + GQ + GQ + "}"
+}
+
+test "strip_thinking content_of role_of tool_response" {
+  expect(strip_thinking("a<|channel>think<channel|>b")) == "ab"
+  expect(strip_thinking("  plain  ")) == "plain"
+  expect(strip_thinking("<|channel>x<channel|>")) == ""
+  let smsg = gmsg("user", json.Value.Str(s: "  hi  "))
+  expect(content_of(smsg, false)) == "hi"
+  expect(content_of(smsg, true)) == "hi"
+  let parts = json.Value.List(items: [
+    json.Value.Object(fields: [("type", json.Value.Str(s: "text")), ("text", json.Value.Str(s: " a "))]),
+    json.Value.Object(fields: [("type", json.Value.Str(s: "image"))]),
+  ])
+  expect(content_of(gmsg("user", parts), false)) == "a"
+  expect(content_of(gmsg("user", json.Value.Null), false)) == ""
+  expect(role_of(gmsg("assistant", json.Value.Null))) == "assistant"
+  expect(role_of(json.Value.Object(fields: []))) == ""
+  expect(tool_response("f", "x")) == "<|tool_response>response:f{value:" + GQ + "x" + GQ + "}<tool_response|>"
+}
+
+test "gemma_prompt simple user and empty" {
+  let msgs = [gmsg("user", json.Value.Str(s: "hi"))]
+  expect(gemma_prompt(msgs, [], false)) == "<bos><|turn>user\nhi<turn|>\n<|turn>model\n"
+  expect(gemma_prompt([], [], false)) == "<bos><|turn>model\n"
+}
+
+test "gemma_prompt system thinking and tools" {
+  let sys = gmsg("system", json.Value.Str(s: " Be brief "))
+  let u = gmsg("user", json.Value.Str(s: "hi"))
+  let p1 = gemma_prompt([sys, u], [], false)
+  expect(p1.starts_with("<bos><|turn>system\nBe brief<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n")) == true
+  let p2 = gemma_prompt([u], [], true)
+  expect(p2.starts_with("<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n")) == true
+  let dev = gmsg("developer", json.Value.List(items: [json.Value.Object(fields: [("text", json.Value.Str(s: " rule "))])]))
+  let p3 = gemma_prompt([dev, u], [], false)
+  expect(p3.contains("<|turn>system\nrule <turn|>")) == true
+  let t = gjv("{\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}")
+  let p4 = gemma_prompt([u], [t], false)
+  expect(p4.contains("<|tool>declaration:f{")) == true
+  expect(p4.contains("<tool|><turn|>")) == true
+}
+
+test "gemma_prompt tool call round trip" {
+  let a = json.Value.Object(fields: [
+    ("role", json.Value.Str(s: "assistant")),
+    ("tool_calls", json.Value.List(items: [gtool_call("c1", "get_weather", gjv("{\"city\":\"Paris\"}"))])),
+  ])
+  let r = gtool_msg("c1", "get_weather", "sunny")
+  let a2 = gmsg("assistant", json.Value.Str(s: "It is sunny."))
+  let p = gemma_prompt([a, r, a2], [], false)
+  expect(p.contains("<|turn>model\n" + G_OPEN + "call:get_weather{city:" + GQ + "Paris" + GQ + "}" + G_CLOSE)) == true
+  expect(p.contains(tool_response("get_weather", "sunny"))) == true
+  expect(p.ends_with("It is sunny.<turn|>\n<|turn>model\n")) == true
+}
+
+test "gemma_prompt tool reply by name and unknown and string args" {
+  let a = json.Value.Object(fields: [
+    ("role", json.Value.Str(s: "assistant")),
+    ("tool_calls", json.Value.List(items: [gtool_call("x", "f", json.Value.Str(s: GQ + "raw" + GQ))])),
+  ])
+  let r = gtool_msg("other", "helper", "body")
+  let p = gemma_prompt([a, r], [], false)
+  expect(p.contains("call:f{" + GQ + "raw" + GQ + "}" + G_CLOSE)) == true
+  expect(p.contains(tool_response("helper", "body"))) == true
+  let a2 = json.Value.Object(fields: [
+    ("role", json.Value.Str(s: "assistant")),
+    ("tool_calls", json.Value.List(items: [gtool_call("z", "g", json.Value.Object(fields: []))])),
+  ])
+  let r2 = json.Value.Object(fields: [
+    ("role", json.Value.Str(s: "tool")),
+    ("tool_call_id", json.Value.Str(s: "nope")),
+    ("content", json.Value.List(items: [json.Value.Object(fields: [("type", json.Value.Str(s: "text")), ("text", json.Value.Str(s: "nb"))])])),
+  ])
+  let p2 = gemma_prompt([a2, r2], [], false)
+  expect(p2.contains(tool_response("unknown", "nb"))) == true
+}
+
+test "gemma_prompt unanswered call and consecutive assistant" {
+  let a = json.Value.Object(fields: [
+    ("role", json.Value.Str(s: "assistant")),
+    ("tool_calls", json.Value.List(items: [gtool_call("c", "f", json.Value.Object(fields: []))])),
+  ])
+  let p = gemma_prompt([a], [], false)
+  expect(p.ends_with(G_OPEN + "call:f{}" + G_CLOSE + "<|tool_response>")) == true
+  let a1 = gmsg("assistant", json.Value.Str(s: "one"))
+  let a2 = gmsg("assistant", json.Value.Str(s: "two"))
+  let p2 = gemma_prompt([a1, a2], [], false)
+  expect(p2) == "<bos><|turn>model\none<turn|>\ntwo<turn|>\n<|turn>model\n"
+}
+
+test "parse_value_at scalars" {
+  let (v1, n1) = parse_value_at(GQ + "hi" + GQ + "x", 0)
+  expect(v1) == json.Value.Str(s: "hi")
+  expect(n1) == 12
+  let (v2, _) = parse_value_at(GQ + "unclosed", 0)
+  expect(v2) == json.Value.Str(s: "unclosed")
+  expect(parse_value_at("true", 0).0) == json.Value.Bool(b: true)
+  expect(parse_value_at("false", 0).0) == json.Value.Bool(b: false)
+  expect(parse_value_at("null", 0).0) == json.Value.Null
+  expect(parse_value_at("None", 0).0) == json.Value.Null
+  expect(parse_value_at("42", 0).0) == json.Value.Int(n: 42)
+  expect(parse_value_at("1.5", 0).0) == json.Value.Num(n: 1.5)
+  expect(parse_value_at("word", 0).0) == json.Value.Str(s: "word")
+  let (v3, n3) = parse_value_at("", 0)
+  expect(v3) == json.Value.Null
+  expect(n3) == 0
+}
+
+test "parse_value_at object and array" {
+  let (v, _) = parse_value_at("{a:1,b:" + GQ + "x" + GQ + "}", 0)
+  match v {
+    json.Value.Object(fs) => {
+      expect(fs.len()) == 2
+      expect(fs[0].0) == "a"
+      expect(fs[0].1) == json.Value.Int(n: 1)
+      expect(fs[1].1) == json.Value.Str(s: "x")
+    }
+    _ => fault("want object")
+  }
+  let (v2, _) = parse_value_at("[1," + GQ + "y" + GQ + ",true]", 0)
+  match v2 {
+    json.Value.List(xs) => {
+      expect(xs.len()) == 3
+      expect(xs[1]) == json.Value.Str(s: "y")
+      expect(xs[2]) == json.Value.Bool(b: true)
+    }
+    _ => fault("want list")
+  }
+  let (v3, _) = parse_value_at("{inner:{k:true}}", 0)
+  match v3 {
+    json.Value.Object(fs) => {
+      match fs[0].1 {
+        json.Value.Object(inner) => expect(inner[0].1) == json.Value.Bool(b: true)
+        _ => fault("want nested")
+      }
+    }
+    _ => fault("want object")
+  }
+}
+
+test "parse_reply text calls and thinking" {
+  let raw = "ok " + G_OPEN + "call:get_weather{city:" + GQ + "Paris" + GQ + "}" + G_CLOSE + " done"
+  let r = parse_reply(raw)
+  expect(r.text) == "ok  done"
+  expect(r.calls.len()) == 1
+  expect(r.calls[0].name) == "get_weather"
+  expect(r.calls[0].args.get("city")) == Some(json.Value.Str(s: "Paris"))
+  let r2 = parse_reply("<|channel>hmm<channel|>final")
+  expect(r2.text) == "final"
+  expect(r2.calls.len()) == 0
+  let r3 = parse_reply("x " + G_OPEN + "call:f{a:1}")
+  expect(r3.calls.len()) == 1
+  expect(r3.calls[0].args.get("a")) == Some(json.Value.Int(n: 1))
+  let r4 = parse_reply(G_OPEN + "call:f" + G_CLOSE)
+  expect(r4.calls.len()) == 0
+  let r5 = parse_reply("a<|tool_response>b")
+  expect(r5.text) == "ab"
+}
