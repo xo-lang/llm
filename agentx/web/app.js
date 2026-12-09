@@ -227,17 +227,47 @@ function updateTokenPill(s) {
   tp.textContent = `${fmtTokens(s.input_tokens)} in · ${fmtTokens(s.output_tokens)} out tok`;
 }
 
+const THINK_ICONS = ['⋆', '✴', '✺', '✻'];
+const THINK_WORDS = [
+  'Accomplishing', 'Architecting', 'Brewing', 'Calculating', 'Cerebrating',
+  'Cogitating', 'Combobulating', 'Composing', 'Concocting', 'Contemplating',
+  'Crafting', 'Crystallizing', 'Deciphering', 'Deliberating', 'Elucidating',
+  'Envisioning', 'Fermenting', 'Flambéing', 'Forging', 'Harmonizing',
+  'Hyperspacing', 'Ideating', 'Incubating', 'Manifesting', 'Marinating',
+  'Metamorphosing', 'Mulling', 'Noodling', 'Orchestrating', 'Percolating',
+  'Pondering', 'Processing', 'Quantumizing', 'Reticulating', 'Ruminating',
+  'Scheming', 'Simmering', 'Spelunking', 'Spinning', 'Synthesizing',
+  'Thinking', 'Tinkering', 'Transmuting', 'Unfurling', 'Vibing',
+  'Warping', 'Whirring', 'Wrangling', 'Zesting', 'Zigzagging',
+];
+let thinkTimer = null;
+
 function showThinking() {
   hideThinking();
+  const word = THINK_WORDS[Math.floor(Math.random() * THINK_WORDS.length)];
+  const started = Date.now();
+  let frame = 0;
   const d = document.createElement('div');
   d.className = 'pending-think';
-  d.innerHTML = '<span class="thinking-spin">✳</span><span>Thinking…</span>';
+  const renderFrame = () => {
+    const icon = THINK_ICONS[frame % THINK_ICONS.length];
+    const secs = Math.floor((Date.now() - started) / 1000);
+    const meta = secs >= 1 ? ` <span style="color:var(--muted)">(${secs}s)</span>` : '';
+    d.innerHTML = `<span class="shimmer-text">${icon} ${esc(word)}...</span>${meta}`;
+    frame++;
+  };
+  renderFrame();
   el('chat').appendChild(d);
   state.thinkEl = d;
+  thinkTimer = setInterval(renderFrame, 250);
   el('chat').scrollTop = el('chat').scrollHeight;
 }
 
 function hideThinking() {
+  if (thinkTimer) {
+    clearInterval(thinkTimer);
+    thinkTimer = null;
+  }
   if (state.thinkEl && state.thinkEl.parentNode) {
     state.thinkEl.parentNode.removeChild(state.thinkEl);
   }

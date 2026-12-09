@@ -363,15 +363,18 @@ struct TuiState {
   rows: Int
   cols: Int
   status_line: Str
+  activity_line: Str
+  tip_line: Str
   approval_prompt: Str
   editor: LineEditor
   active: Bool
   footer_drawn: Bool
+  cursor_from_top: Int
 }
 
-/// Thread-safe inline bottom-following TUI renderer: the 4-row bordered composer
-/// block sits immediately below the banner/transcript and moves downward with
-/// each emitted line until it naturally anchors at the bottom of the terminal.
+/// Thread-safe inline bottom-following TUI renderer: the bordered composer
+/// block (plus optional animated spinner & tip rows while busy) sits directly
+/// below the banner/transcript and moves smoothly downward until anchored.
 pub struct TuiScreen {
   mu: Mutex[TuiState]
 }
@@ -384,24 +387,41 @@ pub fn new_tui_screen(rows: Int, cols: Int, initial_status: Str) -> TuiScreen {
       rows: r,
       cols: c,
       status_line: initial_status,
+      activity_line: "",
+      tip_line: "",
       approval_prompt: "",
       editor: LineEditor{},
       active: false,
       footer_drawn: false,
+      cursor_from_top: 1,
     }),
   }
 }
 
-/// Build the ANSI sequence that paints the 4-row inline composer block at the
-/// current cursor row (Line 0: top border, Line 1: prompt + input, Line 2:
-/// bottom border, Line 3: status bar) and leaves the cursor on Line 1 at the
-/// user's typing column.
+/// Return how many lines sit above the resting composer cursor line for `st`.
+pub fn footer_cursor_offset(st: TuiState) -> Int {
+  if st.activity_line != "" {
+    if st.tip_line != "" { 4 } else { 3 }
+  } else {
+    1
+  }
+}
+
+/// Build the ANSI sequence that paints the optional animated spinner/tip rows
+/// plus the 4-row inline composer block and leaves the cursor on the input row.
 pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
   let rule = repeat_str("─", st.cols)
   var sb = StrBuilder.new()
-  // Line 0: top divider
+  if st.activity_line != "" {
+    sb.write("\r\x1b[2K\r\n")
+    sb.write("\r\x1b[2K${st.activity_line}\r\n")
+    if st.tip_line != "" {
+      sb.write("\r\x1b[2K${st.tip_line}\r\n")
+    }
+  }
+  // Top divider
   sb.write("\r\x1b[2K${pal.muted}${rule}${pal.reset}\r\n")
-  // Line 1: inline approval prompt OR composer prompt + text (or dim placeholder)
+  // Inline approval prompt OR composer prompt + text (or dim placeholder)
   sb.write("\r\x1b[2K")
   var col = 1
   if st.approval_prompt != "" {
@@ -409,7 +429,7 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
     sb.write("${pal.warn}${pal.bold}${ap_txt}${pal.reset}")
     col = if st.cols > 2 { st.cols - 1 } else { 1 }
   } else {
-    let prefix_vis_len = 3 // "❯ " plus 1 leading space = " ❯ "
+    let prefix_vis_len = 3 // " ❯ "
     let max_vis = if st.cols > prefix_vis_len + 2 { st.cols - prefix_vis_len - 1 } else { 16 }
     if st.editor.buf.is_empty() {
       let ph = utf8_clip_cols("Try \"inspect tests\" or type a prompt...", max_vis)
@@ -430,12 +450,12 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
     }
   }
   sb.write("\r\n")
-  // Line 2: bottom divider
+  // Bottom divider
   sb.write("\r\x1b[2K${pal.muted}${rule}${pal.reset}\r\n")
-  // Line 3: status bar (no trailing newline so cursor stays inside the 4-row block)
+  // Status bar (no trailing newline so cursor stays inside the block)
   let stat_vis = utf8_clip_cols(st.status_line, st.cols - 4)
   sb.write("\r\x1b[2K ${pal.warn}▸▸${pal.reset} ${pal.muted}${stat_vis}${pal.reset}")
-  // Move cursor back up 2 lines (from Line 3 -> Line 1) and across to `col`.
+  // Move cursor back up 2 lines (from status row -> input row) and across to `col`.
   sb.write("\x1b[2A\r")
   if col > 1 {
     sb.write("\x1b[${col - 1}C")
@@ -443,10 +463,15 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
   sb.freeze()
 }
 
-/// Erase the previously drawn 4-row composer block (cursor is on Line 1 -> up 1
-/// line to Line 0, column 1, clear to end of display).
+/// Erase the previously drawn footer block (moves up `st.cursor_from_top` rows
+/// to the top of the footer block and clears to end of display).
 fn erase_footer_ansi(st: TuiState) -> Str {
-  if st.footer_drawn { "\x1b[1A\r\x1b[J" } else { "" }
+  if !st.footer_drawn { return "" }
+  if st.cursor_from_top > 0 {
+    "\x1b[${st.cursor_from_top}A\r\x1b[J"
+  } else {
+    "\r\x1b[J"
+  }
 }
 
 pub fn (tui: TuiScreen) start(io: Stdio, pal: CliPalette, banner: Str = "") uses (stdio, sync) {
@@ -464,6 +489,7 @@ pub fn (tui: TuiScreen) start(io: Stdio, pal: CliPalette, banner: Str = "") uses
     sb.write(build_footer_ansi(st, pal))
     sb.write("\x1b[?25h")
     st.footer_drawn = true
+    st.cursor_from_top = footer_cursor_offset(st)
     sb.freeze()
   })
   let _ = io.write(seq.bytes()).ignore_err("tui start")
@@ -500,6 +526,7 @@ pub fn (tui: TuiScreen) println(io: Stdio, pal: CliPalette, text: Str) uses (std
     sb.write(build_footer_ansi(st, pal))
     sb.write("\x1b[?25h")
     st.footer_drawn = true
+    st.cursor_from_top = footer_cursor_offset(st)
     sb.freeze()
   })
   let _ = io.write(seq.bytes()).ignore_err("tui println")
@@ -511,6 +538,7 @@ pub fn (tui: TuiScreen) set_status(io: Stdio, pal: CliPalette, status: Str) uses
     if !st.active { return "" }
     let out = "\x1b[?25l" + erase_footer_ansi(st) + build_footer_ansi(st, pal) + "\x1b[?25h"
     st.footer_drawn = true
+    st.cursor_from_top = footer_cursor_offset(st)
     out
   })
   if seq != "" {
@@ -518,12 +546,32 @@ pub fn (tui: TuiScreen) set_status(io: Stdio, pal: CliPalette, status: Str) uses
   }
 }
 
+/// Update the live animated spinner & tip rows directly above the composer.
+/// Pass empty strings to hide the activity block cleanly when idle.
+pub fn (tui: TuiScreen) set_activity(io: Stdio, pal: CliPalette, activity: Str, tip: Str) uses (stdio, sync) {
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    let erase = erase_footer_ansi(st)
+    st.activity_line = activity
+    st.tip_line = tip
+    if !st.active { return "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
+    st.footer_drawn = true
+    st.cursor_from_top = footer_cursor_offset(st)
+    out
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui activity")
+  }
+}
+
 pub fn (tui: TuiScreen) set_approval_prompt(io: Stdio, pal: CliPalette, prompt: Str) uses (stdio, sync) {
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    let erase = erase_footer_ansi(st)
     st.approval_prompt = prompt
     if !st.active { return "" }
-    let out = "\x1b[?25l" + erase_footer_ansi(st) + build_footer_ansi(st, pal) + "\x1b[?25h"
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
     st.footer_drawn = true
+    st.cursor_from_top = footer_cursor_offset(st)
     out
   })
   if seq != "" {
@@ -533,10 +581,12 @@ pub fn (tui: TuiScreen) set_approval_prompt(io: Stdio, pal: CliPalette, prompt: 
 
 pub fn (tui: TuiScreen) apply_key(io: Stdio, pal: CliPalette, k: KeyEvent) -> Str? uses (stdio, sync) {
   let (submitted, seq) = tui.mu.with(fn(var st: TuiState) -> (Str?, Str) {
+    let erase = erase_footer_ansi(st)
     let sub = st.editor.handle_key(k)
     let out = if st.active {
-      let s = "\x1b[?25l" + erase_footer_ansi(st) + build_footer_ansi(st, pal) + "\x1b[?25h"
+      let s = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
       st.footer_drawn = true
+      st.cursor_from_top = footer_cursor_offset(st)
       s
     } else {
       ""
@@ -555,10 +605,12 @@ pub fn (tui: TuiScreen) editor_is_empty() -> Bool uses sync {
 
 pub fn (tui: TuiScreen) clear_editor(io: Stdio, pal: CliPalette) uses (stdio, sync) {
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    let erase = erase_footer_ansi(st)
     st.editor.clear()
     if !st.active { return "" }
-    let out = "\x1b[?25l" + erase_footer_ansi(st) + build_footer_ansi(st, pal) + "\x1b[?25h"
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
     st.footer_drawn = true
+    st.cursor_from_top = footer_cursor_offset(st)
     out
   })
   if seq != "" {
