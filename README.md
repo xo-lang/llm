@@ -5,7 +5,7 @@ The end-to-end pure-[Xo](https://github.com/xo-lang/xo) LLM stack (**zero Python
 ## What’s in this repository
 
 1. **Inference, Training & Fusion Engines (`engine/`)**
-   - **macOS (Apple Silicon) via Metal (`engine/metal/`):** Metal Shading Language kernels built in Xo and compiled on startup; reads 4-bit/8-bit MLX safetensors in place with continuous batched decode (`Q4Slot` + `Q4.step_many`), MTP speculative decoding, dynamic LoRA hot-loading, **native LoRA/GRPO training (`4.6×` faster than Python `mlx_lm` at `7.7×` less dirty GPU RAM)**, and single-pass 64-byte-aligned GPU LoRA fusion (`bin/metal fuse-lora`).
+   - **macOS (Apple Silicon) via Metal (`engine/metal/`):** Metal Shading Language kernels built in Xo and compiled on startup; reads 4-bit/8-bit MLX safetensors in place with continuous batched decode (`Q4Slot` + `Q4.step_many`, `418.5 agg tok/s` at `B=8`), native MTP speculative decoding (`1.76×`), opt-in NVFP4 4-bit KV cache (`3.56×` less KV RAM), dynamic LoRA hot-loading, **native LoRA/GRPO/SAPO training (beating Apple's M5 NAX `mlx==0.32.5` by `1.38×` at `T=2048` and `1.04×–1.12×` at `T=512` with `6×–10.5×` smaller dirty RAM footprint)**, and pipelined single-pass 64-byte-aligned GPU LoRA fusion (`bin/metal fuse-lora`: **`19.7s` vs. `58.0s`** for `mlx_lm.fuse`).
    - **Windows & Linux via Vulkan (`engine/vulkan/`):** zero-SDK Vulkan 1.1+ compute backend (loads `vulkan-1.dll` / `libvulkan.so.1` dynamically) with embedded SPIR-V shaders, DP4A `Q8_1` quantized kernels, FP16 KV cache / Flash Attention 2, GGUF (`Q4_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`) and safetensors loading, and dynamic LoRA hot-loading.
    - **Shared API Server, Tokenizers & Constrained Decoding (`engine/chat/`, `serve/`):** OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) HTTP server, chat templates, tool-call parsers, sampler plugins, optional LLGuidance grammar constraining, and `serve/proxy/` for `llama.cpp`.
 2. **Coding-Agent Harness & Daemon (`agent/`)**
@@ -235,14 +235,14 @@ and zero `mlx_lm` required.
 
 ### Head-to-Head on Apple Silicon (`Qwen4-35B-A3B-MLX-4bit`, `r=32`, 40 layers, 256 experts, 504 LoRA tensors, Apple M5 Ultra)
 
-| Benchmark | Python / `mlx_lm` *(optimized w/ chunkwise WY)* | Pure-Xo Native Metal (`bin/metal`) | Advantage |
+| Benchmark | Python `mlx==0.32.5` + `mlx_lm` *(M5 NAX BF16, chunkwise WY)* | Pure-Xo Native Metal (`bin/metal`, `--bf16-ckpt 1 --fast-sft 1`) | Advantage |
 | --- | --- | --- | --- |
-| **Warm SFT step (`T=512`)** | `10,043 ms` (`10.04s`) | **`2,188 ms` (`2.19s`)** | **`4.6×` faster** |
-| **GPU memory (`T=512`)** | `36.01 GB` peak | **`~4.7 GB` dirty** | **`7.7×` less dirty RAM** |
-| **Gradient parity (504 LoRA tensors)** | `gnorm=5.7765` (BF16 acts) | **`gnorm=5.801` (F32 acts)** | **`0.42%` parity** |
-| **35B GRPO run (`8–10` steps, 2 epochs)** | `12.3 min` (`8` steps, `38.8 GB` peak) | **`1.2 min` (`70.4s`, `10` steps, `22.7 GB` peak)** | **`~10×` faster** |
-| **35B LoRA fuse + 64-byte align (7 shards)** | `~3–5 min` (`mlx_lm.fuse` + separate align) | **`67–94s`** (single pass `fuse-lora`) | **`~2–3×` faster** |
-| **Standalone fused speed (`q4bench` / `q4batch`)** | — | **`2,151 tok/s` `pp512` \| `134 tok/s` `B=1` \| `281.4 agg tok/s` `B=4`** | **`2.09×` batched decode** |
+| **Warm SFT step (`T=512`)** | `760–822 ms` *(cold st-1: `8.2–11.8s`)* | **`732 ms`** *(`11.38s` total 8-step wall vs. `30.84s`)* | **`1.04×–1.12×` faster/step** (`2.71×` end-to-end) |
+| **Warm SFT step (`T=2048` / `~1,850` tok)** | `2,982 ms` *(3-rd median; cold st-1: `10.8–16.9s`)* | **`2,167 ms`** *(`2,034–2,264 ms`)* | **`1.38×` faster/step** |
+| **Process dirty footprint (`T=512` / `T=2048`)** | `38.0–38.8 GB` / `44.5 GB` *(MLX peak: `34.0` / `36.2 GB`)* | **`3.62 GB` / `7.42 GB`** *(above `21.4 GB` mmap; `21.7–25.3 GB` wired)* | **`~1.5×–1.8×` less total peak RAM** (`6×–10.5×` smaller dirty footprint) |
+| **Gradient parity (504 LoRA tensors, `T=128` / `T=512`)** | `gnorm=1.5866` / `0.8152` (BF16) | **`gnorm=1.599` / `0.803` (FP32)** | **`0.78%` / `1.50%` parity** |
+| **35B LoRA fuse + 64-byte align (`252` Q8 tensors, 7 shards)** | `58.0s` (`36.27 GB` footprint, unaligned) | **`19.7s`** (`1.46–1.72 GB` footprint, **64-byte aligned**) | **`2.95×` faster**, **`21.5×` less peak RAM** |
+| **Standalone fused speed (`q4bench` / `q4batch`)** | — | **`3,141–3,229 tok/s` `pp512` \| `136 tok/s` `B=1` \| `418.5 agg tok/s` `B=8`** | **`3.07×` batched decode** (+ `1.76×` MTP) |
 | **Full 98-task 5-suite + SWE-20 eval (`64K` ctx)** | — | **`11.8–12.25 min`** (`Q4Slot` + `B=4` batched decode, `24–26 GB` peak) | **`2.80×–2.90×` vs serial (`34.3 min`)** |
 
 **Why pure Xo + Metal outperforms Python `mlx_lm` on Apple Silicon:**
