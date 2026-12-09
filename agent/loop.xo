@@ -65,6 +65,41 @@ pub fn fill_missing_tool_results(
   }
 }
 
+/// Build a concise, KV-cache-stable static workspace + MCP header injected once into
+/// `dyn_sys` so the agent uses clean workspace-relative paths and knows connected MCP tools.
+pub fn build_workspace_context_header(workspace: Str, mcp_tools: List[McpTool]) -> Str {
+  var parts: List[Str] = []
+  if workspace.trim() != "" {
+    parts.push("Workspace root: `${workspace}` — pass paths relative to this workspace root (e.g., `foo.xo`, not the workspace folder prefix again).")
+  }
+  if !mcp_tools.is_empty() {
+    var names: List[Str] = []
+    for t in mcp_tools {
+      names.push(t.full_name)
+    }
+    parts.push("Connected MCP tools: ${names.join(", ")} (use these for structured language/compiler queries when applicable).")
+  }
+  parts.join("\n")
+}
+
+/// Return true when a multi-call tool batch consists solely of read-only, policy-allowed
+/// `Read`/`Grep`/`Glob` calls that can safely execute in parallel inside a `scope`.
+pub fn is_parallel_readonly_batch(calls: List[ToolUse], pol: Policy, read_only: Bool) -> Bool {
+  if calls.len() < 2 {
+    return false
+  }
+  for c in calls {
+    if c.name != "Read" && c.name != "Grep" && c.name != "Glob" {
+      return false
+    }
+    let (dec, _) = evaluate_policy(pol, read_only, c.name, c.input)
+    if dec != "allow" {
+      return false
+    }
+  }
+  true
+}
+
 /// Replace a session's message history with a single semantic compaction handoff message.
 pub fn apply_semantic_compaction(var s: Session, summary: Str) {
   let handoff = "[SESSION COMPACTION SUMMARY]\n${summary.trim()}\n[/SESSION COMPACTION SUMMARY]\n\nContinue from this verified state."
@@ -277,6 +312,11 @@ pub fn run_session_turn(
 
   // Keep `dyn_sys` 100% static across turns for KV-cache prefix reuse!
   var dyn_sys = s.system_extra
+  let canon_ws = canonicalize_path_with_ancestors(os.fs, s.workspace)
+  let ws_hdr = build_workspace_context_header(canon_ws, mcp.tools)
+  if ws_hdr != "" {
+    dyn_sys = if dyn_sys == "" { ws_hdr } else { dyn_sys + "\n\n" + ws_hdr }
+  }
   let rules_txt = load_project_rules(os.fs, s.workspace)
   if rules_txt != "" {
     dyn_sys = if dyn_sys == "" { rules_txt } else { dyn_sys + "\n\n" + rules_txt }
@@ -504,6 +544,49 @@ pub fn run_session_turn(
 
     var results: List[json.Value] = []
     var batch_abort_reason = ""
+    // Fast path: execute pure read-only batches (Read/Grep/Glob) in parallel while
+    // preserving exact tool_use_id order, LoopGuard tracking, and tracked_files updates.
+    if !s.cancel_flag.get() && is_parallel_readonly_batch(reply.calls, pol, s.read_only) {
+      let par_outs: Mutex[Map[Int, Str]] = Mutex.new({})
+      for c in reply.calls {
+        s.tool_calls = s.tool_calls + 1
+        st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_str(c.input.encode(), 200)}")
+      }
+      scope p {
+        for (idx, c) in reply.calls.indexed() {
+          p.spawn(fn() {
+            let out_i = match c.name {
+              "Read" => exec_read(os.fs, s.workspace, c.input, cfg.read_max_lines, cfg.read_max_bytes)
+              "Grep" => exec_grep(os.fs, s.workspace, c.input, cfg.grep_max_bytes)
+              _ => exec_glob(os.fs, s.workspace, c.input)
+            }
+            par_outs.with(fn(var m: Map[Int, Str]) {
+              m.put(idx, out_i)
+              0
+            })
+          })
+        }
+      }
+      for (idx, c) in reply.calls.indexed() {
+        var out_txt = par_outs.with(fn(m: Map[Int, Str]) -> Str { m.get(idx) ?? "error: parallel read missing result" })
+        var lg = s.loop_guard
+        let call_ok = !out_txt.starts_with("error")
+        let warn = lg.observe_result(c.name, c.input, call_ok)
+        s.loop_guard = lg
+        if warn != "" {
+          out_txt = if lg.consecutive_dups >= 2 { warn.trim() } else { out_txt + warn }
+          if lg.consecutive_dups >= 2 {
+            escalated_next = true
+          }
+          st.push_event(os.clock, sid, "loop_warning", s.turns, "Duplicate ${c.name} call intercepted (streak=${lg.consecutive_dups})")
+        }
+        st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_str(out_txt, 240)}")
+        results.push(make_tool_result_block(c.id, out_txt, is_tool_error_output(c.name, out_txt)))
+      }
+      s.messages.push(ChatMsg{role: "user", content: jlist(results)})
+      let _ = st.save_session_preserving_events(sid, s)
+      continue
+    }
     for c in reply.calls {
       if s.cancel_flag.get() {
         was_canceled = true

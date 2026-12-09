@@ -387,6 +387,7 @@ pub fn (p: ThinkingBudgetPlugin) on_token(_tok: Int, all_out: List[Int]) -> Samp
 
 struct RepeatBreakerState {
   in_think: Bool
+  in_tool_call: Bool = false
   think_rescued: Bool
   bans_used: Int
   done: Bool
@@ -395,8 +396,10 @@ struct RepeatBreakerState {
 /// Detects degenerate n-gram repetition loops mid-generation.
 /// - Inside a thinking block: forces closing tag once so the model exits the
 ///   thinking loop and still produces its answer or tool call.
-/// - Outside thinking: bans the next repeating token (up to `max_bans` times)
-///   via logit masking; stops cleanly if repetition persists.
+/// - Inside a tool call (`<tool_call>...</tool_call>`): bypassed so repetitive
+///   structured code/test payloads in Write/Edit/Bash are never truncated.
+/// - Outside thinking & tool calls: bans the next repeating token (up to
+///   `max_bans` times) via logit masking; stops cleanly if repetition persists.
 pub struct RepeatBreakerPlugin {
   min_len: Int
   min_period: Int
@@ -406,6 +409,8 @@ pub struct RepeatBreakerPlugin {
   open_ids: List[Int]
   close_ids: List[Int]
   force_ids: List[Int]
+  tc_open_ids: List[Int] = []
+  tc_close_ids: List[Int] = []
   state: Mutex[RepeatBreakerState]
 }
 
@@ -420,6 +425,10 @@ pub fn new_repeat_breaker_plugin(
   max_bans: Int = 3,
 ) -> RepeatBreakerPlugin {
   let (open_ids, close_ids, force_ids, in_think) = detect_think_markers(model_id, tk, prompt)
+  let tc_open_s = if model_id.contains("gemma") || prompt.contains("<|tool_call>") { "<|tool_call>" } else { "<tool_call>" }
+  let tc_close_s = if model_id.contains("gemma") || prompt.contains("<|tool_call>") { "<tool_call|>" } else { "</tool_call>" }
+  let tc_open_ids = tk.encode(tc_open_s)
+  let tc_close_ids = tk.encode(tc_close_s)
   RepeatBreakerPlugin{
     min_len: min_len,
     min_period: min_period,
@@ -429,7 +438,9 @@ pub fn new_repeat_breaker_plugin(
     open_ids: open_ids,
     close_ids: close_ids,
     force_ids: force_ids,
-    state: Mutex.new(RepeatBreakerState{in_think: in_think, think_rescued: false, bans_used: 0, done: false}),
+    tc_open_ids: tc_open_ids,
+    tc_close_ids: tc_close_ids,
+    state: Mutex.new(RepeatBreakerState{in_think: in_think, in_tool_call: false, think_rescued: false, bans_used: 0, done: false}),
   }
 }
 
@@ -473,6 +484,14 @@ pub fn (p: RepeatBreakerPlugin) on_token(_tok: Int, all_out: List[Int]) -> Sampl
       s.in_think = true
     } else if s.in_think && ends_with_ids(all_out, p.close_ids) {
       s.in_think = false
+    }
+    if !s.in_think && !p.tc_open_ids.is_empty() && ends_with_ids(all_out, p.tc_open_ids) {
+      s.in_tool_call = true
+    } else if s.in_tool_call && !p.tc_close_ids.is_empty() && ends_with_ids(all_out, p.tc_close_ids) {
+      s.in_tool_call = false
+    }
+    if s.in_tool_call {
+      return SamplerAction.Pass
     }
     if all_out.len() < p.min_len {
       return SamplerAction.Pass
