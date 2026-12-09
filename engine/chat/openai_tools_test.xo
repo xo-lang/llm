@@ -1,0 +1,84 @@
+// openai_tools.xo: request parsing, completion and stream-tail encoding.
+use std/json
+
+fn jv(s: Str) -> json.Value {
+  match json.parse_value(s) {
+    Ok(v) => v
+    Err(_) => fault("bad json")
+  }
+}
+
+fn gen_with(text: Str, calls: List[Call]) -> Gen {
+  Gen{text: text, prompt_tokens: 7, cached_tokens: 3, kept_tokens: 0, tokens: 5, finish: "stop", prefill_us: 0, how: "", emitted: false, err: "", ids: [], parsed: Some(InkReply{text: text, thinking: "", calls: calls})}
+}
+
+test "parse_openai_chat_req reads messages, tools, max_tokens, stream and effort" {
+  let body = jv("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\"}],\"max_tokens\":64,\"stream\":true,\"reasoning_effort\":\"low\"}")
+  let req = parse_openai_chat_req(body.encode()) ?? e => fault(e)
+  expect(req.messages.len()) == 1
+  expect(req.tools.len()) == 1
+  expect(req.max_tokens) == 64
+  expect(req.stream) == true
+  expect(req.effort) == "low"
+
+  let d = parse_openai_chat_req("{\"messages\":[],\"xo_effort\":\"high\"}") ?? e => fault(e)
+  expect(d.max_tokens) == 256
+  expect(d.stream) == false
+  expect(d.effort) == "high"
+
+  let neg = parse_openai_chat_req("{\"messages\":[],\"max_tokens\":-5}") ?? e => fault(e)
+  expect(neg.max_tokens) == 256
+  expect(parse_openai_chat_req("not json").is_err()) == true
+  expect(parse_openai_chat_req("{\"tools\":[]}").is_err()) == true
+}
+
+test "encode_openai_chat_resp emits tool_calls and finish_reason tool_calls" {
+  let g = gen_with("done", [Call{name: "Read", args: json.Value.Object(fields: [("path", json.Value.Str("a.xo"))])}])
+  let out = jv(encode_openai_chat_resp("c1", 42, "m1", "qwen4", g))
+  let ch0 = match out.get("choices") {
+    Some(json.Value.List(xs)) => xs[0]
+    _ => fault("bad choices")
+  }
+  expect(str_field(ch0, "finish_reason")) == "tool_calls"
+  let msg = ch0.get("message") ?? fault("no message")
+  expect(str_field(msg, "role")) == "assistant"
+  let tcs = msg.get("tool_calls") ?? fault("no tool_calls")
+  match tcs {
+    json.Value.List(xs) => {
+      expect(xs.len()) == 1
+      expect(str_field(xs[0], "id")) == "call_42_1"
+      expect(str_field(xs[0].get("function") ?? json.Value.Null, "name")) == "Read"
+    }
+    _ => fault("bad tool_calls")
+  }
+  let u = out.get("usage") ?? fault("no usage")
+  expect(u.get("total_tokens") == Some(json.Value.Int(12))) == true
+}
+
+test "encode_openai_chat_resp without calls keeps finish and omits tool_calls" {
+  let g = gen_with("hello", [])
+  let out = jv(encode_openai_chat_resp("c2", 9, "m", "qwen4", g))
+  let ch0 = match out.get("choices") {
+    Some(json.Value.List(xs)) => xs[0]
+    _ => fault("bad choices")
+  }
+  expect(str_field(ch0, "finish_reason")) == "stop"
+  let msg = ch0.get("message") ?? fault("no message")
+  expect(str_field(msg, "content")) == "hello"
+  expect(msg.get("tool_calls")) == None
+}
+
+test "encode_openai_stream_tail sends one chunk per call and stops with tool_calls" {
+  let g = gen_with("", [
+    Call{name: "A", args: json.Value.Object(fields: [])},
+    Call{name: "B", args: json.Value.Object(fields: [])},
+  ])
+  let (chunks, fin) = encode_openai_stream_tail("c9", 7, "m", "qwen4", g)
+  expect(chunks.len()) == 2
+  expect(fin) == "tool_calls"
+  let first = jv(chunks[0])
+  expect(str_field(first, "object")) == "chat.completion.chunk"
+  let (none, fin2) = encode_openai_stream_tail("c9", 7, "m", "qwen4", gen_with("hi", []))
+  expect(none.len()) == 0
+  expect(fin2) == "stop"
+}
