@@ -18,6 +18,55 @@ pub struct WorkJob {
   pub prompt: Str
 }
 
+fn ensure_session_loaded(os: Os, st: SessionStore, sid: Str) -> Session? uses (clock, fs.read, sync) {
+  match st.get_session(sid) {
+    Some(s) => Some(s)
+    None => match st.load_session_file(os.fs, sid) {
+      Ok(s) => {
+        // Hydrate display events from persisted messages when reloading across daemon restarts.
+        if s.events.is_empty() && !s.messages.is_empty() {
+          var t = 0
+          for m in s.messages {
+            if m.role == "user" {
+              match m.content {
+                json.Value.Str(txt) => {
+                  t = t + 1
+                  st.push_event(os.clock, sid, "user", t, txt)
+                }
+                _ => {}
+              }
+            } else if m.role == "assistant" {
+              let turn_num = if t > 0 { t } else { 1 }
+              match m.content {
+                json.Value.Str(txt) => if txt != "" { st.push_event(os.clock, sid, "text", turn_num, txt) }
+                json.Value.List(blocks) => {
+                  for b in blocks {
+                    let bt = ambient.get_str(b, "type")
+                    if bt == "thinking" {
+                      let th = ambient.get_str(b, "thinking")
+                      if th != "" { st.push_event(os.clock, sid, "thinking", turn_num, th) }
+                    } else if bt == "text" {
+                      let tx = ambient.get_str(b, "text")
+                      if tx != "" { st.push_event(os.clock, sid, "text", turn_num, tx) }
+                    } else if bt == "tool_use" {
+                      let nm = ambient.get_str(b, "name")
+                      let inp = (b.get("input") ?? ambient.jobj([])).encode()
+                      st.push_event(os.clock, sid, "tool_start", turn_num, "${nm} ${inp}")
+                    }
+                  }
+                }
+                _ => {}
+              }
+            }
+          }
+        }
+        st.get_session(sid)
+      }
+      Err(_) => None
+    }
+  }
+}
+
 pub fn build_daemon_router(
   os: Os,
   rt: ambient.Ambient,
@@ -29,8 +78,23 @@ pub fn build_daemon_router(
   var r = http.router()
 
   r.handle("GET /", fn(_req: http.Request) -> http.Response ! Str {
-    let html = render_web_ui_html(rt, cfg)
+    let html = render_web_ui_html(rt, cfg, "")
     Ok(http.text(200, html).with_header("Content-Type", "text/html; charset=utf-8"))
+  })
+
+  r.handle("GET /s/{id}", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let _ = ensure_session_loaded(os, st, sid)
+    let html = render_web_ui_html(rt, cfg, sid)
+    Ok(http.text(200, html).with_header("Content-Type", "text/html; charset=utf-8"))
+  })
+
+  r.handle("GET /assets/app.css", fn(_req: http.Request) -> http.Response ! Str {
+    Ok(http.text(200, WEB_APP_CSS).with_header("Content-Type", "text/css; charset=utf-8"))
+  })
+
+  r.handle("GET /assets/app.js", fn(_req: http.Request) -> http.Response ! Str {
+    Ok(http.text(200, WEB_APP_JS).with_header("Content-Type", "application/javascript; charset=utf-8"))
   })
 
   r.handle("GET /ui/manifest", fn(_req: http.Request) -> http.Response ! Str {
@@ -149,7 +213,7 @@ pub fn build_daemon_router(
 
   r.handle("GET /sessions/{id}", fn(req: http.Request) -> http.Response ! Str {
     let sid = req.param("id")
-    match st.get_session(sid) {
+    match ensure_session_loaded(os, st, sid) {
       Some(s) => Ok(json_resp(200, json.encode_str(s.summary())))
       None => Ok(json_err(404, "session not found: ${sid}"))
     }
@@ -157,6 +221,7 @@ pub fn build_daemon_router(
 
   r.handle("GET /sessions/{id}/events", fn(req: http.Request) -> http.Response ! Str {
     let sid = req.param("id")
+    let _ = ensure_session_loaded(os, st, sid)
     let after = Int.parse(req.query("after") ?? "0") ?? 0
     match st.events_after(sid, after) {
       Some((evs, status)) => {
@@ -172,7 +237,7 @@ pub fn build_daemon_router(
 
   r.handle("GET /sessions/{id}/stream", fn(req: http.Request) -> http.Response ! Str {
     let sid = req.param("id")
-    if st.get_session(sid).is_none() {
+    if ensure_session_loaded(os, st, sid).is_none() {
       return Ok(json_err(404, "session not found: ${sid}"))
     }
     let start_after = Int.parse(req.query("after") ?? "0") ?? 0

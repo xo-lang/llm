@@ -1,0 +1,722 @@
+// Client-side controller for the Ambient plugin-driven AgentX Web UI.
+// Supports live Markdown rendering, instant optimistic message display,
+// lazy session creation on first keystroke with URL bar sync (/s/<id>),
+// draft persistence across reloads, live SSE streaming, and hot plugin swaps.
+
+const state = {
+  sid: null,
+  after: 0,
+  es: null,
+  mode: 'edit',
+  palette: (document.body && document.body.dataset.palette) || 'dark',
+  manifest: null,
+  rightTab: 'files',
+  liveNode: null,
+  liveTurn: 0,
+  liveRaw: '',
+  pendingUser: null,
+  pendingBar: null,
+  thinkEl: null,
+  streamedTurns: {},
+  creatingSession: null,
+};
+
+function el(id) {
+  return document.getElementById(id);
+}
+
+function esc(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function copyCode(btn) {
+  const pre = btn.closest('.md-code').querySelector('pre');
+  if (!pre) return;
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(pre.textContent || '');
+  }
+  const old = btn.textContent;
+  btn.textContent = 'Copied';
+  setTimeout(() => { btn.textContent = old; }, 1200);
+}
+
+function renderInline(txt) {
+  const codes = [];
+  let s = esc(txt).replace(/`([^`\n]+)`/g, (_, c) => {
+    codes.push(`<code>${c}</code>`);
+    return `@@CODE_${codes.length - 1}@@`;
+  });
+  s = s.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+  );
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  s = s.replace(
+    /(^|[^*\w])\*([^\s*][^*\n]*?[^\s*]|[^\s*])\*(?=[^*\w]|$)/g,
+    '$1<em>$2</em>'
+  );
+  return s.replace(/@@CODE_(\d+)@@/g, (_, i) => codes[Number(i)] || '');
+}
+
+function renderBlocks(chunk) {
+  const lines = chunk.split('\n');
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const ln = lines[i];
+    const tr = ln.trim();
+    if (!tr) {
+      i++;
+      continue;
+    }
+    const hm = tr.match(/^(#{1,4})\s+(.*)$/);
+    if (hm) {
+      const lvl = hm[1].length;
+      out.push(`<h${lvl}>${renderInline(hm[2])}</h${lvl}>`);
+      i++;
+      continue;
+    }
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(tr)) {
+      out.push('<hr/>');
+      i++;
+      continue;
+    }
+    if (tr.startsWith('|') && i + 1 < lines.length && /^\|[\s:\-|]+\|?$/.test(lines[i + 1].trim())) {
+      const hdr = tr.replace(/^\||\|$/g, '').split('|')
+        .map((c) => `<th>${renderInline(c.trim())}</th>`)
+        .join('');
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        const cells = lines[i].trim().replace(/^\||\|$/g, '').split('|')
+          .map((c) => `<td>${renderInline(c.trim())}</td>`)
+          .join('');
+        rows.push(`<tr>${cells}</tr>`);
+        i++;
+      }
+      out.push(`<table><thead><tr>${hdr}</tr></thead><tbody>${rows.join('')}</tbody></table>`);
+      continue;
+    }
+    if (tr.startsWith('> ') || tr === '>') {
+      const q = [];
+      while (i < lines.length && (lines[i].trim().startsWith('> ') || lines[i].trim() === '>')) {
+        q.push(lines[i].trim().replace(/^>\s?/, ''));
+        i++;
+      }
+      out.push(`<blockquote>${q.map(renderInline).join('<br/>')}</blockquote>`);
+      continue;
+    }
+    if (/^[-*]\s+/.test(tr)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(`<li>${renderInline(lines[i].replace(/^\s*[-*]\s+/, ''))}</li>`);
+        i++;
+      }
+      out.push(`<ul>${items.join('')}</ul>`);
+      continue;
+    }
+    if (/^\d+\.\s+/.test(tr)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${renderInline(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
+        i++;
+      }
+      out.push(`<ol>${items.join('')}</ol>`);
+      continue;
+    }
+    const p = [];
+    while (i < lines.length) {
+      const l2 = lines[i].trim();
+      if (
+        !l2 ||
+        /^(#{1,4})\s+/.test(l2) ||
+        /^(-{3,}|\*{3,}|_{3,})$/.test(l2) ||
+        l2.startsWith('> ') ||
+        /^[-*]\s+/.test(l2) ||
+        /^\d+\.\s+/.test(l2)
+      ) {
+        break;
+      }
+      p.push(renderInline(lines[i]));
+      i++;
+    }
+    out.push(`<p>${p.join('<br/>')}</p>`);
+  }
+  return out.join('');
+}
+
+function renderMarkdown(raw) {
+  const text = String(raw || '').replace(/\r\n/g, '\n');
+  const parts = text.split('```');
+  let html = '';
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 0) {
+      if (parts[i]) html += renderBlocks(parts[i]);
+    } else {
+      const block = parts[i];
+      const nl = block.indexOf('\n');
+      const lang = nl >= 0 ? block.slice(0, nl).trim() : '';
+      const code = nl >= 0 ? block.slice(nl + 1) : block;
+      html +=
+        `<div class="md-code">` +
+        `<div class="md-code-head"><span>${esc(lang || 'code')}</span>` +
+        `<button class="btn btn-sm" onclick="copyCode(this)">Copy</button></div>` +
+        `<pre><code>${esc(code)}</code></pre></div>`;
+    }
+  }
+  return html;
+}
+
+function toolSummary(msg, prefix) {
+  const s = String(msg || '').trim();
+  const sp = s.indexOf(' ');
+  const name = sp > 0 ? s.slice(0, sp) : s;
+  const rest = sp > 0 ? s.slice(sp + 1).trim() : '';
+  let brief = '';
+  if (rest.startsWith('{')) {
+    try {
+      const o = JSON.parse(rest);
+      brief = o.file_path || o.path || o.pattern || o.command || '';
+    } catch (_) {}
+  } else if (rest.startsWith('->')) {
+    brief = rest.slice(2).trim().split('\n')[0];
+  }
+  if (brief.length > 56) brief = `${brief.slice(0, 56)}…`;
+  return `${prefix} ${esc(name)}${brief ? ` · <span style="font-weight:400;opacity:0.85;">${esc(brief)}</span>` : ''}`;
+}
+
+function showThinking() {
+  hideThinking();
+  const d = document.createElement('div');
+  d.className = 'pending-think';
+  d.innerHTML = '<span class="thinking-spin">✳</span><span>Thinking…</span>';
+  el('chat').appendChild(d);
+  state.thinkEl = d;
+  el('chat').scrollTop = el('chat').scrollHeight;
+}
+
+function hideThinking() {
+  if (state.thinkEl && state.thinkEl.parentNode) {
+    state.thinkEl.parentNode.removeChild(state.thinkEl);
+  }
+  state.thinkEl = null;
+}
+
+async function api(path, opts) {
+  const r = await fetch(path, opts || {});
+  const t = await r.text();
+  try {
+    return { ok: r.ok, status: r.status, data: JSON.parse(t) };
+  } catch (_) {
+    return { ok: r.ok, status: r.status, data: { raw: t } };
+  }
+}
+
+function syncUrl(sid, push) {
+  if (!window.history) return;
+  const target = sid ? `/s/${encodeURIComponent(sid)}` : '/';
+  if (window.location.pathname === target) return;
+  if (push) {
+    window.history.pushState({ sid }, '', target);
+  } else {
+    window.history.replaceState({ sid }, '', target);
+  }
+}
+
+function readSidFromUrl() {
+  const m = window.location.pathname.match(/^\/s\/([^/?#]+)/);
+  if (m) return decodeURIComponent(m[1]);
+  const ds = (document.body && document.body.dataset.initialSid) || '';
+  return ds;
+}
+
+function draftKey(sid) {
+  return `agentx_draft_${sid || 'new'}`;
+}
+
+function saveDraft() {
+  const ta = el('prompt-input');
+  if (!ta) return;
+  try {
+    sessionStorage.setItem(draftKey(state.sid), ta.value);
+  } catch (_) {}
+}
+
+function restoreDraft(sid) {
+  const ta = el('prompt-input');
+  if (!ta) return;
+  try {
+    const saved = sessionStorage.getItem(draftKey(sid));
+    if (saved !== null && ta.value === '') {
+      ta.value = saved;
+    }
+  } catch (_) {}
+}
+
+function applyTheme(m) {
+  state.manifest = m;
+  const th = (m && m.theme) || {};
+  const panelCss = ((m && m.panels) || []).map((p) => p.css || '').join('\n');
+  el('theme-style').textContent = `${th.css || ''}\n${panelCss}`;
+  el('brand-icon').textContent = th.brand_icon || '◆';
+  el('brand-title').textContent = th.brand_title || 'xo-agentx';
+  document.documentElement.setAttribute('data-palette', state.palette);
+  setModeBadge((m && m.mode) || 'edit');
+  renderRightPanels((m && m.panels) || []);
+}
+
+function setModeBadge(mode) {
+  state.mode = mode;
+  const b = el('mode-btn');
+  b.textContent = `mode: ${mode}`;
+  b.className = `pill ${mode === 'plan' ? 'mode-plan' : 'mode-edit'}`;
+}
+
+async function toggleMode() {
+  const next = state.mode === 'edit' ? 'plan' : 'edit';
+  const r = await api('/mode', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: next }),
+  });
+  if (r.ok) {
+    setModeBadge(r.data.mode);
+    refreshHealth();
+  }
+}
+
+function togglePalette() {
+  state.palette = state.palette === 'dark' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-palette', state.palette);
+}
+
+async function refreshHealth() {
+  const r = await api('/health');
+  if (r.ok) {
+    el('health-pill').textContent = `${r.data.active_tools} tools · ${r.data.plugins} plugins`;
+    setModeBadge(r.data.mode);
+  }
+}
+
+async function refreshManifest() {
+  const r = await api('/ui/manifest');
+  if (r.ok) applyTheme(r.data);
+}
+
+function renderRightPanels(panels) {
+  const app = el('app-root');
+  const tabs = el('right-tabs');
+  if (!panels || panels.length === 0) {
+    app.classList.remove('has-right');
+    tabs.innerHTML = '';
+    el('right-body').innerHTML = '';
+    return;
+  }
+  app.classList.add('has-right');
+  if (!panels.some((p) => p.id === state.rightTab)) {
+    state.rightTab = panels[0].id;
+  }
+  tabs.innerHTML = panels
+    .map(
+      (p) =>
+        `<button class="btn btn-sm ${p.id === state.rightTab ? 'btn-accent' : ''}" onclick="selectRightTab('${esc(p.id)}')">${esc(p.title || p.id)}</button>`
+    )
+    .join('');
+  const cur = panels.find((p) => p.id === state.rightTab) || panels[0];
+  if (cur.kind === 'workspace_files') {
+    loadWorkspaceFiles();
+  } else {
+    el('right-body').innerHTML =
+      cur.html || `<div style="color:var(--muted)">Plugin panel: ${esc(cur.title || cur.id)}</div>`;
+  }
+}
+
+function selectRightTab(id) {
+  state.rightTab = id;
+  renderRightPanels((state.manifest && state.manifest.panels) || []);
+}
+
+async function loadWorkspaceFiles() {
+  const rb = el('right-body');
+  rb.innerHTML = '<div style="color:var(--muted);margin-bottom:6px;">Loading workspace...</div>';
+  const r = await api('/workspace/files');
+  if (!r.ok) {
+    rb.innerHTML = '<div style="color:var(--err)">Failed to list files</div>';
+    return;
+  }
+  const fs = (r.data && r.data.files) || [];
+  let html =
+    `<div class="files-head"><span style="color:var(--muted)">${fs.length} files</span>` +
+    `<button class="btn btn-sm" onclick="loadWorkspaceFiles()">Refresh</button></div>`;
+  html +=
+    `<div id="file-list">` +
+    fs.map((f) => `<div class="file-row" onclick="openWorkspaceFile('${encodeURIComponent(f)}')">${esc(f)}</div>`).join('') +
+    `</div><div id="file-preview"></div>`;
+  rb.innerHTML = html;
+}
+
+async function openWorkspaceFile(encPath) {
+  const p = decodeURIComponent(encPath);
+  const r = await api(`/workspace/file?path=${encPath}`);
+  const pv = el('file-preview');
+  if (!pv) return;
+  if (!r.ok) {
+    pv.innerHTML = `<div style="color:var(--err);margin-top:8px;">${esc((r.data && r.data.error) || 'Read failed')}</div>`;
+    return;
+  }
+  pv.innerHTML =
+    `<div style="margin-top:10px;font-weight:600;font-size:11.5px;color:var(--accent);">${esc(p)}</div>` +
+    `<pre class="file-view">${esc(r.data.content || '')}</pre>`;
+}
+
+async function loadSessions() {
+  const r = await api('/sessions');
+  if (!r.ok) return [];
+  const list = r.data || [];
+  el('sess-list').innerHTML = list
+    .map(
+      (s) =>
+        `<div class="sess-item ${s.id === state.sid ? 'active' : ''}" onclick="selectSession('${esc(s.id)}', true)">` +
+        `<span>${esc(s.id)}</span>` +
+        `<span style="color:var(--muted);font-size:11px;">t${s.turns}</span></div>`
+    )
+    .join('');
+  return list;
+}
+
+async function ensureSession(pushUrl) {
+  if (state.sid) return state.sid;
+  if (state.creatingSession) return state.creatingSession;
+  state.creatingSession = (async () => {
+    const r = await api('/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: state.mode }),
+    });
+    state.creatingSession = null;
+    if (!r.ok) return null;
+    const sid = r.data.id;
+    selectSession(sid, !!pushUrl, true);
+    await loadSessions();
+    return sid;
+  })();
+  return state.creatingSession;
+}
+
+async function newSession() {
+  if (state.es) {
+    state.es.close();
+    state.es = null;
+  }
+  state.sid = null;
+  state.after = 0;
+  state.liveNode = null;
+  state.liveTurn = 0;
+  state.liveRaw = '';
+  state.pendingUser = null;
+  state.pendingBar = null;
+  state.streamedTurns = {};
+  hideThinking();
+  el('chat').innerHTML = '';
+  el('sess-pill').textContent = 'new chat';
+  el('prompt-input').value = '';
+  syncUrl(null, true);
+  await loadSessions();
+  el('prompt-input').focus();
+}
+
+function selectSession(sid, pushUrl, keepDraft) {
+  if (state.es) {
+    state.es.close();
+    state.es = null;
+  }
+  state.sid = sid;
+  state.after = 0;
+  state.liveNode = null;
+  state.liveTurn = 0;
+  state.liveRaw = '';
+  state.pendingUser = null;
+  state.pendingBar = null;
+  state.streamedTurns = {};
+  hideThinking();
+  el('chat').innerHTML = '';
+  el('sess-pill').textContent = sid;
+  syncUrl(sid, !!pushUrl);
+  if (!keepDraft) {
+    el('prompt-input').value = '';
+    restoreDraft(sid);
+  } else {
+    saveDraft();
+  }
+  loadSessions();
+  connectStream(sid);
+}
+
+function connectStream(sid) {
+  const es = new EventSource(`/sessions/${encodeURIComponent(sid)}/stream?after=${state.after}`);
+  state.es = es;
+  es.onmessage = (ev) => {
+    try {
+      const item = JSON.parse(ev.data);
+      if (item.seq > state.after) state.after = item.seq;
+      renderEvent(item);
+    } catch (_) {}
+  };
+}
+
+function ensureLiveNode(turn) {
+  if (state.liveNode && state.liveTurn === turn) return state.liveNode;
+  const wrap = document.createElement('div');
+  wrap.className = 'msg msg-assistant';
+  const prose = document.createElement('div');
+  prose.className = 'msg-prose';
+  wrap.appendChild(prose);
+  el('chat').appendChild(wrap);
+  state.liveNode = prose;
+  state.liveTurn = turn;
+  state.liveRaw = '';
+  return prose;
+}
+
+function renderEvent(ev) {
+  const chat = el('chat');
+  if (ev.kind === 'text_delta') {
+    hideThinking();
+    const n = ensureLiveNode(ev.turn);
+    state.liveRaw += ev.message;
+    state.streamedTurns[ev.turn] = true;
+    n.innerHTML = renderMarkdown(state.liveRaw);
+    chat.scrollTop = chat.scrollHeight;
+    return;
+  }
+  if (ev.kind === 'text') {
+    hideThinking();
+    if (!state.streamedTurns[ev.turn]) {
+      const n = ensureLiveNode(ev.turn);
+      state.liveRaw = ev.message;
+      n.innerHTML = renderMarkdown(ev.message);
+    }
+    state.liveNode = null;
+    state.liveRaw = '';
+    chat.scrollTop = chat.scrollHeight;
+    return;
+  }
+  state.liveNode = null;
+  state.liveRaw = '';
+  if (ev.kind === 'user') {
+    if (state.pendingUser !== null) {
+      if (state.pendingBar) {
+        state.pendingBar.innerHTML =
+          `<span>Turn ${ev.turn}</span>` +
+          `<button class="btn btn-sm" onclick="rewindTurn(${ev.turn})">↺ Rewind</button>`;
+      }
+      state.pendingUser = null;
+      state.pendingBar = null;
+    } else {
+      const d = document.createElement('div');
+      d.className = 'msg msg-user';
+      d.textContent = ev.message;
+      const bar = document.createElement('div');
+      bar.className = 'turn-bar';
+      bar.innerHTML =
+        `<span>Turn ${ev.turn}</span>` +
+        `<button class="btn btn-sm" onclick="rewindTurn(${ev.turn})">↺ Rewind</button>`;
+      chat.appendChild(d);
+      chat.appendChild(bar);
+    }
+  } else if (ev.kind === 'thinking') {
+    hideThinking();
+    const det = document.createElement('details');
+    det.className = 'card';
+    det.innerHTML = `<summary><span class="thinking-spin">✳</span> Thinking (turn ${ev.turn})</summary><pre>${esc(ev.message)}</pre>`;
+    chat.appendChild(det);
+  } else if (ev.kind === 'tool_start') {
+    hideThinking();
+    const det = document.createElement('details');
+    det.className = 'card tool-card';
+    det.innerHTML = `<summary>${toolSummary(ev.message, '⚙')}</summary><pre>${esc(ev.message)}</pre>`;
+    chat.appendChild(det);
+  } else if (ev.kind === 'tool_done') {
+    const isErr = String(ev.message || '').includes('error:') || String(ev.message || '').includes('exit ');
+    const det = document.createElement('details');
+    det.className = `card tool-card ${isErr ? 'tool-err' : 'tool-ok'}`;
+    det.innerHTML = `<summary>${toolSummary(ev.message, isErr ? '✕' : '✓')}</summary><pre>${esc(ev.message)}</pre>`;
+    chat.appendChild(det);
+  } else if (ev.kind === 'approval_required') {
+    hideThinking();
+    let ap = {};
+    try { ap = JSON.parse(ev.message); } catch (_) {}
+    const box = document.createElement('div');
+    box.className = 'approval-card';
+    box.innerHTML =
+      `<div><strong>Approval required:</strong> ${esc(ap.summary || ev.message)}</div>` +
+      `<div style="display:flex;gap:8px;">` +
+      `<button class="btn btn-accent" onclick="decideApproval('${esc(ap.id)}',true,false,'${esc(ap.tool || '')}',this)">Allow</button>` +
+      `<button class="btn" onclick="decideApproval('${esc(ap.id)}',true,true,'${esc(ap.tool || '')}',this)">Always</button>` +
+      `<button class="btn" onclick="decideApproval('${esc(ap.id)}',false,false,'${esc(ap.tool || '')}',this)">Deny</button>` +
+      `</div>`;
+    chat.appendChild(box);
+  } else if (ev.kind === 'error' || ev.kind === 'policy_denied') {
+    hideThinking();
+    const d = document.createElement('div');
+    d.className = 'card tool-err';
+    d.textContent = `[${ev.kind}] ${ev.message}`;
+    chat.appendChild(d);
+  } else if (ev.kind === 'turn_done' || ev.kind === 'canceled') {
+    hideThinking();
+    loadSessions();
+  }
+  chat.scrollTop = chat.scrollHeight;
+}
+
+async function decideApproval(aid, allow, always, tool, btn) {
+  const r = await api(`/sessions/${encodeURIComponent(state.sid)}/approve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: aid, allow, always, tool }),
+  });
+  if (r.ok && btn && btn.parentNode) {
+    btn.parentNode.innerHTML =
+      `<span style="color:var(--muted)">${allow ? (always ? 'Allowed for session' : 'Allowed') : 'Denied'}</span>`;
+  }
+}
+
+async function rewindTurn(turn) {
+  if (!state.sid) return;
+  const r = await api(`/sessions/${encodeURIComponent(state.sid)}/rewind`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target_turn: turn, restore_files: true }),
+  });
+  if (r.ok) {
+    const d = document.createElement('div');
+    d.className = 'card';
+    d.textContent = `↺ Rewound to turn ${turn} (files restored: ${r.data.files_restored})`;
+    el('chat').appendChild(d);
+    loadWorkspaceFiles();
+  }
+}
+
+async function sendPrompt() {
+  const ta = el('prompt-input');
+  const txt = ta.value.trim();
+  if (!txt) return;
+  ta.value = '';
+  const sid = await ensureSession(false);
+  if (!sid) return;
+  try { sessionStorage.removeItem(draftKey(sid)); } catch (_) {}
+
+  const chat = el('chat');
+  const d = document.createElement('div');
+  d.className = 'msg msg-user';
+  d.textContent = txt;
+  const bar = document.createElement('div');
+  bar.className = 'turn-bar';
+  bar.innerHTML = '<span>Sending…</span>';
+  chat.appendChild(d);
+  chat.appendChild(bar);
+  state.pendingUser = txt;
+  state.pendingBar = bar;
+  showThinking();
+
+  const res = await api(`/sessions/${encodeURIComponent(sid)}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt: txt }),
+  });
+  if (!res.ok) {
+    hideThinking();
+    bar.innerHTML = '<span style="color:var(--err)">Send failed</span>';
+    state.pendingUser = null;
+    state.pendingBar = null;
+  }
+}
+
+async function cancelRun() {
+  if (state.sid) {
+    await api(`/sessions/${encodeURIComponent(state.sid)}/cancel`, { method: 'POST' });
+  }
+}
+
+async function openPluginsDrawer() {
+  el('drawer').classList.add('open');
+  const [pr, st] = await Promise.all([api('/profile'), api('/plugins')]);
+  const rows = (pr.ok && pr.data.plugins) || [];
+  const mounted = (st.ok && st.data) || [];
+  let html = '<div style="color:var(--muted);font-size:12px;margin-bottom:8px;">Toggle Ambient plugins live (zero restart):</div>';
+  html += rows
+    .map(
+      (row) =>
+        `<div class="plugin-row"><span><strong>${esc(row.name)}</strong></span>` +
+        `<button class="btn btn-sm ${row.enabled ? 'btn-accent' : ''}" onclick="togglePlugin('${esc(row.name)}',${!row.enabled})">${row.enabled ? 'Enabled' : 'Disabled'}</button></div>`
+    )
+    .join('');
+  html += `<div style="color:var(--muted);font-size:12px;margin:14px 0 6px;">Mounted runtime status (${mounted.length}):</div>`;
+  html += mounted
+    .map(
+      (p) =>
+        `<div class="plugin-row"><span>#${p.id} ${esc(p.name)}</span>` +
+        `<span style="color:var(--muted);font-size:11.5px;">${esc(p.state)} · ${p.active_effects} fx</span></div>`
+    )
+    .join('');
+  el('drawer-body').innerHTML = html;
+}
+
+async function togglePlugin(name, enabled) {
+  await api('/profile', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, enabled }),
+  });
+  await refreshManifest();
+  await refreshHealth();
+  await openPluginsDrawer();
+}
+
+function closeDrawer() {
+  el('drawer').classList.remove('open');
+}
+
+window.addEventListener('popstate', () => {
+  const sid = readSidFromUrl();
+  if (sid && sid !== state.sid) {
+    selectSession(sid, false, false);
+  }
+});
+
+window.addEventListener('DOMContentLoaded', async () => {
+  const ta = el('prompt-input');
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendPrompt();
+    }
+  });
+  // Lazily start a session on the first keystroke and sync URL bar (/s/<id>) so reload keeps this session!
+  ta.addEventListener('input', () => {
+    if (!state.sid && ta.value.trim().length > 0) {
+      ensureSession(false);
+    } else {
+      saveDraft();
+    }
+  });
+
+  await refreshManifest();
+  await refreshHealth();
+  await loadSessions();
+
+  const urlSid = readSidFromUrl();
+  if (urlSid) {
+    const check = await api(`/sessions/${encodeURIComponent(urlSid)}`);
+    if (check.ok) {
+      selectSession(urlSid, false, false);
+      return;
+    }
+    syncUrl(null, false);
+  }
+});
