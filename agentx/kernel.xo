@@ -154,6 +154,8 @@ pub fn run_agentx_turn(
               let n_comp = ambient.get_int(res_v, "compacted", 0)
               if n_comp > 0 {
                 s.messages = replaced
+                s.last_response_id = ""
+                s.synced_msg_count = 0
                 st.push_event(os.clock, sid, "compacted", s.turns, "Compacted ${n_comp} items via Ambient compactor")
               }
             }
@@ -181,16 +183,35 @@ pub fn run_agentx_turn(
     let bt_out = rt.run_pipeline("before_turn", bt_in) ?? _ => bt_in
     let reminder = ambient.get_str(bt_out, "reminder")
     var call_cfg = cfg.clone_config()
+    call_cfg.session_key = sid
     let eff_ovr = ambient.get_str(bt_out, "effort")
     if eff_ovr != "" { call_cfg.effort = eff_ovr }
 
     let sys_prompt = base_system_prompt(s.workspace, s.mode, tools)
     let cur_turn = s.turns
-    let reply = match call_llm(os.net, call_cfg, sys_prompt, reminder, s.messages, tools, cfg.seed + s.turns, fn(dk: Str, dv: Str) {
+    let use_delta = call_cfg.api_format == "responses" && call_cfg.responses_stateful && s.last_response_id != "" && s.synced_msg_count > 0 && s.synced_msg_count < s.messages.len()
+    let send_msgs = if use_delta { s.messages[s.synced_msg_count..s.messages.len()] } else { s.messages }
+    let prev_rid = if use_delta { s.last_response_id } else { "" }
+    let call_res = call_llm(os.net, call_cfg, sys_prompt, reminder, send_msgs, tools, cfg.seed + s.turns, fn(dk: Str, dv: Str) {
       if dk == "text" {
         st.push_event(os.clock, sid, "text_delta", cur_turn, dv)
       }
-    }) {
+    }, prev_rid)
+    let call_res2 = match call_res {
+      Ok(r) => Ok(r)
+      Err(e) => if use_delta && (e.contains("404") || e.contains("previous_response_id")) {
+        s.last_response_id = ""
+        s.synced_msg_count = 0
+        call_llm(os.net, call_cfg, sys_prompt, reminder, s.messages, tools, cfg.seed + s.turns, fn(dk: Str, dv: Str) {
+          if dk == "text" {
+            st.push_event(os.clock, sid, "text_delta", cur_turn, dv)
+          }
+        }, "")
+      } else {
+        Err(e)
+      }
+    }
+    let reply = match call_res2 {
       Ok(r) => r
       Err(e) => {
         run_err = e
@@ -236,6 +257,10 @@ pub fn run_agentx_turn(
       st.push_event(os.clock, sid, "text", s.turns, reply.text)
     }
     s.messages.push(ChatMsg{role: "assistant", content: reply_to_content_blocks(reply)})
+    if call_cfg.api_format == "responses" && call_cfg.responses_stateful && reply.response_id != "" {
+      s.last_response_id = reply.response_id
+      s.synced_msg_count = s.messages.len()
+    }
 
     // 5. No tool calls -> run `before_finish` pipeline (e.g. verify_nudge plugin!).
     if reply.calls.is_empty() {

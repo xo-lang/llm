@@ -1,5 +1,5 @@
-// Dual-protocol (Anthropic `/v1/messages` + OpenAI `/v1/chat/completions`)
-// streaming & buffered HTTP LLM client for agentx.
+// Multi-protocol (Anthropic `/v1/messages`, OpenAI `/v1/chat/completions`,
+// and OpenAI Responses `/v1/responses`) streaming & buffered HTTP LLM client.
 use github.com/xo-lang/ambient
 use std/http
 use std/json
@@ -50,6 +50,19 @@ fn openai_tools_json(tools: List[ToolDef]) -> json.Value {
         ("description", ambient.jstr(td.description)),
         ("parameters", td.input_schema),
       ])),
+    ]))
+  }
+  ambient.jlist(items)
+}
+
+fn responses_tools_json(tools: List[ToolDef]) -> json.Value {
+  var items: List[json.Value] = []
+  for td in tools {
+    items.push(ambient.jobj([
+      ("type", ambient.jstr("function")),
+      ("name", ambient.jstr(td.name)),
+      ("description", ambient.jstr(td.description)),
+      ("parameters", td.input_schema),
     ]))
   }
   ambient.jlist(items)
@@ -255,6 +268,139 @@ pub fn build_openai_payload(
   ambient.jobj(fields).encode()
 }
 
+pub fn build_responses_payload(
+  cfg: AgentxConfig,
+  system_prompt: Str,
+  turn_reminder: Str,
+  msgs: List[ChatMsg],
+  tools: List[ToolDef],
+  stream: Bool,
+  previous_response_id: Str = "",
+) -> Str {
+  var last_user = -1
+  if turn_reminder.trim() != "" {
+    for (i, m) in msgs.indexed() {
+      if m.role == "user" {
+        last_user = i
+      }
+    }
+  }
+  var input_items: List[json.Value] = []
+  for (i, m) in msgs.indexed() {
+    let add_rem = i == last_user && turn_reminder.trim() != ""
+    if m.role == "user" {
+      match m.content {
+        json.Value.Str(txt) => {
+          let body = if add_rem { "${txt}\n\n${turn_reminder}" } else { txt }
+          input_items.push(ambient.jobj([("role", ambient.jstr("user")), ("content", ambient.jstr(body))]))
+        }
+        json.Value.List(blocks) => {
+          var texts: List[Str] = []
+          for b in blocks {
+            let bt = ambient.get_str(b, "type")
+            if bt == "tool_result" {
+              input_items.push(ambient.jobj([
+                ("type", ambient.jstr("function_call_output")),
+                ("call_id", ambient.jstr(ambient.get_str(b, "tool_use_id"))),
+                ("output", ambient.jstr(ambient.get_str(b, "content"))),
+              ]))
+            } else if bt == "text" {
+              let t = ambient.get_str(b, "text")
+              if t != "" { texts.push(t) }
+            }
+          }
+          if add_rem { texts.push(turn_reminder) }
+          if !texts.is_empty() {
+            input_items.push(ambient.jobj([("role", ambient.jstr("user")), ("content", ambient.jstr(texts.join("\n\n")))]))
+          }
+        }
+        _ => {}
+      }
+    } else if m.role == "assistant" {
+      match m.content {
+        json.Value.Str(txt) => {
+          input_items.push(ambient.jobj([
+            ("type", ambient.jstr("message")),
+            ("role", ambient.jstr("assistant")),
+            ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("output_text")), ("text", ambient.jstr(txt))])])),
+          ]))
+        }
+        json.Value.List(blocks) => {
+          var thinks: List[Str] = []
+          var texts: List[Str] = []
+          var calls: List[json.Value] = []
+          for b in blocks {
+            let bt = ambient.get_str(b, "type")
+            if bt == "thinking" {
+              let th = ambient.get_str(b, "thinking")
+              if th != "" { thinks.push(th) }
+            } else if bt == "text" {
+              let tx = ambient.get_str(b, "text")
+              if tx != "" { texts.push(tx) }
+            } else if bt == "tool_use" {
+              let inp = b.get("input") ?? ambient.jobj([])
+              calls.push(ambient.jobj([
+                ("type", ambient.jstr("function_call")),
+                ("call_id", ambient.jstr(ambient.get_str(b, "id"))),
+                ("name", ambient.jstr(ambient.get_str(b, "name"))),
+                ("arguments", ambient.jstr(inp.encode())),
+              ]))
+            }
+          }
+          if !thinks.is_empty() {
+            input_items.push(ambient.jobj([
+              ("type", ambient.jstr("reasoning")),
+              ("summary", ambient.jlist([ambient.jobj([("type", ambient.jstr("summary_text")), ("text", ambient.jstr(thinks.join("\n")))])])),
+            ]))
+          }
+          if !texts.is_empty() {
+            input_items.push(ambient.jobj([
+              ("type", ambient.jstr("message")),
+              ("role", ambient.jstr("assistant")),
+              ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("output_text")), ("text", ambient.jstr(texts.join("\n")))])])),
+            ]))
+          }
+          for c in calls {
+            input_items.push(c)
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  var fields: List[(Str, json.Value)] = [
+    ("model", ambient.jstr(cfg.model)),
+    ("input", ambient.jlist(input_items)),
+    ("max_output_tokens", ambient.jint(cfg.max_tokens)),
+    ("store", ambient.jbool(cfg.responses_stateful)),
+  ]
+  if system_prompt.trim() != "" {
+    fields.push(("instructions", ambient.jstr(system_prompt)))
+  }
+  if !tools.is_empty() {
+    fields.push(("tools", responses_tools_json(tools)))
+  }
+  if previous_response_id != "" {
+    fields.push(("previous_response_id", ambient.jstr(previous_response_id)))
+  }
+  if cfg.session_key != "" {
+    fields.push(("prompt_cache_key", ambient.jstr(cfg.session_key)))
+  }
+  if cfg.temp > 0.0 {
+    fields.push(("temperature", json.Value.Num(cfg.temp)))
+  }
+  if stream {
+    fields.push(("stream", ambient.jbool(true)))
+  }
+  if cfg.effort != "" {
+    fields.push(("reasoning", ambient.jobj([("effort", ambient.jstr(cfg.effort))])))
+  }
+  if cfg.repeat_breaker {
+    fields.push(("repeat_breaker", ambient.jbool(true)))
+  }
+  ambient.jobj(fields).encode()
+}
+
 pub fn reply_to_content_blocks(r: LlmReply) -> json.Value {
   var blocks: List[json.Value] = []
   if r.thinking != "" {
@@ -362,6 +508,93 @@ pub fn parse_openai_response(raw: Str) -> LlmReply ! Str {
     input_tokens: ambient.get_int(usage, "prompt_tokens", 0),
     output_tokens: ambient.get_int(usage, "completion_tokens", 0),
     stop_reason: sr,
+  })
+}
+
+pub fn parse_responses_response(raw: Str) -> LlmReply ! Str {
+  let v = json.parse_value(raw) ?? e => return Err("invalid LLM JSON: ${e}")
+  match v.get("error") {
+    Some(json.Value.Null) => {}
+    Some(ev) => return Err("LLM error: ${ev.encode()}")
+    None => {}
+  }
+  let rid = ambient.get_str(v, "id")
+  var thinks: List[Str] = []
+  var texts: List[Str] = []
+  var calls: List[ToolUse] = []
+  match v.get("output") {
+    Some(json.Value.List(items)) => {
+      for (i, it) in items.indexed() {
+        let kind = ambient.get_str(it, "type")
+        if kind == "reasoning" {
+          match it.get("summary") {
+            Some(json.Value.List(xs)) => {
+              for x in xs {
+                let t = ambient.get_str(x, "text")
+                if t != "" { thinks.push(t) }
+              }
+            }
+            _ => {}
+          }
+          match it.get("content") {
+            Some(json.Value.List(xs)) => {
+              for x in xs {
+                let t = ambient.get_str(x, "text")
+                if t != "" { thinks.push(t) }
+              }
+            }
+            _ => {}
+          }
+        } else if kind == "message" {
+          match it.get("content") {
+            Some(json.Value.List(parts)) => {
+              for p in parts {
+                let t = ambient.get_str(p, "text")
+                if t != "" { texts.push(t) }
+              }
+            }
+            Some(json.Value.Str(s)) => if s != "" { texts.push(s) }
+            _ => {}
+          }
+        } else if kind == "function_call" {
+          let cid0 = ambient.get_str(it, "call_id")
+          let cid = if cid0 != "" { cid0 } else { ambient.get_str(it, "id") }
+          let arg_v = match it.get("arguments") {
+            Some(json.Value.Str(s)) => json.parse_value(s) ?? _ => ambient.jobj([])
+            Some(other) => other
+            None => ambient.jobj([])
+          }
+          calls.push(ToolUse{
+            id: if cid != "" { cid } else { "tc_${i + 1}" },
+            name: ambient.get_str(it, "name"),
+            input: arg_v,
+          })
+        }
+      }
+    }
+    _ => {}
+  }
+  var final_text = texts.join("\n")
+  if final_text == "" {
+    final_text = ambient.get_str(v, "output_text")
+  }
+  let status = ambient.get_str(v, "status")
+  let sr = if status == "incomplete" {
+    "max_tokens"
+  } else if !calls.is_empty() {
+    "tool_use"
+  } else {
+    "end_turn"
+  }
+  let usage = v.get("usage") ?? ambient.jobj([])
+  Ok(LlmReply{
+    thinking: thinks.join("\n").trim(),
+    text: final_text,
+    calls: calls,
+    input_tokens: ambient.get_int(usage, "input_tokens", 0),
+    output_tokens: ambient.get_int(usage, "output_tokens", 0),
+    stop_reason: sr,
+    response_id: rid,
   })
 }
 
@@ -563,6 +796,174 @@ fn (p: OaSseState) finish() -> LlmReply {
   LlmReply{thinking: p.thinking.trim(), text: p.text, calls: calls, input_tokens: p.in_tok, output_tokens: p.out_tok, stop_reason: p.stop_reason}
 }
 
+struct RespToolAcc {
+  item_id: Str = ""
+  call_id: Str = ""
+  name: Str = ""
+  args: Str = ""
+}
+
+struct ResponsesSseState {
+  response_id: Str = ""
+  thinking: Str = ""
+  text: Str = ""
+  tools: Map[Int, RespToolAcc] = {}
+  order: List[Int] = []
+  in_tok: Int = 0
+  out_tok: Int = 0
+  stop_reason: Str = ""
+}
+
+fn (var p: ResponsesSseState) feed(line: Str) -> List[(Str, Str)] ! Str {
+  let tr = line.trim()
+  if !tr.starts_with("data:") { return Ok([]) }
+  let payload = tr[5..tr.len()].trim()
+  if payload == "" || payload == "[DONE]" { return Ok([]) }
+  let v = json.parse_value(payload) ?? _ => return Ok([])
+  let et = ambient.get_str(v, "type")
+  if et == "error" || et == "response.failed" {
+    return Err("LLM SSE error: ${(v.get("error") ?? v).encode()}")
+  }
+  if et == "response.created" || et == "response.in_progress" {
+    match v.get("response") {
+      Some(r) => {
+        let rid = ambient.get_str(r, "id")
+        if rid != "" { p.response_id = rid }
+      }
+      None => {}
+    }
+    return Ok([])
+  }
+  if et == "response.output_item.added" || et == "response.output_item.done" {
+    let idx = ambient.get_int(v, "output_index", p.order.len())
+    match v.get("item") {
+      Some(it) => {
+        if ambient.get_str(it, "type") == "function_call" {
+          var acc = p.tools.get(idx) ?? RespToolAcc{}
+          if p.tools.get(idx).is_none() { p.order.push(idx) }
+          let iid = ambient.get_str(it, "id")
+          if iid != "" { acc.item_id = iid }
+          let cid = ambient.get_str(it, "call_id")
+          if cid != "" { acc.call_id = cid }
+          let nm = ambient.get_str(it, "name")
+          if nm != "" { acc.name = nm }
+          let ag = ambient.get_str(it, "arguments")
+          if ag != "" && (et == "response.output_item.done" || acc.args == "") {
+            acc.args = ag
+          }
+          p.tools.put(idx, acc)
+        }
+      }
+      None => {}
+    }
+    return Ok([])
+  }
+  var out: List[(Str, Str)] = []
+  if et == "response.reasoning_summary_text.delta" || et == "response.reasoning_text.delta" {
+    let d = ambient.get_str(v, "delta")
+    if d != "" {
+      p.thinking = p.thinking + d
+      out.push(("thinking", d))
+    }
+    return Ok(out)
+  }
+  if et == "response.output_text.delta" {
+    let d = ambient.get_str(v, "delta")
+    if d != "" {
+      p.text = p.text + d
+      out.push(("text", d))
+    }
+    return Ok(out)
+  }
+  if et == "response.function_call_arguments.delta" {
+    let idx = ambient.get_int(v, "output_index", 0)
+    var acc = p.tools.get(idx) ?? RespToolAcc{}
+    if p.tools.get(idx).is_none() { p.order.push(idx) }
+    let iid = ambient.get_str(v, "item_id")
+    if iid != "" && acc.item_id == "" { acc.item_id = iid }
+    acc.args = acc.args + ambient.get_str(v, "delta")
+    p.tools.put(idx, acc)
+    return Ok([])
+  }
+  if et == "response.function_call_arguments.done" {
+    let idx = ambient.get_int(v, "output_index", 0)
+    var acc = p.tools.get(idx) ?? RespToolAcc{}
+    if p.tools.get(idx).is_none() { p.order.push(idx) }
+    let ag = ambient.get_str(v, "arguments")
+    if ag != "" { acc.args = ag }
+    p.tools.put(idx, acc)
+    return Ok([])
+  }
+  if et == "response.completed" || et == "response.incomplete" {
+    if et == "response.incomplete" {
+      p.stop_reason = "max_tokens"
+    }
+    match v.get("response") {
+      Some(r) => {
+        let rid = ambient.get_str(r, "id")
+        if rid != "" { p.response_id = rid }
+        if ambient.get_str(r, "status") == "incomplete" {
+          p.stop_reason = "max_tokens"
+        }
+        match r.get("usage") {
+          Some(u) => {
+            let it = ambient.get_int(u, "input_tokens", 0)
+            let ot = ambient.get_int(u, "output_tokens", 0)
+            if it > 0 { p.in_tok = it }
+            if ot > 0 { p.out_tok = ot }
+          }
+          None => {}
+        }
+        if p.text == "" && p.order.is_empty() {
+          match parse_responses_response(r.encode()) {
+            Ok(fallback) => {
+              if p.thinking == "" { p.thinking = fallback.thinking }
+              if p.text == "" { p.text = fallback.text }
+              for (ci, c) in fallback.calls.indexed() {
+                p.order.push(ci)
+                p.tools.put(ci, RespToolAcc{call_id: c.id, name: c.name, args: c.input.encode()})
+              }
+            }
+            Err(_) => {}
+          }
+        }
+      }
+      None => {}
+    }
+  }
+  Ok([])
+}
+
+fn (p: ResponsesSseState) finish() -> LlmReply {
+  var calls: List[ToolUse] = []
+  for (ord, idx) in p.order.indexed() {
+    match p.tools.get(idx) {
+      Some(acc) => {
+        let iv = if acc.args.trim() != "" { json.parse_value(acc.args) ?? _ => ambient.jobj([]) } else { ambient.jobj([]) }
+        let cid = if acc.call_id != "" { acc.call_id } else if acc.item_id != "" { acc.item_id } else { "tc_${ord + 1}" }
+        calls.push(ToolUse{id: cid, name: acc.name, input: iv})
+      }
+      None => {}
+    }
+  }
+  let sr = if p.stop_reason != "" {
+    p.stop_reason
+  } else if !calls.is_empty() {
+    "tool_use"
+  } else {
+    "end_turn"
+  }
+  LlmReply{
+    thinking: p.thinking.trim(),
+    text: p.text,
+    calls: calls,
+    input_tokens: p.in_tok,
+    output_tokens: p.out_tok,
+    stop_reason: sr,
+    response_id: p.response_id,
+  }
+}
+
 fn header_ci(headers: Map[Str, Str], lower_key: Str) -> Str {
   for (k, v) in headers {
     if k.to_lower() == lower_key { return v }
@@ -571,7 +972,8 @@ fn header_ci(headers: Map[Str, Str], lower_key: Str) -> Str {
 }
 
 /// Invoke the configured LLM endpoint (buffered or live SSE streaming) for
-/// either Anthropic `/v1/messages` or OpenAI `/v1/chat/completions`.
+/// Anthropic `/v1/messages`, OpenAI `/v1/chat/completions`, or OpenAI Responses
+/// `/v1/responses` (compatible with OpenAI, Subconscious.dev, and local Metal).
 pub fn call_llm[fx: Effects](
   net: Net,
   cfg: AgentxConfig,
@@ -581,19 +983,39 @@ pub fn call_llm[fx: Effects](
   tools: List[ToolDef],
   seed: Int,
   on_delta: fn(Str, Str) uses fx,
+  previous_response_id: Str = "",
 ) -> LlmReply ! Str uses (net.dial, fx) {
   let base = if cfg.llm_url.ends_with("/") { cfg.llm_url[0..cfg.llm_url.len() - 1] } else { cfg.llm_url }
+  let is_resp = cfg.api_format == "responses"
   let is_oa = cfg.api_format == "openai"
-  let url = if is_oa { "${base}/chat/completions" } else { "${base}/messages" }
-  let body = if is_oa {
+  let url = if is_resp {
+    "${base}/responses"
+  } else if is_oa {
+    "${base}/chat/completions"
+  } else {
+    "${base}/messages"
+  }
+  let body = if is_resp {
+    build_responses_payload(cfg, system_prompt, turn_reminder, msgs, tools, cfg.stream, previous_response_id)
+  } else if is_oa {
     build_openai_payload(cfg, system_prompt, turn_reminder, msgs, tools, seed, cfg.stream)
   } else {
     build_anthropic_payload(cfg, system_prompt, turn_reminder, msgs, tools, seed, cfg.stream)
   }
-  let headers = if is_oa {
-    {"Content-Type": "application/json", "Accept": if cfg.stream { "text/event-stream" } else { "application/json" }}
-  } else {
-    {"Content-Type": "application/json", "Accept": if cfg.stream { "text/event-stream" } else { "application/json" }, "anthropic-version": "2023-06-01"}
+  var headers: Map[Str, Str] = {
+    "Content-Type": "application/json",
+    "Accept": if cfg.stream { "text/event-stream" } else { "application/json" },
+  }
+  if !is_resp && !is_oa {
+    headers.put("anthropic-version", "2023-06-01")
+    if cfg.api_key != "" {
+      headers.put("x-api-key", cfg.api_key)
+    }
+  } else if cfg.api_key != "" {
+    headers.put("Authorization", "Bearer ${cfg.api_key}")
+  }
+  if cfg.session_key != "" {
+    headers.put("x-agentx-session-id", cfg.session_key)
   }
   let req = http.new_request("POST", url, headers, body.bytes())
   let cli = http.client(net, 600s)
@@ -603,7 +1025,13 @@ pub fn call_llm[fx: Effects](
     if resp.status < 200 || resp.status >= 300 {
       return Err("LLM HTTP ${resp.status}: ${truncate_head_tail(raw, 400)}")
     }
-    return if is_oa { parse_openai_response(raw) } else { parse_anthropic_response(raw) }
+    return if is_resp {
+      parse_responses_response(raw)
+    } else if is_oa {
+      parse_openai_response(raw)
+    } else {
+      parse_anthropic_response(raw)
+    }
   }
   let stream = cli.open(req) ?? e => return Err("HTTP stream call to ${url} failed: ${e}")
   defer { stream.close() }
@@ -615,10 +1043,45 @@ pub fn call_llm[fx: Effects](
   let ctype = header_ci(head.headers, "content-type").to_lower()
   if ctype != "" && !ctype.contains("text/event-stream") {
     let raw = (stream.read_all(33554432) ?? e => return Err("HTTP read body failed: ${e}")).to_str_lossy()
-    return if is_oa { parse_openai_response(raw) } else { parse_anthropic_response(raw) }
+    return if is_resp {
+      parse_responses_response(raw)
+    } else if is_oa {
+      parse_openai_response(raw)
+    } else {
+      parse_anthropic_response(raw)
+    }
   }
   let nl = "\n".bytes()
   var buf = "".bytes()
+  if is_resp {
+    var p = ResponsesSseState{}
+    while true {
+      let maybe = stream.read(8192) ?? e => return Err("LLM SSE read failed: ${e}")
+      match maybe {
+        None => break
+        Some(chunk) => {
+          buf = Bytes.join([buf, chunk], "".bytes())
+          while true {
+            match buf.cut(nl) {
+              Some((lb, rest)) => {
+                buf = rest
+                let raw_ln = lb.to_str_lossy()
+                let ln = if raw_ln.ends_with("\r") { raw_ln[0..raw_ln.len() - 1] } else { raw_ln }
+                for d in p.feed(ln)? { on_delta(d.0, d.1) }
+              }
+              None => break
+            }
+          }
+        }
+      }
+    }
+    if !buf.is_empty() {
+      let raw_ln = buf.to_str_lossy()
+      let ln = if raw_ln.ends_with("\r") { raw_ln[0..raw_ln.len() - 1] } else { raw_ln }
+      for d in p.feed(ln)? { on_delta(d.0, d.1) }
+    }
+    return Ok(p.finish())
+  }
   if is_oa {
     var p = OaSseState{}
     while true {

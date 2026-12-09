@@ -1,0 +1,296 @@
+// Unit tests for llm.xo: payload builders, response parsers, and call_llm
+// (buffered + SSE streaming) against an in-process mock HTTP server.
+use github.com/xo-lang/ambient
+use std/http
+use std/json
+use std/testing
+
+fn txt(s: Str) -> json.Value { ambient.jstr(s) }
+
+fn test_cfg(fmt: Str, stream: Bool) -> AgentxConfig {
+  AgentxConfig{llm_url: "http://127.0.0.1:1/v1", api_format: fmt, model: "m1", effort: "high", stream: stream, prompt_caching: true, repeat_breaker: true}
+}
+
+fn sample_msgs() -> List[ChatMsg] {
+  [
+    ChatMsg{role: "user", content: txt("hello")},
+    ChatMsg{role: "assistant", content: ambient.jlist([
+      ambient.jobj([("type", ambient.jstr("thinking")), ("thinking", ambient.jstr("think"))]),
+      ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("hi"))]),
+      ambient.jobj([("type", ambient.jstr("tool_use")), ("id", ambient.jstr("tu1")), ("name", ambient.jstr("Read")), ("input", ambient.jobj([("file_path", ambient.jstr("a.xo"))]))]),
+    ])},
+    ChatMsg{role: "user", content: ambient.jlist([
+      ambient.jobj([("type", ambient.jstr("tool_result")), ("tool_use_id", ambient.jstr("tu1")), ("content", ambient.jstr("file body"))]),
+    ])},
+  ]
+}
+
+fn sample_tools() -> List[ToolDef] {
+  [ToolDef{name: "Read", description: "read a file", input_schema: ambient.jobj([("type", ambient.jstr("object"))]), read_only: true}]
+}
+
+test "build_anthropic_payload and build_openai_payload encode prompts, tools, and options" {
+  let msgs = sample_msgs()
+  let tools = sample_tools()
+  let ap = build_anthropic_payload(test_cfg("anthropic", true), "SYS", "REMINDER", msgs, tools, 7, true)
+  expect(ap.contains("\"model\":\"m1\"")) == true
+  expect(ap.contains("\"system\":\"SYS\"")) == true
+  expect(ap.contains("REMINDER")) == true
+  expect(ap.contains("\"cache_control\":{\"type\":\"ephemeral\"}")) == true
+  expect(ap.contains("\"xo_effort\":\"high\"")) == true
+  expect(ap.contains("\"repeat_breaker\":true")) == true
+  expect(ap.contains("\"stream\":true")) == true
+  expect(ap.contains("\"seed\":7")) == true
+
+  let op = build_openai_payload(test_cfg("openai", true), "SYS", "REMINDER", msgs, tools, 7, true)
+  expect(op.contains("\"role\":\"system\"")) == true
+  expect(op.contains("\"tool_call_id\":\"tu1\"")) == true
+  expect(op.contains("\"reasoning_content\":\"think\"")) == true
+  expect(op.contains("\"tool_calls\"")) == true
+  expect(op.contains("\"stream_options\":{\"include_usage\":true}")) == true
+  expect(op.contains("\"reasoning_effort\":\"high\"")) == true
+
+  // No reminder, no caching, no effort, no stream.
+  let plain = AgentxConfig{llm_url: "http://x/v1", api_format: "openai", model: "m", effort: "", stream: false, prompt_caching: false, repeat_breaker: false}
+  let op2 = build_openai_payload(plain, "S", "", msgs, [], 1, false)
+  expect(op2.contains("reasoning_effort")) == false
+  expect(op2.contains("stream_options")) == false
+  let ap2 = build_anthropic_payload(plain, "S", "", msgs, [], 1, false)
+  expect(ap2.contains("cache_control")) == false
+  expect(ap2.contains("xo_effort")) == false
+
+  // Block user content with turn reminder appends a text block.
+  let ap3 = build_anthropic_payload(test_cfg("anthropic", false), "S", "REM", [ChatMsg{role: "user", content: ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("q"))])])}], [], 1, false)
+  expect(ap3.contains("REM")) == true
+}
+
+test "parse_anthropic_response and parse_openai_response extract text, thinking, tool calls, usage, and errors" {
+  let ar = parse_anthropic_response("{\"content\":[{\"type\":\"thinking\",\"thinking\":\"t1\"},{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"},{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"Read\",\"input\":{\"file_path\":\"a\"}},{\"type\":\"tool_use\",\"name\":\"NoId\"}],\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":5,\"output_tokens\":3},\"stop_reason\":\"tool_use\"}") ?? e => fault(e)
+  expect(ar.thinking) == "t1"
+  expect(ar.text) == "a\nb"
+  expect(ar.calls.len()) == 2
+  expect(ar.calls[0].id) == "tu1"
+  expect(ar.calls[1].id) == "tc_5"
+  expect(ar.input_tokens) == 15
+  expect(ar.output_tokens) == 3
+  expect(ar.stop_reason) == "tool_use"
+
+  let aerr = parse_anthropic_response("{\"error\":{\"message\":\"boom\"}}")
+  expect(aerr.is_err()) == true
+  let abad = parse_anthropic_response("{not json")
+  expect(abad.is_err()) == true
+
+  let or = parse_openai_response("{\"choices\":[{\"message\":{\"reasoning_content\":\"r1\",\"content\":\"hello\",\"tool_calls\":[{\"id\":\"\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"p\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}") ?? e => fault(e)
+  expect(or.thinking) == "r1"
+  expect(or.text) == "hello"
+  expect(or.calls.len()) == 1
+  expect(or.calls[0].id) == "tc_1"
+  expect(or.calls[0].name) == "Read"
+  expect(ambient.get_int(or.calls[0].input, "p", 0)) == 1
+  expect(or.stop_reason) == "tool_use"
+  expect(or.input_tokens) == 4
+  expect(or.output_tokens) == 2
+
+  // reasoning fallback + finish_reason length -> max_tokens
+  let or2 = parse_openai_response("{\"choices\":[{\"message\":{\"reasoning\":\"r2\",\"content\":\"x\"},\"finish_reason\":\"length\"}]}") ?? e => fault(e)
+  expect(or2.thinking) == "r2"
+  expect(or2.stop_reason) == "max_tokens"
+  let oerr = parse_openai_response("{\"error\":{\"message\":\"bad\"}}")
+  expect(oerr.is_err()) == true
+  let obad = parse_openai_response("nope")
+  expect(obad.is_err()) == true
+
+  let rb = reply_to_content_blocks(ar)
+  expect(rb.encode().contains("\"type\":\"tool_use\"")) == true
+}
+
+test "call_llm streams OpenAI and Anthropic SSE and reports buffered HTTP errors" uses (net.listen, net.dial, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    var mr = http.router()
+    mr.handle("POST /v1/chat/completions", fn(_req: http.Request) -> http.Response ! Str {
+      Ok(http.stream(200, fn(w) -> () ! IoErr {
+        w.set_header("Content-Type", "text/event-stream")
+        let _ = w.write("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"th\"}}]}\n\n".bytes())?
+        let _ = w.write("data: {\"choices\":[{\"delta\":{\"content\":\"he\"},\"finish_reason\":\"stop\"}]}\n\n".bytes())?
+        let _ = w.write("data: {\"choices\":[{\"delta\":{\"content\":\"llo\"}}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\n\n".bytes())?
+        let _ = w.write("data: [DONE]\n\n".bytes())?
+        Ok(())
+      }))
+    })
+    mr.handle("POST /v1/messages", fn(_req: http.Request) -> http.Response ! Str {
+      Ok(http.stream(200, fn(w) -> () ! IoErr {
+        w.set_header("Content-Type", "text/event-stream")
+        let _ = w.write("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":6}}}\n\n".bytes())?
+        let _ = w.write("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n".bytes())?
+        let _ = w.write("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"an\"}}\n\n".bytes())?
+        let _ = w.write("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"th\"}}\n\n".bytes())?
+        let _ = w.write("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n".bytes())?
+        Ok(())
+      }))
+    })
+    mr.handle("POST /v1/fail/chat/completions", fn(_req: http.Request) -> http.Response ! Str {
+      Ok(http.text(500, "upstream boom").with_header("Content-Type", "text/plain"))
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, mr).with_stopper(stopper).serve().ignore_err("mock llm stop") })
+
+      // OpenAI SSE streaming with deltas.
+      let got = Mutex.new([])
+      let oa = call_llm(o.net, AgentxConfig{llm_url: "http://${addr}/v1", api_format: "openai", stream: true}, "sys", "", sample_msgs(), [], 3, fn(kind: Str, txt: Str) uses sync {
+        let _ = got.with(fn(var xs: List[Str]) -> () { xs.push("${kind}:${txt}") })
+      }) ?? e => fault(e)
+      expect(oa.text) == "hello"
+      expect(oa.thinking) == "th"
+      expect(oa.stop_reason) == "stop"
+      expect(oa.input_tokens) == 9
+      expect(oa.output_tokens) == 4
+      expect(got.with(fn(xs: List[Str]) -> Int { xs.len() })) == 3
+
+      // Anthropic SSE streaming.
+      let an = call_llm(o.net, AgentxConfig{llm_url: "http://${addr}/v1", api_format: "anthropic", stream: true}, "sys", "", sample_msgs(), [], 3, fn(_kind: Str, _txt: Str) uses sync {}) ?? e => fault(e)
+      expect(an.text) == "anth"
+      expect(an.stop_reason) == "end_turn"
+      expect(an.input_tokens) == 6
+      expect(an.output_tokens) == 2
+
+      // Buffered OpenAI 200 and buffered HTTP 500 error.
+      let bo = call_llm(o.net, AgentxConfig{llm_url: "http://${addr}/v1", api_format: "openai", stream: false}, "sys", "", sample_msgs(), [], 3, fn(_kind: Str, _txt: Str) uses sync {})
+      expect(bo.is_err()) == true
+      let bad = call_llm(o.net, AgentxConfig{llm_url: "http://${addr}/v1/fail", api_format: "openai", stream: false}, "sys", "", sample_msgs(), [], 3, fn(_kind: Str, _txt: Str) uses sync {})
+      match bad {
+        Err(e) => expect(e.contains("LLM HTTP 500")) == true
+        Ok(_) => fault("expected error")
+      }
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "OpenAI Responses API (/v1/responses): payload, parser, SSE streaming, auth + session headers, and stateful previous_response_id" uses (clock, fs, net.listen, net.dial, sync) {
+  // 1. Payload builder (stateless Subconscious-compatible + stateful previous_response_id)
+  let rcfg = AgentxConfig{
+    llm_url: "https://api.subconscious.dev/v1",
+    api_format: "responses",
+    api_key: "sk-test-123",
+    session_key: "ax-sess-42",
+    responses_stateful: false,
+    model: "subconscious/glm-5.3-marathon",
+    effort: "high",
+    stream: true,
+    repeat_breaker: false,
+  }
+  let rp = build_responses_payload(rcfg, "SYS", "REM", sample_msgs(), sample_tools(), true, "resp_prev_1")
+  expect(rp.contains("\"model\":\"subconscious/glm-5.3-marathon\"")) == true
+  expect(rp.contains("\"instructions\":\"SYS\"")) == true
+  expect(rp.contains("\"store\":false")) == true
+  expect(rp.contains("\"prompt_cache_key\":\"ax-sess-42\"")) == true
+  expect(rp.contains("\"previous_response_id\":\"resp_prev_1\"")) == true
+  expect(rp.contains("\"type\":\"function_call\"")) == true
+  expect(rp.contains("\"type\":\"function_call_output\"")) == true
+  expect(rp.contains("\"reasoning\":{\"effort\":\"high\"}")) == true
+  expect(rp.contains("REM")) == true
+
+  // 2. Buffered JSON parser
+  let raw_resp = "{\"id\":\"resp_99\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan it\"}]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Running Read\"}]},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"Read\",\"arguments\":\"{\\\"file_path\\\":\\\"a.xo\\\"}\"}],\"usage\":{\"input_tokens\":12,\"output_tokens\":5}}"
+  let rr = parse_responses_response(raw_resp) ?? e => fault(e)
+  expect(rr.response_id) == "resp_99"
+  expect(rr.thinking) == "plan it"
+  expect(rr.text) == "Running Read"
+  expect(rr.calls.len()) == 1
+  expect(rr.calls[0].id) == "call_1"
+  expect(rr.calls[0].name) == "Read"
+  expect(ambient.get_str(rr.calls[0].input, "file_path")) == "a.xo"
+  expect(rr.input_tokens) == 12
+  expect(rr.output_tokens) == 5
+  expect(rr.stop_reason) == "tool_use"
+
+  // Incomplete status maps to max_tokens
+  let inc = parse_responses_response("{\"id\":\"resp_100\",\"status\":\"incomplete\",\"output_text\":\"cut\"}") ?? e => fault(e)
+  expect(inc.stop_reason) == "max_tokens"
+  expect(inc.text) == "cut"
+
+  // 3. End-to-end streaming SSE + stateful delta chaining + headers against mock server
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let seen_bodies = Mutex.new([])
+    let seen_auth = Mutex.new("")
+    let seen_sid = Mutex.new("")
+    let turn_n = Atomic.new(0)
+    var mr = http.router()
+    mr.handle("POST /v1/responses", fn(req: http.Request) -> http.Response ! Str {
+      let body = req.body.to_str_lossy()
+      let _ = seen_bodies.with(fn(var xs: List[Str]) -> Int { xs.push(body); 0 })
+      let _ = seen_auth.with(fn(var s: Str) -> Int { s = header_ci(req.headers, "authorization"); 0 })
+      let _ = seen_sid.with(fn(var s: Str) -> Int { s = header_ci(req.headers, "x-agentx-session-id"); 0 })
+      let n = turn_n.add(1)
+      if n == 1 {
+        return Ok(http.stream(200, fn(w) -> () ! IoErr {
+          w.set_header("Content-Type", "text/event-stream")
+          let _ = w.write("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_t1\"}}\n\n".bytes())?
+          let _ = w.write("event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"think \"}\n\n".bytes())?
+          let _ = w.write("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Checking\"}\n\n".bytes())?
+          let _ = w.write("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"Read\",\"arguments\":\"\"}}\n\n".bytes())?
+          let _ = w.write("event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\\\"file_path\\\":\\\"note.txt\\\"}\"}\n\n".bytes())?
+          let _ = w.write("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_t1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":8}}}\n\n".bytes())?
+          Ok(())
+        }))
+      }
+      Ok(http.stream(200, fn(w) -> () ! IoErr {
+        w.set_header("Content-Type", "text/event-stream")
+        let _ = w.write("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_t2\"}}\n\n".bytes())?
+        let _ = w.write("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"All done.\"}\n\n".bytes())?
+        let _ = w.write("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_t2\",\"status\":\"completed\",\"usage\":{\"input_tokens\":25,\"output_tokens\":3}}}\n\n".bytes())?
+        Ok(())
+      }))
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    let ws = "/tmp/agentx_responses_e2e_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(ws)?
+    o.fs.write("${ws}/note.txt", "hello responses".bytes())?
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let bridge = new_os_bridge()
+    let cfg = AgentxConfig{
+      llm_url: "http://${addr}/v1",
+      api_format: "responses",
+      api_key: "sk-live-key",
+      responses_stateful: true,
+      model: "qwen4",
+      workspace: ws,
+      stream: true,
+      max_turns: 4,
+    }
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, mr).with_stopper(stopper).serve().ignore_err("mock responses stop") })
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      let _ = mount_default_plugins(rt, st, bridge).ignore_err("mount")
+      let sess = st.create_session(o.clock, ws, "edit")
+      let out = run_agentx_turn(o, rt, st, sess.id, "Read note.txt", cfg)
+      expect(out.error) == ""
+      expect(out.final_text) == "All done."
+      expect(out.turns) == 2
+      expect(out.tool_calls) == 1
+      expect(seen_auth.with(fn(s: Str) -> Str { s })) == "Bearer sk-live-key"
+      expect(seen_sid.with(fn(s: Str) -> Str { s })) == sess.id
+      let bodies = seen_bodies.with(fn(xs: List[Str]) -> List[Str] { xs })
+      expect(bodies.len()) == 2
+      // Turn 1 had no previous_response_id; Turn 2 sent previous_response_id=resp_t1 + ONLY the function_call_output delta!
+      expect(bodies[0].contains("previous_response_id")) == false
+      expect(bodies[1].contains("\"previous_response_id\":\"resp_t1\"")) == true
+      expect(bodies[1].contains("\"type\":\"function_call_output\"")) == true
+      expect(bodies[1].contains("Read note.txt")) == false
+      rt.shutdown()
+      bridge.stop()
+      stopper.stop()
+    }
+    let _ = o.fs.remove_all(ws).ignore_err("cleanup test dir")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

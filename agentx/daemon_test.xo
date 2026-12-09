@@ -1,0 +1,111 @@
+// Unit tests for every HTTP route in build_daemon_router (daemon.xo).
+use github.com/xo-lang/ambient
+use std/http
+use std/json
+use std/testing
+
+fn jget(body: Str, key: Str) -> Str {
+  let v = json.parse_value(body) ?? _ => return ""
+  ambient.get_str(v, key)
+}
+
+test "daemon router serves health, plugins, mode, sessions, messages, cancel, approve, and rewind" uses (clock, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let bridge = new_os_bridge()
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = AgentxConfig{workspace: "/tmp/agentx-daemon-test"}
+    let r = build_daemon_router(o, rt, st, cfg, jobs)
+
+    // GET /health
+    let h = r.call(http.new_request("GET", "http://x/health", {}, b""))
+    expect(h.status) == 200
+    expect(h.body.to_str_lossy().contains("\"ok\":true")) == true
+    expect(jget(h.body.to_str_lossy(), "mode")) == "edit"
+
+    // GET /plugins
+    let pl = r.call(http.new_request("GET", "http://x/plugins", {}, b""))
+    expect(pl.status) == 200
+    expect(pl.body.to_str_lossy().starts_with("[")) == true
+
+    // POST /mode: valid plan, valid edit, invalid mode, bad JSON
+    let mp = r.call(http.new_request("POST", "http://x/mode", {}, "{\"mode\":\"plan\"}".bytes()))
+    expect(mp.status) == 200
+    expect(jget(mp.body.to_str_lossy(), "mode")) == "plan"
+    let me = r.call(http.new_request("POST", "http://x/mode", {}, "{\"mode\":\"edit\"}".bytes()))
+    expect(me.status) == 200
+    expect(jget(me.body.to_str_lossy(), "mode")) == "edit"
+    let mbad = r.call(http.new_request("POST", "http://x/mode", {}, "{\"mode\":\"yolo\"}".bytes()))
+    expect(mbad.status) == 400
+    let mbadjson = r.call(http.new_request("POST", "http://x/mode", {}, "not json".bytes()))
+    expect(mbadjson.status) == 400
+
+    // GET /sessions (empty) then POST /sessions (empty body, mode=plan, bad JSON)
+    let ls = r.call(http.new_request("GET", "http://x/sessions", {}, b""))
+    expect(ls.status) == 200
+    expect(ls.body.to_str_lossy()) == "[]"
+    let c1 = r.call(http.new_request("POST", "http://x/sessions", {}, b""))
+    expect(c1.status) == 201
+    let sid = jget(c1.body.to_str_lossy(), "id")
+    expect(sid != "") == true
+    let c2 = r.call(http.new_request("POST", "http://x/sessions", {}, "{\"mode\":\"plan\"}".bytes()))
+    expect(c2.status) == 201
+    expect(jget(c2.body.to_str_lossy(), "mode")) == "plan"
+    let c3 = r.call(http.new_request("POST", "http://x/sessions", {}, "{oops".bytes()))
+    expect(c3.status) == 400
+
+    // GET /sessions/{id}: found and missing
+    let g = r.call(http.new_request("GET", "http://x/sessions/${sid}", {}, b""))
+    expect(g.status) == 200
+    expect(jget(g.body.to_str_lossy(), "id")) == sid
+    let g404 = r.call(http.new_request("GET", "http://x/sessions/ghost", {}, b""))
+    expect(g404.status) == 404
+
+    // POST /sessions/{id}/messages: queued, missing prompt, bad JSON, unknown session
+    let m1 = r.call(http.new_request("POST", "http://x/sessions/${sid}/messages", {}, "{\"prompt\":\"fix it\"}".bytes()))
+    expect(m1.status) == 202
+    let job = jobs.recv() ?? fault("expected queued job")
+    expect(job.sid) == sid
+    expect(job.prompt) == "fix it"
+    let m2 = r.call(http.new_request("POST", "http://x/sessions/${sid}/messages", {}, "{\"prompt\":\"  \"}".bytes()))
+    expect(m2.status) == 400
+    let m3 = r.call(http.new_request("POST", "http://x/sessions/${sid}/messages", {}, "{oops".bytes()))
+    expect(m3.status) == 400
+    let m4 = r.call(http.new_request("POST", "http://x/sessions/ghost/messages", {}, "{\"prompt\":\"x\"}".bytes()))
+    expect(m4.status) == 404
+
+    // POST /sessions/{id}/cancel: existing and missing
+    let cx = r.call(http.new_request("POST", "http://x/sessions/${sid}/cancel", {}, b""))
+    expect(cx.status) == 200
+    let cx404 = r.call(http.new_request("POST", "http://x/sessions/ghost/cancel", {}, b""))
+    expect(cx404.status) == 404
+
+    // POST /sessions/{id}/approve: missing id, bad JSON, unknown id, cross-session, ok
+    let ap = st.request_approval(sid, "Bash", "run echo hi")
+    let a1 = r.call(http.new_request("POST", "http://x/sessions/${sid}/approve", {}, "{\"allow\":true}".bytes()))
+    expect(a1.status) == 400
+    let a2 = r.call(http.new_request("POST", "http://x/sessions/${sid}/approve", {}, "{oops".bytes()))
+    expect(a2.status) == 400
+    let a3 = r.call(http.new_request("POST", "http://x/sessions/${sid}/approve", {}, "{\"id\":\"apr-nope\"}".bytes()))
+    expect(a3.status) == 404
+    let a4 = r.call(http.new_request("POST", "http://x/sessions/other/approve", {}, "{\"id\":\"${ap.id}\",\"allow\":true}".bytes()))
+    expect(a4.status) == 403
+    let a5 = r.call(http.new_request("POST", "http://x/sessions/${sid}/approve", {}, "{\"id\":\"${ap.id}\",\"allow\":true}".bytes()))
+    expect(a5.status) == 200
+    expect(a5.body.to_str_lossy().contains("\"allowed\":true")) == true
+
+    // POST /sessions/{id}/rewind: 200 with rewind plugin mounted, 400 on target_turn < 1
+    let _ = rt.mount(rewind_plugin(st, bridge)).ignore_err("mount rewind plugin")
+    let rw = r.call(http.new_request("POST", "http://x/sessions/${sid}/rewind", {}, "{\"target_turn\":1,\"restore_files\":false}".bytes()))
+    expect(rw.status) == 200
+    expect(rw.body.to_str_lossy().contains("\"rewound_to_turn\":1")) == true
+    let rw400 = r.call(http.new_request("POST", "http://x/sessions/${sid}/rewind", {}, "{\"target_turn\":0}".bytes()))
+    expect(rw400.status) == 400
+
+    rt.shutdown()
+    bridge.stop()
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
