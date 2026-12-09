@@ -38,6 +38,7 @@ pub enum KeyEvent {
   CtrlK
   CtrlU
   CtrlW
+  Tab
   ShiftTab
   Esc
   Unknown
@@ -53,6 +54,9 @@ pub fn decode_raw_keys(bs: Bytes) -> List[KeyEvent] {
     let b = Int(bs[i])
     if b == 13 || b == 10 {
       out.push(KeyEvent.Enter)
+      i = i + 1
+    } else if b == 9 {
+      out.push(KeyEvent.Tab)
       i = i + 1
     } else if b == 127 || b == 8 {
       out.push(KeyEvent.Backspace)
@@ -285,7 +289,7 @@ pub fn (var ed: LineEditor) handle_key(k: KeyEvent) -> Str? {
       ed.clear()
       Some(line)
     }
-    KeyEvent.CtrlC | KeyEvent.CtrlD | KeyEvent.ShiftTab | KeyEvent.Esc | KeyEvent.Unknown => None
+    KeyEvent.CtrlC | KeyEvent.CtrlD | KeyEvent.Tab | KeyEvent.ShiftTab | KeyEvent.Esc | KeyEvent.Unknown => None
   }
 }
 
@@ -345,6 +349,69 @@ pub fn format_user_prompt_line(pal: CliPalette, text: Str) -> Str {
   "${bg} ${pal.accent}${pal.bold}❯${pal.reset}${bg} ${fg}${text}\x1b[K${pal.reset}"
 }
 
+/// Slash command entry shown in the interactive `/` autocomplete menu.
+pub struct SlashCommand {
+  pub name: Str
+  pub description: Str
+  pub needs_arg: Bool = false
+}
+
+/// Built-in slash command catalog for `hxo`.
+pub fn default_slash_commands() -> List[SlashCommand] {
+  [
+    SlashCommand{name: "/clear", description: "Clear conversation history and start a fresh context"},
+    SlashCommand{name: "/edit", description: "Switch to edit mode (allows file edits and shell commands)"},
+    SlashCommand{name: "/exit", description: "Save session and exit Hxo"},
+    SlashCommand{name: "/help", description: "Show available slash commands and keyboard shortcuts"},
+    SlashCommand{name: "/plan", description: "Switch to read-only plan mode (blocks edits and writes)"},
+    SlashCommand{name: "/plugins", description: "List active Ambient plugins, tools, and coeffects"},
+    SlashCommand{name: "/profile", description: "Inspect or toggle Ambient plugins (/profile enable|disable <name>)"},
+    SlashCommand{name: "/quit", description: "Save session and exit Hxo (prints --resume command)"},
+    SlashCommand{name: "/rewind", description: "Restore conversation and files to an earlier turn (/rewind <turn>)", needs_arg: true},
+    SlashCommand{name: "/status", description: "Show session ID, mode, turns, snapshots, and tool calls"},
+  ]
+}
+
+/// Filter slash commands by query (prefix matches first, then name/description matches).
+pub fn filter_slash_commands(cmds: List[SlashCommand], query: Str) -> List[SlashCommand] {
+  let q = query.trim().to_lower()
+  if q == "" || q == "/" {
+    return cmds
+  }
+  let q_bare = if q.starts_with("/") && q.len() > 1 { q[1..q.len()] } else { q }
+  var out: List[SlashCommand] = []
+  var seen: Map[Str, Bool] = {}
+  for c in cmds {
+    if c.name.to_lower().starts_with(q) {
+      out.push(c)
+      seen.put(c.name, true)
+    }
+  }
+  for c in cmds {
+    if seen.get(c.name) ?? false { continue }
+    if c.name.to_lower().contains(q_bare) || c.description.to_lower().contains(q_bare) {
+      out.push(c)
+      seen.put(c.name, true)
+    }
+  }
+  out
+}
+
+fn pad_right_cols(s: Str, width: Int) -> Str {
+  let clipped = utf8_clip_cols(s, width)
+  var vis = 0
+  let bs = clipped.bytes()
+  var i = 0
+  while i < bs.len() {
+    let b = Int(bs[i])
+    let step = if b < 128 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+    i = i + step
+    vis = vis + 1
+  }
+  if vis >= width { return clipped }
+  clipped + repeat_str(" ", width - vis)
+}
+
 /// Render a compact Claude Code-inspired top startup banner for `hxo`.
 pub fn render_tui_banner(
   pal: CliPalette,
@@ -358,7 +425,7 @@ pub fn render_tui_banner(
   let logo1 = "${pal.accent}${pal.bold}  █░█ ▀▄▀ █▀█${pal.reset}  ${pal.bold}Hxo CLI${pal.reset} ${pal.muted}Ambient${pal.reset}"
   let logo2 = "${pal.accent}${pal.bold}  █▀█ █░█ █▄█${pal.reset}  ${pal.muted}${model} · ${api_format}${pal.reset}"
   let logo3 = "               ${pal.muted}${workspace} · ${sid} · ${tools_count} tools · ${plugins_count} plugins${pal.reset}"
-  let cmds = "  ${pal.muted}/plan  /edit  /rewind <turn>  /plugins  /profile  /status  /quit${pal.reset}"
+  let cmds = "  ${pal.muted}Type / for commands · Shift+Tab to cycle plan/edit${pal.reset}"
   "${logo1}\n${logo2}\n${logo3}\n\n${cmds}\n"
 }
 
@@ -372,6 +439,9 @@ struct TuiState {
   tip_line: Str
   approval_prompt: Str
   editor: LineEditor
+  slash_cmds: List[SlashCommand]
+  slash_sel: Int
+  slash_dismissed: Bool
   active: Bool
   footer_drawn: Bool
   cursor_from_top: Int
@@ -394,16 +464,34 @@ pub fn new_tui_screen(rows: Int, cols: Int, initial_mode: Str) -> TuiScreen {
       cols: c,
       mode: if initial_mode == "plan" { "plan" } else { "edit" },
       status_hint: "(shift+tab to cycle)",
-      status_line2: "Ctrl-C stop · /rewind · /plugins · /profile · /quit",
+      status_line2: "Ctrl-C stop · /help · /plugins · /profile · /quit",
       activity_line: "",
       tip_line: "",
       approval_prompt: "",
       editor: LineEditor{},
+      slash_cmds: default_slash_commands(),
+      slash_sel: 0,
+      slash_dismissed: false,
       active: false,
       footer_drawn: false,
       cursor_from_top: 1,
       last_was_blank: false,
     }),
+  }
+}
+
+/// Return matching slash commands when the interactive `/` popup should be visible.
+fn active_slash_matches(st: TuiState) -> List[SlashCommand] {
+  if st.approval_prompt != "" || st.slash_dismissed {
+    return []
+  }
+  let txt = st.editor.text()
+  if !txt.starts_with("/") {
+    return []
+  }
+  match txt.find(" ") {
+    Some(_) => []
+    None => filter_slash_commands(st.slash_cmds, txt)
   }
 }
 
@@ -420,8 +508,9 @@ pub fn footer_cursor_offset(st: TuiState) -> Int {
 }
 
 /// Build the ANSI sequence that paints the optional animated spinner/tip rows
-/// (with breathing space before the composer border) plus the 4-row inline
-/// composer block and leaves the cursor on the input row.
+/// (with breathing space before the composer border) plus the bordered inline
+/// composer block and either the interactive `/` command popup or the 2-line
+/// footer, leaving the cursor on the input row.
 pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
   let rule = repeat_str("─", st.cols)
   var sb = StrBuilder.new()
@@ -448,7 +537,7 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
     let prefix_vis_len = 3 // " ❯ "
     let max_vis = if st.cols > prefix_vis_len + 2 { st.cols - prefix_vis_len - 1 } else { 16 }
     if st.editor.buf.is_empty() {
-      let ph = utf8_clip_cols("Try \"inspect tests\" or type a prompt...", max_vis)
+      let ph = utf8_clip_cols("Try \"inspect tests\" or type / for commands...", max_vis)
       sb.write(" ${pal.accent}${pal.bold}❯${pal.reset} ${pal.muted}${ph}${pal.reset}")
       col = prefix_vis_len + 1
     } else {
@@ -468,18 +557,56 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
   sb.write("\r\n")
   // Bottom divider
   sb.write("\r\x1b[2K${pal.muted}${rule}${pal.reset}\r\n")
-  // Footer line 1: colored mode label (`▸▸ edit on` / `▸▸ plan on`) + cycle hint
-  let mode_color = if st.mode == "plan" { pal.ok } else { pal.warn }
-  let mode_label = if st.mode == "plan" { "plan on" } else { "edit on" }
-  let hint_budget = if st.cols > 15 { st.cols - 15 } else { 0 }
-  let hint_vis = utf8_clip_cols(st.status_hint, hint_budget)
-  let hint_part = if hint_vis != "" { " ${pal.muted}${hint_vis}${pal.reset}" } else { "" }
-  sb.write("\r\x1b[2K ${mode_color}▸▸ ${mode_label}${pal.reset}${hint_part}\r\n")
-  // Footer line 2: overflow / secondary hints slot (no trailing newline)
-  let line2_vis = utf8_clip_cols(st.status_line2, if st.cols > 2 { st.cols - 2 } else { 0 })
-  sb.write("\r\x1b[2K ${pal.muted}${line2_vis}${pal.reset}")
-  // Move cursor back up 3 lines (footer line 2 -> input row) and across to `col`.
-  sb.write("\x1b[3A\r")
+
+  // Below the bottom divider: either Claude-style interactive slash popup OR 2-line footer.
+  let matches = active_slash_matches(st)
+  var lines_below_input = 3
+  if !matches.is_empty() {
+    let max_rows = if st.rows > 16 { 10 } else if st.rows > 9 { st.rows - 6 } else { 4 }
+    var sel = st.slash_sel
+    if sel < 0 { sel = 0 }
+    if sel >= matches.len() { sel = matches.len() - 1 }
+    let win_start = if sel >= max_rows { sel - max_rows + 1 } else { 0 }
+    let win_end = if win_start + max_rows < matches.len() { win_start + max_rows } else { matches.len() }
+    let name_col = if st.cols > 56 { 22 } else { 14 }
+    let desc_budget = if st.cols > name_col + 5 { st.cols - name_col - 5 } else { 0 }
+    let hi = if pal.ansi { "\x1b[38;2;166;176;246m" } else { "" }
+    var tail_lines = 0
+    var idx = win_start
+    while idx < win_end {
+      if tail_lines > 0 { sb.write("\r\n") }
+      let c = matches[idx]
+      let padded_name = pad_right_cols(c.name, name_col)
+      let desc_vis = utf8_clip_cols(c.description, desc_budget)
+      if idx == sel {
+        sb.write("\r\x1b[2K ${hi}› ${padded_name}${desc_vis}${pal.reset}")
+      } else {
+        sb.write("\r\x1b[2K   ${pal.muted}${padded_name}${desc_vis}${pal.reset}")
+      }
+      tail_lines = tail_lines + 1
+      idx = idx + 1
+    }
+    let rem = matches.len() - win_end
+    if rem > 0 {
+      sb.write("\r\n\r\x1b[2K   ${pal.muted}↓ ${rem} more${pal.reset}")
+      tail_lines = tail_lines + 1
+    }
+    lines_below_input = 1 + tail_lines
+  } else {
+    // Footer line 1: colored mode label (`▸▸ edit on` / `▸▸ plan on`) + cycle hint
+    let mode_color = if st.mode == "plan" { pal.ok } else { pal.warn }
+    let mode_label = if st.mode == "plan" { "plan on" } else { "edit on" }
+    let hint_budget = if st.cols > 15 { st.cols - 15 } else { 0 }
+    let hint_vis = utf8_clip_cols(st.status_hint, hint_budget)
+    let hint_part = if hint_vis != "" { " ${pal.muted}${hint_vis}${pal.reset}" } else { "" }
+    sb.write("\r\x1b[2K ${mode_color}▸▸ ${mode_label}${pal.reset}${hint_part}\r\n")
+    // Footer line 2: overflow / secondary hints slot (no trailing newline)
+    let line2_vis = utf8_clip_cols(st.status_line2, if st.cols > 2 { st.cols - 2 } else { 0 })
+    sb.write("\r\x1b[2K ${pal.muted}${line2_vis}${pal.reset}")
+    lines_below_input = 3
+  }
+  // Move cursor back up to input row and across to `col`.
+  sb.write("\x1b[${lines_below_input}A\r")
   if col > 1 {
     sb.write("\x1b[${col - 1}C")
   }
@@ -623,10 +750,79 @@ pub fn (tui: TuiScreen) set_approval_prompt(io: Stdio, pal: CliPalette, prompt: 
   }
 }
 
+pub fn (tui: TuiScreen) set_slash_commands(cmds: List[SlashCommand]) uses sync {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int {
+    st.slash_cmds = cmds
+    st.slash_sel = 0
+    0
+  })
+}
+
+pub fn (tui: TuiScreen) slash_menu_open() -> Bool uses sync {
+  tui.mu.with(fn(st: TuiState) -> Bool { !active_slash_matches(st).is_empty() })
+}
+
 pub fn (tui: TuiScreen) apply_key(io: Stdio, pal: CliPalette, k: KeyEvent) -> Str? uses (stdio, sync) {
   let (submitted, seq) = tui.mu.with(fn(var st: TuiState) -> (Str?, Str) {
     let erase = erase_footer_ansi(st)
-    let sub = st.editor.handle_key(k)
+    let cur_matches = active_slash_matches(st)
+    let menu_open = !cur_matches.is_empty()
+    var sub: Str? = None
+    var handled = false
+    if menu_open {
+      var sel = st.slash_sel
+      if sel < 0 { sel = 0 }
+      if sel >= cur_matches.len() { sel = cur_matches.len() - 1 }
+      match k {
+        KeyEvent.Up => {
+          st.slash_sel = if sel > 0 { sel - 1 } else { cur_matches.len() - 1 }
+          handled = true
+        }
+        KeyEvent.Down => {
+          st.slash_sel = if sel + 1 < cur_matches.len() { sel + 1 } else { 0 }
+          handled = true
+        }
+        KeyEvent.Esc => {
+          st.slash_dismissed = true
+          handled = true
+        }
+        KeyEvent.Tab => {
+          let chosen = cur_matches[sel]
+          if chosen.needs_arg || chosen.name == "/profile" {
+            st.editor.set_text(chosen.name + " ")
+          } else {
+            st.editor.set_text(chosen.name)
+            st.slash_dismissed = true
+          }
+          st.slash_sel = 0
+          handled = true
+        }
+        KeyEvent.Enter => {
+          let chosen = cur_matches[sel]
+          if chosen.needs_arg {
+            st.editor.set_text(chosen.name + " ")
+            st.slash_sel = 0
+          } else {
+            st.editor.push_history(chosen.name)
+            st.editor.clear()
+            st.slash_sel = 0
+            st.slash_dismissed = false
+            sub = Some(chosen.name)
+          }
+          handled = true
+        }
+        _ => {}
+      }
+    }
+    if !handled {
+      let before_txt = st.editor.text()
+      sub = st.editor.handle_key(k)
+      let after_txt = st.editor.text()
+      if after_txt != before_txt {
+        st.slash_dismissed = false
+        st.slash_sel = 0
+      }
+    }
     let out = if st.active {
       let s = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
       st.footer_drawn = true
@@ -651,6 +847,8 @@ pub fn (tui: TuiScreen) clear_editor(io: Stdio, pal: CliPalette) uses (stdio, sy
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
     let erase = erase_footer_ansi(st)
     st.editor.clear()
+    st.slash_sel = 0
+    st.slash_dismissed = false
     if !st.active { return "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
     st.footer_drawn = true
