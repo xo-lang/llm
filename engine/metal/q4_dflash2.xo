@@ -34,7 +34,7 @@ struct Q4DF2Q8 {
 struct Q4DFlash2Layer {
   in_norm: Int
   attn_base: Int
-  attn_proj: Int
+  attn_proj: Q4DF2Q8
   q: Q4DF2Q8
   k: Q4DF2Q8
   v: Q4DF2Q8
@@ -43,7 +43,7 @@ struct Q4DFlash2Layer {
   k_norm: Int
   post_norm: Int
   mlp_base: Int
-  mlp_proj: Int
+  mlp_proj: Q4DF2Q8
   gate: Q4DF2Q8
   up: Q4DF2Q8
   down: Q4DF2Q8
@@ -79,7 +79,7 @@ struct Q4DFlash2 {
   fc: Q4DF2Q8
   hidden_norm: Int
   final_norm: Int
-  sel_h_proj: Int
+  sel_h_proj: Q4DF2Q8
   sel_pred: Int
   sel_succ: Int
   layers: List[Q4DFlash2Layer]
@@ -88,6 +88,8 @@ struct Q4DFlash2 {
   // Kernels (compiled from K_Q4_DFLASH2)
   k_mm: Int
   k_q8_mm: Int
+  k_q8_qkv: Int
+  k_q8_swiglu: Int
   k_rms: Int
   k_conv_pre: Int
   k_conv_post: Int
@@ -131,6 +133,9 @@ struct Q4DFlash2 {
   out_conf: Int
   p_min: Float
   cum_th: Float
+  skip_th: Float = 0.0
+  q_bits: Int = 8
+  early_tap: Bool = true
   // Per-slot sliding ring KV caches
   slots: List[Q4DFlash2Slot]
   // Draft-vocabulary shortlist + 1024 dynamic context ring
@@ -173,12 +178,15 @@ fn df2_build_shortlist(vocab: Int, base_req: Int, fs: Fs, vocab_file: Str) -> (L
   for _ in 0..vocab { mark.push(0) }
   var base: List[Int] = []
   if vocab_file != "" {
+    let lim_file = if base_req > 0 && base_req < vocab { base_req } else { vocab }
     match fs.read_text(vocab_file) {
       Ok(txt) => {
         for line in txt.split("\n") {
+          if base.len() >= lim_file { break }
           let tr = line.trim()
           if tr == "" || tr.starts_with("#") { continue }
           for part in tr.replace(",", " ").replace("\t", " ").split(" ") {
+            if base.len() >= lim_file { break }
             let tok = part.trim()
             if tok == "" { continue }
             match Int.parse(tok) {
@@ -247,17 +255,18 @@ fn df2_free_q8(q: Q4DF2Q8) uses ffi {
   df2_free_handles([q.w, q.s, q.b])
 }
 
-/// Load BF16 tensor [rows, cols] (`cols % 64 == 0`) and GPU-quantize to 8-bit affine (gs=64) in <0.5 ms!
-fn df2_load_q8(var loader: XLoader, k_quant: Int, name: Str, rows: Int, cols: Int, var owned: List[Int]) -> Q4DF2Q8 ! Str uses (fs.read, ffi) {
+/// Load BF16 tensor [rows, cols] (`cols % 64 == 0`) and GPU-quantize to `q_bits` (4 or 8) affine (gs=64) in <0.5 ms!
+fn df2_load_q8(var loader: XLoader, k_quant: Int, q_bits: Int, name: Str, rows: Int, cols: Int, var owned: List[Int]) -> Q4DF2Q8 ! Str uses (fs.read, ffi) {
   let bf_h = loader.buf(name, "BF16")?
   let n_groups = rows * (cols / 64)
-  let hw = mg.xg_alloc(rows * cols)
+  let w_bytes = if q_bits == 4 { (rows * cols) / 2 } else { rows * cols }
+  let hw = mg.xg_alloc(w_bytes)
   let hs = mg.xg_alloc(n_groups * 2)
   let hb = mg.xg_alloc(n_groups * 2)
   if hw == 0 || hs == 0 || hb == 0 {
     mg.xg_free(bf_h)
     df2_free_handles([hw, hs, hb])
-    return Err("dflash2 q8 alloc ${name}: ${mg.xg_last_error()}")
+    return Err("dflash2 q${q_bits} alloc ${name}: ${mg.xg_last_error()}")
   }
   mg.xg_begin()
   let _q = mg.xg_add(k_quant, view_of([bf_h, hw, hs, hb]), 128, (n_groups + 3) / 4, 128, view_of([u(n_groups)]))
@@ -265,7 +274,7 @@ fn df2_load_q8(var loader: XLoader, k_quant: Int, name: Str, rows: Int, cols: In
   mg.xg_free(bf_h)
   if !ok {
     df2_free_handles([hw, hs, hb])
-    return Err("dflash2 q8 quant ${name}: ${mg.xg_last_error()}")
+    return Err("dflash2 q${q_bits} quant ${name}: ${mg.xg_last_error()}")
   }
   owned.push(hw)
   owned.push(hs)
@@ -322,10 +331,15 @@ fn load_q4_dflash2(fs: Fs, env: Env, m: Q4, dir: Str) -> Q4DFlash2 ! Str uses (f
     return Err("dflash2 config.json missing dflash_config.target_layer_ids")
   }
 
-  // Compile all DFlash 2 Metal 4 kernels first so we can GPU-quantize BF16 projections -> Q8 on load
+  // Compile all DFlash 2 Metal 4 kernels first so we can GPU-quantize BF16 projections -> Q8/Q4 on load
+  let bits_env = Int.parse(env.get("XO_Q4_DF2_BITS") ?? "") ?? 8
+  let q_bits = if bits_env == 4 { 4 } else { 8 }
+  let early_tap = (env.get("XO_Q4_DF2_EARLY_TAP") ?? "1") != "0"
   let k_mm = mg.xg_kernel(K_Q4_DFLASH2, "df2_bf16_mm_f32")
-  let k_quant = mg.xg_kernel(K_Q4_DFLASH2, "df2_quantize_bf16_to_q8")
-  let k_q8_mm = mg.xg_kernel(K_Q4_DFLASH2, "df2_q8_mm_f32")
+  let k_quant = mg.xg_kernel(K_Q4_DFLASH2, if q_bits == 4 { "df2_quantize_bf16_to_q4" } else { "df2_quantize_bf16_to_q8" })
+  let k_q8_mm = mg.xg_kernel(K_Q4_DFLASH2, if q_bits == 4 { "df2_q4_mm_f32" } else { "df2_q8_mm_f32" })
+  let k_q8_qkv = mg.xg_kernel(K_Q4_DFLASH2, "df2_q8_qkv_f32")
+  let k_q8_swiglu = mg.xg_kernel(K_Q4_DFLASH2, "df2_q8_swiglu_f32")
   let k_rms = mg.xg_kernel(K_Q4_DFLASH2, "df2_rms_norm")
   let k_conv_pre = mg.xg_kernel(K_Q4_DFLASH2, "df2_dyn_conv2_pre")
   let k_conv_post = mg.xg_kernel(K_Q4_DFLASH2, "df2_dyn_conv2_post_add")
@@ -340,7 +354,7 @@ fn load_q4_dflash2(fs: Fs, env: Env, m: Q4, dir: Str) -> Q4DFlash2 ! Str uses (f
   let k_topk_chunk = mg.xg_kernel(K_Q4_DFLASH2, "df2_topk_chunk")
   let k_topk_merge = mg.xg_kernel(K_Q4_DFLASH2, "df2_topk_merge")
   let k_cand_path = mg.xg_kernel(K_Q4_DFLASH2, "df2_candidate_path")
-  let ks = [k_mm, k_quant, k_q8_mm, k_rms, k_conv_pre, k_conv_post, k_qk_ring, k_gqa, k_gqa_split, k_gqa_merge, k_swiglu, k_copy_tap, k_embed, k_head_mm, k_topk_chunk, k_topk_merge, k_cand_path]
+  let ks = [k_mm, k_quant, k_q8_mm, k_q8_qkv, k_q8_swiglu, k_rms, k_conv_pre, k_conv_post, k_qk_ring, k_gqa, k_gqa_split, k_gqa_merge, k_swiglu, k_copy_tap, k_embed, k_head_mm, k_topk_chunk, k_topk_merge, k_cand_path]
   for kh in ks {
     if kh == 0 {
       return Err("dflash2 kernel compile failed: ${mg.xg_last_error()}")
@@ -355,14 +369,14 @@ fn load_q4_dflash2(fs: Fs, env: Env, m: Q4, dir: Str) -> Q4DFlash2 ! Str uses (f
   let aq_dim = n_head * head_dim
   let kv_dim = n_kv * head_dim
   let tap_k_dim = target_layers.len() * hidden
+  let dyn_dim = 4 * (hidden / conv_group)
 
-  let fc = df2_load_q8(loader, k_quant, "fc.weight", hidden, tap_k_dim, owned) ?? e => { df2_free_handles(owned); return Err(e) }
+  let fc = df2_load_q8(loader, k_quant, q_bits, "fc.weight", hidden, tap_k_dim, owned) ?? e => { df2_free_handles(owned); return Err(e) }
   let hidden_norm = loader.buf("hidden_norm.weight", "BF16") ?? e => { df2_free_handles(owned); return Err(e) }
   owned.push(hidden_norm)
   let final_norm = loader.buf("norm.weight", "BF16") ?? e => { df2_free_handles(owned); return Err(e) }
   owned.push(final_norm)
-  let sel_h_proj = loader.buf("candidate_selector.hidden_projection.weight", "BF16") ?? e => { df2_free_handles(owned); return Err(e) }
-  owned.push(sel_h_proj)
+  let sel_h_proj = df2_load_q8(loader, k_quant, q_bits, "candidate_selector.hidden_projection.weight", rank, hidden, owned) ?? e => { df2_free_handles(owned); return Err(e) }
   let sel_pred = loader.buf("candidate_selector.predecessor_codebook", "BF16") ?? e => { df2_free_handles(owned); return Err(e) }
   owned.push(sel_pred)
   let sel_succ = loader.buf("candidate_selector.successor_codebook", "BF16") ?? e => { df2_free_handles(owned); return Err(e) }
@@ -375,12 +389,11 @@ fn load_q4_dflash2(fs: Fs, env: Env, m: Q4, dir: Str) -> Q4DFlash2 ! Str uses (f
     owned.push(in_norm)
     let attn_base = loader.buf("${p}.attention_conv.base_kernel", "BF16") ?? e => { df2_free_handles(owned); return Err(e) }
     owned.push(attn_base)
-    let attn_proj = loader.buf("${p}.attention_conv.kernel_projection.weight", "BF16") ?? e => { df2_free_handles(owned); return Err(e) }
-    owned.push(attn_proj)
-    let q = df2_load_q8(loader, k_quant, "${p}.self_attn.q_proj.weight", aq_dim, hidden, owned) ?? e => { df2_free_handles(owned); return Err(e) }
-    let k = df2_load_q8(loader, k_quant, "${p}.self_attn.k_proj.weight", kv_dim, hidden, owned) ?? e => { df2_free_handles(owned); return Err(e) }
-    let v = df2_load_q8(loader, k_quant, "${p}.self_attn.v_proj.weight", kv_dim, hidden, owned) ?? e => { df2_free_handles(owned); return Err(e) }
-    let o = df2_load_q8(loader, k_quant, "${p}.self_attn.o_proj.weight", hidden, aq_dim, owned) ?? e => { df2_free_handles(owned); return Err(e) }
+    let attn_proj = df2_load_q8(loader, k_quant, q_bits, "${p}.attention_conv.kernel_projection.weight", dyn_dim, hidden, owned) ?? e => { df2_free_handles(owned); return Err(e) }
+    let q = df2_load_q8(loader, k_quant, q_bits, "${p}.self_attn.q_proj.weight", aq_dim, hidden, owned) ?? e => { df2_free_handles(owned); return Err(e) }
+    let k = df2_load_q8(loader, k_quant, q_bits, "${p}.self_attn.k_proj.weight", kv_dim, hidden, owned) ?? e => { df2_free_handles(owned); return Err(e) }
+    let v = df2_load_q8(loader, k_quant, q_bits, "${p}.self_attn.v_proj.weight", kv_dim, hidden, owned) ?? e => { df2_free_handles(owned); return Err(e) }
+    let o = df2_load_q8(loader, k_quant, q_bits, "${p}.self_attn.o_proj.weight", hidden, aq_dim, owned) ?? e => { df2_free_handles(owned); return Err(e) }
     let q_norm = loader.buf("${p}.self_attn.q_norm.weight", "BF16") ?? e => { df2_free_handles(owned); return Err(e) }
     owned.push(q_norm)
     let k_norm = loader.buf("${p}.self_attn.k_norm.weight", "BF16") ?? e => { df2_free_handles(owned); return Err(e) }
@@ -389,11 +402,10 @@ fn load_q4_dflash2(fs: Fs, env: Env, m: Q4, dir: Str) -> Q4DFlash2 ! Str uses (f
     owned.push(post_norm)
     let mlp_base = loader.buf("${p}.mlp_conv.base_kernel", "BF16") ?? e => { df2_free_handles(owned); return Err(e) }
     owned.push(mlp_base)
-    let mlp_proj = loader.buf("${p}.mlp_conv.kernel_projection.weight", "BF16") ?? e => { df2_free_handles(owned); return Err(e) }
-    owned.push(mlp_proj)
-    let gate = df2_load_q8(loader, k_quant, "${p}.mlp.gate_proj.weight", inter, hidden, owned) ?? e => { df2_free_handles(owned); return Err(e) }
-    let up = df2_load_q8(loader, k_quant, "${p}.mlp.up_proj.weight", inter, hidden, owned) ?? e => { df2_free_handles(owned); return Err(e) }
-    let down = df2_load_q8(loader, k_quant, "${p}.mlp.down_proj.weight", hidden, inter, owned) ?? e => { df2_free_handles(owned); return Err(e) }
+    let mlp_proj = df2_load_q8(loader, k_quant, q_bits, "${p}.mlp_conv.kernel_projection.weight", dyn_dim, hidden, owned) ?? e => { df2_free_handles(owned); return Err(e) }
+    let gate = df2_load_q8(loader, k_quant, q_bits, "${p}.mlp.gate_proj.weight", inter, hidden, owned) ?? e => { df2_free_handles(owned); return Err(e) }
+    let up = df2_load_q8(loader, k_quant, q_bits, "${p}.mlp.up_proj.weight", inter, hidden, owned) ?? e => { df2_free_handles(owned); return Err(e) }
+    let down = df2_load_q8(loader, k_quant, q_bits, "${p}.mlp.down_proj.weight", hidden, inter, owned) ?? e => { df2_free_handles(owned); return Err(e) }
     layers.push(Q4DFlash2Layer{
       in_norm: in_norm, attn_base: attn_base, attn_proj: attn_proj,
       q: q, k: k, v: v, o: o, q_norm: q_norm, k_norm: k_norm,
@@ -478,6 +490,8 @@ fn load_q4_dflash2(fs: Fs, env: Env, m: Q4, dir: Str) -> Q4DFlash2 ! Str uses (f
   let p_min = Float.parse(p_min_env) ?? 0.0
   let cum_env = env.get("XO_Q4_DF2_CUM_TH") ?? "0.25"
   let cum_th = Float.parse(cum_env) ?? 0.25
+  let skip_env = env.get("XO_Q4_DF2_SKIP_TH") ?? "0.0"
+  let skip_th = Float.parse(skip_env) ?? 0.0
 
   let scratch = [taps, ctx, act, kb, vb, x, xn, dyn, conv_out, q_buf, att_out, att_part, tmp, g_buf, u_buf, sw_out, norm_d1, sel_h, logits, chunk_out, top_ids, top_lps, out_ids, out_conf]
   for sh in scratch {
@@ -510,14 +524,15 @@ fn load_q4_dflash2(fs: Fs, env: Env, m: Q4, dir: Str) -> Q4DFlash2 ! Str uses (f
     fc: fc, hidden_norm: hidden_norm, final_norm: final_norm,
     sel_h_proj: sel_h_proj, sel_pred: sel_pred, sel_succ: sel_succ,
     layers: layers, keep: loader.keep, bytes: loader.bytes,
-    k_mm: k_mm, k_q8_mm: k_q8_mm, k_rms: k_rms, k_conv_pre: k_conv_pre, k_conv_post: k_conv_post,
+    k_mm: k_mm, k_q8_mm: k_q8_mm, k_q8_qkv: k_q8_qkv, k_q8_swiglu: k_q8_swiglu, k_rms: k_rms, k_conv_pre: k_conv_pre, k_conv_post: k_conv_post,
     k_qk_ring: k_qk_ring, k_gqa: k_gqa, k_gqa_split: k_gqa_split, k_gqa_merge: k_gqa_merge, k_swiglu: k_swiglu, k_copy_tap: k_copy_tap,
     k_embed: k_embed, k_head_mm: k_head_mm, k_topk_chunk: k_topk_chunk,
     k_topk_merge: k_topk_merge, k_cand_path: k_cand_path,
     max_tap_rows: DF2_INIT_TAP_ROWS, taps: taps, ctx: ctx, act: act, kb: kb, vb: vb,
     x: x, xn: xn, dyn: dyn, conv_out: conv_out, q_buf: q_buf, att_out: att_out, att_part: att_part, tmp: tmp,
     g_buf: g_buf, u_buf: u_buf, sw_out: sw_out, x_d1: x_d1, norm_d1: norm_d1, sel_h: sel_h,
-    logits: logits, chunk_out: chunk_out, top_ids: top_ids, top_lps: top_lps, out_ids: out_ids, out_conf: out_conf, p_min: p_min, cum_th: cum_th,
+    logits: logits, chunk_out: chunk_out, top_ids: top_ids, top_lps: top_lps, out_ids: out_ids, out_conf: out_conf, p_min: p_min, cum_th: cum_th, skip_th: skip_th,
+    q_bits: q_bits, early_tap: early_tap,
     slots: [slot0],
     use_shortlist: use_shortlist, shortlist_buf: shortlist_buf,
     shortlist_base: shortlist_base, shortlist_n: shortlist_n,
@@ -529,12 +544,15 @@ fn load_q4_dflash2(fs: Fs, env: Env, m: Q4, dir: Str) -> Q4DFlash2 ! Str uses (f
 /// Free all Metal buffers owned by Q4DFlash2.
 fn (var df: Q4DFlash2) free() uses ffi {
   df2_free_q8(df.fc)
-  let base_hs = [df.hidden_norm, df.final_norm, df.sel_h_proj, df.sel_pred, df.sel_succ, df.shortlist_buf,
+  df2_free_q8(df.sel_h_proj)
+  let base_hs = [df.hidden_norm, df.final_norm, df.sel_pred, df.sel_succ, df.shortlist_buf,
     df.taps, df.ctx, df.act, df.kb, df.vb, df.x, df.xn, df.dyn, df.conv_out, df.q_buf, df.att_out, df.att_part, df.tmp,
     df.g_buf, df.u_buf, df.sw_out, df.x_d1, df.norm_d1, df.sel_h, df.logits, df.chunk_out, df.top_ids, df.top_lps, df.out_ids, df.out_conf]
   df2_free_handles(base_hs)
   for ly in df.layers {
-    df2_free_handles([ly.in_norm, ly.attn_base, ly.attn_proj, ly.q_norm, ly.k_norm, ly.post_norm, ly.mlp_base, ly.mlp_proj])
+    df2_free_handles([ly.in_norm, ly.attn_base, ly.q_norm, ly.k_norm, ly.post_norm, ly.mlp_base])
+    df2_free_q8(ly.attn_proj)
+    df2_free_q8(ly.mlp_proj)
     df2_free_q8(ly.q)
     df2_free_q8(ly.k)
     df2_free_q8(ly.v)
@@ -719,11 +737,23 @@ fn (df: Q4DFlash2) commit_taps_in_batch(slot: Int, n_rows: Int, pos0: Int) uses 
   df2_add_q8_mm(df.k_q8_mm, df.taps, df.fc, df.ctx, n_rows, h, tap_k)
   df2_add_rms(df.k_rms, df.ctx, df.hidden_norm, df.act, n_rows, h, df.eps)
 
-  // 2. For each of the 5 drafter layers: project K/V -> k_norm + NeoX RoPE -> write ring KV
+  // 2. For each of the 5 drafter layers: fused K+V projection -> k_norm + NeoX RoPE -> write ring KV
+  let nt_blks = (n_rows + 7) / 8
   for l in 0..df.n_layers {
     let ly = df.layers[l]
-    df2_add_q8_mm(df.k_q8_mm, df.act, ly.k, df.kb, n_rows, kv, h)
-    df2_add_q8_mm(df.k_q8_mm, df.act, ly.v, df.vb, n_rows, kv, h)
+    if df.q_bits == 8 {
+      let _kv = mg.xg_add(
+        df.k_q8_qkv,
+        view_of([df.act, ly.k.w, ly.k.s, ly.k.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb]),
+        128 * nt_blks,
+        (2 * kv + 3) / 4,
+        128,
+        view_of([u(n_rows), u(0), u(kv), u(h)]),
+      )
+    } else {
+      df2_add_q8_mm(df.k_q8_mm, df.act, ly.k, df.kb, n_rows, kv, h)
+      df2_add_q8_mm(df.k_q8_mm, df.act, ly.v, df.vb, n_rows, kv, h)
+    }
     let _r = mg.xg_add(
       df.k_qk_ring,
       view_of([df.q_buf, df.kb, df.vb, ly.q_norm, ly.k_norm, sl.k_rings[l], sl.v_rings[l]]),
@@ -771,15 +801,27 @@ fn (df: Q4DFlash2) draft_block_in_batch(m: Q4, slot: Int, anchor_tok: Int, pos: 
   )
 
   // 2. 5 causal GQA layers wrapped in dynamic 2-tap group-16 causal pre/post convs
+  let nt_b = (b + 7) / 8
   for l in 0..df.n_layers {
     let ly = df.layers[l]
     // Attention sublayer
     df2_add_rms(df.k_rms, df.x, ly.in_norm, df.xn, b, h, df.eps)
-    df2_add_mm(df.k_mm, df.xn, ly.attn_proj, df.dyn, b, dyn_cols, h)
+    df2_add_q8_mm(df.k_q8_mm, df.xn, ly.attn_proj, df.dyn, b, dyn_cols, h)
     let _c1 = mg.xg_add(df.k_conv_pre, view_of([df.xn, df.dyn, ly.attn_base, df.conv_out]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
-    df2_add_q8_mm(df.k_q8_mm, df.conv_out, ly.q, df.q_buf, b, aq, h)
-    df2_add_q8_mm(df.k_q8_mm, df.conv_out, ly.k, df.kb, b, kv, h)
-    df2_add_q8_mm(df.k_q8_mm, df.conv_out, ly.v, df.vb, b, kv, h)
+    if df.q_bits == 8 {
+      let _qkv = mg.xg_add(
+        df.k_q8_qkv,
+        view_of([df.conv_out, ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb]),
+        128 * nt_b,
+        (aq + 2 * kv + 3) / 4,
+        128,
+        view_of([u(b), u(aq), u(kv), u(h)]),
+      )
+    } else {
+      df2_add_q8_mm(df.k_q8_mm, df.conv_out, ly.q, df.q_buf, b, aq, h)
+      df2_add_q8_mm(df.k_q8_mm, df.conv_out, ly.k, df.kb, b, kv, h)
+      df2_add_q8_mm(df.k_q8_mm, df.conv_out, ly.v, df.vb, b, kv, h)
+    }
     let _qr = mg.xg_add(
       df.k_qk_ring,
       view_of([df.q_buf, df.kb, df.vb, ly.q_norm, ly.k_norm, sl.k_rings[l], sl.v_rings[l]]),
@@ -789,7 +831,7 @@ fn (df: Q4DFlash2) draft_block_in_batch(m: Q4, slot: Int, anchor_tok: Int, pos: 
       view_of([u(b), u(df.n_head), u(df.n_kv), u(df.head_dim), u(pos), u(df.cap), fbits(df.eps), fbits(df.theta)]),
     )
     let min_p = if sl.min_pos < pos { sl.min_pos } else { pos }
-    if pos - min_p >= 256 {
+    if pos - min_p >= 64 {
       let _gs = mg.xg_add(
         df.k_gqa_split,
         view_of([df.q_buf, sl.k_rings[l], sl.v_rings[l], df.att_part]),
@@ -819,13 +861,24 @@ fn (df: Q4DFlash2) draft_block_in_batch(m: Q4, slot: Int, anchor_tok: Int, pos: 
     df2_add_q8_mm(df.k_q8_mm, df.att_out, ly.o, df.tmp, b, h, aq)
     let _c2 = mg.xg_add(df.k_conv_post, view_of([df.tmp, df.dyn, ly.attn_base, df.x]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
 
-    // SwiGLU MLP sublayer
+    // SwiGLU MLP sublayer (fused Q8 gate+up+SwiGLU when q_bits == 8!)
     df2_add_rms(df.k_rms, df.x, ly.post_norm, df.xn, b, h, df.eps)
-    df2_add_mm(df.k_mm, df.xn, ly.mlp_proj, df.dyn, b, dyn_cols, h)
+    df2_add_q8_mm(df.k_q8_mm, df.xn, ly.mlp_proj, df.dyn, b, dyn_cols, h)
     let _c3 = mg.xg_add(df.k_conv_pre, view_of([df.xn, df.dyn, ly.mlp_base, df.conv_out]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
-    df2_add_q8_mm(df.k_q8_mm, df.conv_out, ly.gate, df.g_buf, b, df.inter, h)
-    df2_add_q8_mm(df.k_q8_mm, df.conv_out, ly.up, df.u_buf, b, df.inter, h)
-    let _sw = mg.xg_add(df.k_swiglu, view_of([df.g_buf, df.u_buf, df.sw_out]), b * df.inter, 1, 0, view_of([u(b * df.inter)]))
+    if df.q_bits == 8 {
+      let _sw = mg.xg_add(
+        df.k_q8_swiglu,
+        view_of([df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out]),
+        128 * nt_b,
+        (df.inter + 3) / 4,
+        128,
+        view_of([u(b), u(df.inter), u(h)]),
+      )
+    } else {
+      df2_add_q8_mm(df.k_q8_mm, df.conv_out, ly.gate, df.g_buf, b, df.inter, h)
+      df2_add_q8_mm(df.k_q8_mm, df.conv_out, ly.up, df.u_buf, b, df.inter, h)
+      let _sw = mg.xg_add(df.k_swiglu, view_of([df.g_buf, df.u_buf, df.sw_out]), b * df.inter, 1, 0, view_of([u(b * df.inter)]))
+    }
     df2_add_q8_mm(df.k_q8_mm, df.sw_out, ly.down, df.tmp, b, h, df.inter)
     let _c4 = mg.xg_add(df.k_conv_post, view_of([df.tmp, df.dyn, ly.mlp_base, df.x]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
   }
@@ -834,13 +887,14 @@ fn (df: Q4DFlash2) draft_block_in_batch(m: Q4, slot: Int, anchor_tok: Int, pos: 
   df2_add_rms(df.k_rms, df.x_d1, df.final_norm, df.norm_d1, d1, h, df.eps)
   let n_rows = if df.use_shortlist { df.shortlist_n } else { df.vocab }
   let use_list_u = if df.use_shortlist { u(1) } else { u(0) }
+  let head_bits_u = if m.head_q4 { u(4) } else { u(8) }
   let _hm = mg.xg_add(
     df.k_head_mm,
     view_of([df.norm_d1, m.head.w, m.head.s, m.head.b, df.shortlist_buf, df.logits]),
     ((n_rows + 3) / 4) * 128,
     1,
     128,
-    view_of([u(d1), u(n_rows), u(h), u(64), u(8), use_list_u]),
+    view_of([u(d1), u(n_rows), u(h), u(64), head_bits_u, use_list_u]),
   )
   let _tc = mg.xg_add(
     df.k_topk_chunk,
@@ -860,7 +914,7 @@ fn (df: Q4DFlash2) draft_block_in_batch(m: Q4, slot: Int, anchor_tok: Int, pos: 
   )
 
   // 4. Candidate selector hidden projection + Markov path walk -> 7 drafted token IDs + confidences
-  df2_add_mm(df.k_mm, df.norm_d1, df.sel_h_proj, df.sel_h, d1, df.rank, h)
+  df2_add_q8_mm(df.k_q8_mm, df.norm_d1, df.sel_h_proj, df.sel_h, d1, df.rank, h)
   let _cp = mg.xg_add(
     df.k_cand_path,
     view_of([df.top_ids, df.top_lps, df.sel_h, df.sel_pred, df.sel_succ, df.out_ids, df.out_conf]),
@@ -871,12 +925,16 @@ fn (df: Q4DFlash2) draft_block_in_batch(m: Q4, slot: Int, anchor_tok: Int, pos: 
   )
 }
 
-fn (df: Q4DFlash2) read_draft_output() -> List[Int] uses ffi {
+fn (df: Q4DFlash2) read_draft_output_with_conf() -> (List[Int], Float) uses ffi {
   let d1 = df.block_size - 1
   let raw = mg.xg_read_at(df.out_ids, 0, d1 * 4)
   let ids_v = raw.view[Int32]()
   let raw_c = mg.xg_read_at(df.out_conf, 0, d1 * 4)
   let conf_v = raw_c.view[Float32]()
+  let c0 = if d1 > 0 { Float(conf_v[0]) } else { 0.0 }
+  if df.skip_th > 0.0 && c0 < df.skip_th {
+    return ([], c0)
+  }
   var out: List[Int] = []
   var cum = 1.0
   for i in 0..d1 {
@@ -892,6 +950,11 @@ fn (df: Q4DFlash2) read_draft_output() -> List[Int] uses ffi {
     }
     out.push(Int(ids_v[i]))
   }
+  (out, c0)
+}
+
+fn (df: Q4DFlash2) read_draft_output() -> List[Int] uses ffi {
+  let (out, _c0) = df.read_draft_output_with_conf()
   out
 }
 
@@ -1024,8 +1087,10 @@ fn (var m: Q4) gen_dflash2_greedy(first_tok: Int, prompt_len: Int, max_tokens: I
       pend_rep_kept = kept
       pend_rep_pos = pos
     }
-    pend_tap_kept = kept
-    pend_tap_pos = pos
+    if !m.df2.is_empty() && !m.df2[0].early_tap {
+      pend_tap_kept = kept
+      pend_tap_pos = pos
+    }
     if !m.df2.is_empty() {
       var df = m.df2[0]
       for j in 0..kept {
@@ -1058,7 +1123,7 @@ fn q4_dflash2_bench(os: Os, dir: Str, df2_dir: Str, slot_init_kv: Int, swap_dir:
     mg.xg_conc_set(7)
   }
   if os.env.get("XO_METAL_CHUNK").is_none() {
-    mg.xg_batch_chunk(0)
+    mg.xg_batch_chunk(64)
   }
   if os.env.get("XO_METAL_SPIN").is_none() {
     mg.xg_batch_spin(1)
@@ -1069,6 +1134,10 @@ fn q4_dflash2_bench(os: Os, dir: Str, df2_dir: Str, slot_init_kv: Int, swap_dir:
   let init_kv = if slot_init_kv >= 0 { slot_init_kv } else { Int.parse(os.env.get("XO_Q4_SLOT_INIT_KV") ?? "") ?? 4096 }
   let sw_dir = if swap_dir != "" { swap_dir } else { os.env.get("XO_Q4_SLOT_SWAP_DIR") ?? "" }
   var m = load_q4_opts_ext(os.fs, dir, mp, use_nvfp4, dense_fa, init_kv, sw_dir)?
+  if !m.apply_mixed_q4_from_env(os.env) {
+    m.free()
+    return Err("q4-dflash2 mixed-bit requant failed: ${mg.xg_last_error()}")
+  }
   m.use_moe_dedup = (os.env.get("XO_Q4_DEDUP") ?? "0") == "1"
   m.use_verify_shared_kv = (os.env.get("XO_Q4_VERIFY_SHARED_KV") ?? "0") == "1"
   let base_peak = mg.xg_peak_footprint() / 1048576
@@ -1076,7 +1145,7 @@ fn q4_dflash2_bench(os: Os, dir: Str, df2_dir: Str, slot_init_kv: Int, swap_dir:
   let df_mb = df.bytes / 1048576
   let sl_desc = if df.use_shortlist { "${df.shortlist_base}+${DF2_CTX_RING}/${m.vocab}" } else { "full(${m.vocab})" }
   let total_peak = mg.xg_peak_footprint() / 1048576
-  os.stdio.println("q4-dflash2: model=${m.bytes / 1048576} MB, dflash2=${df_mb} MB (${df2_dir}, q8_dense=true), kv=${m.kv_mode_name()} (${m.kv_slot_bytes() / 1048576} MB/slot, init_kv=${m.init_slot_cap()}), shortlist=${sl_desc}, cum_th=${df.cum_th}, p_min=${df.p_min}, dedup=${m.use_moe_dedup}, shared_kv=${m.use_verify_shared_kv}, max_pos=${mp}, peak_init=${base_peak}->${total_peak} MB")
+  os.stdio.println("q4-dflash2: model=${m.bytes / 1048576} MB (head_q4=${m.head_q4}), dflash2=${df_mb} MB (${df2_dir}, q_bits=${df.q_bits}, early_tap=${df.early_tap}), kv=${m.kv_mode_name()} (${m.kv_slot_bytes() / 1048576} MB/slot, init_kv=${m.init_slot_cap()}), shortlist=${sl_desc}, cum_th=${df.cum_th}, skip_th=${df.skip_th}, p_min=${df.p_min}, dedup=${m.use_moe_dedup}, shared_kv=${m.use_verify_shared_kv}, max_pos=${mp}, peak_init=${base_peak}->${total_peak} MB")
 
   let tk = chat.load_tokenizer(os.fs, dir)?
   let pad_ctx = Int.parse(os.env.get("XO_Q4_DF2_PAD_CTX") ?? "") ?? 0
@@ -1136,9 +1205,16 @@ fn q4_dflash2_bench(os: Os, dir: Str, df2_dir: Str, slot_init_kv: Int, swap_dir:
     m.mtp_draft_us = 0
     m.mtp_verify_us = 0
     let d_tok0 = if pids.len() > 1 { m.run_many(pids, 0, 512) } else { m.step(pids[0], 0) }
+    let prof_on = (os.env.get("XO_Q4_PROF") ?? "0") == "1" && label == "xo_code"
+    if prof_on { let _ = mg.xg_prof(1) }
     let td0 = os.clock.now()
     let df_out = m.gen_dflash2_greedy(d_tok0, pids.len(), n_gen)
     let df_us = os.clock.since(td0).micros()
+    if prof_on {
+      os.stdio.println("--- xg_prof dflash2 xo_code ---")
+      os.stdio.println(mg.xg_prof_report())
+      let _ = mg.xg_prof(0)
+    }
     let df_tps = Float(n_gen - 1) * 1000000.0 / Float(if df_us > 0 { df_us } else { 1 })
 
     var exact = 0
@@ -1160,6 +1236,11 @@ fn q4_dflash2_bench(os: Os, dir: Str, df2_dir: Str, slot_init_kv: Int, swap_dir:
     let dr_ms = if m.spec_rounds > 0 { Float(m.mtp_draft_us) / Float(m.spec_rounds) / 1000.0 } else { 0.0 }
     let vr_ms = if m.spec_rounds > 0 { Float(m.mtp_verify_us) / Float(m.spec_rounds) / 1000.0 } else { 0.0 }
     os.stdio.println("  dflash2 : ${df_tps:.2f} tok/s (${speedup:.2f}x) | parity=${exact}/${n_gen} (first_diff=${first_diff}) | rounds=${m.spec_rounds} acc=${m.spec_accepted}/${m.spec_drafted} (${accept_pct:.1f}%) mean_tok/rnd=${mean_acc:.2f} | draft=${dr_ms:.2f}ms verify=${vr_ms:.2f}ms")
+    if (os.env.get("XO_Q4_SHOW_TEXT") ?? "0") == "1" {
+      let preview = tk.decode(ref_out).replace("\n", "\\n")
+      let short_p = if preview.len() > 160 { preview[0..160] } else { preview }
+      os.stdio.println("  text    : ${short_p}")
+    }
   }
   m.df2 = [df_saved]
   os.stdio.println("q4-dflash2: peak_footprint=${mg.xg_peak_footprint() / 1048576} MB (base=${base_peak} MB)")
@@ -1167,5 +1248,99 @@ fn q4_dflash2_bench(os: Os, dir: Str, df2_dir: Str, slot_init_kv: Int, swap_dir:
   if !all_exact {
     return Err("q4-dflash2: parity mismatch detected!")
   }
+  Ok(())
+}
+
+/// Pure-Xo corpus token-frequency ranker for generating compact draft vocabularies (`data/qwen4_draft_vocab_*.txt`).
+/// Usage: `bin/metal q4-vocab-freq <model_dir> <out_path> <top_n> <file1> [file2 ...]`
+fn q4_gen_draft_vocab(os: Os, args: List[Str]) -> () ! Str {
+  if args.len() < 4 {
+    return Err("usage: q4-vocab-freq <model_dir> <out_path> <top_n> <file1> [file2 ...]")
+  }
+  let dir = args[1]
+  let out_path = args[2]
+  let top_n = Int.parse(args[3]) ?? 32768
+  let tk = chat.load_tokenizer(os.fs, dir)?
+  let vocab = 248320
+  var counts: List[Int] = []
+  for _ in 0..vocab { counts.push(0) }
+  var total = 0
+  var n_files = 0
+  for i in 4..args.len() {
+    let path = args[i]
+    match os.fs.read_text(path) {
+      Ok(txt) => {
+        let cap_txt = if txt.len() > 2097152 { txt[0..2097152] } else { txt }
+        let ids = tk.encode(cap_txt)
+        for id in ids {
+          if id >= 0 && id < vocab {
+            counts[id] = counts[id] + 1
+            total += 1
+          }
+        }
+        n_files += 1
+      }
+      Err(_) => {}
+    }
+  }
+  if total == 0 {
+    return Err("q4-vocab-freq: no tokens encoded from ${args.len() - 4} input paths")
+  }
+  // Compute contiguous coverage baselines
+  var cov_c16 = 0
+  var cov_c64 = 0
+  var uniq = 0
+  var pairs: List[(Int, Int)] = []
+  for id in 0..vocab {
+    let c = counts[id]
+    if c > 0 {
+      uniq += 1
+      if id < 16384 { cov_c16 += c }
+      if id < 65536 { cov_c64 += c }
+      pairs.push((c, id))
+    }
+  }
+  // Sort descending by frequency (1-arg key: high count first, low token ID tie-break)
+  pairs = pairs.sort_by(fn(p) { -p.0 * 1000000 + p.1 })
+  for k in [8192, 12288, 16384, 24576, 32768] {
+    var s = 0
+    let lim = if k < pairs.len() { k } else { pairs.len() }
+    for j in 0..lim { s += pairs[j].0 }
+    let pct = Float(s) * 100.0 / Float(total)
+    os.stdio.println("  freq top-${k}: ${pct:.2f}% coverage (${s}/${total})")
+  }
+  os.stdio.println("  contig 0..16383: ${Float(cov_c16) * 100.0 / Float(total):.2f}% | contig 0..65535: ${Float(cov_c64) * 100.0 / Float(total):.2f}% | uniq=${uniq}/${vocab} across ${n_files} files (${total} toks)")
+
+  var seen: List[Bool] = []
+  for _ in 0..vocab { seen.push(false) }
+  var out_ids: List[Int] = []
+  for p in pairs {
+    if out_ids.len() >= top_n { break }
+    let id = p.1
+    if !seen[id] {
+      seen[id] = true
+      out_ids.push(id)
+    }
+  }
+  // Always ensure single-byte ASCII/UTF-8 base (0..255) and Qwen4 specials (248044..248077) are present
+  for id in 0..256 {
+    if !seen[id] {
+      seen[id] = true
+      out_ids.push(id)
+    }
+  }
+  for id in 248044..248078 {
+    if !seen[id] {
+      seen[id] = true
+      out_ids.push(id)
+    }
+  }
+  var sb = StrBuilder.new()
+  sb.write("# Qwen4-35B-A3B frequency-ranked draft vocabulary (${out_ids.len()} IDs from ${total} tokens across ${n_files} files)\n")
+  for id in out_ids {
+    sb.write("${id}\n")
+  }
+  os.fs.write(out_path, sb.freeze().bytes()) ?? e => return Err("write ${out_path}: ${e}")
+  os.stdio.println("q4-vocab-freq: wrote ${out_ids.len()} token IDs to ${out_path}")
   Ok(())
 }

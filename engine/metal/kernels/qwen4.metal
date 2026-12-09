@@ -59,16 +59,22 @@ static inline float q4_dot4(const device uint *w, const device ushort *s, const 
 }
 
 // 5-bit affine dot (group_size=64 -> 10 uint32 = 40 bytes = 8 chunks of 5 bytes = 64 values),
-// branchless unpack + scale-factored!
+// vectorized 32-bit aligned loads (2 uint loads vs 5 uchar loads) + branchless unpack!
 static inline float q4_dot5(const device uchar *wb, const device ushort *s, const device ushort *b,
                             const device float *x, uint chunks, uint lane) {
   float a = 0.0f;
   for (uint ch = lane; ch < chunks; ch += 32u) {
     uint grp = ch >> 3;
+    uint sub = ch & 7u;
     float sc = bf(s[grp]), bi = bf(b[grp]);
-    const device uchar *p = wb + ulong(ch) * 5ul;
-    uint lo = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
-    uint hi = uint(p[4]);
+    const device uint *w32 = (const device uint *)(wb + ulong(grp) * 40ul);
+    uint byte_off = sub * 5u;
+    uint widx = byte_off >> 2;
+    uint sh = (byte_off & 3u) << 3;
+    uint w0 = w32[widx];
+    uint w1 = w32[widx + 1u];
+    uint lo = (sh == 0u) ? w0 : ((w0 >> sh) | (w1 << (32u - sh)));
+    uint hi = (w1 >> sh) & 255u;
     float4 v0 = float4(float(lo & 31u), float((lo >> 5) & 31u),
                        float((lo >> 10) & 31u), float((lo >> 15) & 31u));
     float4 v1 = float4(float((lo >> 20) & 31u), float((lo >> 25) & 31u),
@@ -126,12 +132,34 @@ kernel void q4_emb8b(device const uint *w [[buffer(0)]], device const ushort *s 
 // Grid: gx = 32, gy = n * hc, group_width = 32. p = [D, hc, eps]
 kernel void q4_grms(device const float *x [[buffer(0)]], device const ushort *w [[buffer(1)]],
                     device float *out [[buffer(2)]], constant uint *p [[buffer(30)]],
-                    uint2 t [[thread_position_in_grid]]) {
+                    uint2 t [[thread_position_in_grid]], uint2 tg_sz [[threads_per_threadgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   uint D = p[0], hc = p[1];
   uint row = t.y, c = row % hc;
   const device float *xr = x + ulong(row) * D;
   const device ushort *wr = w + ulong(c) * D;
   device float *orow = out + ulong(row) * D;
+  if (tg_sz.x == 128u && D == 2048u) {
+    // 128 threads/row: each thread caches its 4 float4s in registers -> 1 DRAM read of xr (2x less BW, 4x warps)!
+    uint lid = sg * 32u + lane;
+    uint i0 = lid * 4u;
+    float4 v0 = ld4(xr + i0);
+    float4 v1 = ld4(xr + i0 + 512u);
+    float4 v2 = ld4(xr + i0 + 1024u);
+    float4 v3 = ld4(xr + i0 + 1536u);
+    float ss = dot(v0, v0) + dot(v1, v1) + dot(v2, v2) + dot(v3, v3);
+    ss = simd_sum(ss);
+    threadgroup float sm[4];
+    if (lane == 0u) sm[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = sm[0] + sm[1] + sm[2] + sm[3];
+    float r = rsqrt(tot / 2048.0f + as_type<float>(p[2]));
+    *(device packed_float4 *)(orow + i0)         = packed_float4(v0 * r * qwbf4(wr + i0));
+    *(device packed_float4 *)(orow + i0 + 512u)  = packed_float4(v1 * r * qwbf4(wr + i0 + 512u));
+    *(device packed_float4 *)(orow + i0 + 1024u) = packed_float4(v2 * r * qwbf4(wr + i0 + 1024u));
+    *(device packed_float4 *)(orow + i0 + 1536u) = packed_float4(v3 * r * qwbf4(wr + i0 + 1536u));
+    return;
+  }
   float ss = 0.0f;
   for (uint i = t.x * 4u; i < D; i += 128u) { float4 v = ld4(xr + i); ss += dot(v, v); }
   ss = simd_sum(ss);

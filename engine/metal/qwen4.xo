@@ -432,6 +432,10 @@ struct Q4 {
   k_flseg_verify_f16: Int = 0
   k_flseg_verify_f32_nvfp4: Int = 0
   use_verify_shared_kv: Bool = false
+  head_q4: Bool = false
+  k_requant_q8_q4: Int = 0
+  k_lin4_1: Int = 0
+  k_lin4_mv: Int = 0
   spec_rounds: Int = 0
   spec_drafted: Int = 0
   spec_accepted: Int = 0
@@ -1054,6 +1058,10 @@ fn load_q4_opts_ext(fs: Fs, dir: Str, max_pos: Int, kv_nvfp4: Bool, dense_fa: Bo
     k_flseg_verify_f16: mk_kernel(K_Q4_VERIFY_FAST, "q4_flseg_verify_f16")?,
     k_flseg_verify_f32_nvfp4: mk_kernel(K_Q4_VERIFY_FAST, "q4_flseg_verify_f32_nvfp4")?,
     use_verify_shared_kv: false,
+    head_q4: false,
+    k_requant_q8_q4: mk_kernel(K_Q4_VERIFY_FAST, "q4_requant_q8_to_q4")?,
+    k_lin4_1: mk_kernel(K_Q4_VERIFY_FAST, "q4_lin4_1")?,
+    k_lin4_mv: mk_kernel(K_Q4_VERIFY_FAST, "q4_lin4_mv")?,
     ckpt_pool: new_q4_ckpt_pool(8),
     k_bflin_mv: mk_kernel(src, "q4_bflin_mv")?,
     k_ple_conv_batch: mk_kernel(src, "q4_ple_conv_batch")?,
@@ -2200,15 +2208,15 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
       m.lora(1, m.ple_emb, h, ly.la_pk, ly.lb_pk, m.ple_key, hc_dim)
       m.lin8_1(ly.ple_v, m.ple_emb, m.ple_val, h, h)
       m.lora(1, m.ple_emb, h, ly.la_pv, ly.lb_pv, m.ple_val, h)
-      let _nk = kadd(m.k_grms, [m.ple_key, ly.ple_nk, m.ple_keyn], 32, hc, 32, [u(h), u(hc), eps])
-      let _nq = kadd(m.k_grms, [m.hbuf, ly.ple_nq, m.ple_qn], 32, hc, 32, [u(h), u(hc), eps])
+      let _nk = kadd(m.k_grms, [m.ple_key, ly.ple_nk, m.ple_keyn], 128, hc, 128, [u(h), u(hc), eps])
+      let _nq = kadd(m.k_grms, [m.hbuf, ly.ple_nq, m.ple_qn], 128, hc, 128, [u(h), u(hc), eps])
       let _pg = kadd(m.k_ple_gate, [m.ple_keyn, m.ple_qn, m.ple_val, m.ple_gated], 32, hc, 32, [u(h), u(hc)])
-      let _nc = kadd(m.k_grms, [m.ple_gated, ly.ple_nc, m.ple_gnorm], 32, hc, 32, [u(h), u(hc), eps])
+      let _nc = kadd(m.k_grms, [m.ple_gated, ly.ple_nc, m.ple_gnorm], 128, hc, 128, [u(h), u(hc), eps])
       run_plain(m.k_ple_conv, [m.ple_gated, m.ple_gnorm, ly.ple_cst, ly.ple_conv, m.hbuf], hc_dim, [u(hc_dim), u(pos)])
     }
 
     // 2. Attention/DeltaNet hyper-connection mix
-    let _an = kadd(m.k_grms, [m.hbuf, ly.ahc.norm, m.normed], 32, hc, 32, [u(h), u(hc), eps])
+    let _an = kadd(m.k_grms, [m.hbuf, ly.ahc.norm, m.normed], 128, hc, 128, [u(h), u(hc), eps])
     let _ad = kadd(m.k_hc_down_mv, [ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, m.normed, m.hc_low, m.inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(1)])
     let _au = kadd(m.k_hc_up_mix, [ly.ahc.up.w, ly.ahc.up.s, ly.ahc.up.b, m.hc_low, m.normed, m.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
     if !m.df2.is_empty() {
@@ -2282,7 +2290,7 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
     }
 
     // 3. MLP hyper-connection mix
-    let _mn = kadd(m.k_grms, [m.hbuf, ly.mhc.norm, m.normed], 32, hc, 32, [u(h), u(hc), eps])
+    let _mn = kadd(m.k_grms, [m.hbuf, ly.mhc.norm, m.normed], 128, hc, 128, [u(h), u(hc), eps])
     let _md = kadd(m.k_hc_down_mv, [ly.mhc.down.w, ly.mhc.down.s, ly.mhc.down.b, m.normed, m.hc_low, m.inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(1)])
     let _mu = kadd(m.k_hc_up_mix, [ly.mhc.up.w, ly.mhc.up.s, ly.mhc.up.b, m.hc_low, m.normed, m.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
 
@@ -2308,12 +2316,16 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
   }
 
   // Final hyper-connection mixer (use_combine = false -> 256 rows, no inject)
-  let _fn = kadd(m.k_grms, [m.hbuf, m.fhc.norm, m.normed], 32, hc, 32, [u(h), u(hc), eps])
+  let _fn = kadd(m.k_grms, [m.hbuf, m.fhc.norm, m.normed], 128, hc, 128, [u(h), u(hc), eps])
   let _fd = kadd(m.k_hc_down_mv, [m.fhc.down.w, m.fhc.down.s, m.fhc.down.b, m.normed, m.hc_low, m.inj], 128, lr, 128, [u(hc_dim), u(lr), u(lr), u(hc), u(1)])
   let _fu = kadd(m.k_hc_up_mix, [m.fhc.up.w, m.fhc.up.s, m.fhc.up.b, m.hc_low, m.normed, m.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
 
   // LM head + GPU argmax
-  m.lin8_1(m.head, m.x, m.logits, m.vocab, h)
+  if m.head_q4 {
+    let _hd4 = kadd(m.k_lin4_1, [m.head.w, m.head.s, m.head.b, m.x, m.logits], 128, (m.vocab + 3) / 4, 128, [u(h), u(m.vocab)])
+  } else {
+    m.lin8_1(m.head, m.x, m.logits, m.vocab, h)
+  }
   let _ap = kadd(m.k_argp, [m.logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(64)])
   let _ar = kadd(m.k_argr, [m.arg_part, m.arg_pick], 32, 1, 32, [u(64)])
 
@@ -2392,15 +2404,15 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
       m.lora(n, m.b_ple_emb, h, ly.la_pk, ly.lb_pk, m.b_ple_key, hc_dim)
       m.lin8_mm(ly.ple_v, m.b_xh, m.b_ple_val, n, h, h)
       m.lora(n, m.b_ple_emb, h, ly.la_pv, ly.lb_pv, m.b_ple_val, h)
-      let _nk = kadd(m.k_grms, [m.b_ple_key, ly.ple_nk, m.b_ple_keyn], 32, n * hc, 32, [u(h), u(hc), eps])
-      let _nq = kadd(m.k_grms, [m.b_h, ly.ple_nq, m.b_ple_qn], 32, n * hc, 32, [u(h), u(hc), eps])
+      let _nk = kadd(m.k_grms, [m.b_ple_key, ly.ple_nk, m.b_ple_keyn], 128, n * hc, 128, [u(h), u(hc), eps])
+      let _nq = kadd(m.k_grms, [m.b_h, ly.ple_nq, m.b_ple_qn], 128, n * hc, 128, [u(h), u(hc), eps])
       let _pg = kadd(m.k_ple_gate, [m.b_ple_keyn, m.b_ple_qn, m.b_ple_val, m.b_ple_gated], 32, n * hc, 32, [u(h), u(hc)])
-      let _nc = kadd(m.k_grms, [m.b_ple_gated, ly.ple_nc, m.b_ple_gnorm], 32, n * hc, 32, [u(h), u(hc), eps])
+      let _nc = kadd(m.k_grms, [m.b_ple_gated, ly.ple_nc, m.b_ple_gnorm], 128, n * hc, 128, [u(h), u(hc), eps])
       run_plain(m.k_ple_convb, [m.b_ple_gated, m.b_ple_gnorm, ly.ple_cst, ly.ple_conv, m.b_h], hc_dim, [u(hc_dim), u(p0), u(n)])
     }
 
     // Attention/DeltaNet hyper-connection mix
-    let _an = kadd(m.k_grms, [m.b_h, ly.ahc.norm, m.b_norm], 32, n * hc, 32, [u(h), u(hc), eps])
+    let _an = kadd(m.k_grms, [m.b_h, ly.ahc.norm, m.b_norm], 128, n * hc, 128, [u(h), u(hc), eps])
     run_plain(m.k_f2h4, [m.b_norm, m.b_xh], (n * hc_dim) / 4, none)
     m.lin8_mm(ly.ahc.down, m.b_xh, m.b_hc_raw, n, lr + hc, hc_dim)
     run_plain(m.k_hc_down_actb, [m.b_hc_raw, m.b_hc_low, m.b_inj], n * (lr + hc), [u(lr), u(lr + hc), u(hc)])
@@ -2480,7 +2492,7 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
     }
 
     // MLP hyper-connection mix
-    let _mn = kadd(m.k_grms, [m.b_h, ly.mhc.norm, m.b_norm], 32, n * hc, 32, [u(h), u(hc), eps])
+    let _mn = kadd(m.k_grms, [m.b_h, ly.mhc.norm, m.b_norm], 128, n * hc, 128, [u(h), u(hc), eps])
     run_plain(m.k_f2h4, [m.b_norm, m.b_xh], (n * hc_dim) / 4, none)
     m.lin8_mm(ly.mhc.down, m.b_xh, m.b_hc_raw, n, lr + hc, hc_dim)
     run_plain(m.k_hc_down_actb, [m.b_hc_raw, m.b_hc_low, m.b_inj], n * (lr + hc), [u(lr), u(lr + hc), u(hc)])
@@ -2522,7 +2534,7 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
 
   // Final mixer + lm_head on the LAST token only (offset (n - 1) * hc_dim)!
   // Extract last token's H[hc_dim] via q4_grms at row offset? Easier: run final mixer over n tokens (tiny!) and pick last!
-  let _fn = kadd(m.k_grms, [m.b_h, m.fhc.norm, m.b_norm], 32, n * hc, 32, [u(h), u(hc), eps])
+  let _fn = kadd(m.k_grms, [m.b_h, m.fhc.norm, m.b_norm], 128, n * hc, 128, [u(h), u(hc), eps])
   run_plain(m.k_f2h4, [m.b_norm, m.b_xh], (n * hc_dim) / 4, none)
   m.lin8_mm(m.fhc.down, m.b_xh, m.b_hc_raw, n, lr, hc_dim)
   run_plain(m.k_hc_down_actb, [m.b_hc_raw, m.b_hc_low, m.b_inj], n * lr, [u(lr), u(lr), u(hc)])
@@ -2543,7 +2555,11 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
   let last_x = mg.xg_read_at(m.b_x, (n - 1) * h * 4, h * 4)
   mg.xg_write_at(m.x, 0, last_x)
   mg.xg_begin()
-  m.lin8_1(m.head, m.x, m.logits, m.vocab, h)
+  if m.head_q4 {
+    let _hd4 = kadd(m.k_lin4_1, [m.head.w, m.head.s, m.head.b, m.x, m.logits], 128, (m.vocab + 3) / 4, 128, [u(h), u(m.vocab)])
+  } else {
+    m.lin8_1(m.head, m.x, m.logits, m.vocab, h)
+  }
   let _ap = kadd(m.k_argp, [m.logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(64)])
   let _ar = kadd(m.k_argr, [m.arg_part, m.arg_pick], 32, 1, 32, [u(64)])
   if mg.xg_commit() < 0 { return -1 }
@@ -2680,10 +2696,10 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
       if has_lora {
         m.lora(n, m.b_ple_emb, h, ly.la_pv, ly.lb_pv, m.b_ple_val, h)
       }
-      let _nk = kadd(m.k_grms, [m.b_ple_key, ly.ple_nk, m.b_ple_keyn], 32, n * hc, 32, [u(h), u(hc), eps])
-      let _nq = kadd(m.k_grms, [m.b_h, ly.ple_nq, m.b_ple_qn], 32, n * hc, 32, [u(h), u(hc), eps])
+      let _nk = kadd(m.k_grms, [m.b_ple_key, ly.ple_nk, m.b_ple_keyn], 128, n * hc, 128, [u(h), u(hc), eps])
+      let _nq = kadd(m.k_grms, [m.b_h, ly.ple_nq, m.b_ple_qn], 128, n * hc, 128, [u(h), u(hc), eps])
       let _pg = kadd(m.k_ple_gate, [m.b_ple_keyn, m.b_ple_qn, m.b_ple_val, m.b_ple_gated], 32, n * hc, 32, [u(h), u(hc)])
-      let _nc = kadd(m.k_grms, [m.b_ple_gated, ly.ple_nc, m.b_ple_gnorm], 32, n * hc, 32, [u(h), u(hc), eps])
+      let _nc = kadd(m.k_grms, [m.b_ple_gated, ly.ple_nc, m.b_ple_gnorm], 128, n * hc, 128, [u(h), u(hc), eps])
       let p0 = m.slots[s8[0]].layers[li].ple_cst
       let p1 = m.slots[s8[1]].layers[li].ple_cst
       let p2 = m.slots[s8[2]].layers[li].ple_cst
@@ -2696,7 +2712,7 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
     }
 
     // 2. Attention / DeltaNet hyper-connection mix (260-TG K-split down + fused multi-vector up!)
-    let _an = kadd(m.k_grms, [m.b_h, ly.ahc.norm, m.b_norm], 32, n * hc, 32, [u(h), u(hc), eps])
+    let _an = kadd(m.k_grms, [m.b_h, ly.ahc.norm, m.b_norm], 128, n * hc, 128, [u(h), u(hc), eps])
     let _ad = kadd(m.k_hc_down_mv, [ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(n)])
     let _au = kadd(m.k_hc_up_mix_mv, [ly.ahc.up.w, ly.ahc.up.s, ly.ahc.up.b, m.b_hc_low, m.b_norm, m.b_x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc), u(n)])
 
@@ -2778,7 +2794,7 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
     }
 
     // 3. MLP hyper-connection mix (260-TG K-split down + fused multi-vector up!)
-    let _mn = kadd(m.k_grms, [m.b_h, ly.mhc.norm, m.b_norm], 32, n * hc, 32, [u(h), u(hc), eps])
+    let _mn = kadd(m.k_grms, [m.b_h, ly.mhc.norm, m.b_norm], 128, n * hc, 128, [u(h), u(hc), eps])
     let _md = kadd(m.k_hc_down_mv, [ly.mhc.down.w, ly.mhc.down.s, ly.mhc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(n)])
     let _mu = kadd(m.k_hc_up_mix_mv, [ly.mhc.up.w, ly.mhc.up.s, ly.mhc.up.b, m.b_hc_low, m.b_norm, m.b_x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc), u(n)])
 
@@ -2814,10 +2830,14 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
   }
 
   // Final hyper-connection mixer + multi-vector 248K-vocab lm_head (1 weight read for all n!) + argmax
-  let _fn = kadd(m.k_grms, [m.b_h, m.fhc.norm, m.b_norm], 32, n * hc, 32, [u(h), u(hc), eps])
+  let _fn = kadd(m.k_grms, [m.b_h, m.fhc.norm, m.b_norm], 128, n * hc, 128, [u(h), u(hc), eps])
   let _fd = kadd(m.k_hc_down_mv, [m.fhc.down.w, m.fhc.down.s, m.fhc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, lr, 128, [u(hc_dim), u(lr), u(lr), u(hc), u(n)])
   let _fu = kadd(m.k_hc_up_mix_mv, [m.fhc.up.w, m.fhc.up.s, m.fhc.up.b, m.b_hc_low, m.b_norm, m.b_x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc), u(n)])
-  let _hd = kadd(m.k_lin8_mv, [m.head.w, m.head.s, m.head.b, m.b_x, m.b_logits], 128, (m.vocab + 3) / 4, 128, [u(h), u(m.vocab), u(n)])
+  if m.head_q4 {
+    let _hd = kadd(m.k_lin4_mv, [m.head.w, m.head.s, m.head.b, m.b_x, m.b_logits], 128, (m.vocab + 3) / 4, 128, [u(h), u(m.vocab), u(n)])
+  } else {
+    let _hd = kadd(m.k_lin8_mv, [m.head.w, m.head.s, m.head.b, m.b_x, m.b_logits], 128, (m.vocab + 3) / 4, 128, [u(h), u(m.vocab), u(n)])
+  }
   let _ap = kadd(m.k_argp, [m.b_logits, m.b_arg_part], 256, 64 * n, 256, [u(m.vocab), u(64)])
   let _ar = kadd(m.k_argr, [m.b_arg_part, m.b_picks], 32, n, 32, [u(64)])
 
@@ -3170,12 +3190,41 @@ fn q4_ids(os: Os, dir: Str, list: Str, max_tokens: Int) -> () ! Str {
   Ok(())
 }
 
+fn (var m: Q4) requant_head_q4() -> Bool uses ffi {
+  if m.head_q4 || m.k_requant_q8_q4 == 0 { return true }
+  let n_groups = m.vocab * (m.hidden / 64)
+  let w4 = mg.xg_alloc((m.vocab * m.hidden) / 2)
+  let s4 = mg.xg_alloc(n_groups * 2)
+  let b4 = mg.xg_alloc(n_groups * 2)
+  if w4 == 0 || s4 == 0 || b4 == 0 {
+    q4_free_handles([w4, s4, b4])
+    return false
+  }
+  mg.xg_begin()
+  let _r = kadd(m.k_requant_q8_q4, [m.head.w, m.head.s, m.head.b, w4, s4, b4], 128, (n_groups + 3) / 4, 128, [u(n_groups)])
+  if mg.xg_commit() < 0 {
+    q4_free_handles([w4, s4, b4])
+    return false
+  }
+  q4_free_qp(m.head)
+  m.head = QP{w: w4, s: s4, b: b4}
+  m.head_q4 = true
+  true
+}
+
+fn (var m: Q4) apply_mixed_q4_from_env(env: Env) -> Bool uses (env, ffi) {
+  if (env.get("XO_Q4_HEAD_Q4") ?? "0") == "1" {
+    if !m.requant_head_q4() { return false }
+  }
+  true
+}
+
 fn q4_bench(os: Os, dir: Str) -> () ! Str {
   if os.env.get("XO_METAL_CONC").is_none() {
     mg.xg_conc_set(7)
   }
   if os.env.get("XO_METAL_CHUNK").is_none() {
-    mg.xg_batch_chunk(0)
+    mg.xg_batch_chunk(64)
   }
   if os.env.get("XO_METAL_SPIN").is_none() {
     mg.xg_batch_spin(1)
@@ -3328,7 +3377,7 @@ fn q4_batch_bench(os: Os, dir: Str) -> () ! Str {
     mg.xg_conc_set(7)
   }
   if os.env.get("XO_METAL_CHUNK").is_none() {
-    mg.xg_batch_chunk(0)
+    mg.xg_batch_chunk(64)
   }
   if os.env.get("XO_METAL_SPIN").is_none() {
     mg.xg_batch_spin(1)

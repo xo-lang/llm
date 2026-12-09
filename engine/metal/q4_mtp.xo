@@ -80,7 +80,7 @@ struct Q4MTP {
 }
 
 /// Reusable non-destructive speculative verification buffers for Qwen4 (`2 <= nb <= 8`).
-/// @kernel_source: K_Q4, K_Q35, K_QWEN, K_GEMMA
+/// @kernel_source: K_Q4, K_Q35, K_QWEN, K_GEMMA, K_Q4_VERIFY_FAST
 struct Q4Verify {
   k_deltab_v: Int
   k_ple_conv_v: Int
@@ -89,6 +89,10 @@ struct Q4Verify {
   k_flseg_batch_f32_nvfp4: Int
   k_qkv_batch_f32_nvfp4_el: Int = 0
   k_flseg_batch_f32_nvfp4_el: Int = 0
+  k_lin8_mv_argmax_chunk: Int = 0
+  k_lin8_mv_argmax_reduce: Int = 0
+  varg_v: Int = 0
+  varg_i: Int = 0
   vqkv: List[Int]
   va: List[Int]
   vb: List[Int]
@@ -1020,7 +1024,7 @@ fn (m: Q4) mtp_enc(
   let _fch = kadd(mtp.k_fch_add, [mtp.fc_hid.w, mtp.fc_hid.s, mtp.fc_hid.b, mtp.hn, mtp.fc_e, mtp.hbuf], 128, (h + 3) / 4, 128, [u(h), u(hc)])
 
   // 4. mtp.layers.0: Attn HC mix -> QSA Attention -> Attn HC inject
-  let _an = kadd(m.k_grms, [mtp.hbuf, ly.ahc.norm, m.normed], 32, hc, 32, [u(h), u(hc), eps])
+  let _an = kadd(m.k_grms, [mtp.hbuf, ly.ahc.norm, m.normed], 128, hc, 128, [u(h), u(hc), eps])
   let _ad = kadd(m.k_hc_down_mv, [ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, m.normed, m.hc_low, m.inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(1)])
   let _au = kadd(m.k_hc_up_mix, [ly.ahc.up.w, ly.ahc.up.s, ly.ahc.up.b, m.hc_low, m.normed, m.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
 
@@ -1073,7 +1077,7 @@ fn (m: Q4) mtp_enc(
   let _oi = kadd(m.k_lin8_inject, [ly.o.w, ly.o.s, ly.o.b, m.att, m.inj, mtp.hbuf], 128, (h + 3) / 4, 128, [u(qw), u(h), u(hc)])
 
   // 5. mtp.layers.0: MLP HC mix -> 256-expert Top-8 MoE + shared expert -> MLP HC inject into mtp.hbuf!
-  let _mn = kadd(m.k_grms, [mtp.hbuf, ly.mhc.norm, m.normed], 32, hc, 32, [u(h), u(hc), eps])
+  let _mn = kadd(m.k_grms, [mtp.hbuf, ly.mhc.norm, m.normed], 128, hc, 128, [u(h), u(hc), eps])
   let _md = kadd(m.k_hc_down_mv, [ly.mhc.down.w, ly.mhc.down.s, ly.mhc.down.b, m.normed, m.hc_low, m.inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(1)])
   let _mu = kadd(m.k_hc_up_mix, [ly.mhc.up.w, ly.mhc.up.s, ly.mhc.up.b, m.hc_low, m.normed, m.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
 
@@ -1085,7 +1089,7 @@ fn (m: Q4) mtp_enc(
 
   // 6. Final HC mixer -> shared lm_head (or shortlisted lm_head) -> GPU argmax into mtp.draft_ids[draft_out_idx]
   if want_tok {
-    let _fn = kadd(m.k_grms, [mtp.hbuf, mtp.fhc.norm, m.normed], 32, hc, 32, [u(h), u(hc), eps])
+    let _fn = kadd(m.k_grms, [mtp.hbuf, mtp.fhc.norm, m.normed], 128, hc, 128, [u(h), u(hc), eps])
     let _fd = kadd(m.k_hc_down_mv, [mtp.fhc.down.w, mtp.fhc.down.s, mtp.fhc.down.b, m.normed, m.hc_low, m.inj], 128, lr, 128, [u(hc_dim), u(lr), u(lr), u(hc), u(1)])
     let _fu = kadd(m.k_hc_up_mix, [mtp.fhc.up.w, mtp.fhc.up.s, mtp.fhc.up.b, m.hc_low, m.normed, m.x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc)])
     if mtp.short_ids != 0 && mtp.short_n > 0 {
@@ -1254,6 +1258,10 @@ fn q4_verify_init_inner(var hs: List[Int], m: Q4) -> Q4Verify ! Str {
     k_flseg_batch_f32_nvfp4: mk_kernel(src, "q4_flseg_batch_f32_nvfp4")?,
     k_qkv_batch_f32_nvfp4_el: mk_kernel(src, "q4_qkv_batch_f32_nvfp4_elastic")?,
     k_flseg_batch_f32_nvfp4_el: mk_kernel(src, "q4_flseg_batch_f32_nvfp4_elastic")?,
+    k_lin8_mv_argmax_chunk: mk_kernel(K_Q4_VERIFY_FAST, "q4_lin8_mv_argmax_chunk")?,
+    k_lin8_mv_argmax_reduce: mk_kernel(K_Q4_VERIFY_FAST, "q4_lin8_mv_argmax_reduce")?,
+    varg_v: mtp_track(hs, scratch(8 * ((m.vocab + 255) / 256))?),
+    varg_i: mtp_track(hs, scratch(8 * ((m.vocab + 255) / 256))?),
     vqkv: vqkv,
     va: va,
     vb: vb,
@@ -1281,7 +1289,7 @@ fn (v: Q4Verify) free() {
   mtp_free_handles(v.vb)
   mtp_free_handles(v.vstate)
   mtp_free_handles(v.vcst)
-  mtp_free_handles([v.vple_cst, v.vple_gnorm])
+  mtp_free_handles([v.vple_cst, v.vple_gnorm, v.varg_v, v.varg_i])
 }
 
 // Verify `ids` = `[t_0, d_1, ..., d_K]` (`nb = K + 1`, `2 <= nb <= 8`) at main positions `pos .. pos + nb - 1`
@@ -1322,6 +1330,12 @@ fn (var m: Q4) step_verify_ex(ids: List[Int], pos: Int, temp: Float, top_p: Floa
   // Save PLE n-gram history before filling all nb tokens so partial acceptance restores exact (prev0, prev1)!
   let old_p0 = m.ple_tabs.prev0
   let old_p1 = m.ple_tabs.prev1
+  let df2_early = !m.df2.is_empty() && m.df2[0].early_tap
+  if df2_early {
+    var df0 = m.df2[0]
+    let _es = df0.ensure_slot(m.active_slot)
+    m.df2[0] = df0
+  }
   var idb = BytesBuilder.with_capacity(nb * 4)
   for id in ids { idb.write_le(id, 4) }
   mg.xg_write_at(m.b_ids, 0, idb.freeze())
@@ -1369,20 +1383,25 @@ fn (var m: Q4) step_verify_ex(ids: List[Int], pos: Int, temp: Float, top_p: Floa
       if has_lora {
         m.lora(nb, m.b_ple_emb, h, ly.la_pv, ly.lb_pv, m.b_ple_val, h)
       }
-      let _nk = kadd(m.k_grms, [m.b_ple_key, ly.ple_nk, m.b_ple_keyn], 32, nb * hc, 32, [u(h), u(hc), eps])
-      let _nq = kadd(m.k_grms, [m.b_h, ly.ple_nq, m.b_ple_qn], 32, nb * hc, 32, [u(h), u(hc), eps])
+      let _nk = kadd(m.k_grms, [m.b_ple_key, ly.ple_nk, m.b_ple_keyn], 128, nb * hc, 128, [u(h), u(hc), eps])
+      let _nq = kadd(m.k_grms, [m.b_h, ly.ple_nq, m.b_ple_qn], 128, nb * hc, 128, [u(h), u(hc), eps])
       let _pg = kadd(m.k_ple_gate, [m.b_ple_keyn, m.b_ple_qn, m.b_ple_val, m.b_ple_gated], 32, nb * hc, 32, [u(h), u(hc)])
-      let _nc = kadd(m.k_grms, [m.b_ple_gated, ly.ple_nc, v.vple_gnorm], 32, nb * hc, 32, [u(h), u(hc), eps])
+      let _nc = kadd(m.k_grms, [m.b_ple_gated, ly.ple_nc, v.vple_gnorm], 128, nb * hc, 128, [u(h), u(hc), eps])
       run_plain(v.k_ple_conv_v, [m.b_ple_gated, v.vple_gnorm, ly.ple_cst, v.vple_cst, ly.ple_conv, m.b_h], hc_dim, [u(hc_dim), u(pos), u(nb)])
     }
 
     // 2. Attention / DeltaNet hyper-connection mix
-    let _an = kadd(m.k_grms, [m.b_h, ly.ahc.norm, m.b_norm], 32, nb * hc, 32, [u(h), u(hc), eps])
+    let _an = kadd(m.k_grms, [m.b_h, ly.ahc.norm, m.b_norm], 128, nb * hc, 128, [u(h), u(hc), eps])
     let _ad = kadd(m.k_hc_down_mv, [ly.ahc.down.w, ly.ahc.down.s, ly.ahc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(nb)])
     let _au = kadd(m.k_hc_up_mix_mv, [ly.ahc.up.w, ly.ahc.up.s, ly.ahc.up.b, m.b_hc_low, m.b_norm, m.b_x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc), u(nb)])
     if !m.df2.is_empty() {
       let ti = m.df2[0].tap_index_for_layer(li)
-      if ti >= 0 { m.df2[0].record_tap_in_batch(m.b_x, nb, ti) }
+      if ti >= 0 {
+        m.df2[0].record_tap_in_batch(m.b_x, nb, ti)
+        if df2_early && ti == m.df2[0].target_layers.len() - 1 {
+          m.df2[0].commit_taps_in_batch(m.active_slot, nb, pos)
+        }
+      }
     }
 
     if ly.linear {
@@ -1471,7 +1490,7 @@ fn (var m: Q4) step_verify_ex(ids: List[Int], pos: Int, temp: Float, top_p: Floa
     }
 
     // 3. MLP hyper-connection mix
-    let _mn = kadd(m.k_grms, [m.b_h, ly.mhc.norm, m.b_norm], 32, nb * hc, 32, [u(h), u(hc), eps])
+    let _mn = kadd(m.k_grms, [m.b_h, ly.mhc.norm, m.b_norm], 128, nb * hc, 128, [u(h), u(hc), eps])
     let _md = kadd(m.k_hc_down_mv, [ly.mhc.down.w, ly.mhc.down.s, ly.mhc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, lr + hc, 128, [u(hc_dim), u(lr), u(lr + hc), u(hc), u(nb)])
     let _mu = kadd(m.k_hc_up_mix_mv, [ly.mhc.up.w, ly.mhc.up.s, ly.mhc.up.b, m.b_hc_low, m.b_norm, m.b_x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc), u(nb)])
 
@@ -1507,10 +1526,14 @@ fn (var m: Q4) step_verify_ex(ids: List[Int], pos: Int, temp: Float, top_p: Floa
   }
 
   // Final HC mixer + multi-vector 248K lm_head (1 weight read for all nb!) + GPU argmax
-  let _fn = kadd(m.k_grms, [m.b_h, m.fhc.norm, m.b_norm], 32, nb * hc, 32, [u(h), u(hc), eps])
+  let _fn = kadd(m.k_grms, [m.b_h, m.fhc.norm, m.b_norm], 128, nb * hc, 128, [u(h), u(hc), eps])
   let _fd = kadd(m.k_hc_down_mv, [m.fhc.down.w, m.fhc.down.s, m.fhc.down.b, m.b_norm, m.b_hc_low, m.b_inj], 128, lr, 128, [u(hc_dim), u(lr), u(lr), u(hc), u(nb)])
   let _fu = kadd(m.k_hc_up_mix_mv, [m.fhc.up.w, m.fhc.up.s, m.fhc.up.b, m.b_hc_low, m.b_norm, m.b_x], 128, (h + 3) / 4, 128, [u(h), u(lr), u(hc), u(nb)])
-  let _hd = kadd(m.k_lin8_mv, [m.head.w, m.head.s, m.head.b, m.b_x, m.b_logits], 128, (m.vocab + 3) / 4, 128, [u(h), u(m.vocab), u(nb)])
+  if m.head_q4 {
+    let _hd = kadd(m.k_lin4_mv, [m.head.w, m.head.s, m.head.b, m.b_x, m.b_logits], 128, (m.vocab + 3) / 4, 128, [u(h), u(m.vocab), u(nb)])
+  } else {
+    let _hd = kadd(m.k_lin8_mv, [m.head.w, m.head.s, m.head.b, m.b_x, m.b_logits], 128, (m.vocab + 3) / 4, 128, [u(h), u(m.vocab), u(nb)])
+  }
   let _ap = kadd(m.k_argp, [m.b_logits, m.b_arg_part], 256, 64 * nb, 256, [u(m.vocab), u(64)])
   let _ar = kadd(m.k_argr, [m.b_arg_part, m.b_picks], 32, nb, 32, [u(64)])
 
@@ -1802,7 +1825,7 @@ fn q4_mtp_bench_with_opts(os: Os, dir: Str, mtp_arg: Str, mtp_window: Int, short
     mg.xg_conc_set(7)
   }
   if os.env.get("XO_METAL_CHUNK").is_none() {
-    mg.xg_batch_chunk(0)
+    mg.xg_batch_chunk(64)
   }
   if os.env.get("XO_METAL_SPIN").is_none() {
     mg.xg_batch_spin(1)

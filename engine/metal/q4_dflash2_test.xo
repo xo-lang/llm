@@ -394,3 +394,105 @@ test "dflash2 split-K FlashDecoding ring GQA parity vs single-pass" {
   expect(worst < 0.0002) == true
   df2_free_handles([bq, bkr, bvr, bout1, bpart, bout2])
 }
+
+test "dflash2 GPU Q4 quantizer, fused Q8 QKV, and fused Q8 SwiGLU parity vs CPU" {
+  let t = 6
+  let k = 128
+  let mq = 16
+  let mkv = 8
+  let m_sw = 16
+  var xv: List[Float] = []
+  for i in 0..t * k { xv.push(Float((i % 9) - 4) * 0.25) }
+  var wq: List[Float] = []
+  var wk: List[Float] = []
+  var wv: List[Float] = []
+  var wg: List[Float] = []
+  var wu: List[Float] = []
+  for i in 0..mq * k { wq.push(Float(((i * 3) % 13) - 6) * 0.125) }
+  for i in 0..mkv * k { wk.push(Float(((i * 5) % 11) - 5) * 0.125) }
+  for i in 0..mkv * k { wv.push(Float(((i * 7) % 13) - 6) * 0.125) }
+  for i in 0..m_sw * k { wg.push(Float(((i * 5) % 9) - 4) * 0.125) }
+  for i in 0..m_sw * k { wu.push(Float(((i * 7) % 9) - 4) * 0.125) }
+
+  let bx = mg.xg_buffer(df2_test_f32_bytes(xv))
+  let k_q8 = mg.xg_kernel(K_Q4_DFLASH2, "df2_quantize_bf16_to_q8")
+  let k_q4 = mg.xg_kernel(K_Q4_DFLASH2, "df2_quantize_bf16_to_q4")
+  let k_q4_mm = mg.xg_kernel(K_Q4_DFLASH2, "df2_q4_mm_f32")
+  let k_qkv = mg.xg_kernel(K_Q4_DFLASH2, "df2_q8_qkv_f32")
+  let k_sw = mg.xg_kernel(K_Q4_DFLASH2, "df2_q8_swiglu_f32")
+  expect(k_q8 > 0 && k_q4 > 0 && k_q4_mm > 0 && k_qkv > 0 && k_sw > 0) == true
+
+  // 1. Test Q4 quantize + Q4 GEMM on wq [mq, k]
+  let ng_q = mq * (k / 64)
+  let bq_bf = mg.xg_buffer(df2_test_f32_to_bf16_bytes(wq))
+  let bq4_w = mg.xg_alloc((mq * k) / 2)
+  let bq4_s = mg.xg_alloc(ng_q * 2)
+  let bq4_b = mg.xg_alloc(ng_q * 2)
+  let by_q4 = mg.xg_alloc(t * mq * 4)
+
+  // 2. Quantize Q, K, V, Gate, Up -> Q8
+  let ng_kv = mkv * (k / 64)
+  let ng_sw = m_sw * (k / 64)
+  let bk_bf = mg.xg_buffer(df2_test_f32_to_bf16_bytes(wk))
+  let bv_bf = mg.xg_buffer(df2_test_f32_to_bf16_bytes(wv))
+  let bg_bf = mg.xg_buffer(df2_test_f32_to_bf16_bytes(wg))
+  let bu_bf = mg.xg_buffer(df2_test_f32_to_bf16_bytes(wu))
+  let bq8_w = mg.xg_alloc(mq * k); let bq8_s = mg.xg_alloc(ng_q * 2); let bq8_b = mg.xg_alloc(ng_q * 2)
+  let bk8_w = mg.xg_alloc(mkv * k); let bk8_s = mg.xg_alloc(ng_kv * 2); let bk8_b = mg.xg_alloc(ng_kv * 2)
+  let bv8_w = mg.xg_alloc(mkv * k); let bv8_s = mg.xg_alloc(ng_kv * 2); let bv8_b = mg.xg_alloc(ng_kv * 2)
+  let bg8_w = mg.xg_alloc(m_sw * k); let bg8_s = mg.xg_alloc(ng_sw * 2); let bg8_b = mg.xg_alloc(ng_sw * 2)
+  let bu8_w = mg.xg_alloc(m_sw * k); let bu8_s = mg.xg_alloc(ng_sw * 2); let bu8_b = mg.xg_alloc(ng_sw * 2)
+  let by_q = mg.xg_alloc(t * mq * 4)
+  let by_k = mg.xg_alloc(t * mkv * 4)
+  let by_v = mg.xg_alloc(t * mkv * 4)
+  let by_sw = mg.xg_alloc(t * m_sw * 4)
+
+  mg.xg_begin()
+  let _a1 = mg.xg_add(k_q4, view_of([bq_bf, bq4_w, bq4_s, bq4_b]), 128, (ng_q + 3) / 4, 128, view_of([u(ng_q)]))
+  let _a2 = mg.xg_add(k_q4_mm, view_of([bx, bq4_w, bq4_s, bq4_b, by_q4]), 128, (mq + 3) / 4, 128, view_of([u(t), u(mq), u(k)]))
+  let _a3 = mg.xg_add(k_q8, view_of([bq_bf, bq8_w, bq8_s, bq8_b]), 128, (ng_q + 3) / 4, 128, view_of([u(ng_q)]))
+  let _a4 = mg.xg_add(k_q8, view_of([bk_bf, bk8_w, bk8_s, bk8_b]), 128, (ng_kv + 3) / 4, 128, view_of([u(ng_kv)]))
+  let _a5 = mg.xg_add(k_q8, view_of([bv_bf, bv8_w, bv8_s, bv8_b]), 128, (ng_kv + 3) / 4, 128, view_of([u(ng_kv)]))
+  let _a6 = mg.xg_add(k_q8, view_of([bg_bf, bg8_w, bg8_s, bg8_b]), 128, (ng_sw + 3) / 4, 128, view_of([u(ng_sw)]))
+  let _a7 = mg.xg_add(k_q8, view_of([bu_bf, bu8_w, bu8_s, bu8_b]), 128, (ng_sw + 3) / 4, 128, view_of([u(ng_sw)]))
+  let _a8 = mg.xg_add(k_qkv, view_of([bx, bq8_w, bq8_s, bq8_b, bk8_w, bk8_s, bk8_b, bv8_w, bv8_s, bv8_b, by_q, by_k, by_v]), 128, (mq + 2 * mkv + 3) / 4, 128, view_of([u(t), u(mq), u(mkv), u(k)]))
+  let _a9 = mg.xg_add(k_sw, view_of([bx, bg8_w, bg8_s, bg8_b, bu8_w, bu8_s, bu8_b, by_sw]), 128, (m_sw + 3) / 4, 128, view_of([u(t), u(m_sw), u(k)]))
+  expect(mg.xg_commit() >= 0) == true
+
+  let g_q4 = mg.xg_read(by_q4).view[Float32]()
+  let g_q = mg.xg_read(by_q).view[Float32]()
+  let g_k = mg.xg_read(by_k).view[Float32]()
+  let g_v = mg.xg_read(by_v).view[Float32]()
+  let g_sw = mg.xg_read(by_sw).view[Float32]()
+
+  for ti in 0..t {
+    for m in 0..mq {
+      var acc = 0.0
+      for ci in 0..k { acc += xv[ti * k + ci] * wq[m * k + ci] }
+      expect(df2_test_abs(Float(g_q4[ti * mq + m]) - acc) < 0.35) == true
+      expect(df2_test_abs(Float(g_q[ti * mq + m]) - acc) < 0.05) == true
+    }
+    for m in 0..mkv {
+      var ak = 0.0; var av = 0.0
+      for ci in 0..k {
+        ak += xv[ti * k + ci] * wk[m * k + ci]
+        av += xv[ti * k + ci] * wv[m * k + ci]
+      }
+      expect(df2_test_abs(Float(g_k[ti * mkv + m]) - ak) < 0.05) == true
+      expect(df2_test_abs(Float(g_v[ti * mkv + m]) - av) < 0.05) == true
+    }
+    for m in 0..m_sw {
+      var ag = 0.0; var au = 0.0
+      for ci in 0..k {
+        ag += xv[ti * k + ci] * wg[m * k + ci]
+        au += xv[ti * k + ci] * wu[m * k + ci]
+      }
+      let want = (ag / (1.0 + (-ag).exp())) * au
+      let tol = 0.1 + 0.02 * df2_test_abs(want)
+      expect(df2_test_abs(Float(g_sw[ti * m_sw + m]) - want) < tol) == true
+    }
+  }
+  df2_free_handles([bx, bq_bf, bq4_w, bq4_s, bq4_b, by_q4, bk_bf, bv_bf, bg_bf, bu_bf,
+    bq8_w, bq8_s, bq8_b, bk8_w, bk8_s, bk8_b, bv8_w, bv8_s, bv8_b, bg8_w, bg8_s, bg8_b, bu8_w, bu8_s, bu8_b,
+    by_q, by_k, by_v, by_sw])
+}
