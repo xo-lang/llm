@@ -430,7 +430,7 @@ async function newSession() {
   el('prompt-input').focus();
 }
 
-function selectSession(sid, pushUrl, keepDraft) {
+async function selectSession(sid, pushUrl, keepDraft) {
   if (state.es) {
     state.es.close();
     state.es = null;
@@ -454,6 +454,14 @@ function selectSession(sid, pushUrl, keepDraft) {
     saveDraft();
   }
   loadSessions();
+  const snap = await api(`/sessions/${encodeURIComponent(sid)}/events?after=0`);
+  if (state.sid !== sid) return;
+  if (snap.ok && Array.isArray(snap.data.events)) {
+    for (const item of snap.data.events) {
+      if (item.seq > state.after) state.after = item.seq;
+      renderEvent(item);
+    }
+  }
   connectStream(sid);
 }
 
