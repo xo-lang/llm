@@ -345,7 +345,7 @@ function applyTheme(m) {
   const panelCss = ((m && m.panels) || []).map((p) => p.css || '').join('\n');
   el('theme-style').textContent = `${th.css || ''}\n${panelCss}`;
   el('brand-icon').textContent = th.brand_icon || '◆';
-  el('brand-title').textContent = th.brand_title || 'hxo';
+  el('brand-title').textContent = th.brand_title || 'Hxo';
   document.documentElement.setAttribute('data-palette', state.palette);
   setModeBadge((m && m.mode) || 'edit');
   renderRightPanels((m && m.panels) || []);
