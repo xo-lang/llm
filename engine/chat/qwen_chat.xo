@@ -545,3 +545,241 @@ fn qwen4_view(raw: Str) -> InkReply {
   let r = qwen_coder_reply(rest)
   InkReply{text: r.text, thinking: thinking, calls: r.calls}
 }
+
+fn q4_push_special(var out: List[Int], tk: Tokenizer, tok: Str) {
+  let id = tk.special_id(tok)
+  if id >= 0 {
+    out.push(id)
+  } else {
+    for x in tk.encode(tok) {
+      out.push(x)
+    }
+  }
+}
+
+fn q4_push_plain(var out: List[Int], tk: Tokenizer, s: Str) {
+  if s.len() == 0 {
+    return
+  }
+  for x in tk.encode_plain(s) {
+    out.push(x)
+  }
+}
+
+fn q4_push_template(var out: List[Int], tk: Tokenizer, s: Str) {
+  if s.len() == 0 {
+    return
+  }
+  for x in tk.encode(s) {
+    out.push(x)
+  }
+}
+
+/// Segment-by-segment Qwen4 prompt tokenization: emits exact special control token IDs for
+/// structural ChatML/thinking/tool delimiters while encoding user, system, tool, and code
+/// payloads with `encode_plain` so literal `<|im_end|>`, `<tool_call>`, or `</think>` inside
+/// source code or tool outputs never merge into control tokens.
+/// Returns `(prompt_token_ids, mark_token_positions)`.
+pub fn qwen4_prompt_tokens_with_marks(
+  tk: Tokenizer,
+  all: List[json.Value],
+  tools: List[json.Value],
+  effort: Str,
+  marks: List[Int],
+) -> (List[Int], List[Int]) {
+  let eff = if effort is "off" | "none" {
+    "off"
+  } else if effort is "low" | "high" | "xhigh" {
+    effort
+  } else {
+    "high"
+  }
+  var out: List[Int] = []
+  var mark_set: Set[Int] = #{}
+  for mn in marks {
+    if mn >= 0 && mn <= all.len() {
+      mark_set.add(mn)
+    }
+  }
+  var stops: List[Int] = []
+
+  q4_push_special(out, tk, "<|im_start|>")
+  q4_push_plain(out, tk, "system\nReasoning effort is set to ${eff}.")
+  if tools.len() > 0 {
+    q4_push_plain(out, tk, "\n\n" + QW_TOOLS_HEAD)
+    for t in tools {
+      match t.get("function") {
+        Some(f) => q4_push_plain(out, tk, "\n{\"type\": \"function\", \"function\": ${f.encode()}}")
+        None => q4_push_plain(out, tk, "\n" + t.encode())
+      }
+    }
+    q4_push_template(out, tk, "\n" + Q4_TOOLS_TAIL)
+  }
+  q4_push_special(out, tk, "<|im_end|>")
+  q4_push_plain(out, tk, "\n")
+  if mark_set.contains(0) && out.len() > 0 {
+    stops.push(out.len())
+  }
+
+  for (idx, m) in all.indexed() {
+    let role0 = str_field(m, "role")
+    let role = if role0 == "developer" { "system" } else { role0 }
+    let text = text_blocks(m.get("content"), "\n")
+    if role == "system" || role == "user" {
+      q4_push_special(out, tk, "<|im_start|>")
+      q4_push_plain(out, tk, "${role}\n${text}")
+      q4_push_special(out, tk, "<|im_end|>")
+      q4_push_plain(out, tk, "\n")
+    } else if role == "tool" {
+      q4_push_special(out, tk, "<|im_start|>")
+      q4_push_plain(out, tk, "tool\n${text}\n")
+      q4_push_special(out, tk, "<|im_end|>")
+      q4_push_plain(out, tk, "\n")
+    } else if role == "assistant" {
+      let rc = str_field(m, "reasoning_content").trim()
+      let reasoning = if rc != "" { rc } else { str_field(m, "reasoning").trim() }
+      q4_push_special(out, tk, "<|im_start|>")
+      q4_push_plain(out, tk, "assistant\n")
+      q4_push_special(out, tk, "<think>")
+      q4_push_plain(out, tk, reasoning)
+      q4_push_special(out, tk, "</think>")
+      q4_push_plain(out, tk, text.trim())
+      match m.get("tool_calls") {
+        Some(json.Value.List(calls)) => {
+          for c in calls {
+            let f = c.get("function") ?? c
+            q4_push_special(out, tk, "<tool_call>")
+            q4_push_plain(out, tk, "\n<function=${str_field(f, "name")}>\n")
+            let args_v = match f.get("arguments") {
+              Some(json.Value.Str(s)) => json.parse_value(s) ?? _ => json.Value.Null
+              Some(v) => v
+              None => json.Value.Null
+            }
+            match args_v {
+              json.Value.Object(args) => {
+                for (k, x) in args {
+                  q4_push_plain(out, tk, "<parameter=${k}>\n${qc_plain(x)}\n</parameter>\n")
+                }
+              }
+              _ => {}
+            }
+            q4_push_plain(out, tk, "</function>\n")
+            q4_push_special(out, tk, "</tool_call>")
+          }
+        }
+        _ => {}
+      }
+      q4_push_special(out, tk, "<|im_end|>")
+      q4_push_plain(out, tk, "\n")
+    }
+    let after_n = idx + 1
+    if mark_set.contains(after_n) && out.len() > 0 {
+      if stops.is_empty() || out.len() > stops[stops.len() - 1] {
+        stops.push(out.len())
+      }
+    }
+  }
+  q4_push_special(out, tk, "<|im_start|>")
+  q4_push_plain(out, tk, "assistant\n")
+  q4_push_special(out, tk, "<think>")
+  if eff == "off" {
+    q4_push_special(out, tk, "</think>")
+  }
+  (out, stops)
+}
+
+pub fn qwen4_prompt_tokens(
+  tk: Tokenizer,
+  all: List[json.Value],
+  tools: List[json.Value],
+  effort: Str,
+) -> List[Int] {
+  qwen4_prompt_tokens_with_marks(tk, all, tools, effort, []).0
+}
+
+/// Token-ID-level Qwen4 reply parser: separates `<think>`/`</think>` and `<tool_call>`/`</tool_call>`
+/// using actual special control token IDs rather than string-scanning decoded prose, so literal
+/// XML tags inside generated source code never trigger false thinking splits or phantom tool calls.
+pub fn qwen4_view_ids(tk: Tokenizer, ids: List[Int]) -> InkReply {
+  let id_think_open = tk.special_id("<think>")
+  let id_think_close = tk.special_id("</think>")
+  let id_tc_open = tk.special_id("<tool_call>")
+  let id_tc_close = tk.special_id("</tool_call>")
+  if id_think_close < 0 && id_tc_open < 0 {
+    return qwen4_view(tk.decode_bytes(ids).to_str_lossy())
+  }
+
+  var thinking = ""
+  var body_start = 0
+  if id_think_close >= 0 {
+    var close_idx = -1
+    for (i, id) in ids.indexed() {
+      if id == id_think_close {
+        close_idx = i
+        break
+      }
+    }
+    if close_idx >= 0 {
+      var th_start = 0
+      if id_think_open >= 0 && close_idx > 0 && ids[0] == id_think_open {
+        th_start = 1
+      }
+      thinking = tk.decode_bytes(ids[th_start..close_idx]).to_str_lossy().trim()
+      body_start = close_idx + 1
+    }
+  }
+
+  var calls: List[Call] = []
+  var text_ids: List[Int] = []
+  var text_extra = StrBuilder.new()
+  var i = body_start
+  let n = ids.len()
+  while i < n {
+    if id_tc_open >= 0 && ids[i] == id_tc_open {
+      var j = i + 1
+      while j < n && (id_tc_close < 0 || ids[j] != id_tc_close) {
+        j = j + 1
+      }
+      let inner = tk.decode_bytes(ids[i + 1..j]).to_str_lossy()
+      let parsed = qwen_coder_reply(inner)
+      if !parsed.calls.is_empty() {
+        for c in parsed.calls {
+          calls.push(c)
+        }
+        if parsed.text != "" {
+          text_extra.write(parsed.text)
+        }
+      } else {
+        text_extra.write(inner)
+      }
+      i = if j < n { j + 1 } else { n }
+    } else if id_tc_close >= 0 && ids[i] == id_tc_close {
+      i = i + 1
+    } else {
+      text_ids.push(ids[i])
+      i = i + 1
+    }
+  }
+
+  var text = tk.decode_bytes(text_ids).to_str_lossy()
+  let extra = text_extra.freeze()
+  if extra != "" {
+    if text != "" {
+      text = text + "\n" + extra
+    } else {
+      text = extra
+    }
+  }
+  // Backward-compat fallback only when no special `<tool_call>` was emitted and the reply
+  // itself opens a bare `<function=...>` block (never when embedded inside code prose).
+  let trimmed = text.trim()
+  if calls.is_empty() && id_tc_open < 0 && trimmed.contains("<function=") {
+    let r = qwen_coder_reply(trimmed)
+    return InkReply{text: r.text, thinking: thinking, calls: r.calls}
+  }
+  if calls.is_empty() && trimmed.starts_with("<function=") {
+    let r = qwen_coder_reply(trimmed)
+    return InkReply{text: r.text, thinking: thinking, calls: r.calls}
+  }
+  InkReply{text: trimmed, thinking: thinking, calls: calls}
+}

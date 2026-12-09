@@ -269,7 +269,7 @@ typedef struct {
   LlgTokenizer *tok;  // cloned ref kept alive while matcher exists
   uint32_t *mask_buf;
   size_t mask_bytes;
-  uint32_t ff_buf[128];
+  uint32_t *ff_buf;
 } MatcherSlot;
 
 static TokSlot *g_toks = NULL;
@@ -496,10 +496,20 @@ int64_t xollg_matcher_new(int64_t tok_h, const char *kind, const char *data) {
     return 0;
   }
 
+  uint32_t *ffbuf = (uint32_t *)calloc(128, sizeof(uint32_t));
+  if (!ffbuf) {
+    free(mbuf);
+    G.free_matcher(m);
+    G.free_tokenizer(tok_ref);
+    set_err("xollg_matcher_new: out of memory for ff buffer");
+    return 0;
+  }
+
   mu_lock();
   int64_t slot = alloc_matcher_slot_locked();
   if (slot <= 0) {
     mu_unlock();
+    free(ffbuf);
     free(mbuf);
     G.free_matcher(m);
     G.free_tokenizer(tok_ref);
@@ -511,6 +521,7 @@ int64_t xollg_matcher_new(int64_t tok_h, const char *kind, const char *data) {
   g_matchers[slot].tok = tok_ref;
   g_matchers[slot].mask_buf = mbuf;
   g_matchers[slot].mask_bytes = mbytes;
+  g_matchers[slot].ff_buf = ffbuf;
   g_live_matchers++;
   mu_unlock();
   set_err("");
@@ -654,6 +665,7 @@ void xollg_matcher_free(int64_t m_h) {
   LlgMatcher *m = s->m;
   LlgTokenizer *tok = s->tok;
   uint32_t *mbuf = s->mask_buf;
+  uint32_t *ffbuf = s->ff_buf;
   memset(s, 0, sizeof(*s));
   g_live_matchers--;
   mu_unlock();
@@ -661,6 +673,7 @@ void xollg_matcher_free(int64_t m_h) {
   if (m) G.free_matcher(m);
   if (tok) G.free_tokenizer(tok);
   free(mbuf);
+  free(ffbuf);
 }
 
 int64_t xollg_live_matchers(void) {

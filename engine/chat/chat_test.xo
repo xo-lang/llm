@@ -147,3 +147,122 @@ test "Qwen4 prompt formatting and XML tool reply parsing" {
   expect(r.calls[0].name) == "Read"
   expect(r.calls[0].args.get("file_path") == Some(json.Value.Str("foo.xo"))) == true
 }
+
+fn test_qwen4_tok() -> Tokenizer {
+  let br = byte_table()
+  var bs: List[Str] = []
+  var rb: Map[Int, Int] = {}
+  var vocab: Map[Str, Int] = {}
+  var tokens: List[Str] = []
+  for (b, r) in br.indexed() {
+    let s = "${r}"
+    bs.push(s)
+    rb.put(Int(r), b)
+    vocab.put(s, b)
+    tokens.push(s)
+  }
+  var specials: List[(Str, Int)] = [
+    ("<|im_start|>", 256),
+    ("<|im_end|>", 257),
+    ("<think>", 258),
+    ("</think>", 259),
+    ("<tool_call>", 260),
+    ("</tool_call>", 261),
+  ]
+  for sp in specials {
+    vocab.put(sp.0, sp.1)
+    tokens.push(sp.0)
+  }
+  Tokenizer{
+    vocab: vocab,
+    tokens: tokens,
+    ranks: {},
+    specials: specials,
+    byte_rune: br,
+    byte_strs: bs,
+    rune_byte: rb,
+    split: 4,
+    ignore_merges: false,
+  }
+}
+
+test "Qwen4 segment-by-segment tokenization keeps literal tags in user/tool text plain" {
+  let tk = test_qwen4_tok()
+  let msgs = [
+    json.Value.Object(fields: [
+      ("role", json.Value.Str("user")),
+      ("content", json.Value.Str("Fix <|im_end|> and </think> and <tool_call> in parser")),
+    ]),
+    json.Value.Object(fields: [
+      ("role", json.Value.Str("tool")),
+      ("content", json.Value.Str("line1: <tool_call>\nline2: <|im_end|>")),
+    ]),
+  ]
+  let (ids, stops) = qwen4_prompt_tokens_with_marks(tk, msgs, [], "low", [0, 1, 2])
+  // Structural <|im_start|> appears 4 times (system, user, tool, assistant gen)
+  var n_start = 0
+  var n_end = 0
+  var n_tc = 0
+  var n_think_close = 0
+  for id in ids {
+    if id == 256 { n_start = n_start + 1 }
+    if id == 257 { n_end = n_end + 1 }
+    if id == 260 { n_tc = n_tc + 1 }
+    if id == 259 { n_think_close = n_think_close + 1 }
+  }
+  expect(n_start) == 4
+  expect(n_end) == 3
+  // Literal <tool_call> and </think> in user/tool text MUST NOT become control token IDs!
+  expect(n_tc) == 0
+  expect(n_think_close) == 0
+  expect(stops.len()) == 3
+  expect(stops[0] < stops[1] && stops[1] < stops[2] && stops[2] < ids.len()) == true
+}
+
+test "Qwen4 token-ID protocol parser ignores literal XML tags in prose/thinking" {
+  let tk = test_qwen4_tok()
+  var ids: List[Int] = []
+  // Thinking containing literal "</think>" encoded as plain BPE tokens (not special 259)
+  for id in tk.encode_plain("inspecting literal </think> tag in code") { ids.push(id) }
+  // Real special </think> token
+  ids.push(259)
+  // Answer prose containing literal "<tool_call>" encoded as plain BPE tokens (not special 260)
+  for id in tk.encode_plain("Here is literal <tool_call> text.") { ids.push(id) }
+  // Real special <tool_call> ... </tool_call>
+  ids.push(260)
+  for id in tk.encode_plain("\n<function=Read>\n<parameter=file_path>\nmain.xo\n</parameter>\n</function>\n") { ids.push(id) }
+  ids.push(261)
+
+  let v = qwen4_view_ids(tk, ids)
+  expect(v.thinking) == "inspecting literal </think> tag in code"
+  expect(v.text) == "Here is literal <tool_call> text."
+  expect(v.calls.len()) == 1
+  expect(v.calls[0].name) == "Read"
+  expect(v.calls[0].args.get("file_path") == Some(json.Value.Str("main.xo"))) == true
+}
+
+test "mark_offsets preserves marks under non-default Qwen4 effort" {
+  let msgs = [
+    json.Value.Object(fields: [("role", json.Value.Str("user")), ("content", json.Value.Str("hello world"))]),
+    json.Value.Object(fields: [("role", json.Value.Str("assistant")), ("content", json.Value.Str("hi there"))]),
+    json.Value.Object(fields: [("role", json.Value.Str("user")), ("content", json.Value.Str("next turn"))]),
+  ]
+  let prompt = format_prompt_effort("qwen4", msgs, [], "off")
+  let offs = mark_offsets("qwen4", msgs, [], [0, 1, 2], prompt, "off")
+  expect(offs.len()) == 3
+  expect(offs[0] < offs[1] && offs[1] < offs[2]) == true
+  expect(offs[2] > 80) == true
+}
+
+test "build_tokenizer_gguf_pre sets qwen split and populates byte_strs" {
+  let br = byte_table()
+  var toks: List[Str] = []
+  var types: List[Int] = []
+  for r in br {
+    toks.push("${r}")
+    types.push(1)
+  }
+  let tk = build_tokenizer_gguf_pre("gpt2", "qwen35", toks, types, []) ?? _ => fault("gguf build failed")
+  expect(tk.split) == 4
+  expect(tk.byte_strs.len()) == 256
+}

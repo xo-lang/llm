@@ -21,6 +21,7 @@ pub interface Backend {
   fn id(self) -> Str
   fn format(self) -> Str
   fn count(self, prompt: Str) -> Int uses net.dial
+  fn pre_encode(self, ask: Ask) -> (List[Int], List[Int])
   fn generate(self, prompt: Str, marks: List[Int], max_tokens: Int, pick: Pick, emit: fn(Str) -> Bool uses sync) -> Gen uses (ffi, clock, fs.read, fs.write, net.dial, sync)
 }
 
@@ -63,6 +64,13 @@ fn (b: EngineBackend) count(prompt: Str) -> Int {
   b.tk.encode(prompt).len()
 }
 
+fn (b: EngineBackend) pre_encode(ask: Ask) -> (List[Int], List[Int]) {
+  if b.format() == "qwen4" {
+    return qwen4_prompt_tokens_with_marks(b.tk, ask.msgs, ask.tools, ask.effort, ask.marks)
+  }
+  ([], [])
+}
+
 fn (b: EngineBackend) generate(prompt: Str, marks: List[Int], max_tokens: Int, pick: Pick, emit: fn(Str) -> Bool uses sync) -> Gen uses (ffi, clock, fs.read, fs.write, sync) {
   generate(b.m, b.tk, b.sh, b.clock, prompt, marks, max_tokens, pick, fn(piece, _first) { emit(piece) })
 }
@@ -98,6 +106,10 @@ fn (b: FakeBackend) format() -> Str {
 
 fn (b: FakeBackend) count(prompt: Str) -> Int {
   prompt.len()
+}
+
+fn (b: FakeBackend) pre_encode(_ask: Ask) -> (List[Int], List[Int]) {
+  ([], [])
 }
 
 fn (b: FakeBackend) generate(prompt: Str, marks: List[Int], max_tokens: Int, _pick: Pick, emit: fn(Str) -> Bool uses sync) -> Gen uses sync {
@@ -224,6 +236,10 @@ fn (b: ScriptBackend) format() -> Str {
 
 fn (b: ScriptBackend) count(prompt: Str) -> Int {
   if b.tk.is_empty() { prompt.len() } else { b.tk[0].encode(prompt).len() }
+}
+
+fn (b: ScriptBackend) pre_encode(_ask: Ask) -> (List[Int], List[Int]) {
+  ([], [])
 }
 
 fn (b: ScriptBackend) generate(prompt: Str, marks: List[Int], max_tokens: Int, _pick: Pick, emit: fn(Str) -> Bool uses sync) -> Gen uses sync {
@@ -508,9 +524,9 @@ fn ask_sizes(b: Backend, ask: Ask) -> (Int, Int, Int, Int) uses net.dial {
     }
     sys.push(m)
   }
-  let base = b.count(format_prompt(f, [], []))
-  let with_tools = b.count(format_prompt(f, [], ask.tools))
-  let with_sys = b.count(format_prompt(f, sys, ask.tools))
+  let base = b.count(format_prompt_effort(f, [], [], ask.effort))
+  let with_tools = b.count(format_prompt_effort(f, [], ask.tools, ask.effort))
+  let with_sys = b.count(format_prompt_effort(f, sys, ask.tools, ask.effort))
   let total = b.count(ask_prompt(b, ask))
   (with_tools - base, with_sys - with_tools, total - with_sys, total)
 }
@@ -520,14 +536,14 @@ fn ask_sizes(b: Backend, ask: Ask) -> (Int, Int, Int, Int) uses net.dial {
 // those n alone and the whole prompt stop agreeing (a format may end a
 // prompt with an opening for the reply, which the whole prompt does not
 // have there). A mark that falls nowhere new is left out.
-fn mark_offsets(format: Str, msgs: List[json.Value], tools: List[json.Value], marks: List[Int], prompt: Str) -> List[Int] {
+fn mark_offsets(format: Str, msgs: List[json.Value], tools: List[json.Value], marks: List[Int], prompt: Str, effort: Str = "") -> List[Int] {
   var out: List[Int] = []
   let pb = prompt.bytes()
   for n in marks {
     if n < 0 || n > msgs.len() {
       continue
     }
-    let part = format_prompt(format, msgs[0..n], tools).bytes()
+    let part = format_prompt_effort(format, msgs[0..n], tools, effort).bytes()
     var off = 0
     while off < part.len() && off < pb.len() && part[off] == pb[off] {
       off = off + 1
@@ -556,7 +572,11 @@ fn answer(b: Backend, ask: Ask, id: Str) -> (Gen, Str) uses (ffi, clock, fs.read
   // sequence; another format's stop sequences are not applied)
   let stops = if format_live(format) { ask.stops } else { [] }
   let so_far = Mutex.new("")
-  var g = b.generate(prompt, mark_offsets(format, ask.msgs, ask.tools, ask.marks, prompt), ask.max_tokens, ask.pick, fn(piece) {
+  var pick = ask.pick
+  let (pre_ids, pre_stops) = b.pre_encode(ask)
+  pick.pre_ids = pre_ids
+  pick.pre_stops = pre_stops
+  var g = b.generate(prompt, mark_offsets(format, ask.msgs, ask.tools, ask.marks, prompt, ask.effort), ask.max_tokens, pick, fn(piece) {
     if stops.is_empty() {
       return true
     }
@@ -568,7 +588,8 @@ fn answer(b: Backend, ask: Ask, id: Str) -> (Gen, Str) uses (ffi, clock, fs.read
   if g.err != "" {
     return (g, "")
   }
-  let (v, hit) = view_cut(format_view(format, g.text, true), stops, true)
+  let base_v = g.parsed ?? format_view(format, g.text, true)
+  let (v, hit) = view_cut(base_v, stops, true)
   g.how = g.how + calls_note(v)
   var extra = ""
   if ask.want_ids {
@@ -597,7 +618,11 @@ fn answer_stream(b: Backend, ask: Ask, id: Str, send: fn(Str) -> Bool uses sync)
   let gone = Mutex.new(false)
   let stops = if live { ask.stops } else { [] }
   let prompt = ask_prompt(b, ask)
-  var g = b.generate(prompt, mark_offsets(format, ask.msgs, ask.tools, ask.marks, prompt), ask.max_tokens, ask.pick, fn(piece) {
+  var pick = ask.pick
+  let (pre_ids, pre_stops) = b.pre_encode(ask)
+  pick.pre_ids = pre_ids
+  pick.pre_stops = pre_stops
+  var g = b.generate(prompt, mark_offsets(format, ask.msgs, ask.tools, ask.marks, prompt, ask.effort), ask.max_tokens, pick, fn(piece) {
     let events = st.with(fn(var pair) {
       var (s, raw) = pair
       var out: List[Str] = []
@@ -629,7 +654,8 @@ fn answer_stream(b: Backend, ask: Ask, id: Str, send: fn(Str) -> Bool uses sync)
     // (the client left: nothing more is sent)
     return g
   }
-  let (v, hit) = view_cut(format_view(format, g.text, true), stops, true)
+  let base_v = g.parsed ?? format_view(format, g.text, true)
+  let (v, hit) = view_cut(base_v, stops, true)
   g.how = g.how + calls_note(v)
   let events = st.with(fn(var pair) {
     var (s, raw) = pair

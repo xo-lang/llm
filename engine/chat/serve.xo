@@ -190,6 +190,8 @@ struct Gen {
   // the reply's token ids, where the backend has them (an engine in
   // this process); a request that asks with "xo_ids": true gets them
   ids: List[Int] = []
+  // Token-ID-parsed structured view (when available, e.g. Qwen4 special-ID parser)
+  parsed: InkReply? = None
 }
 
 // What the model has already read for one conversation: the ids, and
@@ -511,6 +513,84 @@ fn match_len(ids: List[Int], j: Int, cap: Int) -> Int {
 // copied file resumes a few tokens on; otherwise the place with the
 // longest match wins, the latest among equals (in a file of functions
 // that look alike, the last few tokens occur many times).
+fn ng3_hash(a: Int, b: Int, c: Int) -> Int {
+  let h1 = (a * 1000003) ^ (b * 10007)
+  (h1 * 1000003) ^ c
+}
+
+// Incremental O(1) 3-gram hash-chain suffix index (LZ77-style) over `fed` tokens.
+// Replaces O(N) linear scans at long contexts (32K-128K) with <1 us lookups.
+struct SuffixIndex {
+  last: Map[Int, Int]
+  prev: List[Int]
+  indexed: Int
+}
+
+fn new_suffix_index(ids: List[Int]) -> SuffixIndex {
+  var sx = SuffixIndex{last: {}, prev: [], indexed: 0}
+  sx.sync(ids)
+  sx
+}
+
+fn (var sx: SuffixIndex) sync(ids: List[Int]) {
+  let n = ids.len()
+  while sx.prev.len() < n {
+    sx.prev.push(-1)
+  }
+  // Index positions up to n - 2 (the current trailing position n - 1 is the query,
+  // and gets indexed once the next token arrives so it never self-matches).
+  let lim = n - 1
+  while sx.indexed < lim {
+    let i = sx.indexed
+    if i >= 2 {
+      let k = ng3_hash(ids[i - 2], ids[i - 1], ids[i])
+      match sx.last.get(k) {
+        Some(p) => sx.prev[i] = p
+        None => sx.prev[i] = -1
+      }
+      sx.last.put(k, i)
+    }
+    sx.indexed = sx.indexed + 1
+  }
+}
+
+fn (var sx: SuffixIndex) lookup(ids: List[Int], min: Int, near: Int) -> Int {
+  let n = ids.len()
+  if n <= min || n < 3 {
+    return -1
+  }
+  sx.sync(ids)
+  if near >= 0 {
+    var j = if near - 6 > min - 1 { near - 6 } else { min - 1 }
+    while j <= near + 16 && j <= n - 2 {
+      if match_len(ids, j, min) >= min {
+        return j + 1
+      }
+      j = j + 1
+    }
+  }
+  let key = ng3_hash(ids[n - 3], ids[n - 2], ids[n - 1])
+  var j = sx.last.get(key) ?? -1
+  var best = -1
+  var best_len = min - 1
+  var hops = 0
+  while j >= min - 1 && hops < 64 {
+    if j <= n - 2 && ids[j] == ids[n - 1] {
+      let k = match_len(ids, j, 32)
+      if k > best_len {
+        best = j + 1
+        best_len = k
+        if k >= 32 {
+          break
+        }
+      }
+    }
+    j = sx.prev[j]
+    hops = hops + 1
+  }
+  best
+}
+
 fn lookup(ids: List[Int], min: Int, near: Int) -> Int {
   let n = ids.len()
   if n <= min {
@@ -739,6 +819,9 @@ struct Pick {
   // 1 = required (fail 400 if libllguidance missing or schema invalid),
   // -1 = disabled (`"strict_tools": false`).
   strict_tools: Int = 0
+  // Optional segment-by-segment pre-tokenized prompt IDs and cache_control token stop positions.
+  pre_ids: List[Int] = []
+  pre_stops: List[Int] = []
 }
 
 // How one token is drawn from the logits (Engine.sample_last): at the
@@ -1076,9 +1159,12 @@ fn save_kv_snapshot(m: Engine, sh: Shared, clock: Clock, ids: List[Int], cache: 
     bb.write(piece)
     total = total + piece.len()
     part = part + 1
-    while sh.q.with(fn(var s) {
+    var waited = 0
+    while waited < 50000 && sh.q.with(fn(var s) {
       s.waiting > 0
     }) {
+      clock.sleep(Duration.from_nanos(100000))
+      waited = waited + 1
     }
   }
   let copied = clock.since(ts).micros()
@@ -1136,11 +1222,11 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   // (the draws after the first, of the reply's tokens: step 1 on)
   var ns = 1
   let tg0 = clock.now()
-  let ids = tk.encode(prompt)
+  let ids = if !pick.pre_ids.is_empty() { pick.pre_ids } else { tk.encode(prompt) }
   // the request's marks as positions: where the ids of the prompt up to
   // a mark are the prompt's own first ids (a mark inside a token is not
   // a position)
-  let stops = mark_positions(tk, prompt, marks, ids)
+  let stops = if !pick.pre_ids.is_empty() { pick.pre_stops } else { mark_positions(tk, prompt, marks, ids) }
   var kept_to = 0
   let t_tok = clock.since(tg0).micros()
   if m.room() > 0 && ids.len() + 1 > m.room() {
@@ -1355,6 +1441,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   })
   var out: List[Int] = []
   var ready: List[Int] = []
+  var sfx = new_suffix_index(fed)
   var streak = 0
   var cur = -1
   var near = false
@@ -1362,9 +1449,23 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   var rounds = 0
   var guessed = 0
   var held = 0
-  var sent = 0
-  var tail = 0
-  var text = ""
+  var text_parts: List[Str] = []
+  var utf8_pend: List[UInt8] = []
+  var stream_buf = ""
+  var tool_hit = false
+  var in_chan = false
+  let is_q4 = m.id().starts_with("qwen4")
+  let is_q3 = m.id().starts_with("qwen3")
+  let q4_tc_id = if is_q4 { tk.special_id("<tool_call>") } else { -1 }
+  let stream_markers = if m.id() == "qwen3-coder" || is_q4 {
+    ["<function=", "<tool_call>", "<|tool_call>", "<|channel>"]
+  } else if is_q3 {
+    ["<tool_call>", "<|tool_call>", "<|channel>"]
+  } else if m.is_gemma() {
+    ["<|tool_call>", "<|channel>"]
+  } else {
+    []
+  }
   var finish = if init_stop != "" { init_stop } else { "length" }
   var emitted = false
   while init_stop == "" && tok >= 0 && out.len() < max_tokens {
@@ -1378,57 +1479,128 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
       break
     }
     var go = true
-    match tk.decode_bytes(out).to_str() {
+    let tok_bytes = tk.decode_bytes([tok])
+    for bi in 0..tok_bytes.len() {
+      utf8_pend.push(tok_bytes[bi])
+    }
+    let piece_opt = match Bytes.from_list(utf8_pend).to_str() {
       Some(s) => {
-        text = s
-        // (Gemma's call marker, or Qwen's)
-        var limit = s.find("<|tool_call>") ?? (s.find("<tool_call>") ?? (if m.id() == "qwen3-coder" || m.id().starts_with("qwen4") { s.find("<function=") ?? s.len() } else { s.len() }))
-        // (the coder's call starts with several tokens, "<function" and
-        // "=NAME>": the text so far may end with the start of one, which
-        // is held until the next tokens say; Claude Code showed
-        // "<function" before each call, 2026-11-25)
-        tail = 0
-        if limit == s.len() && m.id() == "qwen3-coder" {
-          tail = mark_tail(s, ["<function=", "<tool_call>"])
-          limit = s.len() - tail
-          if limit < sent {
-            limit = sent
-          }
+        utf8_pend = []
+        Some(s)
+      }
+      None => {
+        if utf8_pend.len() >= 6 {
+          let s = Bytes.from_list(utf8_pend).to_str_lossy()
+          utf8_pend = []
+          Some(s)
+        } else {
+          None
         }
-        // Gemma's thinking channel (<|channel>...<channel|>) is not
-        // part of the reply: text up to its opening goes out, the
-        // channel is held back until it closes and then passed over
-        var more = true
-        while more && go {
-          more = false
-          var stop = limit
-          var chan = false
-          match s[sent..s.len()].find("<|channel>") {
-            Some(c0) => {
-              if sent + c0 < limit {
-                stop = sent + c0
-                chan = true
+      }
+    }
+    if q4_tc_id >= 0 && tok == q4_tc_id {
+      if !tool_hit && !in_chan && stream_buf.len() > 0 {
+        if emitted || stream_buf.trim() != "" {
+          go = emit(stream_buf, !emitted)
+          emitted = true
+        }
+      }
+      stream_buf = ""
+      tool_hit = true
+    }
+    match piece_opt {
+      Some(piece) => {
+        text_parts.push(piece)
+        if !tool_hit {
+          stream_buf = stream_buf + piece
+          var more = true
+          while more && go && !tool_hit {
+            more = false
+            if in_chan {
+              match stream_buf.find("<channel|>") {
+                Some(e) => {
+                  stream_buf = stream_buf[e + 10..stream_buf.len()]
+                  in_chan = false
+                  more = true
+                }
+                None => {
+                  if stream_buf.len() > 16 {
+                    stream_buf = stream_buf[stream_buf.len() - 16..stream_buf.len()]
+                  }
+                }
               }
+              continue
             }
-            None => {}
-          }
-          if stop > sent {
-            let pending = s[sent..stop]
-            if emitted || pending.trim() != "" {
-              go = emit(pending, !emitted)
-              emitted = true
-              sent = stop
-            } else if chan {
-              sent = stop
-            }
-          }
-          if chan && sent == stop {
-            match s[stop..s.len()].find("<channel|>") {
-              Some(e) => {
-                sent = stop + e + 10
-                more = true
+            var limit = stream_buf.len()
+            var hit_tool = false
+            match stream_buf.find("<|tool_call>") {
+              Some(p0) => {
+                if p0 < limit {
+                  limit = p0
+                  hit_tool = true
+                }
               }
               None => {}
+            }
+            if q4_tc_id < 0 {
+              match stream_buf.find("<tool_call>") {
+                Some(p1) => {
+                  if p1 < limit {
+                    limit = p1
+                    hit_tool = true
+                  }
+                }
+                None => {}
+              }
+            }
+            if m.id() == "qwen3-coder" || (is_q4 && q4_tc_id < 0) {
+              match stream_buf.find("<function=") {
+                Some(p2) => {
+                  if p2 < limit {
+                    limit = p2
+                    hit_tool = true
+                  }
+                }
+                None => {}
+              }
+            }
+            var hit_chan = false
+            match stream_buf.find("<|channel>") {
+              Some(c0) => {
+                if c0 < limit {
+                  limit = c0
+                  hit_tool = false
+                  hit_chan = true
+                }
+              }
+              None => {}
+            }
+            var safe = limit
+            if !hit_tool && !hit_chan && !stream_markers.is_empty() {
+              let hold = mark_tail(stream_buf, stream_markers)
+              safe = stream_buf.len() - hold
+            }
+            if safe > 0 {
+              let pending = stream_buf[0..safe]
+              if emitted || pending.trim() != "" {
+                go = emit(pending, !emitted)
+                emitted = true
+                stream_buf = stream_buf[safe..stream_buf.len()]
+              } else if hit_chan {
+                stream_buf = stream_buf[safe..stream_buf.len()]
+              } else if hit_tool {
+                stream_buf = ""
+              }
+            }
+            if hit_tool {
+              tool_hit = true
+              stream_buf = ""
+            } else if hit_chan && go {
+              if stream_buf.starts_with("<|channel>") {
+                stream_buf = stream_buf[10..stream_buf.len()]
+              }
+              in_chan = true
+              more = true
             }
           }
         }
@@ -1456,6 +1628,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
           ready = []
           let base_len = fed.len() - 1
           var step_ids: List[Int] = [tok]
+          var forced_go = true
           for fid in fids {
             if out.len() >= max_tokens {
               break
@@ -1463,20 +1636,38 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
             out.push(fid)
             fed.push(fid)
             step_ids.push(fid)
-          }
-          match tk.decode_bytes(out).to_str() {
-            Some(s) => {
-              text = s
-              if s.len() > sent && s.find("<|tool_call>").is_none() && s.find("<tool_call>").is_none() && !s.contains("<|channel>") {
-                let pending = s[sent..s.len()]
-                if emitted || pending.trim() != "" {
-                  let _go2 = emit(pending, !emitted)
-                  emitted = true
-                  sent = s.len()
+            let fb = tk.decode_bytes([fid])
+            for bi in 0..fb.len() {
+              utf8_pend.push(fb[bi])
+            }
+            if q4_tc_id >= 0 && fid == q4_tc_id {
+              tool_hit = true
+              stream_buf = ""
+            }
+            match Bytes.from_list(utf8_pend).to_str() {
+              Some(fs) => {
+                utf8_pend = []
+                text_parts.push(fs)
+                if !tool_hit && !in_chan {
+                  stream_buf = stream_buf + fs
+                  if stream_buf.find("<|tool_call>").is_none() && (q4_tc_id >= 0 || stream_buf.find("<tool_call>").is_none()) && !stream_buf.contains("<|channel>") {
+                    if emitted || stream_buf.trim() != "" {
+                      forced_go = emit(stream_buf, !emitted)
+                      emitted = true
+                      stream_buf = ""
+                    }
+                  }
                 }
               }
+              None => {}
             }
-            None => {}
+            if !forced_go {
+              break
+            }
+          }
+          if !forced_go {
+            finish = "stop"
+            break
           }
           plugin_notes.push("${pname}:force(${step_ids.len() - 1})")
           if out.len() >= max_tokens {
@@ -1585,7 +1776,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
       if cur >= 0 && cur + 1 < fed.len() && fed[cur] == tok {
         src = cur + 1
       } else {
-        src = lookup(fed, if streak == 0 && !near { 6 } else { 3 }, if near { cur } else { -1 })
+        src = sfx.lookup(fed, if streak == 0 && !near { 6 } else { 3 }, if near { cur } else { -1 })
       }
       var g: List[Int] = []
       if src >= 0 {
@@ -1614,7 +1805,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
         rounds = rounds + 1
         guessed = guessed + g.len()
         held = held + kept
-        cache = if c2.len > base + kept + 1 { m.truncate(c2, base + kept + 1) } else { c2 }
+        cache = if c2.len > base + kept + 1 { gpu_truncate_cache(m, sh, c2, base + kept + 1) } else { c2 }
         tok = outs[0]
         ready = outs[1..kept + 1]
         // the source token the last kept pick stands against
@@ -1644,14 +1835,24 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     }
   }
   plugins.close()
-  if tail > 0 && sent < text.len() && text.find("<function=").is_none() && text.find("<tool_call>").is_none() {
+  if !utf8_pend.is_empty() {
+    let rem = Bytes.from_list(utf8_pend).to_str_lossy()
+    text_parts.push(rem)
+    if !tool_hit && !in_chan {
+      stream_buf = stream_buf + rem
+    }
+  }
+  var text = text_parts.join("")
+  if !tool_hit && !in_chan && stream_buf.len() > 0 {
     // (what was held as a call's possible start, and no call came)
-    let _go = emit(text[sent..text.len()], !emitted)
-    emitted = true
+    if emitted || stream_buf.trim() != "" {
+      let _go = emit(stream_buf, !emitted)
+      emitted = true
+    }
   }
   if cache.len > fed.len() {
     // picks made ahead and not used (the reply ended inside a batch)
-    cache = m.truncate(cache, fed.len())
+    cache = gpu_truncate_cache(m, sh, cache, fed.len())
   }
   if rounds > 0 {
     how = "${how}, ${held} of ${guessed} guesses held in ${rounds} batches"
@@ -1690,7 +1891,8 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   if text.contains("<|channel>") {
     text = strip_thinking(text)
   }
-  Gen{text: text, prompt_tokens: ids.len(), cached_tokens: p, kept_tokens: if kept_to > p { kept_to - p } else { 0 }, tokens: out.len(), finish: finish, prefill_us: prefill, how: how, emitted: emitted, err: err, ids: out}
+  let parsed = if is_q4 && !out.is_empty() { Some(qwen4_view_ids(tk, out)) } else { None }
+  Gen{text: text, prompt_tokens: ids.len(), cached_tokens: p, kept_tokens: if kept_to > p { kept_to - p } else { 0 }, tokens: out.len(), finish: finish, prefill_us: prefill, how: how, emitted: emitted, err: err, ids: out, parsed: parsed}
 }
 
 fn api_error(status: Int, msg: Str) -> http.Response {
@@ -1931,7 +2133,11 @@ fn parse_ask(body: Bytes, cap: Int) -> Ask ! Str {
     Some(json.Value.Bool(b)) => b
     _ => false
   }
-  Ok(Ask{model: str_field(v, "model"), msgs: msgs, tools: tools, max_tokens: if max_tokens > cap { cap } else { max_tokens }, stream: stream, pick: pick_of(v), marks: marks, stops: stops, want_ids: match v.get("xo_ids") {
+  var pick = pick_of(v)
+  if tools.is_empty() {
+    pick.tools = []
+  }
+  Ok(Ask{model: str_field(v, "model"), msgs: msgs, tools: tools, max_tokens: if max_tokens > cap { cap } else { max_tokens }, stream: stream, pick: pick, marks: marks, stops: stops, want_ids: match v.get("xo_ids") {
     Some(json.Value.Bool(b)) => b
     _ => false
   }, effort: str_field(v, "xo_effort")})
@@ -1964,7 +2170,8 @@ fn messages_routes(env: Env, clock: Clock, stdio: Stdio, var r: http.Router, be:
       Ok(a) => a
       Err(e) => return anthropic_error(400, e)
     }
-    let n = be.count(ask_prompt(be, ask))
+    let pre = be.pre_encode(ask).0
+    let n = if !pre.is_empty() { pre.len() } else { be.count(ask_prompt(be, ask)) }
     stdio.eprintln("count_tokens: ${n}")
     http.text(200, "{\"input_tokens\":${n}}").with_header("Content-Type", "application/json")
   })
@@ -1996,7 +2203,8 @@ fn messages_routes(env: Env, clock: Clock, stdio: Stdio, var r: http.Router, be:
     let (g, body) = answer(be, ask, id)
     report_to(stdio, g)
     if g.err != "" {
-      return anthropic_error(500, g.err)
+      let code = if g.err.starts_with("llguidance:") { 400 } else { 500 }
+      return anthropic_error(code, g.err)
     }
     http.text(200, body).with_header("Content-Type", "application/json")
   })
@@ -2065,26 +2273,40 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
       Err(e) => return api_error(400, e)
     }
     let created = os.clock.now().unix()
+    let max_tok = if inp.max_tokens > reply_cap { reply_cap } else { inp.max_tokens }
     var prompt = format_prompt_effort(be.format(), inp.messages, inp.tools, inp.effort)
     if be.format() == "ink" && inp.effort == "none" {
       prompt = prompt + "<|message_model|><|content_text|>"
+    }
+    var pick = inp.pick
+    if be.format() == "qwen4" {
+      pick.pre_ids = qwen4_prompt_tokens(tk, inp.messages, inp.tools, inp.effort)
     }
     if inp.stream {
       return http.stream(200, fn(w) -> () ! IoErr {
         w.set_header("Content-Type", "text/event-stream")
         w.set_header("Cache-Control", "no-cache")
         let cid = "chatcmpl-${created}"
-        let g = generate(m, tk, sh, os.clock, prompt, [], inp.max_tokens, inp.pick, fn(piece, _first) {
+        let g = generate(m, tk, sh, os.clock, prompt, [], max_tok, pick, fn(piece, _first) {
           let c = Chunk{id: cid, object: "chat.completion.chunk", created: created, model: mid, choices: [ChunkChoice{index: 0, delta: Delta{content: piece}, finish_reason: None}]}
           sse.send(w, sse.encode(json.encode_str(c))).is_ok()
         })
         report(os, g)
-        let last = Chunk{id: cid, object: "chat.completion.chunk", created: created, model: mid, choices: [ChunkChoice{index: 0, delta: Delta{content: ""}, finish_reason: Some(g.finish)}]}
+        if g.err != "" {
+          let err_ev = "{\"error\":{\"message\":${json.encode_str(g.err)},\"type\":\"server_error\"}}"
+          sse.send(w, sse.encode(err_ev))?
+          return sse.send(w, sse.encode("[DONE]"))
+        }
+        let (tc_chunks, fin) = encode_openai_stream_tail(cid, created, mid, be.format(), g)
+        for tc_json in tc_chunks {
+          sse.send(w, sse.encode(tc_json))?
+        }
+        let last = Chunk{id: cid, object: "chat.completion.chunk", created: created, model: mid, choices: [ChunkChoice{index: 0, delta: Delta{content: ""}, finish_reason: Some(fin)}]}
         sse.send(w, sse.encode(json.encode_str(last)))?
         sse.send(w, sse.encode("[DONE]"))
       })
     }
-    let g = generate(m, tk, sh, os.clock, prompt, [], inp.max_tokens, inp.pick, fn(_piece, _first) { true })
+    let g = generate(m, tk, sh, os.clock, prompt, [], max_tok, pick, fn(_piece, _first) { true })
     report(os, g)
     if g.err != "" {
       let code = if g.err.starts_with("llguidance:") { 400 } else { 500 }
@@ -2100,29 +2322,33 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
       Err(e) => return api_error(400, "invalid JSON: ${e}")
     }
     let dir = str_field(raw_v, "dir")
-    let (ok, info) = sh.gpu.with(fn(var n) {
+    let (status, info) = sh.gpu.with(fn(var n) {
       n = n + 1
-      sh.gate.with(fn(var store) {
-        for sess in store.sessions {
-          m.free(sess.cache)
+      sh.q.with_read(fn(s) {
+        if s.active > 0 || !s.pending.is_empty() {
+          return (409, "cannot swap LoRA while requests are active")
         }
-        store.sessions = []
+        sh.gate.with(fn(var store) {
+          for sess in store.sessions {
+            m.free(sess.cache)
+          }
+          store.sessions = []
+        })
+        match m.set_lora(os.fs, dir) {
+          Ok(msg) => (200, msg)
+          Err(e) => (400, e)
+        }
       })
-      match m.set_lora(os.fs, dir) {
-        Ok(msg) => (true, msg)
-        Err(e) => (false, e)
-      }
     })
-    if ok {
+    if status == 200 {
       os.stdio.eprintln("lora: ${info}")
       http.text(200, "{\"status\":\"ok\",\"dir\":${json.encode_str(dir)},\"detail\":${json.encode_str(info)}}").with_header("Content-Type", "application/json")
     } else {
-      api_error(400, info)
+      api_error(status, info)
     }
   })
   r.handle("GET /stats", fn(_req) {
-    let bq = sh.q.with(fn(var s) {
-      s.steps = s.steps + 0
+    let bq = sh.q.with_read(fn(s) {
       "\"batches\":${s.batches},\"batched_steps\":${s.steps},\"prefill_chunks\":${s.prefill_chunks},\"prefill_yields\":${s.prefill_yields}"
     })
     let line = gate.with_read(fn(st) {
