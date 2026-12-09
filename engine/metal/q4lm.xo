@@ -48,6 +48,7 @@ fn (var r: Q4Run) flush_deferred() {
     let _fr = r.m.flush_verify_replay(r.pend_rep_kept, r.pend_rep_pos)
   }
   if r.pend_hbuf_slot >= 0 && r.pend_hbuf_kept > 0 {
+    r.m.bind(r.pend_hbuf_slot)
     let hc_dim = r.m.hc * r.m.hidden
     mg.xg_copy_at(r.m.hbuf, 0, r.m.b_h, (r.pend_hbuf_kept - 1) * hc_dim * 4, hc_dim * 4)
   }
@@ -180,10 +181,6 @@ fn load_q4lm_opts(
     let _ = os.fs.create_dir_all(sw_dir).ignore_err("mkdir q4 swap")
   }
   var m = load_q4_opts_ext(os.fs, dir, mp, use_nvfp4, dense_fa, init_kv, sw_dir)?
-  if !m.apply_mixed_q4_from_env(os.env) {
-    m.free()
-    return Err("q4 mixed-bit requant failed: ${mg.xg_last_error()}")
-  }
   m.use_moe_dedup = (os.env.get("XO_Q4_DEDUP") ?? "0") == "1"
   m.use_verify_shared_kv = (os.env.get("XO_Q4_VERIFY_SHARED_KV") ?? "0") == "1"
   let ckpt_max = Int.parse(os.env.get("XO_Q4_CKPT_POOL") ?? "") ?? 8
@@ -224,6 +221,14 @@ fn load_q4lm_opts(
     m.mtp.push(mtp)
     let sl_desc = if mtp.short_ids != 0 { "${mtp.short_n}/${m.vocab}" } else { "full(${m.vocab})" }
     os.stdio.eprintln("q4: loaded native MTP from ${mtp_path} (${mtp.bytes / 1048576} MB, K=${mtp_k}, win=${mtp.kv_cap}, shortlist=${sl_desc}, kv=${m.kv_mode_name()})")
+  }
+  if (os.env.get("XO_Q4_HEAD_Q4") ?? "0") == "1" {
+    if !m.mtp.is_empty() {
+      os.stdio.eprintln("q4: ignoring XO_Q4_HEAD_Q4=1 because native MTP requires 8-bit lm_head")
+    } else if !m.apply_mixed_q4_from_env(os.env) {
+      m.free()
+      return Err("q4 mixed-bit requant failed: ${mg.xg_last_error()}")
+    }
   }
   let lora_dir = os.env.get("XO_Q4_LORA") ?? (os.env.get("XO_Q35_LORA") ?? "")
   if !lora_dir.is_empty() {
@@ -477,6 +482,9 @@ fn (n: Q4Lm) load(fs: Fs, path: Str) -> (List[Int], Cache) {
     return ([], Cache{keys: [], values: [], len: 0})
   }
   let (ids, pos) = n.cell.with(fn(var r) {
+    if !r.m.mtp.is_empty() {
+      return ([], 0)
+    }
     r.flush_deferred()
     if !r.m.shrink_slot(slot) {
       return ([], 0)
@@ -640,15 +648,6 @@ fn (n: Q4Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
           r.flush_deferred()
         }
       }
-      if mtp_on {
-        if r.pend_hbuf_slot == slot && r.pend_hbuf_kept > 0 {
-          let hc_dim = r.m.hc * r.m.hidden
-          mg.xg_copy_at(r.m.hbuf, 0, r.m.b_h, (r.pend_hbuf_kept - 1) * hc_dim * 4, hc_dim * 4)
-          r.pend_hbuf_slot = -1
-          r.pend_hbuf_kept = 0
-        }
-        let _f0 = r.m.mtp_feed_true([toks[0]], r.m.hbuf, start - 1)
-      }
       let rk = if r.pend_rep_slot == slot { r.pend_rep_kept } else { 0 }
       let rp = r.pend_rep_pos
       let tk = if r.pend_tap_slot == slot { r.pend_tap_kept } else { 0 }
@@ -659,14 +658,21 @@ fn (n: Q4Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
       r.pend_tap_slot = -1
       r.pend_tap_kept = 0
       r.pend_tap_pos = 0
-      r.pend_hbuf_slot = -1
-      r.pend_hbuf_kept = 0
 
       var draft = r.m.df2_replay_commit_draft(rk, rp, tk, tp, toks[0], start)
       if draft.len() > rem - 1 {
         draft = draft[0..(rem - 1)]
       }
       if !draft.is_empty() {
+        if mtp_on {
+          if r.pend_hbuf_slot == slot && r.pend_hbuf_kept > 0 {
+            let hc_dim = r.m.hc * r.m.hidden
+            mg.xg_copy_at(r.m.hbuf, 0, r.m.b_h, (r.pend_hbuf_kept - 1) * hc_dim * 4, hc_dim * 4)
+          }
+          let _f0 = r.m.mtp_feed_true([toks[0]], r.m.hbuf, start - 1)
+        }
+        r.pend_hbuf_slot = -1
+        r.pend_hbuf_kept = 0
         var batch: List[Int] = [toks[0]]
         for dt in draft { batch.push(dt) }
         let acc = r.m.step_verify_ex(batch, start, 0.0, 1.0, 1, true, true)
@@ -968,6 +974,17 @@ fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache {
         return false
       }
       r.m.bind(dst)
+      if !r.m.df2.is_empty() {
+        var df = r.m.df2[0]
+        if dst < df.slots.len() {
+          let safe_min = r.held[src].len() + df.block_size - df.cap
+          if safe_min > df.slots[dst].min_pos {
+            let new_min = if src_mark < safe_min { src_mark } else { safe_min }
+            df.reset_slot(dst, new_min)
+          }
+        }
+        r.m.df2[0] = df
+      }
       if k > src_mark {
         let t = if !r.m.mtp.is_empty() {
           if src_mark > 0 {
@@ -988,16 +1005,28 @@ fn (n: Q4Lm) fork(cache: Cache, k: Int) -> Cache {
     r.m.bind(dst)
     r.m.reset()
     var from = 0
-    var cp = r.m.ckpt_pool
-    let hit = cp.restore_longest(r.m, keep, k)
-    r.m.ckpt_pool = cp
-    if hit > 0 {
-      from = hit
-      if !r.m.df2.is_empty() {
-        var df = r.m.df2[0]
-        df.reset_slot(dst, from)
-        df.note_tokens(keep[0..from])
-        r.m.df2[0] = df
+    let ckpt_hit = r.m.ckpt_pool.find_longest(keep, k)
+    if ckpt_hit > 0 && r.m.copy_slot(src, dst, false, ckpt_hit) {
+      r.m.bind(dst)
+      var cp = r.m.ckpt_pool
+      let hit = cp.restore_longest(r.m, keep, ckpt_hit)
+      r.m.ckpt_pool = cp
+      if hit == ckpt_hit {
+        from = hit
+        if !r.m.df2.is_empty() {
+          var df = r.m.df2[0]
+          if dst < df.slots.len() {
+            let safe_min = r.held[src].len() + df.block_size - df.cap
+            if safe_min > df.slots[dst].min_pos {
+              let new_min = if from < safe_min { from } else { safe_min }
+              df.reset_slot(dst, new_min)
+            }
+          }
+          df.note_tokens(keep[0..from])
+          r.m.df2[0] = df
+        }
+      } else {
+        r.m.reset()
       }
     }
     if k > from {

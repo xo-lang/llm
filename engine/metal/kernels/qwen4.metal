@@ -160,11 +160,22 @@ kernel void q4_grms(device const float *x [[buffer(0)]], device const ushort *w 
     *(device packed_float4 *)(orow + i0 + 1536u) = packed_float4(v3 * r * qwbf4(wr + i0 + 1536u));
     return;
   }
+  uint lid = sg * 32u + lane;
+  uint stride = tg_sz.x * 4u;
   float ss = 0.0f;
-  for (uint i = t.x * 4u; i < D; i += 128u) { float4 v = ld4(xr + i); ss += dot(v, v); }
+  for (uint i = lid * 4u; i < D; i += stride) { float4 v = ld4(xr + i); ss += dot(v, v); }
   ss = simd_sum(ss);
+  if (tg_sz.x > 32u) {
+    threadgroup float sm[4];
+    if (lane == 0u) sm[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint nsg = (tg_sz.x + 31u) >> 5;
+    float tot = 0.0f;
+    for (uint s = 0u; s < nsg; s++) tot += sm[s];
+    ss = tot;
+  }
   float r = rsqrt(ss / float(D) + as_type<float>(p[2]));
-  for (uint i = t.x * 4u; i < D; i += 128u) {
+  for (uint i = lid * 4u; i < D; i += stride) {
     *(device packed_float4 *)(orow + i) = packed_float4(ld4(xr + i) * r * qwbf4(wr + i));
   }
 }

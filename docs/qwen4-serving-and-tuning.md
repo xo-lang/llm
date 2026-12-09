@@ -22,7 +22,7 @@ Uses the **3-tier lossless speculative hierarchy** (`SuffixIndex` 0 ms n-gram hi
   --dflash2 <DFLASH2_DIR>
 ```
 
-*(Opt-in: set `XO_Q4_HEAD_Q4=1` to GPU-requantize the 508 MB Q8 `lm_head` to 4-bit on load in `<10 ms`, lifting plain single-stream decode to **`166.7 tok/s`** with `128/128` internal parity.)*
+*(Opt-in: set `XO_Q4_HEAD_Q4=1` to GPU-requantize the 508 MB Q8 `lm_head` to 4-bit on load in `<10 ms`, lifting plain single-stream decode to **`166.7 tok/s`** with `128/128` internal parity. Not compatible with `XO_Q4_MTP` — automatically ignored when native MTP is loaded.)*
 
 ### B. Long Context (8K–64K) & Multi-Session Agent Serving
 Switches KV cache to **NVFP4** (`22 MB/slot`, `3.6×` smaller than FP16) with elastic `4096`-token initial KV growth and 8-split FlashDecoding in DFlash 2's 2,048-token sliding window.
@@ -86,7 +86,7 @@ XO_Q4_KV=nvfp4 XO_QWEN_POS=32768 \
 | `XO_Q4_DF2_CUM_TH` | `0.25` | `0.25` (or `0.35` for JSON) | Cumulative path confidence threshold `prod(conf[0..i]) >= cum_th`. |
 | `XO_Q4_DF2_SKIP_TH` | `0.0` | `0.0` (or `0.20` opt-in) | If `conf[0] < skip_th`, skips verify and runs plain `step()` (`+1–2 tok/s` on low-confidence rounds). |
 | `XO_Q4_DF2_BITS` | `8` | `8` (`4` low-RAM opt-in) | Load-time GPU quantization bit-width for DFlash 2 dense projections (`4` saves `117 MB` RAM at slight acceptance cost). |
-| `XO_Q4_HEAD_Q4` | `0` | `0` (`1` opt-in) | Load-time GPU requantization of target `lm_head` Q8 -> Q4 (`508 -> 254 MB`; lifts plain decode to `166.7 tok/s`, `128/128` internal parity). |
+| `XO_Q4_HEAD_Q4` | `0` | `0` (`1` opt-in) | Load-time GPU requantization of target `lm_head` Q8 -> Q4 (`508 -> 254 MB`; lifts plain decode to `166.7 tok/s`, `128/128` internal parity; incompatible with `XO_Q4_MTP`). |
 | `XO_Q4_MTP` | auto (off with `--dflash2`) | `<MTP_FILE>` or `off` | Path to `qwen4_mtp.safetensors` (`0`/`off`/`none` disables). |
 | `XO_Q4_MTP_K` | `2` | `1`–`2` | Draft steps per MTP round. |
 | `--mtp-shortlist N` / `XO_Q4_MTP_SHORTLIST` | `16384` | `16384` | Base MTP draft shortlist (`+1024` context ring; `0` = full vocab). |
