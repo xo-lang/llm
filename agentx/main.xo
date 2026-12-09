@@ -12,10 +12,10 @@ use std/json
 fn usage(os: Os) uses stdio {
   os.stdio.println("xo-agentx: Ambient-native composable coding agent harness")
   os.stdio.println("Usage:")
-  os.stdio.println("  xo-agentx chat [--workspace DIR] [--session ID] [--llm URL] [--api anthropic|openai] [--model qwen4] [--effort high] [--plugin NAME=CMD]")
-  os.stdio.println("  xo-agentx run [--workspace DIR] [--session ID] [--llm URL] [--api anthropic|openai] [--model qwen4] [--effort high] [--plugin NAME=CMD] <prompt>")
-  os.stdio.println("  xo-agentx daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--llm URL] [--api anthropic|openai] [--model qwen4] [--effort high]")
-  os.stdio.println("  xo-agentx plugins [--mode edit|plan] [--plugin NAME=CMD]")
+  os.stdio.println("  xo-agentx chat [--workspace DIR] [--session ID] [--llm URL] [--api anthropic|openai] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
+  os.stdio.println("  xo-agentx run [--workspace DIR] [--session ID] [--llm URL] [--api anthropic|openai] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
+  os.stdio.println("  xo-agentx daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--llm URL] [--api anthropic|openai] [--model qwen4] [--effort high] [--mcp NAME=CMD]")
+  os.stdio.println("  xo-agentx plugins [--mode edit|plan] [--mcp NAME=CMD] [--plugin NAME=CMD]")
 }
 
 fn flag_val(args: List[Str], i: Int) -> Str {
@@ -51,12 +51,13 @@ pub fn parse_approval_answer(raw: Str) -> (Bool, Bool) {
   (false, false)
 }
 
-fn parse_cli_flags(args: List[Str]) -> (AgentxConfig, Str, Str, Str, List[ambient.StdioPluginConfig], List[Str]) {
+fn parse_cli_flags(args: List[Str]) -> (AgentxConfig, Str, Str, Str, List[ambient.StdioPluginConfig], List[McpSpec], List[Str]) {
   var cfg = AgentxConfig{}
   var addr = "127.0.0.1:7781"
   var session_id = ""
   var mode = "edit"
   var plugins: List[ambient.StdioPluginConfig] = []
+  var mcps: List[McpSpec] = []
   var rest: List[Str] = []
   var i = 0
   while i < args.len() {
@@ -94,6 +95,9 @@ fn parse_cli_flags(args: List[Str]) -> (AgentxConfig, Str, Str, Str, List[ambien
     } else if a == "--max-tokens" {
       cfg.max_tokens = Int.parse(flag_val(args, i)) ?? 8192
       i = i + 2
+    } else if a == "--compact-budget" {
+      cfg.compact_budget_chars = Int.parse(flag_val(args, i)) ?? 176000
+      i = i + 2
     } else if a == "--approval" {
       cfg.approval_mode = flag_val(args, i)
       i = i + 2
@@ -112,12 +116,18 @@ fn parse_cli_flags(args: List[Str]) -> (AgentxConfig, Str, Str, Str, List[ambien
         None => {}
       }
       i = i + 2
+    } else if a == "--mcp" {
+      match parse_cli_mcp_spec(flag_val(args, i), cfg.workspace) {
+        Some(mc) => mcps.push(mc)
+        None => {}
+      }
+      i = i + 2
     } else {
       rest.push(a)
       i = i + 1
     }
   }
-  (cfg, addr, session_id, mode, plugins, rest)
+  (cfg, addr, session_id, mode, plugins, mcps, rest)
 }
 
 fn print_plugins_table(os: Os, rt: ambient.Ambient) uses (stdio, sync) {
@@ -223,6 +233,7 @@ fn run_with_runtime(
   cfg: AgentxConfig,
   init_mode: Str,
   ext_plugins: List[ambient.StdioPluginConfig],
+  ext_mcps: List[McpSpec],
   body: fn(ambient.Ambient, SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync),
 ) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
   let rt = ambient.new_ambient({"mode": init_mode})
@@ -250,6 +261,32 @@ fn run_with_runtime(
             Err(e) => os.stdio.eprintln("[plugin] failed to start '${ep.name}': ${e}")
           }
         }
+        for mc in ext_mcps {
+          if mc.url != "" {
+            match start_mcp_http(os.net, mc) {
+              Ok((tools, req_ch)) => {
+                let murl = mc.url
+                sc.spawn(fn() { run_mcp_http_actor(os.net, murl, req_ch) })
+                match mount_mcp_bridge(rt, mc, tools, req_ch) {
+                  Ok(pid) => os.stdio.eprintln("[mcp] mounted '${mc.name}' (http, #${pid}, ${tools.len()} tools)")
+                  Err(e) => os.stdio.eprintln("[mcp] failed to mount '${mc.name}': ${e}")
+                }
+              }
+              Err(e) => os.stdio.eprintln("[mcp] '${mc.name}' FAILED: ${e}")
+            }
+          } else {
+            match start_mcp_stdio(os.proc, os.clock, mc) {
+              Ok((child, tools, req_ch)) => {
+                sc.spawn(fn() { run_mcp_stdio_actor(child, os.clock, req_ch) })
+                match mount_mcp_bridge(rt, mc, tools, req_ch) {
+                  Ok(pid) => os.stdio.eprintln("[mcp] mounted '${mc.name}' (stdio, #${pid}, ${tools.len()} tools)")
+                  Err(e) => os.stdio.eprintln("[mcp] failed to mount '${mc.name}': ${e}")
+                }
+              }
+              Err(e) => os.stdio.eprintln("[mcp] '${mc.name}' FAILED: ${e}")
+            }
+          }
+        }
         rc = body(rt, st)
       }
       Err(e) => {
@@ -264,13 +301,13 @@ fn run_with_runtime(
 }
 
 fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
-  let (cfg, _, req_sid, mode, ext_plugins, rest) = parse_cli_flags(args)
+  let (cfg, _, req_sid, mode, ext_plugins, ext_mcps, rest) = parse_cli_flags(args)
   let prompt = rest.join(" ").trim()
   if prompt == "" {
     os.stdio.eprintln("error: run requires a prompt")
     return 2
   }
-  run_with_runtime(os, cfg, mode, ext_plugins, fn(rt: ambient.Ambient, st: SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
+  run_with_runtime(os, cfg, mode, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
     let sid = if req_sid != "" {
       match st.load_session_file(os.fs, req_sid) {
         Ok(s) => s.id
@@ -293,13 +330,13 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, net.listen
 }
 
 fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
-  let (cfg0, _, req_sid, mode, ext_plugins, rest) = parse_cli_flags(args)
+  let (cfg0, _, req_sid, mode, ext_plugins, ext_mcps, rest) = parse_cli_flags(args)
   var cfg = cfg0.clone_config()
   if cfg.approval_mode == "wait" {
     cfg.approval_mode = "interactive"
   }
   let interactive_ap = cfg.approval_mode == "interactive"
-  run_with_runtime(os, cfg, mode, ext_plugins, fn(rt: ambient.Ambient, st: SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
+  run_with_runtime(os, cfg, mode, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
     let sid = if req_sid != "" {
       match st.load_session_file(os.fs, req_sid) {
         Ok(s) => {
@@ -398,8 +435,8 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, net.liste
 }
 
 fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
-  let (cfg, addr, _, mode, ext_plugins, _) = parse_cli_flags(args)
-  run_with_runtime(os, cfg, mode, ext_plugins, fn(rt: ambient.Ambient, st: SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
+  let (cfg, addr, _, mode, ext_plugins, ext_mcps, _) = parse_cli_flags(args)
+  run_with_runtime(os, cfg, mode, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
     let jobs: Chan[WorkJob] = Chan.new(64)
     let r = build_daemon_router(os, rt, st, cfg, jobs)
     let ln = os.net.listen(addr) ?? e => {
@@ -425,8 +462,8 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, net.lis
 }
 
 fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
-  let (cfg, _, _, mode, ext_plugins, _) = parse_cli_flags(args)
-  run_with_runtime(os, cfg, mode, ext_plugins, fn(rt: ambient.Ambient, _st: SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
+  let (cfg, _, _, mode, ext_plugins, ext_mcps, _) = parse_cli_flags(args)
+  run_with_runtime(os, cfg, mode, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, _st: SessionStore) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
     print_plugins_table(os, rt)
     0
   })

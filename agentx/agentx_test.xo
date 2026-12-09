@@ -286,4 +286,38 @@ test "compactor service clips oversized older tool results and CLI helpers parse
   expect(parse_approval_answer("no")) == (false, false)
   let ps = parse_cli_plugin_spec("ops=/usr/bin/env sh -c true", "/tmp")
   expect(ps.is_some()) == true
+  let ms = parse_cli_mcp_spec("xo=/usr/local/bin/xo mcp", "/tmp")
+  expect(ms.is_some()) == true
+  let mh = parse_cli_mcp_spec("docs=http://127.0.0.1:9999/mcp", "/tmp")
+  expect(mh.is_some()) == true
+}
+
+test "Ambient MCP stdio bridge mounts external MCP tools and cleans up on dispose" uses (clock, fs, proc) {
+  let tmp = "/tmp/xo_agentx_mcp_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup mcp test") }
+  let script = "${tmp}/fake_mcp.sh"
+  let sh_body = "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"initialize\"'*)\n      echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}'\n      ;;\n    *'\"tools/list\"'*)\n      echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"Ping tool\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}}'\n      ;;\n    *'\"tools/call\"'*)\n      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong_ok\"}]}}\\n' \"$id\"\n      ;;\n  esac\ndone\n"
+  os.fs.write(script, sh_body.bytes())?
+  let chm = os.proc.cmd("chmod", ["+x", script]).output()?
+  expect(chm.code) == 0
+
+  let rt = ambient.new_ambient()
+  let spec = McpSpec{name: "demo", command: script}
+  let (child, tools, req_ch) = start_mcp_stdio(os.proc, os.clock, spec)?
+  expect(tools.len()) == 1
+  expect(tools[0].full_name) == "mcp__demo__ping"
+  scope sc {
+    sc.spawn(fn() { run_mcp_stdio_actor(child, os.clock, req_ch) })
+    let pid = mount_mcp_bridge(rt, spec, tools, req_ch)
+    expect(pid.is_ok()) == true
+    expect(active_tool_defs(rt).len()) == 1
+    let res = rt.call_service("tool:mcp__demo__ping", ambient.jobj([("args", ambient.jobj([]))]))
+    expect(res) == Ok(ambient.jstr("pong_ok"))
+    match pid {
+      Ok(id) => rt.dispose_plugin(id)
+      Err(_) => {}
+    }
+    expect(active_tool_defs(rt).len()) == 0
+  }
 }
