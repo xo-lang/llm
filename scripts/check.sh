@@ -16,11 +16,10 @@ step chat-lib sh "$LLM/engine/chat/build.sh"
 step metal-lib sh "$LLM/engine/metal/build.sh"
 step mlx-lib sh "$LLM/engine/mlx/build.sh"
 step vulkan-lib sh "$LLM/engine/vulkan/build.sh"
-for d in engine/metal engine/mlx engine/vulkan engine/inkref engine/tokcheck serve/proxy agent train; do
+for d in engine/metal engine/mlx engine/vulkan engine/inkref engine/tokcheck serve/proxy train; do
   step "build $d" bash -c "cd '$LLM/$d' && '$XO' build -o '$LLM/bin/$(basename "$d")' ."
 done
-step "build agentx" bash -c "cd '$LLM/agentx' && '$XO' build -o '$LLM/bin/hxo' ."
-for d in engine/chat serve agent agentx train; do
+for d in engine/chat serve train; do
   step "test $d" bash -c "cd '$LLM/$d' && '$XO' test ./..."
 done
 step "check all" bash -c "cd '$LLM' && '$XO' check ./..."

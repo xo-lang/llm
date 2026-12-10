@@ -1,6 +1,6 @@
 # xo-lang/llm
 
-The end-to-end pure-[Xo](https://github.com/xo-lang/xo) LLM stack (**zero Python — `0` `.py` files, no ML framework, no venvs**). This repository is a monorepo covering four layers that work together:
+The end-to-end pure-[Xo](https://github.com/xo-lang/xo) LLM stack (**zero Python — `0` `.py` files, no ML framework, no venvs**). This repository covers three layers that work together (the native Xo coding-agent harness lives in its own repository at [xo-lang/hxo](https://github.com/xo-lang/hxo), powered by [xo-lang/ambient](https://github.com/xo-lang/ambient)):
 
 ## What’s in this repository
 
@@ -8,12 +8,9 @@ The end-to-end pure-[Xo](https://github.com/xo-lang/xo) LLM stack (**zero Python
    - **macOS (Apple Silicon) via Metal (`engine/metal/`):** Metal Shading Language kernels built in Xo and compiled on startup; reads 4-bit/8-bit MLX safetensors in place with continuous batched decode (`Q4Slot` + `Q4.step_many`, `418.5 agg tok/s` at `B=8`), native MTP speculative decoding (`1.76×`), opt-in NVFP4 4-bit KV cache (`3.56×` less KV RAM), dynamic LoRA hot-loading, **native LoRA/GRPO/SAPO training (beating Apple's M5 NAX `mlx==0.32.5` by `1.38×` at `T=2048` and `1.04×–1.12×` at `T=512` with `6×–10.5×` smaller dirty RAM footprint)**, and pipelined single-pass 64-byte-aligned GPU LoRA fusion (`bin/metal fuse-lora`: **`19.7s` vs. `58.0s`** for `mlx_lm.fuse`).
    - **Windows & Linux via Vulkan (`engine/vulkan/`):** zero-SDK Vulkan 1.1+ compute backend (loads `vulkan-1.dll` / `libvulkan.so.1` dynamically) with embedded SPIR-V shaders, DP4A `Q8_1` quantized kernels, FP16 KV cache / Flash Attention 2, GGUF (`Q4_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`) and safetensors loading, and dynamic LoRA hot-loading.
    - **Shared API Server, Tokenizers & Constrained Decoding (`engine/chat/`, `serve/`):** OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) HTTP server, chat templates, tool-call parsers, sampler plugins, optional LLGuidance grammar constraining, and `serve/proxy/` for `llama.cpp`.
-2. **Coding-Agent Harness & Daemon (`agent/`)**
-   - A standalone, model-agnostic coding-agent CLI and background daemon (`bin/agent`, see [agent/README.md](agent/README.md)) with workspace-confined tools (`Read`, `Grep`, `Glob`, `Edit` with auto `xo check`/`xo test`, `Write`, `Bash`, `Checkpoint`, `Scratchpad`, `Memory`, `MCP`, subagents).
-   - **Why it lives in `xo-lang/llm`:** it runs against `bin/metal serve`, `bin/vulkan serve`, or any OpenAI/Anthropic server (`llama-server`, Ollama, vLLM), and doubles as the SWE-bench evaluation & multi-turn GRPO trajectory harness (`bin/agent bench-swe`) for training Xo coding models in one zero-Python loop. It has no dependency on `engine/` or `serve/` and can be built and used independently.
-3. **Evaluation, Rollout Collection & SWE Mining (`train/`)**
+2. **Evaluation, Rollout Collection & SWE Mining (`train/`)**
    - Pure-Xo benchmark runners (`eval`, `eval-agent`), parallel `G=4` GRPO rollout collector (`collect-grpo`), FAIL-TO-PASS SWE commit miner (`mine-swe`), and verified Xo drill/eval suites (`train/testdata/`).
-4. **Benchmarks & Playbook (`bench/`, `docs/`)**
+3. **Benchmarks & Playbook (`bench/`, `docs/`)**
    - Throughput/precision benchmarks and dated results (`bench/`), our distilled training, Metal, and agent-harness learnings ([docs/training-and-harness-playbook.md](docs/training-and-harness-playbook.md)), and the Qwen4-35B-A3B Metal 4 serving & tuning guide ([docs/qwen4-serving-and-tuning.md](docs/qwen4-serving-and-tuning.md)).
 
 ## Requirements
@@ -213,17 +210,17 @@ codex -c model_provider=local \
 
 For GUI harnesses (**Cline**, **Roo Code**, **Continue**, **OpenCode**, **Cursor**), select **OpenAI Compatible** as the provider, set **Base URL** to `http://127.0.0.1:8089/v1`, **API Key** to `local`, and **Model** to `local` (or the model ID from `curl http://127.0.0.1:8089/v1/models`).
 
-### Built-in Coding Agent (`agent/`)
+### Coding Agent ([xo-lang/hxo](https://github.com/xo-lang/hxo))
 
-Run the native pure-Xo agent (`bin/agent`, see [agent/README.md](agent/README.md)) against `metal serve`, `vulkan serve`, or any external Anthropic/OpenAI-compatible server (`llama-server`, Ollama, vLLM):
+The native pure-Xo coding agent harness (`hxo`, built on [xo-lang/ambient](https://github.com/xo-lang/ambient)) lives in its own repository at [github.com/xo-lang/hxo](https://github.com/xo-lang/hxo). This repo includes a `.hxo.json` that automatically mounts `xo mcp` when you run `hxo` here:
 
 ```sh
-# Against bin/metal serve or bin/vulkan serve (Anthropic /v1/messages, default):
-./bin/agent run --workspace /path/to/project --llm http://127.0.0.1:8089/v1 --model local --xo xo \
+# Against bin/metal serve or bin/vulkan serve (Anthropic /v1/messages):
+hxo run --workspace /path/to/project --llm http://127.0.0.1:8089/v1 --model local \
   "Fix the failing test and run xo test ./..."
 
 # Using the OpenAI /v1/chat/completions endpoint instead:
-./bin/agent run --workspace /path/to/project --api openai --llm http://127.0.0.1:8089/v1 --model local --xo xo \
+hxo run --workspace /path/to/project --api openai --llm http://127.0.0.1:8089/v1 --model local \
   "Fix the failing test and run xo test ./..."
 ```
 
@@ -278,13 +275,13 @@ and zero `mlx_lm` required.
 | `engine/` | Metal inference, LoRA/GRPO training & GPU fusion (`metal/`), Vulkan compute engine (`vulkan/`), MLX comparison backend (`mlx/`), Inkling CPU reference (`inkref/`), tokenizer, chat templates, sampler plugins & LLGuidance shim (`chat/`) | `github.com/xo-lang/llm/engine` |
 | `train/` | pure-Xo evaluation suites (`eval`, `eval-agent`), G=4 GRPO rollout collector (`collect-grpo`), FAIL-TO-PASS SWE miner (`mine-swe`), SFT data builder, and benchmark scorers (`bin/train`) | `github.com/xo-lang/llm/train` |
 | `serve/` | `proxy/`: the Anthropic endpoint in front of llama.cpp's server | `github.com/xo-lang/llm/serve` |
-| `agent/` | native coding agent daemon & CLI supporting Anthropic and OpenAI APIs on macOS, Linux, and Windows ([agent/README.md](agent/README.md)) | `github.com/xo-lang/llm/agent` |
 | `bench/` | benchmark scripts and dated results files | |
 | `docs/` | distilled training, Metal & harness playbook ([training-and-harness-playbook.md](docs/training-and-harness-playbook.md)), Qwen4 serving & tuning guide ([qwen4-serving-and-tuning.md](docs/qwen4-serving-and-tuning.md)), and engine notes | |
 
-`serve` imports `engine`'s chat package (never the reverse), `train` imports
-`engine/chat` for native tokenization, and `agent` needs neither. The committed
-`xo.work` builds all modules together from the repository root (`0` Python files).
+`serve` imports `engine`'s chat package (never the reverse), and `train` imports
+`engine/chat` for native tokenization. The committed `xo.work` builds all modules
+together from the repository root (`0` Python files). The Ambient coding agent
+harness (`hxo`) lives in [xo-lang/hxo](https://github.com/xo-lang/hxo).
 
 ## License
 
