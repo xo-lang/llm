@@ -2,6 +2,7 @@
 // live reactive mode switching (`/plan` vs `/edit`), sessions, approvals,
 // and `/rewind` rollback.
 use github.com/xo-lang/ambient
+use std/base64
 use std/http
 use std/json
 use std/path
@@ -17,6 +18,97 @@ fn json_err(status: Int, msg: Str) -> http.Response {
 pub struct WorkJob {
   pub sid: Str
   pub prompt: Str
+  pub image_paths: List[Str] = []
+}
+
+fn save_uploaded_images(os: Os, state_dir: Str, v: json.Value) -> List[Str] uses (clock, fs) {
+  var paths: List[Str] = []
+  let items = match v.get("images") {
+    Some(json.Value.List(xs)) => xs
+    _ => return paths
+  }
+  if items.is_empty() { return paths }
+  let base_dir = if state_dir != "" && state_dir != ":memory:" { state_dir } else { "/tmp/hxo-web" }
+  let up_dir = path.join(base_dir, "uploads")
+  let _ = os.fs.create_dir_all(up_dir).ignore_err("mkdir uploads")
+  let ts = os.clock.now().unix_millis()
+  for (idx, it) in items.indexed() {
+    let raw_data = ambient.get_str(it, "data").trim()
+    if raw_data == "" { continue }
+    let mt = ambient.get_str(it, "media_type").trim().to_lower()
+    let ext = if mt.contains("jpeg") || mt.contains("jpg") {
+      "jpg"
+    } else if mt.contains("gif") {
+      "gif"
+    } else if mt.contains("webp") {
+      "webp"
+    } else {
+      "png"
+    }
+    match base64.decode(raw_data) {
+      Ok(raw_bs) => {
+        if !raw_bs.is_empty() {
+          let fp = path.join(up_dir, "web-${ts}-${idx + 1}.${ext}")
+          if os.fs.write(fp, raw_bs).is_ok() {
+            paths.push(fp)
+          }
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  paths
+}
+
+fn export_session_markdown(s: Session) -> Str {
+  var sb = StrBuilder.new()
+  sb.write("# Hxo Session `${s.id}`\n\n")
+  sb.write("- Workspace: `${s.workspace}`\n")
+  sb.write("- Mode: `${s.mode}` · Turns: ${s.turns} · Tools: ${s.tool_calls} · Tokens: ${s.input_tokens} in / ${s.output_tokens} out\n\n---\n\n")
+  for m in s.messages {
+    if m.role == "user" {
+      match m.content {
+        json.Value.Str(txt) => sb.write("## User\n\n${txt}\n\n")
+        json.Value.List(blocks) => {
+          var utxts: List[Str] = []
+          for b in blocks {
+            if ambient.get_str(b, "type") == "text" {
+              let t = ambient.get_str(b, "text").trim()
+              if t != "" { utxts.push(t) }
+            } else if ambient.get_str(b, "type") == "image" {
+              utxts.push("[Image attachment]")
+            }
+          }
+          if !utxts.is_empty() {
+            sb.write("## User\n\n${utxts.join("\n\n")}\n\n")
+          }
+        }
+        _ => {}
+      }
+    } else if m.role == "assistant" {
+      match m.content {
+        json.Value.Str(txt) => if txt.trim() != "" { sb.write("## Assistant\n\n${txt}\n\n") }
+        json.Value.List(blocks) => {
+          var parts: List[Str] = []
+          for b in blocks {
+            let bt = ambient.get_str(b, "type")
+            if bt == "text" {
+              let t = ambient.get_str(b, "text").trim()
+              if t != "" { parts.push(t) }
+            } else if bt == "tool_use" {
+              let nm = ambient.get_str(b, "name")
+              parts.push("> Tool call: `${nm}`")
+            }
+          }
+          if !parts.is_empty() {
+            sb.write("## Assistant\n\n${parts.join("\n\n")}\n\n")
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  sb.freeze()
 }
 
 fn ensure_session_loaded(os: Os, st: SessionStore, sid: Str) -> Session? uses (clock, fs.read, sync) {
@@ -296,9 +388,11 @@ pub fn build_daemon_router(
       w.flush()?
       var cursor = start_after
       var idle_ticks = 0
+      var live_ticks = 0
+      var last_live_tok = 0
       while true {
         match st.events_after(sid, cursor) {
-          Some((evs, _)) => {
+          Some((evs, status)) => {
             if !evs.is_empty() {
               idle_ticks = 0
               for ev in evs {
@@ -314,6 +408,24 @@ pub fn build_daemon_router(
                 let _ = w.write(": ping\n\n".bytes())?
                 w.flush()?
               }
+            }
+            live_ticks = live_ticks + 1
+            if status == "running" && live_ticks >= 6 {
+              live_ticks = 0
+              match st.get_session(sid) {
+                Some(scur) => {
+                  let est = scur.output_tokens + (scur.live_stream_chars.get() / 4)
+                  if est > last_live_tok {
+                    last_live_tok = est
+                    let tok_ev = "event: live_tokens\ndata: {\"tokens\":${est}}\n\n"
+                    let _ = w.write(tok_ev.bytes())?
+                    w.flush()?
+                  }
+                }
+                None => {}
+              }
+            } else if status != "running" {
+              last_live_tok = 0
             }
           }
           None => break
@@ -331,22 +443,54 @@ pub fn build_daemon_router(
     }
     let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
     let prompt = ambient.get_str(v, "prompt").trim()
-    if prompt == "" {
+    let img_paths = save_uploaded_images(os, cfg.state_dir, v)
+    if prompt == "" && img_paths.is_empty() {
       return Ok(json_err(400, "missing 'prompt'"))
     }
-    if st.enqueue_steer_if_running(sid, prompt) {
+    if st.enqueue_steer_if_running(sid, prompt, img_paths) {
       return Ok(json_resp(202, ambient.jobj([
         ("queued", ambient.jbool(true)),
         ("steered", ambient.jbool(true)),
         ("session_id", ambient.jstr(sid)),
       ]).encode()))
     }
-    let _ = jobs.send(WorkJob{sid: sid, prompt: prompt})
+    let _ = jobs.send(WorkJob{sid: sid, prompt: prompt, image_paths: img_paths})
     Ok(json_resp(202, ambient.jobj([
       ("queued", ambient.jbool(true)),
       ("steered", ambient.jbool(false)),
       ("session_id", ambient.jstr(sid)),
     ]).encode()))
+  })
+
+  r.handle("GET /sessions/{id}/export", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    match ensure_session_loaded(os, st, sid) {
+      Some(s) => {
+        let md = export_session_markdown(s)
+        Ok(http.text(200, md)
+          .with_header("Content-Type", "text/markdown; charset=utf-8")
+          .with_header("Content-Disposition", "attachment; filename=\"hxo-${sid}.md\""))
+      }
+      None => Ok(json_err(404, "session not found: ${sid}"))
+    }
+  })
+
+  r.handle("POST /sessions/{id}/clear", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    match st.get_session(sid) {
+      Some(s0) => {
+        var s = s0
+        s.messages = []
+        s.turn_msg_offsets = {}
+        s.turns = 0
+        s.last_response_id = ""
+        s.synced_msg_count = 0
+        let _ = st.save_session_preserving_live(sid, s)
+        let _ = st.persist_session_file(os.fs, sid).ignore_err("persist after web clear")
+        Ok(json_resp(200, ambient.jobj([("cleared", ambient.jbool(true)), ("id", ambient.jstr(sid))]).encode()))
+      }
+      None => Ok(json_err(404, "session not found: ${sid}"))
+    }
   })
 
   r.handle("POST /sessions/{id}/cancel", fn(req: http.Request) -> http.Response ! Str {

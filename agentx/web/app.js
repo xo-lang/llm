@@ -345,17 +345,23 @@ function pastTenseWord(w) {
   return `${stem}ed`;
 }
 
+let thinkLiveTok = 0;
+
 function showThinking() {
   hideThinking();
   thinkWordCur = THINK_WORDS[Math.floor(Math.random() * THINK_WORDS.length)];
   thinkStartMs = Date.now();
+  thinkLiveTok = 0;
   let frame = 0;
   const d = document.createElement('div');
   d.className = 'pending-think';
   const renderFrame = () => {
     const icon = THINK_ICONS[frame % THINK_ICONS.length];
     const secs = Math.floor((Date.now() - thinkStartMs) / 1000);
-    const meta = secs >= 1 ? ` <span style="color:var(--muted)">(${secs}s)</span>` : '';
+    const parts = [];
+    if (secs >= 1) parts.push(`${secs}s`);
+    if (thinkLiveTok > 0) parts.push(`↓ ${fmtTokens(thinkLiveTok)} tokens`);
+    const meta = parts.length ? ` <span style="color:var(--muted)">(${parts.join(' · ')})</span>` : '';
     d.innerHTML = `<span class="shimmer-text">${icon} ${esc(thinkWordCur)}...</span>${meta}`;
     frame++;
   };
@@ -724,6 +730,14 @@ function connectStream(sid) {
       renderEvent(item);
     } catch (_) {}
   };
+  es.addEventListener('live_tokens', (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      if (d && Number(d.tokens) > thinkLiveTok) {
+        thinkLiveTok = Number(d.tokens);
+      }
+    } catch (_) {}
+  });
 }
 
 function ensureLiveNode(turn) {
@@ -854,6 +868,11 @@ function renderEvent(ev) {
       chat.appendChild(d);
       chat.appendChild(bar);
     }
+  } else if (ev.kind === 'subagent_start' || ev.kind === 'subagent_done') {
+    const d = document.createElement('div');
+    d.className = 'card';
+    d.innerHTML = `<span style="color:var(--accent);font-weight:600;">◎ Subagent:</span> ${esc(ev.message)}`;
+    chat.appendChild(d);
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled') {
     hideThinking();
     if (thinkStartMs > 0) {
@@ -899,11 +918,174 @@ async function rewindTurn(turn) {
   }
 }
 
+const WEB_SLASH_CMDS = [
+  { name: '/plan', desc: 'Switch to read-only plan mode' },
+  { name: '/edit', desc: 'Switch to edit mode (allows edits and shell)' },
+  { name: '/clear', desc: 'Clear conversation context for this session' },
+  { name: '/rewind', desc: 'Rewind to an earlier turn (/rewind <turn>)', needsArg: true },
+  { name: '/plugins', desc: 'Open Ambient plugins and theme drawer' },
+  { name: '/export', desc: 'Download this conversation as Markdown' },
+  { name: '/help', desc: 'Show slash commands and shortcuts' },
+];
+let slashSel = 0;
+let slashMatches = [];
+let pendingImages = [];
+
+function renderAttachBar() {
+  const bar = el('attach-bar');
+  if (!bar) return;
+  if (!pendingImages.length) {
+    bar.hidden = true;
+    bar.innerHTML = '';
+    return;
+  }
+  bar.hidden = false;
+  bar.innerHTML = pendingImages
+    .map(
+      (img, idx) =>
+        `<span class="attach-chip"><img src="${img.preview}" alt=""/>` +
+        `<span>[Image #${idx + 1}]</span>` +
+        `<button onclick="removePendingImage(${idx})" title="Remove">×</button></span>`
+    )
+    .join('');
+}
+
+function removePendingImage(idx) {
+  pendingImages.splice(idx, 1);
+  renderAttachBar();
+}
+
+function addImageFiles(fileList) {
+  if (!fileList) return;
+  for (const f of Array.from(fileList)) {
+    if (!f || !String(f.type || '').startsWith('image/')) continue;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result || '');
+      const comma = url.indexOf(',');
+      if (comma < 0) return;
+      const b64 = url.slice(comma + 1);
+      pendingImages.push({
+        name: f.name || 'image.png',
+        media_type: f.type || 'image/png',
+        data: b64,
+        preview: url,
+      });
+      renderAttachBar();
+    };
+    reader.readAsDataURL(f);
+  }
+}
+
+function updateSlashMenu() {
+  const ta = el('prompt-input');
+  const menu = el('slash-menu');
+  if (!ta || !menu) return;
+  const val = ta.value;
+  if (!val.startsWith('/') || val.includes(' ') || val.includes('\n')) {
+    slashMatches = [];
+    menu.hidden = true;
+    return;
+  }
+  const q = val.toLowerCase();
+  slashMatches = WEB_SLASH_CMDS.filter((c) => c.name.startsWith(q) || c.desc.toLowerCase().includes(q.slice(1)));
+  if (!slashMatches.length) {
+    menu.hidden = true;
+    return;
+  }
+  if (slashSel >= slashMatches.length) slashSel = 0;
+  menu.hidden = false;
+  menu.innerHTML = slashMatches
+    .map(
+      (c, i) =>
+        `<div class="slash-item ${i === slashSel ? 'active' : ''}" onmousedown="event.preventDefault();pickSlashCmd(${i})">` +
+        `<span class="slash-name">${esc(c.name)}</span><span class="slash-desc">${esc(c.desc)}</span></div>`
+    )
+    .join('');
+}
+
+function pickSlashCmd(idx) {
+  const c = slashMatches[idx];
+  const ta = el('prompt-input');
+  if (!c || !ta) return;
+  if (c.needsArg) {
+    ta.value = `${c.name} `;
+    updateSlashMenu();
+    ta.focus();
+  } else {
+    ta.value = c.name;
+    updateSlashMenu();
+    sendPrompt();
+  }
+}
+
+async function exportSession() {
+  if (!state.sid) return;
+  window.location.href = `/sessions/${encodeURIComponent(state.sid)}/export`;
+}
+
+async function handleWebSlash(txt) {
+  if (txt === '/plan' || txt === '/edit') {
+    const mode = txt.slice(1);
+    const r = await api('/mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    });
+    if (r.ok) {
+      setModeBadge(r.data.mode);
+      await refreshHealth();
+    }
+    return true;
+  }
+  if (txt === '/plugins') {
+    openPluginsDrawer();
+    return true;
+  }
+  if (txt === '/export') {
+    await exportSession();
+    return true;
+  }
+  if (txt === '/clear') {
+    if (state.sid) {
+      await api(`/sessions/${encodeURIComponent(state.sid)}/clear`, { method: 'POST' });
+      el('chat').innerHTML = '';
+      const d = document.createElement('div');
+      d.className = 'card';
+      d.textContent = '✓ Cleared conversation context.';
+      el('chat').appendChild(d);
+    }
+    return true;
+  }
+  if (txt.startsWith('/rewind')) {
+    const t = parseInt(txt.slice(7).trim(), 10) || 1;
+    await rewindTurn(t);
+    return true;
+  }
+  if (txt === '/help') {
+    const d = document.createElement('div');
+    d.className = 'card';
+    d.innerHTML = WEB_SLASH_CMDS.map((c) => `<div><code>${esc(c.name)}</code> — ${esc(c.desc)}</div>`).join('');
+    el('chat').appendChild(d);
+    el('chat').scrollTop = el('chat').scrollHeight;
+    return true;
+  }
+  return false;
+}
+
 async function sendPrompt() {
   const ta = el('prompt-input');
   const txt = ta.value.trim();
-  if (!txt) return;
+  const imgs = pendingImages.slice();
+  if (!txt && !imgs.length) return;
   ta.value = '';
+  pendingImages = [];
+  renderAttachBar();
+  updateSlashMenu();
+
+  if (txt.startsWith('/') && !imgs.length && (await handleWebSlash(txt))) {
+    return;
+  }
   const sid = await ensureSession(false);
   if (!sid) return;
   try { sessionStorage.removeItem(draftKey(sid)); } catch (_) {}
@@ -911,20 +1093,25 @@ async function sendPrompt() {
   const chat = el('chat');
   const d = document.createElement('div');
   d.className = 'msg msg-user';
-  d.textContent = txt;
+  const imgTags = imgs.map((_, i) => `[Image #${i + 1}]`).join(' ');
+  d.textContent = [imgTags, txt].filter(Boolean).join(' ');
   const bar = document.createElement('div');
   bar.className = 'turn-bar';
   bar.innerHTML = '<span>Sending…</span>';
   chat.appendChild(d);
   chat.appendChild(bar);
-  state.pendingUser = txt;
+  state.pendingUser = d.textContent;
   state.pendingBar = bar;
   showThinking();
 
+  const payload = {
+    prompt: txt,
+    images: imgs.map((im) => ({ media_type: im.media_type, data: im.data })),
+  };
   const res = await api(`/sessions/${encodeURIComponent(sid)}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt: txt }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     hideThinking();
@@ -988,7 +1175,34 @@ window.addEventListener('popstate', () => {
 
 window.addEventListener('DOMContentLoaded', async () => {
   const ta = el('prompt-input');
+  const box = el('composer-box');
+  const fileInp = el('img-file-input');
   ta.addEventListener('keydown', (e) => {
+    if (slashMatches.length) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        slashSel = (slashSel + 1) % slashMatches.length;
+        updateSlashMenu();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        slashSel = (slashSel - 1 + slashMatches.length) % slashMatches.length;
+        updateSlashMenu();
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        slashMatches = [];
+        el('slash-menu').hidden = true;
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        pickSlashCmd(slashSel);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       sendPrompt();
@@ -996,12 +1210,48 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
   // Lazily start a session on the first keystroke and sync URL bar (/s/<id>) so reload keeps this session!
   ta.addEventListener('input', () => {
-    if (!state.sid && ta.value.trim().length > 0) {
+    updateSlashMenu();
+    if (!state.sid && ta.value.trim().length > 0 && !ta.value.startsWith('/')) {
       ensureSession(false);
     } else {
       saveDraft();
     }
   });
+  ta.addEventListener('paste', (e) => {
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    const files = [];
+    for (const it of Array.from(items)) {
+      if (it.kind === 'file' && String(it.type || '').startsWith('image/')) {
+        const f = it.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length) {
+      e.preventDefault();
+      addImageFiles(files);
+    }
+  });
+  if (fileInp) {
+    fileInp.addEventListener('change', () => {
+      addImageFiles(fileInp.files);
+      fileInp.value = '';
+    });
+  }
+  if (box) {
+    box.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      box.classList.add('drag-over');
+    });
+    box.addEventListener('dragleave', () => box.classList.remove('drag-over'));
+    box.addEventListener('drop', (e) => {
+      e.preventDefault();
+      box.classList.remove('drag-over');
+      if (e.dataTransfer && e.dataTransfer.files) {
+        addImageFiles(e.dataTransfer.files);
+      }
+    });
+  }
 
   await refreshManifest();
   await refreshHealth();
