@@ -450,11 +450,12 @@ function setModeBadge(mode) {
   state.mode = mode;
   const b = el('mode-btn');
   b.textContent = `mode: ${mode}`;
-  b.className = `pill ${mode === 'plan' ? 'mode-plan' : 'mode-edit'}`;
+  const cls = mode === 'plan' ? 'mode-plan' : mode === 'ask' ? 'mode-ask' : 'mode-edit';
+  b.className = `pill ${cls}`;
 }
 
 async function toggleMode() {
-  const next = state.mode === 'edit' ? 'plan' : 'edit';
+  const next = state.mode === 'ask' ? 'edit' : state.mode === 'edit' ? 'plan' : 'ask';
   const r = await api('/mode', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -619,16 +620,34 @@ async function loadSessions() {
     .map(
       (s) =>
         `<div class="sess-item ${s.id === state.sid ? 'active' : ''}" onclick="selectSession('${esc(s.id)}', true)">` +
-        `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.id)}</span>` +
+        `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(s.id)}">${esc(s.name || s.id)}</span>` +
         `<span style="display:flex;align-items:center;gap:4px;">` +
         `<span style="color:var(--muted);font-size:11px;">t${s.turns}</span>` +
+        `<button class="sess-del" title="Rename session" onclick="renameSessionPrompt('${esc(s.id)}','${esc(s.name || '')}',event)">✎</button>` +
         `<button class="sess-del" title="Delete session" onclick="deleteSession('${esc(s.id)}', event)">×</button>` +
         `</span></div>`
     )
     .join('');
   const cur = list.find((s) => s.id === state.sid);
-  if (cur) updateTokenPill(cur);
+  if (cur) {
+    el('sess-pill').textContent = cur.name ? `${cur.name} · ${cur.id}` : cur.id;
+    updateTokenPill(cur);
+  }
   return list;
+}
+
+async function renameSessionPrompt(sid, curName, ev) {
+  if (ev) ev.stopPropagation();
+  const next = window.prompt('Rename session:', curName || '');
+  if (!next || !next.trim()) return;
+  const r = await api(`/sessions/${encodeURIComponent(sid)}/rename`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: next.trim() }),
+  });
+  if (r.ok) {
+    await loadSessions();
+  }
 }
 
 async function deleteSession(sid, ev) {
@@ -820,10 +839,25 @@ function renderEvent(ev) {
     }
     chat.appendChild(det);
   } else if (ev.kind === 'tool_done') {
-    const isErr = String(ev.message || '').includes('error:') || String(ev.message || '').includes('exit ');
+    const rawMsg = String(ev.message || '');
+    const isErr = rawMsg.includes('error:') || rawMsg.includes('exit ');
     const det = document.createElement('details');
     det.className = `card tool-card ${isErr ? 'tool-err' : 'tool-ok'}`;
-    det.innerHTML = `<summary>${toolSummary(ev.message, isErr ? '✕' : '✓')}</summary><pre>${esc(ev.message)}</pre>`;
+    const hasDiff = rawMsg.includes('\n--- a/') || rawMsg.includes('\n+++ b/');
+    if (hasDiff) {
+      const idx = rawMsg.indexOf(' -> ');
+      const body = idx >= 0 ? rawMsg.slice(idx + 4) : rawMsg;
+      const dhtml = body.split('\n').map((l) => {
+        if (l.startsWith('+++') || l.startsWith('---') || l.startsWith('@@')) return `<div class="diff-line" style="font-weight:600;opacity:0.85;">${esc(l)}</div>`;
+        if (l.startsWith('+')) return `<div class="diff-line diff-add">${esc(l)}</div>`;
+        if (l.startsWith('-')) return `<div class="diff-line diff-del">${esc(l)}</div>`;
+        return `<div class="diff-line">${esc(l)}</div>`;
+      }).join('');
+      det.open = true;
+      det.innerHTML = `<summary>${toolSummary(rawMsg, isErr ? '✕' : '✓')}</summary><div class="diff-box">${dhtml}</div>`;
+    } else {
+      det.innerHTML = `<summary>${toolSummary(rawMsg, isErr ? '✕' : '✓')}</summary><pre>${esc(rawMsg)}</pre>`;
+    }
     chat.appendChild(det);
   } else if (ev.kind === 'approval_required') {
     hideThinking();
@@ -873,6 +907,11 @@ function renderEvent(ev) {
     d.className = 'card';
     d.innerHTML = `<span style="color:var(--accent);font-weight:600;">◎ Subagent:</span> ${esc(ev.message)}`;
     chat.appendChild(d);
+  } else if (ev.kind === 'agent_msg') {
+    const d = document.createElement('div');
+    d.className = 'card';
+    d.innerHTML = `<span style="color:var(--accent);font-weight:600;">✉ Agent Message:</span> ${esc(ev.message)}`;
+    chat.appendChild(d);
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled') {
     hideThinking();
     if (thinkStartMs > 0) {
@@ -919,8 +958,14 @@ async function rewindTurn(turn) {
 }
 
 const WEB_SLASH_CMDS = [
+  { name: '/ask', desc: 'Switch to ask mode (prompt before edits and shell)' },
   { name: '/plan', desc: 'Switch to read-only plan mode' },
   { name: '/edit', desc: 'Switch to edit mode (allows edits and shell)' },
+  { name: '/rename', desc: 'Rename this session (/rename <name>)', needsArg: true },
+  { name: '/msg', desc: 'Message another agent session (/msg <name|id|*> <text>)', needsArg: true },
+  { name: '/compact', desc: 'Compact conversation context now (/compact [focus])' },
+  { name: '/context', desc: 'Show context window token breakdown vs budget' },
+  { name: '/model', desc: 'Switch active model live (/model <name>)', needsArg: true },
   { name: '/clear', desc: 'Clear conversation context for this session' },
   { name: '/rewind', desc: 'Rewind to an earlier turn (/rewind <turn>)', needsArg: true },
   { name: '/plugins', desc: 'Open Ambient plugins and theme drawer' },
@@ -1025,7 +1070,7 @@ async function exportSession() {
 }
 
 async function handleWebSlash(txt) {
-  if (txt === '/plan' || txt === '/edit') {
+  if (txt === '/plan' || txt === '/edit' || txt === '/ask') {
     const mode = txt.slice(1);
     const r = await api('/mode', {
       method: 'POST',
@@ -1035,6 +1080,91 @@ async function handleWebSlash(txt) {
     if (r.ok) {
       setModeBadge(r.data.mode);
       await refreshHealth();
+    }
+    return true;
+  }
+  if (txt.startsWith('/rename ')) {
+    const sid = await ensureSession(false);
+    const name = txt.slice(8).trim();
+    if (sid && name) {
+      const r = await api(`/sessions/${encodeURIComponent(sid)}/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      const d = document.createElement('div');
+      d.className = 'card';
+      d.textContent = r.ok ? `✓ Renamed session to "${name}".` : `✕ Rename failed: ${(r.data && r.data.error) || ''}`;
+      el('chat').appendChild(d);
+      if (r.ok) await loadSessions();
+    }
+    return true;
+  }
+  if (txt.startsWith('/msg ')) {
+    const sid = await ensureSession(false);
+    const rest = txt.slice(5).trim();
+    const sp = rest.indexOf(' ');
+    if (sid && sp > 0) {
+      const to = rest.slice(0, sp).trim();
+      const message = rest.slice(sp + 1).trim();
+      const r = await api(`/sessions/${encodeURIComponent(sid)}/message_agent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ to, message, wake: true }),
+      });
+      const d = document.createElement('div');
+      d.className = 'card';
+      d.textContent = r.ok ? `✉ ${(r.data && r.data.result) || 'Message delivered'}` : `✕ ${(r.data && r.data.error) || 'Delivery failed'}`;
+      el('chat').appendChild(d);
+    }
+    return true;
+  }
+  if (txt === '/compact' || txt.startsWith('/compact ')) {
+    if (state.sid) {
+      const instructions = txt.slice(8).trim();
+      const r = await api(`/sessions/${encodeURIComponent(state.sid)}/compact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instructions }),
+      });
+      const d = document.createElement('div');
+      d.className = 'card';
+      d.textContent = r.ok
+        ? `✓ Compacted context: ${r.data.before_tokens}t → ${r.data.after_tokens}t (${r.data.messages_before} → ${r.data.messages_after} msgs)`
+        : `✕ Compact failed: ${(r.data && r.data.error) || ''}`;
+      el('chat').appendChild(d);
+    }
+    return true;
+  }
+  if (txt === '/context') {
+    if (state.sid) {
+      const r = await api(`/sessions/${encodeURIComponent(state.sid)}/context`);
+      const d = document.createElement('div');
+      d.className = 'card';
+      if (r.ok) {
+        const c = r.data;
+        d.innerHTML =
+          `<strong>Context window:</strong> ${c.percent_used}% (${c.total_tokens} / ${c.budget_tokens} est. tokens)<br/>` +
+          `<span style="color:var(--muted)">System: ${c.system_tokens}t · Tools (${c.tool_count}): ${c.tools_tokens}t · Messages (${c.message_count}): ${c.messages_tokens}t · Tool results: ${c.tool_results_tokens}t · Images (${c.images_count}): ${c.images_tokens}t</span>`;
+      } else {
+        d.textContent = '✕ Failed to read context breakdown';
+      }
+      el('chat').appendChild(d);
+    }
+    return true;
+  }
+  if (txt.startsWith('/model ')) {
+    const model = txt.slice(7).trim();
+    if (model) {
+      const r = await api('/model', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model }),
+      });
+      const d = document.createElement('div');
+      d.className = 'card';
+      d.textContent = r.ok ? `✓ Switched model to ${r.data.model}` : `✕ ${(r.data && r.data.error) || 'Model switch failed'}`;
+      el('chat').appendChild(d);
     }
     return true;
   }

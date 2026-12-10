@@ -26,21 +26,25 @@ test "reactive Ambient mode label toggles edit tools automatically on plan vs ed
       sc.spawn(fn() { run_os_bridge(o, st, AgentxConfig{workspace: ws}, bridge) })
       let mount_res = mount_default_plugins(rt, st, bridge)
       expect(mount_res.is_ok()) == true
-      // Edit mode: all 6 tools active (Bash, Edit, Glob, Grep, Read, Write).
+      // Edit mode: all 8 tools active (Bash, Edit, Glob, Grep, Read, TaskOutput, TaskStop, Write).
       let edit_tools = active_tool_defs(rt)
-      expect(edit_tools.len()) == 6
+      expect(edit_tools.len()) == 8
 
-      // Plan mode: tools.edit reactively unmounts -> only Glob, Grep, Read remain!
+      // Ask mode: keeps all 8 tools mounted (policy gates mutating calls with approval prompts).
+      rt.set_label("mode", "ask")
+      expect(active_tool_defs(rt).len()) == 8
+
+      // Plan mode: tools.edit reactively unmounts -> only Glob, Grep, Read, TaskOutput remain!
       rt.set_label("mode", "plan")
       let plan_tools = active_tool_defs(rt)
-      expect(plan_tools.len()) == 3
+      expect(plan_tools.len()) == 4
       var pnames: List[Str] = []
       for t in plan_tools { pnames.push(t.name) }
-      expect(pnames) == ["Glob", "Grep", "Read"]
+      expect(pnames) == ["Glob", "Grep", "Read", "TaskOutput"]
 
-      // Switching back to edit remounts Write/Edit/Bash automatically!
+      // Switching back to edit remounts Write/Edit/Bash/TaskStop automatically!
       rt.set_label("mode", "edit")
-      expect(active_tool_defs(rt).len()) == 6
+      expect(active_tool_defs(rt).len()) == 8
       rt.shutdown()
       bridge.stop()
     }
@@ -747,6 +751,359 @@ test "workspace .hxo/skills, declarative hooks (before/after/finish), and WebFet
       stopper.stop()
       rt.shutdown()
       eb.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "global ~/.hxo/config.json, ~/.hxo/skills, /context, /compact, and colored Edit unified diff" uses (clock, fs, proc) {
+  let root = "/tmp/xo_agentx_t1_${os.clock.now().unix_millis()}"
+  let fake_home = "${root}/home"
+  let ws = "${root}/ws"
+  os.fs.create_dir_all("${fake_home}/.hxo/skills")?
+  os.fs.create_dir_all("${ws}/.hxo/skills")?
+  defer { let _ = os.fs.remove_all(root).ignore_err("cleanup t1 root") }
+
+  os.fs.write("${fake_home}/.hxo/config.json", "{\"model\":\"global-model\",\"mode\":\"ask\",\"permissions\":{\"allow\":[\"Bash(xo test*)\"]}}\n".bytes())?
+  os.fs.write("${ws}/.hxo.json", "{\"model\":\"proj-model\",\"permissions\":{\"deny\":[\"Edit(secret/*)\"]}}\n".bytes())?
+  os.fs.write("${fake_home}/.hxo/skills/deploy.md", "# Global deploy skill\nDeploy carefully.\n".bytes())?
+  os.fs.write("${fake_home}/.hxo/skills/review.md", "# Global review\nOld review.\n".bytes())?
+  os.fs.write("${ws}/.hxo/skills/review.md", "# Project review\nProject-specific review.\n".bytes())?
+
+  // Layering: global config loaded first, project .hxo.json overrides model while preserving global mode & permissions.
+  let docs = load_profile_docs(os.fs, ws, [], fake_home)?
+  expect(docs.len()) == 2
+  var cfg = AgentxConfig{workspace: ws}
+  var mode = "edit"
+  var mcps: List[McpSpec] = []
+  var sps: List[ambient.StdioPluginConfig] = []
+  for d in docs { apply_profile_doc_defaults(d, cfg, mode, mcps, sps) }
+  expect(cfg.model) == "proj-model"
+  expect(mode) == "ask"
+  let perm_layer = merge_profile_permissions_layer(docs)
+  expect(perm_layer.is_some()) == true
+
+  // Global + project skills: workspace `review` overrides global `review`, global `deploy` is inherited.
+  let skills = discover_workspace_skills(os.fs, ws, fake_home)
+  expect(skills.len()) == 2
+  var saw_proj_review = false
+  var saw_global_deploy = false
+  for sk in skills {
+    if sk.name == "review" && sk.body.contains("Project-specific review.") { saw_proj_review = true }
+    if sk.name == "deploy" && sk.body.contains("Deploy carefully.") { saw_global_deploy = true }
+  }
+  expect(saw_proj_review) == true
+  expect(saw_global_deploy) == true
+
+  // Unified diff formatting on Edit + /context + /compact
+  let diff_txt = format_unified_diff("foo.xo", "a\nold_val\nc", "a\nnew_val\nc")
+  expect(diff_txt.contains("--- a/foo.xo")) == true
+  expect(diff_txt.contains("-old_val")) == true
+  expect(diff_txt.contains("+new_val")) == true
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("${ws}/.state")
+    let bridge = new_os_bridge()
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      let mres = mount_default_plugins(rt, st, bridge)
+      expect(mres.is_ok()) == true
+
+      let s = st.create_session(o.clock, ws, "edit")
+      var s_mut = s
+      for idx in 0..8 {
+        s_mut.messages.push(ChatMsg{role: "user", content: ambient.jstr("Question #${idx} with context payload")})
+        s_mut.messages.push(ChatMsg{role: "assistant", content: ambient.jstr("Answer #${idx} explaining details")})
+      }
+      let _ = st.save_session_preserving_live(s.id, s_mut)
+
+      let bd = compute_context_breakdown(o.fs, rt, s_mut, cfg)
+      expect(bd.total_tokens > 0) == true
+      expect(bd.message_count) == 16
+
+      let cr = compact_session_now(o.fs, rt, st, s.id, "keep architecture notes")?
+      expect(cr.messages_before) == 16
+      expect(cr.messages_after) == 5
+      expect(cr.compacted_items > 0) == true
+
+      rt.shutdown()
+      bridge.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "ask mode, declarative permission rules, and soft-interrupt latch" uses (clock, fs, sync) {
+  let rt = ambient.new_ambient({"mode": "ask"})
+  let pol_cfg = ambient.jobj([
+    ("allow_rules", ambient.jlist([ambient.jstr("Bash(xo test*)")])),
+    ("deny_rules", ambient.jlist([ambient.jstr("Edit(secret/*)")])),
+    ("ask_rules", ambient.jlist([ambient.jstr("WebFetch(*)")])),
+  ])
+  let _ = rt.mount(policy_plugin(pol_cfg))?
+
+  // 1. Explicit allow rule skips ask mode prompt for `Bash(xo test ...)`
+  let ok_bash = rt.run_pipeline("before_tool", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("mode", ambient.jstr("ask")),
+    ("tool", ambient.jstr("Bash")),
+    ("input", ambient.jobj([("command", ambient.jstr("xo test ./..."))])),
+    ("decision", ambient.jstr("allow")),
+  ]))?
+  expect(ambient.get_str(ok_bash, "decision")) == "allow"
+
+  // 2. Unlisted Bash command in `ask` mode prompts for approval!
+  let ask_bash = rt.run_pipeline("before_tool", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("mode", ambient.jstr("ask")),
+    ("tool", ambient.jstr("Bash")),
+    ("input", ambient.jobj([("command", ambient.jstr("echo hi"))])),
+    ("decision", ambient.jstr("allow")),
+  ]))?
+  expect(ambient.get_str(ask_bash, "decision")) == "ask"
+
+  // 3. Read-only tool in `ask` mode stays allowed without prompt.
+  let ro_read = rt.run_pipeline("before_tool", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("mode", ambient.jstr("ask")),
+    ("tool", ambient.jstr("Read")),
+    ("input", ambient.jobj([("file_path", ambient.jstr("README.md"))])),
+    ("decision", ambient.jstr("allow")),
+  ]))?
+  expect(ambient.get_str(ro_read, "decision")) == "allow"
+
+  // 4. Explicit deny rule blocks `Edit(secret/keys.env)`.
+  let deny_ed = rt.run_pipeline("before_tool", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("mode", ambient.jstr("edit")),
+    ("tool", ambient.jstr("Edit")),
+    ("input", ambient.jobj([("file_path", ambient.jstr("secret/keys.env"))])),
+    ("decision", ambient.jstr("allow")),
+  ]))?
+  expect(ambient.get_str(deny_ed, "decision")) == "deny"
+
+  // 5. Soft-interrupt latch blocks further tools until model replies in text.
+  let soft_int = rt.run_pipeline("before_tool", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("mode", ambient.jstr("edit")),
+    ("soft_interrupted", ambient.jbool(true)),
+    ("tool", ambient.jstr("Read")),
+    ("input", ambient.jobj([("file_path", ambient.jstr("README.md"))])),
+    ("decision", ambient.jstr("allow")),
+  ]))?
+  expect(ambient.get_str(soft_int, "decision")) == "redirect"
+  expect(ambient.get_str(soft_int, "policy_class")) == "soft_interrupt"
+
+  rt.shutdown()
+}
+
+test "background Bash + TaskOutput/TaskStop, WebSearch, and parallel researcher subagent fan-out" uses (clock, env, fs, net.dial, net.listen, proc) {
+  let ws = "/tmp/xo_agentx_t3_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup t3 ws") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let bridge = new_os_bridge()
+    let sub_bridge = new_subagent_bridge()
+    let eb = new_ext_bridge()
+    let cfg = AgentxConfig{workspace: ws, stream: false, max_turns: 4}
+
+    // Mock LLM for parallel 2x researcher Agent fan-out + mock search endpoint.
+    let sub_in_flight = Atomic.new(0)
+    let max_parallel = Atomic.new(0)
+    let parent_turn = Atomic.new(0)
+    var mr = http.router()
+    mr.handle("GET /search", fn(_req: http.Request) -> http.Response ! Str {
+      Ok(http.text(200, "{\"results\":[{\"title\":\"Xo Lang\",\"url\":\"https://xo-lang.org\",\"snippet\":\"Native systems language\"}]}")
+        .with_header("Content-Type", "application/json"))
+    })
+    mr.handle("POST /v1/messages", fn(req: http.Request) -> http.Response ! Str {
+      let btxt = req.body.to_str_lossy()
+      if btxt.contains("focused read-only research subagent") {
+        let cur_in = sub_in_flight.add(1)
+        if cur_in > max_parallel.get() { max_parallel.set(cur_in) }
+        o.clock.sleep(80ms)
+        let _ = sub_in_flight.add(-1)
+        let ans = if btxt.contains("alpha") { "Alpha finding" } else { "Beta finding" }
+        let body = ambient.jobj([
+          ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr(ans))])])),
+          ("stop_reason", ambient.jstr("end_turn")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(5)), ("output_tokens", ambient.jint(4))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      let pt = parent_turn.add(1)
+      if pt == 1 {
+        let body = ambient.jobj([
+          ("content", ambient.jlist([
+            ambient.jobj([
+              ("type", ambient.jstr("tool_use")),
+              ("id", ambient.jstr("sub_1")),
+              ("name", ambient.jstr("Agent")),
+              ("input", ambient.jobj([("task", ambient.jstr("research alpha")), ("role", ambient.jstr("researcher"))])),
+            ]),
+            ambient.jobj([
+              ("type", ambient.jstr("tool_use")),
+              ("id", ambient.jstr("sub_2")),
+              ("name", ambient.jstr("Agent")),
+              ("input", ambient.jobj([("task", ambient.jstr("research beta")), ("role", ambient.jstr("researcher"))])),
+            ]),
+          ])),
+          ("stop_reason", ambient.jstr("tool_use")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(10)), ("output_tokens", ambient.jint(12))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      expect(btxt.contains("Alpha finding")) == true
+      expect(btxt.contains("Beta finding")) == true
+      let body = ambient.jobj([
+        ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Combined alpha and beta."))])])),
+        ("stop_reason", ambient.jstr("end_turn")),
+        ("usage", ambient.jobj([("input_tokens", ambient.jint(20)), ("output_tokens", ambient.jint(6))])),
+      ]).encode()
+      Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+    })
+
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    var cfg_live = cfg.clone_config()
+    cfg_live.llm_url = "http://${addr}/v1"
+
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg_live, bridge) })
+      sc.spawn(fn() { run_subagent_bridge(o, st, bridge, cfg_live, sub_bridge) })
+      sc.spawn(fn() { run_ext_bridge(o, eb) })
+      sc.spawn(fn() { let _ = http.server(ln, mr).with_stopper(stopper).serve().ignore_err("mock t3 stop") })
+
+      let _ = mount_default_plugins(rt, st, bridge)?
+      let _ = rt.mount(subagent_plugin(sub_bridge))?
+      let _ = rt.mount(websearch_plugin(eb))?
+
+      // 1. Background Bash + TaskOutput + TaskStop
+      let bg_start = rt.call_service("tool:Bash", ambient.jobj([
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("echo bg_hello; sleep 5")), ("background", ambient.jbool(true))])),
+      ]))?
+      expect(bg_start.encode().contains("bg-1")) == true
+      o.clock.sleep(150ms)
+      let bg_out = rt.call_service("tool:TaskOutput", ambient.jobj([
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("task_id", ambient.jstr("bg-1"))])),
+      ]))?
+      expect(bg_out.encode().contains("bg_hello")) == true
+      let bg_stop = rt.call_service("tool:TaskStop", ambient.jobj([
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("task_id", ambient.jstr("bg-1"))])),
+      ]))?
+      expect(bg_stop.encode().contains("Stopped background task bg-1")) == true
+
+      // 2. Parallel 2x researcher Agent fan-out runs both subagents concurrently!
+      let s = st.create_session(o.clock, ws, "edit")
+      let out = run_agentx_turn(o, rt, st, s.id, "fan out research", cfg_live)
+      expect(out.error) == ""
+      expect(out.final_text) == "Combined alpha and beta."
+      expect(max_parallel.get() >= 2) == true
+
+      stopper.stop()
+      rt.shutdown()
+      eb.stop()
+      sub_bridge.stop()
+      bridge.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "session rename and cross-agent peer messaging (in-process wake + durable file mailbox)" uses (clock, fs, sync) {
+  let ws = "/tmp/xo_agentx_bus_${os.clock.now().unix_millis()}"
+  let state_dir = "${ws}/.state"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup bus ws") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store(state_dir)
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let bus = new_agent_bus(Some(jobs))
+    let cfg = AgentxConfig{workspace: ws, state_dir: state_dir}
+    let router = build_daemon_router(o, rt, st, cfg, jobs)
+
+    scope sc {
+      sc.spawn(fn() { run_agent_bus(o, st, bus) })
+      let _ = rt.mount(agent_bus_plugin(bus))?
+
+      // Create two independent (non-subagent) peer sessions and rename them!
+      let s_back = st.create_session(o.clock, ws, "edit")
+      let s_front = st.create_session(o.clock, ws, "edit")
+      let _ = st.rename_session(s_back.id, "backend")
+      let _ = st.persist_session_file(o.fs, s_back.id)?
+
+      // Rename second session via daemon HTTP POST /sessions/{id}/rename
+      let rn_resp = router.call(http.new_request("POST", "http://x/sessions/${s_front.id}/rename", {}, "{\"name\":\"frontend\"}".bytes()))
+      expect(rn_resp.status) == 200
+      expect(rn_resp.body.to_str_lossy().contains("\"name\":\"frontend\"")) == true
+
+      // Resolve by name works case-insensitively
+      expect(st.resolve_session_id("Backend")) == Some(s_back.id)
+      expect(st.resolve_session_id("FRONTEND")) == Some(s_front.id)
+
+      // ListAgents discovers both named peer sessions
+      let list_v = rt.call_service("tool:ListAgents", ambient.jobj([("session_id", ambient.jstr(s_back.id))]))?
+      let list_s = list_v.encode()
+      expect(list_s.contains("backend")) == true
+      expect(list_s.contains("frontend")) == true
+
+      // Backend sends a direct message to Frontend by human name -> wakes idle daemon job!
+      let send_v = rt.call_service("tool:SendMessage", ambient.jobj([
+        ("session_id", ambient.jstr(s_back.id)),
+        ("args", ambient.jobj([
+          ("to", ambient.jstr("frontend")),
+          ("message", ambient.jstr("POST /api/v2 schema ready")),
+          ("wake", ambient.jbool(true)),
+        ])),
+      ]))?
+      expect(send_v.encode().contains("Delivered message to frontend")) == true
+
+      // Verify daemon job queue received the auto-wake prompt for `frontend`!
+      match jobs.recv() {
+        Some(wj) => {
+          expect(wj.sid) == s_front.id
+          expect(wj.prompt.contains("backend")) == true
+          expect(wj.prompt.contains("POST /api/v2 schema ready")) == true
+        }
+        None => fault("expected auto-wake WorkJob for frontend peer")
+      }
+
+      // Cross-process durable mailbox test: separate SessionStore sharing `state_dir`
+      let ext_st = new_session_store(state_dir)
+      let s_ext = ext_st.create_session(o.clock, ws, "edit")
+      let _ = ext_st.rename_session(s_ext.id, "worker-cli")
+      let _ = ext_st.persist_session_file(o.fs, s_ext.id)?
+
+      let cross_v = rt.call_service("tool:SendMessage", ambient.jobj([
+        ("session_id", ambient.jstr(s_back.id)),
+        ("args", ambient.jobj([
+          ("to", ambient.jstr("worker-cli")),
+          ("message", ambient.jstr("Run cargo bench next")),
+        ])),
+      ]))?
+      expect(cross_v.encode().contains("worker-cli")) == true
+
+      let drained = drain_all_agent_messages(o.fs, ext_st, s_ext.id)
+      expect(drained.len()) == 1
+      expect(drained[0].from_name) == "backend"
+      expect(drained[0].body) == "Run cargo bench next"
+
+      rt.shutdown()
+      bus.stop()
+      jobs.close()
     }
     Ok(())
   }, os)

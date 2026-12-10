@@ -70,14 +70,21 @@ fn parse_skill_markdown(default_name: Str, raw: Str, file_path: Str) -> SkillDef
   SkillDef{name: name, description: desc, body: body, file_path: file_path}
 }
 
-/// Discover markdown skills from `<workspace>/.hxo/skills/` and `<workspace>/.agentx/skills/`.
-/// Supports both `<name>.md` and `<name>/SKILL.md`. `.hxo/skills` takes priority on duplicate names.
-pub fn discover_workspace_skills(fs: Fs, workspace: Str) -> List[SkillDef] uses fs.read {
+/// Discover markdown skills from `<workspace>/.hxo/skills/`, `<workspace>/.agentx/skills/`,
+/// and optionally user-global `<home_dir>/.hxo/skills/`.
+/// Supports both `<name>.md` and `<name>/SKILL.md`. Workspace skills take priority over global skills.
+pub fn discover_workspace_skills(fs: Fs, workspace: Str, home_dir: Str = "") -> List[SkillDef] uses fs.read {
   let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
+  var dirs: List[Str] = [
+    path.join(ws, ".hxo/skills"),
+    path.join(ws, ".agentx/skills"),
+  ]
+  if home_dir.trim() != "" {
+    dirs.push(path.join(home_dir.trim(), ".hxo/skills"))
+  }
   var out: List[SkillDef] = []
   var seen: Map[Str, Bool] = {}
-  for rel_dir in [".hxo/skills", ".agentx/skills"] {
-    let sdir = path.join(ws, rel_dir)
+  for sdir in dirs {
     let entries = fs.read_dir(sdir) ?? _ => continue
     var names: List[Str] = []
     var is_dirs: Map[Str, Bool] = {}
@@ -180,6 +187,7 @@ pub struct HookRule {
 pub enum ExtOp {
   RunHook(cmd: Str, workdir: Str, timeout_s: Int, env_pairs: List[(Str, Str)], reply: Chan[(Int, Str)])
   WebFetch(args: json.Value, reply: Chan[Str])
+  WebSearch(args: json.Value, reply: Chan[Str])
   Stop
 }
 
@@ -216,6 +224,16 @@ pub fn (eb: ExtBridge) exec_webfetch(inp: json.Value) -> json.Value ! Str uses s
   match rch.recv() {
     Some(txt) => Ok(ambient.jstr(txt))
     None => Err("webfetch bridge closed")
+  }
+}
+
+pub fn (eb: ExtBridge) exec_websearch(inp: json.Value) -> json.Value ! Str uses sync {
+  let args = inp.get("args") ?? ambient.jobj([])
+  let rch: Chan[Str] = Chan.new(1)
+  eb.ch.send(ExtOp.WebSearch(args: args, reply: rch))
+  match rch.recv() {
+    Some(txt) => Ok(ambient.jstr(txt))
+    None => Err("websearch bridge closed")
   }
 }
 
@@ -343,8 +361,164 @@ fn exec_hook_now(os: Os, cmd_s: Str, workdir: Str, timeout_s: Int, env_pairs: Li
   }
 }
 
-/// Actor loop owning proc + net.dial effects for declarative hooks and `WebFetch`.
-pub fn run_ext_bridge(os: Os, eb: ExtBridge) uses (clock, fs.read, net.dial, proc, sync) {
+fn hex_digit_upper(n: Int) -> Str {
+  let digits = "0123456789ABCDEF"
+  if n >= 0 && n < 16 { digits[n..n + 1] } else { "0" }
+}
+
+fn url_encode_query(s: Str) -> Str {
+  let bs = s.bytes()
+  var sb = StrBuilder.new()
+  var i = 0
+  while i < bs.len() {
+    let b = Int(bs[i])
+    let safe = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+    if safe {
+      sb.write(s[i..i + 1])
+    } else if b == 32 {
+      sb.write("+")
+    } else {
+      sb.write("%")
+      sb.write(hex_digit_upper((b >> 4) & 15))
+      sb.write(hex_digit_upper(b & 15))
+    }
+    i = i + 1
+  }
+  sb.freeze()
+}
+
+fn format_json_search_items(items: List[json.Value], max_n: Int) -> Str {
+  var lines: List[Str] = []
+  var count = 0
+  for it in items {
+    if count >= max_n { break }
+    let title = ambient.get_str(it, "title").trim()
+    let u = ambient.get_str(it, "url").trim()
+    let snip0 = ambient.get_str(it, "snippet").trim()
+    let snip1 = if snip0 != "" { snip0 } else { ambient.get_str(it, "description").trim() }
+    let snip = if snip1 != "" { snip1 } else { ambient.get_str(it, "content").trim() }
+    if title == "" && u == "" { continue }
+    count = count + 1
+    var entry = "${count}. ${if title != "" { title } else { u }}"
+    if u != "" { entry = "${entry}\n   ${u}" }
+    if snip != "" { entry = "${entry}\n   ${truncate_head_tail(snip.replace("\n", " "), 260)}" }
+    lines.push(entry)
+  }
+  if lines.is_empty() { return "(no search results)" }
+  lines.join("\n\n")
+}
+
+/// Execute `WebSearch` via configured backend (`HXO_SEARCH_URL`, `BRAVE_API_KEY`,
+/// `TAVILY_API_KEY`) or zero-key DuckDuckGo HTML lite fallback.
+pub fn exec_web_search_now(os: Os, args: json.Value) -> Str uses (env, net.dial) {
+  let query = ambient.get_str(args, "query").trim()
+  if query == "" {
+    return "error: WebSearch requires a non-empty 'query'"
+  }
+  let req_n = ambient.get_int(args, "max_results", 8)
+  let max_n = if req_n < 1 { 1 } else if req_n > 20 { 20 } else { req_n }
+  let q_enc = url_encode_query(query)
+  let c = http.client(os.net, 20s)
+
+  // 1. Custom endpoint via `HXO_SEARCH_URL` (e.g. SearXNG or local mock server).
+  let custom_u = (os.env.get("HXO_SEARCH_URL") ?? "").trim()
+  if custom_u != "" {
+    let url = if custom_u.contains("{query}") {
+      custom_u.replace("{query}", q_enc)
+    } else if custom_u.contains("?") {
+      "${custom_u}&q=${q_enc}&format=json"
+    } else {
+      "${custom_u}?q=${q_enc}&format=json"
+    }
+    let req = http.new_request("GET", url, {"User-Agent": "hxo/0.1", "Accept": "application/json, text/plain;q=0.9"}, b"")
+    let resp = match c.send(req) {
+      Ok(r) => r
+      Err(e) => return "error: WebSearch (${url}): ${e}"
+    }
+    let raw = resp.body.to_str_lossy()
+    match json.parse_value(raw) {
+      Ok(v) => {
+        match v.get("results") {
+          Some(json.Value.List(items)) => return "Search results for '${query}':\n\n${format_json_search_items(items, max_n)}"
+          _ => return "Search (${resp.status}) for '${query}':\n\n${truncate_head_tail(raw.trim(), 12000)}"
+        }
+      }
+      Err(_) => return "Search (${resp.status}) for '${query}':\n\n${truncate_head_tail(strip_html_to_text(raw), 12000)}"
+    }
+  }
+
+  // 2. Brave Search API (`BRAVE_API_KEY`).
+  let brave_key = (os.env.get("BRAVE_API_KEY") ?? "").trim()
+  if brave_key != "" {
+    let url = "https://api.search.brave.com/res/v1/web/search?q=${q_enc}&count=${max_n}"
+    let req = http.new_request("GET", url, {
+      "User-Agent": "hxo/0.1",
+      "Accept": "application/json",
+      "X-Subscription-Token": brave_key,
+    }, b"")
+    let resp = match c.send(req) {
+      Ok(r) => r
+      Err(e) => return "error: WebSearch (Brave): ${e}"
+    }
+    let raw = resp.body.to_str_lossy()
+    match json.parse_value(raw) {
+      Ok(v) => {
+        match v.get("web") {
+          Some(wv) => match wv.get("results") {
+            Some(json.Value.List(items)) => return "Search results for '${query}' (Brave):\n\n${format_json_search_items(items, max_n)}"
+            _ => {}
+          }
+          None => {}
+        }
+        return "Search (${resp.status}) for '${query}':\n\n${truncate_head_tail(raw, 12000)}"
+      }
+      Err(_) => return "error: WebSearch (Brave) HTTP ${resp.status}: ${truncate_head_tail(raw, 400)}"
+    }
+  }
+
+  // 3. Tavily Search API (`TAVILY_API_KEY`).
+  let tavily_key = (os.env.get("TAVILY_API_KEY") ?? "").trim()
+  if tavily_key != "" {
+    let payload = ambient.jobj([
+      ("api_key", ambient.jstr(tavily_key)),
+      ("query", ambient.jstr(query)),
+      ("max_results", ambient.jint(max_n)),
+    ]).encode()
+    let req = http.new_request("POST", "https://api.tavily.com/search", {
+      "User-Agent": "hxo/0.1",
+      "Content-Type": "application/json",
+      "Accept": "application/json",
+    }, payload.bytes())
+    let resp = match c.send(req) {
+      Ok(r) => r
+      Err(e) => return "error: WebSearch (Tavily): ${e}"
+    }
+    let raw = resp.body.to_str_lossy()
+    match json.parse_value(raw) {
+      Ok(v) => match v.get("results") {
+        Some(json.Value.List(items)) => return "Search results for '${query}' (Tavily):\n\n${format_json_search_items(items, max_n)}"
+        _ => return "Search (${resp.status}) for '${query}':\n\n${truncate_head_tail(raw, 12000)}"
+      }
+      Err(_) => return "error: WebSearch (Tavily) HTTP ${resp.status}: ${truncate_head_tail(raw, 400)}"
+    }
+  }
+
+  // 4. Zero-key DuckDuckGo HTML lite fallback.
+  let ddg_url = "https://html.duckduckgo.com/html/?q=${q_enc}"
+  let req = http.new_request("GET", ddg_url, {
+    "User-Agent": "Mozilla/5.0 (compatible; hxo/0.1)",
+    "Accept": "text/html",
+  }, b"")
+  let resp = match c.send(req) {
+    Ok(r) => r
+    Err(e) => return "error: WebSearch (DuckDuckGo): ${e}"
+  }
+  let cleaned = strip_html_to_text(resp.body.to_str_lossy())
+  "Search results for '${query}' (HTTP ${resp.status}):\n\n${truncate_head_tail(cleaned, 12000)}"
+}
+
+/// Actor loop owning proc + net.dial + env effects for declarative hooks, `WebFetch`, and `WebSearch`.
+pub fn run_ext_bridge(os: Os, eb: ExtBridge) uses (clock, env, fs.read, net.dial, proc, sync) {
   while true {
     match eb.ch.recv() {
       Some(ExtOp.RunHook(cmd: cmd, workdir: wd, timeout_s: ts, env_pairs: env_p, reply: rch)) => {
@@ -353,6 +527,10 @@ pub fn run_ext_bridge(os: Os, eb: ExtBridge) uses (clock, fs.read, net.dial, pro
       }
       Some(ExtOp.WebFetch(args: args, reply: rch)) => {
         let txt = exec_web_fetch_now(os.net, args)
+        rch.send(txt)
+      }
+      Some(ExtOp.WebSearch(args: args, reply: rch)) => {
+        let txt = exec_web_search_now(os, args)
         rch.send(txt)
       }
       Some(ExtOp.Stop) | None => break
@@ -492,6 +670,29 @@ pub fn webfetch_plugin(eb: ExtBridge) -> ambient.PluginSpec {
         ]),
         read_only: true,
       }, fn(inp: json.Value) -> json.Value ! Str uses sync { eb.exec_webfetch(inp) })
+      Ok(())
+    },
+  }
+}
+
+/// Ambient plugin providing the built-in read-only `WebSearch` tool.
+pub fn websearch_plugin(eb: ExtBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "tools.websearch",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_tool(ctx, ToolDef{
+        name: "WebSearch",
+        description: "Search the web for documentation, APIs, or current facts (uses HXO_SEARCH_URL, BRAVE_API_KEY, TAVILY_API_KEY, or built-in DuckDuckGo fallback).",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("query", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("max_results", ambient.jobj([("type", ambient.jstr("integer"))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("query")])),
+        ]),
+        read_only: true,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { eb.exec_websearch(inp) })
       Ok(())
     },
   }

@@ -277,6 +277,88 @@ pub fn is_unbounded_recursive_bash_search(cmd: Str) -> Bool {
   false
 }
 
+/// Wildcard glob matcher (`*` matches 0+ chars, `?` matches 1 char).
+pub fn glob_match_rule(pat: Str, text: Str) -> Bool {
+  let pb = pat.bytes()
+  let tb = text.bytes()
+  let pn = pb.len()
+  let tn = tb.len()
+  var pi = 0
+  var ti = 0
+  var star_p = -1
+  var star_t = 0
+  while ti < tn {
+    if pi < pn && (Int(pb[pi]) == 63 || pb[pi] == tb[ti]) {
+      pi = pi + 1
+      ti = ti + 1
+    } else if pi < pn && Int(pb[pi]) == 42 {
+      star_p = pi
+      star_t = ti
+      pi = pi + 1
+    } else if star_p != -1 {
+      pi = star_p + 1
+      star_t = star_t + 1
+      ti = star_t
+    } else {
+      return false
+    }
+  }
+  while pi < pn && Int(pb[pi]) == 42 {
+    pi = pi + 1
+  }
+  pi == pn
+}
+
+fn primary_tool_arg(tool: Str, inp: json.Value) -> Str {
+  if tool == "Bash" { return ambient.get_str(inp, "command") }
+  if tool == "WebFetch" { return ambient.get_str(inp, "url") }
+  if tool == "WebSearch" { return ambient.get_str(inp, "query") }
+  if tool == "Agent" { return ambient.get_str(inp, "task") }
+  if tool == "TaskOutput" || tool == "TaskStop" { return ambient.get_str(inp, "task_id") }
+  let fp = ambient.get_str(inp, "file_path")
+  if fp != "" { return fp }
+  let p = ambient.get_str(inp, "path")
+  if p != "" { return p }
+  let pat = ambient.get_str(inp, "pattern")
+  if pat != "" { return pat }
+  inp.encode()
+}
+
+/// Match a declarative permission rule like `"Bash(xo test*)"`, `"Edit(agentx/*)"`,
+/// `"WebFetch(https://docs.*)"`, or bare tool name `"Write"` / `"*"`.
+pub fn matches_permission_rule(rule: Str, tool: Str, inp: json.Value) -> Bool {
+  let r = rule.trim()
+  if r == "" { return false }
+  if r == "*" { return true }
+  match r.find("(") {
+    Some(lp) => {
+      if !r.ends_with(")") || lp <= 0 {
+        return glob_match_rule(r, tool)
+      }
+      let r_tool = r[0..lp].trim()
+      let r_arg = r[lp + 1..r.len() - 1]
+      if !glob_match_rule(r_tool, tool) {
+        return false
+      }
+      glob_match_rule(r_arg, primary_tool_arg(tool, inp))
+    }
+    None => glob_match_rule(r, tool)
+  }
+}
+
+fn is_mutating_tool_call(tool: Str, inp: json.Value) -> Bool {
+  if tool == "Write" || tool == "Edit" || tool == "Bash" || tool == "TaskStop" {
+    return true
+  }
+  if tool == "Agent" {
+    return ambient.get_str(inp, "role").trim().to_lower() == "worker"
+  }
+  if tool.starts_with("mcp__") {
+    return tool.ends_with("__edit") || tool.ends_with("__write") || tool.ends_with("__fmt") || tool.ends_with("__delete") || tool.ends_with("__exec")
+  }
+  false
+}
+
 /// Permission policy plugin (`before_tool` interceptor, hot-reconfigurable via `rt.reconfigure`).
 pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpec {
   ambient.PluginSpec{
@@ -285,6 +367,9 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       let deny_tools = list_str_field(ctx.config, "deny_tools")
       let ask_tools = list_str_field(ctx.config, "ask_tools")
+      let allow_rules = list_str_field(ctx.config, "allow_rules")
+      let deny_rules = list_str_field(ctx.config, "deny_rules")
+      let ask_rules = list_str_field(ctx.config, "ask_rules")
       let block_rec_search = ambient.get_bool(ctx.config, "block_recursive_bash_search", true)
       var deny_bash = [
         "rm -rf /",
@@ -304,12 +389,40 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
         if ambient.get_str(v, "decision") == "deny" {
           return Ok(v)
         }
+        let sid = ambient.get_str(v, "session_id")
         let tool = ambient.get_str(v, "tool")
+        let mode = ambient.get_str(v, "mode")
         let inp = v.get("input") ?? ambient.jobj([])
+
+        // 0. Soft-interrupt latch: pause further tool calls after a mid-run human message.
+        if ambient.get_bool(v, "soft_interrupted", false) {
+          return Ok(ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("tool", ambient.jstr(tool)),
+            ("input", inp),
+            ("decision", ambient.jstr("redirect")),
+            ("policy_class", ambient.jstr("soft_interrupt")),
+            ("reason", ambient.jstr("Human interrupted mid-run — stop calling tools and answer the user's message directly in text first.")),
+          ]))
+        }
+
+        // 1. Hard deny rules (declarative `permissions.deny`, `deny_tools`, built-in destructive `deny_bash`).
+        for dr in deny_rules {
+          if matches_permission_rule(dr, tool, inp) {
+            return Ok(ambient.jobj([
+              ("session_id", ambient.jstr(sid)),
+              ("tool", ambient.jstr(tool)),
+              ("input", inp),
+              ("decision", ambient.jstr("deny")),
+              ("policy_class", ambient.jstr("forbidden")),
+              ("reason", ambient.jstr("denied by permission rule '${dr}'")),
+            ]))
+          }
+        }
         for dt in deny_tools {
           if dt == tool {
             return Ok(ambient.jobj([
-              ("session_id", ambient.jstr(ambient.get_str(v, "session_id"))),
+              ("session_id", ambient.jstr(sid)),
               ("tool", ambient.jstr(tool)),
               ("input", inp),
               ("decision", ambient.jstr("deny")),
@@ -323,7 +436,7 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
           for pat in deny_bash {
             if cmd.contains(pat) {
               return Ok(ambient.jobj([
-                ("session_id", ambient.jstr(ambient.get_str(v, "session_id"))),
+                ("session_id", ambient.jstr(sid)),
                 ("tool", ambient.jstr(tool)),
                 ("input", inp),
                 ("decision", ambient.jstr("deny")),
@@ -332,9 +445,27 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
               ]))
             }
           }
+        }
+
+        // 2. Explicit declarative `permissions.allow` rules skip `ask` mode & `ask_rules`.
+        for ar in allow_rules {
+          if matches_permission_rule(ar, tool, inp) {
+            return Ok(ambient.jobj([
+              ("session_id", ambient.jstr(sid)),
+              ("tool", ambient.jstr(tool)),
+              ("input", inp),
+              ("decision", ambient.jstr("allow")),
+              ("reason", ambient.jstr("allowed by permission rule '${ar}'")),
+            ]))
+          }
+        }
+
+        // 3. Soft lint redirect for unbounded recursive grep/find in Bash.
+        if tool == "Bash" {
+          let cmd = ambient.get_str(inp, "command")
           if block_rec_search && is_unbounded_recursive_bash_search(cmd) {
             return Ok(ambient.jobj([
-              ("session_id", ambient.jstr(ambient.get_str(v, "session_id"))),
+              ("session_id", ambient.jstr(sid)),
               ("tool", ambient.jstr(tool)),
               ("input", inp),
               ("decision", ambient.jstr("redirect")),
@@ -345,7 +476,7 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
           for pat in ask_bash {
             if cmd.contains(pat) {
               return Ok(ambient.jobj([
-                ("session_id", ambient.jstr(ambient.get_str(v, "session_id"))),
+                ("session_id", ambient.jstr(sid)),
                 ("tool", ambient.jstr(tool)),
                 ("input", inp),
                 ("decision", ambient.jstr("ask")),
@@ -354,16 +485,40 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
             }
           }
         }
+
+        // 4. Explicit `permissions.ask` rules & `ask_tools`.
+        for akr in ask_rules {
+          if matches_permission_rule(akr, tool, inp) {
+            return Ok(ambient.jobj([
+              ("session_id", ambient.jstr(sid)),
+              ("tool", ambient.jstr(tool)),
+              ("input", inp),
+              ("decision", ambient.jstr("ask")),
+              ("reason", ambient.jstr("requires approval by rule '${akr}'")),
+            ]))
+          }
+        }
         for at in ask_tools {
           if at == tool {
             return Ok(ambient.jobj([
-              ("session_id", ambient.jstr(ambient.get_str(v, "session_id"))),
+              ("session_id", ambient.jstr(sid)),
               ("tool", ambient.jstr(tool)),
               ("input", inp),
               ("decision", ambient.jstr("ask")),
               ("reason", ambient.jstr("tool '${tool}' requires user approval")),
             ]))
           }
+        }
+
+        // 5. In `ask` permission mode, prompt before any mutating tool call.
+        if mode == "ask" && is_mutating_tool_call(tool, inp) {
+          return Ok(ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("tool", ambient.jstr(tool)),
+            ("input", inp),
+            ("decision", ambient.jstr("ask")),
+            ("reason", ambient.jstr("ask mode requires approval before running '${tool}'")),
+          ]))
         }
         Ok(v)
       })

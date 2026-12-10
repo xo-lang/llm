@@ -5,6 +5,13 @@ use github.com/xo-lang/ambient
 use std/json
 use std/path
 
+/// Declarative Claude-style tool permission rules (`"Bash(xo test*)"`, `"Write"`, etc.).
+pub struct PermissionRules {
+  pub allow: List[Str] = []
+  pub deny: List[Str] = []
+  pub ask: List[Str] = []
+}
+
 /// Parsed profile-level settings + plugin layer + external MCP/stdio specs.
 pub struct AgentxProfileDoc {
   pub label: Str
@@ -33,6 +40,7 @@ pub struct AgentxProfileDoc {
   pub mcps: List[McpSpec] = []
   pub stdio_plugins: List[ambient.StdioPluginConfig] = []
   pub hooks: List[HookRule] = []
+  pub permissions: PermissionRules = PermissionRules{}
   pub layer: ambient.ProfileLayer
 }
 
@@ -193,6 +201,14 @@ pub fn parse_agentx_profile(label: Str, raw_json: Str, workdir: Str = "") -> Age
     }
     _ => {}
   }
+  match v.get("permissions") {
+    Some(pv) => {
+      for s in list_str_field(pv, "allow") { doc.permissions.allow.push(s) }
+      for s in list_str_field(pv, "deny") { doc.permissions.deny.push(s) }
+      for s in list_str_field(pv, "ask") { doc.permissions.ask.push(s) }
+    }
+    None => {}
+  }
   Ok(doc)
 }
 
@@ -231,12 +247,25 @@ pub fn apply_profile_doc_defaults(
   for sp in doc.stdio_plugins { stdio_plugins.push(sp) }
 }
 
-/// Discover and load layered profile files in order:
-/// 1. `<workspace>/.agentx.json` (if it exists)
-/// 2. `<workspace>/.hxo.json` (if it exists)
-/// 3. Each explicit `--profile <path>` file in CLI order
-pub fn load_profile_docs(fs: Fs, workspace: Str, explicit_paths: List[Str]) -> List[AgentxProfileDoc] ! Str uses fs.read {
+/// Discover and load layered profile files in order (lowest → highest priority):
+/// 1. `<home>/.hxo/config.json` (user-global defaults, if `home_dir != ""`)
+/// 2. `<workspace>/.agentx.json` (if it exists)
+/// 3. `<workspace>/.hxo.json` (if it exists)
+/// 4. Each explicit `--profile <path>` file in CLI order
+pub fn load_profile_docs(
+  fs: Fs,
+  workspace: Str,
+  explicit_paths: List[Str],
+  home_dir: Str = "",
+) -> List[AgentxProfileDoc] ! Str uses fs.read {
   var docs: List[AgentxProfileDoc] = []
+  if home_dir.trim() != "" {
+    let global_path = path.join(path.join(home_dir.trim(), ".hxo"), "config.json")
+    match fs.read_text(global_path) {
+      Ok(raw) => docs.push(parse_agentx_profile(global_path, raw, workspace)?)
+      Err(_) => {}
+    }
+  }
   for fname in [".agentx.json", ".hxo.json"] {
     let proj_path = path.join(workspace, fname)
     match fs.read_text(proj_path) {
@@ -249,6 +278,30 @@ pub fn load_profile_docs(fs: Fs, workspace: Str, explicit_paths: List[Str]) -> L
     docs.push(parse_agentx_profile(p, raw, workspace)?)
   }
   Ok(docs)
+}
+
+/// Merge declarative `permissions` blocks across all profile docs into one `policy` plugin layer.
+pub fn merge_profile_permissions_layer(docs: List[AgentxProfileDoc]) -> ambient.ProfileLayer? {
+  var allow_v: List[json.Value] = []
+  var deny_v: List[json.Value] = []
+  var ask_v: List[json.Value] = []
+  for d in docs {
+    for a in d.permissions.allow { allow_v.push(ambient.jstr(a)) }
+    for dn in d.permissions.deny { deny_v.push(ambient.jstr(dn)) }
+    for ak in d.permissions.ask { ask_v.push(ambient.jstr(ak)) }
+  }
+  if allow_v.is_empty() && deny_v.is_empty() && ask_v.is_empty() {
+    return None
+  }
+  let cfg = ambient.jobj([
+    ("allow_rules", ambient.jlist(allow_v)),
+    ("deny_rules", ambient.jlist(deny_v)),
+    ("ask_rules", ambient.jlist(ask_v)),
+  ])
+  Some(ambient.ProfileLayer{
+    label: "permissions",
+    rows: [ambient.PluginRow{name: "policy", enabled: true, config: cfg}],
+  })
 }
 
 /// Default base plugin layer enabling all standard built-in agentx plugins.
@@ -272,6 +325,8 @@ pub fn default_profile_layer(include_subagent: Bool = false) -> ambient.ProfileL
   if include_subagent {
     rows.push(ambient.PluginRow{name: "subagent", enabled: true})
     rows.push(ambient.PluginRow{name: "tools.webfetch", enabled: true})
+    rows.push(ambient.PluginRow{name: "tools.websearch", enabled: true})
+    rows.push(ambient.PluginRow{name: "agent_bus", enabled: true})
   }
   ambient.ProfileLayer{label: "base", rows: rows}
 }
@@ -283,6 +338,7 @@ pub fn builtin_plugin_factories(
   b: OsBridge,
   sb: SubagentBridge? = None,
   eb: ExtBridge? = None,
+  bus: AgentBus? = None,
 ) -> Map[Str, ambient.PluginFactory] {
   var facs: Map[Str, ambient.PluginFactory] = {}
   match sb {
@@ -299,6 +355,19 @@ pub fn builtin_plugin_factories(
       facs.put("tools.webfetch", ambient.PluginFactory{
         name: "tools.webfetch",
         build: fn(_cfg: json.Value) -> ambient.PluginSpec { webfetch_plugin(extb) },
+      })
+      facs.put("tools.websearch", ambient.PluginFactory{
+        name: "tools.websearch",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { websearch_plugin(extb) },
+      })
+    }
+    None => {}
+  }
+  match bus {
+    Some(ab) => {
+      facs.put("agent_bus", ambient.PluginFactory{
+        name: "agent_bus",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { agent_bus_plugin(ab) },
       })
     }
     None => {}

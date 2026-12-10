@@ -9,8 +9,21 @@ pub struct SteerMsg {
   pub image_paths: List[Str] = []
 }
 
+/// Peer-to-peer / cross-agent message delivered between any two sessions
+/// (parent <-> subagent, daemon sessions, or independent CLI processes sharing a workspace).
+pub struct AgentMessage {
+  pub id: Str
+  pub from_id: Str
+  pub from_name: Str = ""
+  pub to_id: Str
+  pub to_name: Str = ""
+  pub body: Str
+  pub ts_ms: Int = 0
+} derive Json
+
 pub struct Session {
   pub id: Str
+  pub name: Str = ""
   pub workspace: Str
   pub mode: Str = "edit"
   pub status: Str = "idle"
@@ -26,14 +39,17 @@ pub struct Session {
   pub events: List[TurnEvent] = []
   pub session_approved_tools: Map[Str, Bool] = {}
   pub pending_steers: List[SteerMsg] = []
+  pub inbox: List[AgentMessage] = []
   pub last_response_id: Str = ""
   pub synced_msg_count: Int = 0
   pub cancel_flag: Atomic[Bool]
   pub live_stream_chars: Atomic[Int]
+  pub soft_interrupt_latch: Atomic[Bool]
 }
 
 pub struct SessionSummary {
   pub id: Str
+  pub name: Str = ""
   pub workspace: Str
   pub mode: Str
   pub status: Str
@@ -66,6 +82,7 @@ pub fn new_session_store(state_dir: Str = "") -> SessionStore {
 pub fn (s: Session) summary() -> SessionSummary {
   SessionSummary{
     id: s.id,
+    name: s.name,
     workspace: s.workspace,
     mode: s.mode,
     status: s.status,
@@ -76,6 +93,10 @@ pub fn (s: Session) summary() -> SessionSummary {
     created_ms: s.created_ms,
     updated_ms: s.updated_ms,
   }
+}
+
+pub fn (s: Session) display_label() -> Str {
+  if s.name.trim() != "" { s.name.trim() } else { s.id }
 }
 
 pub fn (st: SessionStore) create_session(clock: Clock, workspace: Str, mode: Str = "edit") -> Session uses clock {
@@ -91,6 +112,7 @@ pub fn (st: SessionStore) create_session(clock: Clock, workspace: Str, mode: Str
     updated_ms: now,
     cancel_flag: Atomic.new(false),
     live_stream_chars: Atomic.new(0),
+    soft_interrupt_latch: Atomic.new(false),
   }
   let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
     m.put(sid, sess)
@@ -118,9 +140,13 @@ pub fn (st: SessionStore) save_session_preserving_live(sid: Str, snap: Session) 
     var saved = snap
     match m.get(sid) {
       Some(prev) => {
+        if saved.name == "" && prev.name != "" {
+          saved.name = prev.name
+        }
         saved.events = prev.events
         saved.snapshots = prev.snapshots
         saved.pending_steers = prev.pending_steers
+        saved.inbox = prev.inbox
         for (tk, tv) in prev.session_approved_tools {
           if tv {
             saved.session_approved_tools.put(tk, true)
@@ -216,6 +242,7 @@ pub fn (st: SessionStore) enqueue_steer(sid: Str, text: Str, image_paths: List[S
       Some(s0) => {
         var s = s0
         s.pending_steers.push(SteerMsg{text: text, image_paths: image_paths})
+        s.soft_interrupt_latch.set(true)
         m.put(sid, s)
         true
       }
@@ -235,6 +262,7 @@ pub fn (st: SessionStore) enqueue_steer_if_running(sid: Str, text: Str, image_pa
         }
         var s = s0
         s.pending_steers.push(SteerMsg{text: text, image_paths: image_paths})
+        s.soft_interrupt_latch.set(true)
         m.put(sid, s)
         true
       }
@@ -249,6 +277,156 @@ pub fn (st: SessionStore) has_pending_steer(sid: Str) -> Bool {
     match m.get(sid) {
       Some(s) => !s.pending_steers.is_empty()
       None => false
+    }
+  })
+}
+
+/// True when a human steering message arrived mid-run and further tool calls
+/// should pause until the model answers the user in text.
+pub fn (st: SessionStore) is_soft_interrupted(sid: Str) -> Bool {
+  st.sessions.with(fn(m: Map[Str, Session]) -> Bool {
+    match m.get(sid) {
+      Some(s) => s.soft_interrupt_latch.get()
+      None => false
+    }
+  })
+}
+
+/// Clear the soft-interrupt latch once the model has answered in text (or on new turn).
+pub fn (st: SessionStore) clear_soft_interrupt(sid: Str) {
+  let _ = st.sessions.with(fn(m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s) => s.soft_interrupt_latch.set(false)
+      None => {}
+    }
+    0
+  })
+}
+
+/// Rename a session so users and peer agents can refer to it by human name.
+pub fn (st: SessionStore) rename_session(sid: Str, new_name: Str) -> Session? {
+  let clean = new_name.trim()
+  st.sessions.with(fn(var m: Map[Str, Session]) -> Session? {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.name = clean
+        m.put(sid, s)
+        Some(s)
+      }
+      None => None
+    }
+  })
+}
+
+/// Resolve a session reference by exact session ID or case-insensitive session name.
+pub fn (st: SessionStore) resolve_session_id(ref_str: Str) -> Str? {
+  let needle = ref_str.trim()
+  if needle == "" { return None }
+  let needle_lo = needle.to_lower()
+  st.sessions.with(fn(m: Map[Str, Session]) -> Str? {
+    if m.get(needle).is_some() {
+      return Some(needle)
+    }
+    var best_id = ""
+    var best_upd = -1
+    for (k, s) in m {
+      if s.name.trim() != "" && s.name.trim().to_lower() == needle_lo {
+        if s.updated_ms >= best_upd {
+          best_upd = s.updated_ms
+          best_id = k
+        }
+      }
+    }
+    if best_id != "" { Some(best_id) } else { None }
+  })
+}
+
+/// Enqueue an in-memory agent message into `to_sid`'s inbox (does not trigger human soft-interrupt).
+pub fn (st: SessionStore) enqueue_agent_message(to_sid: Str, msg: AgentMessage) -> Bool {
+  st.sessions.with(fn(var m: Map[Str, Session]) -> Bool {
+    match m.get(to_sid) {
+      Some(s0) => {
+        var s = s0
+        s.inbox.push(msg)
+        m.put(to_sid, s)
+        true
+      }
+      None => false
+    }
+  })
+}
+
+/// Drain all in-memory unread agent messages for `sid`.
+pub fn (st: SessionStore) drain_agent_inbox(sid: Str) -> List[AgentMessage] {
+  st.sessions.with(fn(var m: Map[Str, Session]) -> List[AgentMessage] {
+    match m.get(sid) {
+      Some(s0) => {
+        if s0.inbox.is_empty() { return [] }
+        let out = s0.inbox
+        var s = s0
+        s.inbox = []
+        m.put(sid, s)
+        out
+      }
+      None => []
+    }
+  })
+}
+
+/// Append an agent message to `<state_dir>/mailboxes/<to_sid>.jsonl` for cross-process delivery.
+pub fn append_mailbox_file(fs: Fs, state_dir: Str, to_sid: Str, msg: AgentMessage) uses fs {
+  if state_dir == "" || state_dir == ":memory:" || to_sid == "" { return }
+  let mdir = path.join(state_dir, "mailboxes")
+  let _ = fs.create_dir_all(mdir).ignore_err("mkdir mailboxes")
+  let fp = path.join(mdir, "${to_sid}.jsonl")
+  let prev = fs.read_text(fp) ?? _ => ""
+  let line = json.encode_str(msg) + "\n"
+  let _ = fs.write(fp, (prev + line).bytes()).ignore_err("write mailbox")
+}
+
+/// Drain and clear any cross-process messages in `<state_dir>/mailboxes/<sid>.jsonl`.
+pub fn drain_mailbox_file(fs: Fs, state_dir: Str, sid: Str) -> List[AgentMessage] uses fs {
+  if state_dir == "" || state_dir == ":memory:" || sid == "" { return [] }
+  let fp = path.join(path.join(state_dir, "mailboxes"), "${sid}.jsonl")
+  let raw = fs.read_text(fp) ?? _ => return []
+  if raw.trim() == "" { return [] }
+  let _ = fs.write(fp, b"").ignore_err("clear mailbox")
+  var out: List[AgentMessage] = []
+  for ln in raw.split("\n") {
+    let tr = ln.trim()
+    if tr == "" { continue }
+    match json.parse_value(tr) {
+      Ok(v) => {
+        out.push(AgentMessage{
+          id: ambient.get_str(v, "id"),
+          from_id: ambient.get_str(v, "from_id"),
+          from_name: ambient.get_str(v, "from_name"),
+          to_id: ambient.get_str(v, "to_id"),
+          to_name: ambient.get_str(v, "to_name"),
+          body: ambient.get_str(v, "body"),
+          ts_ms: ambient.get_int(v, "ts_ms", 0),
+        })
+      }
+      Err(_) => {}
+    }
+  }
+  out
+}
+
+/// Replace session messages after manual `/compact` and reset stateful response sync.
+pub fn (st: SessionStore) apply_compacted_messages(sid: Str, messages: List[ChatMsg]) -> Session? {
+  st.sessions.with(fn(var m: Map[Str, Session]) -> Session? {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.messages = messages
+        s.last_response_id = ""
+        s.synced_msg_count = 0
+        m.put(sid, s)
+        Some(s)
+      }
+      None => None
     }
   })
 }
@@ -411,6 +589,7 @@ pub fn (st: SessionStore) persist_session_file(fs: Fs, sid: Str) -> () ! Str use
   }
   let payload = ambient.jobj([
     ("id", ambient.jstr(s.id)),
+    ("name", ambient.jstr(s.name)),
     ("workspace", ambient.jstr(s.workspace)),
     ("mode", ambient.jstr(s.mode)),
     ("status", ambient.jstr(s.status)),
@@ -476,6 +655,7 @@ pub fn (st: SessionStore) load_session_file(fs: Fs, sid: Str) -> Session ! Str u
   }
   let sess = Session{
     id: ambient.get_str(v, "id"),
+    name: ambient.get_str(v, "name"),
     workspace: ambient.get_str(v, "workspace"),
     mode: if ambient.get_str(v, "mode") != "" { ambient.get_str(v, "mode") } else { "edit" },
     status: "idle",
@@ -492,6 +672,7 @@ pub fn (st: SessionStore) load_session_file(fs: Fs, sid: Str) -> Session ! Str u
     synced_msg_count: ambient.get_int(v, "synced_msg_count", 0),
     cancel_flag: Atomic.new(false),
     live_stream_chars: Atomic.new(0),
+    soft_interrupt_latch: Atomic.new(false),
   }
   let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
     m.put(sess.id, sess)
@@ -526,6 +707,7 @@ pub fn messages_char_len(msgs: List[ChatMsg]) -> Int {
 
 pub struct SavedSessionInfo {
   pub id: Str
+  pub name: Str = ""
   pub mode: Str
   pub turns: Int
   pub updated_ms: Int
@@ -547,6 +729,7 @@ pub fn list_saved_sessions(fs: Fs, state_dir: Str, limit: Int = 15) -> List[Save
     let v = json.parse_value(txt) ?? _ => continue
     let id = ambient.get_str(v, "id")
     if id == "" { continue }
+    let sname = ambient.get_str(v, "name")
     let mode = if ambient.get_str(v, "mode") != "" { ambient.get_str(v, "mode") } else { "edit" }
     let turns = ambient.get_int(v, "turns", 0)
     let upd = ambient.get_int(v, "updated_ms", ambient.get_int(v, "created_ms", 0))
@@ -584,7 +767,7 @@ pub fn list_saved_sessions(fs: Fs, state_dir: Str, limit: Int = 15) -> List[Save
       }
       preview = preview[0..cut].trim() + "…"
     }
-    raw_list.push(SavedSessionInfo{id: id, mode: mode, turns: turns, updated_ms: upd, preview: preview})
+    raw_list.push(SavedSessionInfo{id: id, name: sname, mode: mode, turns: turns, updated_ms: upd, preview: preview})
   }
   // Simple selection sort newest-first (small list)
   var sorted: List[SavedSessionInfo] = raw_list
@@ -607,4 +790,212 @@ pub fn list_saved_sessions(fs: Fs, state_dir: Str, limit: Int = 15) -> List[Save
     return sorted[0..limit]
   }
   sorted
+}
+
+/// Token/character breakdown of a session's active context window (for `/context`).
+pub struct ContextBreakdown {
+  pub system_tokens: Int
+  pub tools_tokens: Int
+  pub messages_tokens: Int
+  pub tool_results_tokens: Int
+  pub images_count: Int
+  pub images_tokens: Int
+  pub total_tokens: Int
+  pub budget_tokens: Int
+  pub percent_used: Int
+  pub message_count: Int
+  pub tool_count: Int
+} derive Json
+
+pub fn compute_context_breakdown(
+  fs: Fs,
+  rt: ambient.Ambient,
+  sess: Session,
+  cfg: AgentxConfig,
+) -> ContextBreakdown uses (fs.read, sync) {
+  let tools = active_tool_defs(rt)
+  let proj_raw = load_workspace_instructions(fs, sess.workspace)
+  let mcp_raw = active_mcp_instructions(rt)
+  let proj = if proj_raw != "" && mcp_raw != "" {
+    "${proj_raw}\n\n${mcp_raw}"
+  } else if proj_raw != "" {
+    proj_raw
+  } else {
+    mcp_raw
+  }
+  let sys_chars = base_system_prompt(sess.workspace, sess.mode, tools, proj).len()
+  var tools_chars = 0
+  for td in tools {
+    tools_chars = tools_chars + td.name.len() + td.description.len() + td.input_schema.encode().len() + 32
+  }
+  var text_chars = 0
+  var tool_res_chars = 0
+  var img_cnt = 0
+  for m in sess.messages {
+    match m.content {
+      json.Value.Str(s) => text_chars = text_chars + s.len()
+      json.Value.List(blocks) => {
+        for b in blocks {
+          let bt = ambient.get_str(b, "type")
+          if bt == "image" {
+            img_cnt = img_cnt + 1
+          } else if bt == "tool_result" {
+            tool_res_chars = tool_res_chars + b.encode().len()
+          } else {
+            text_chars = text_chars + b.encode().len()
+          }
+        }
+      }
+      other => text_chars = text_chars + other.encode().len()
+    }
+  }
+  let sys_tok = (sys_chars + 3) / 4
+  let tools_tok = (tools_chars + 3) / 4
+  let msg_tok = (text_chars + 3) / 4
+  let tr_tok = (tool_res_chars + 3) / 4
+  let img_tok = img_cnt * 1500
+  let total_tok = sys_tok + tools_tok + msg_tok + tr_tok + img_tok
+  let budget_tok = if cfg.compact_budget_chars > 0 { cfg.compact_budget_chars / 4 } else { 40000 }
+  let pct = if budget_tok > 0 { (total_tok * 100) / budget_tok } else { 0 }
+  ContextBreakdown{
+    system_tokens: sys_tok,
+    tools_tokens: tools_tok,
+    messages_tokens: msg_tok,
+    tool_results_tokens: tr_tok,
+    images_count: img_cnt,
+    images_tokens: img_tok,
+    total_tokens: total_tok,
+    budget_tokens: budget_tok,
+    percent_used: pct,
+    message_count: sess.messages.len(),
+    tool_count: tools.len(),
+  }
+}
+
+pub struct CompactResult {
+  pub before_tokens: Int
+  pub after_tokens: Int
+  pub compacted_items: Int
+  pub messages_before: Int
+  pub messages_after: Int
+} derive Json
+
+/// Perform on-demand compaction (`/compact [instructions]`) on session `sid`.
+/// Calls the Ambient `compactor` service first; if messages still exceed the
+/// aggressive target or older turns remain verbose, folds older messages into a
+/// compact summary block while preserving the last 4 messages verbatim.
+pub fn compact_session_now(
+  fs: Fs,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  sid: Str,
+  focus_note: Str = "",
+) -> CompactResult ! Str uses (fs, sync) {
+  let s0 = match st.get_session(sid) {
+    Some(s) => s
+    None => return Err("session not found: ${sid}")
+  }
+  let before_chars = messages_char_len(s0.messages)
+  let before_tok = (before_chars + 3) / 4
+  let msgs_before = s0.messages.len()
+  if msgs_before == 0 {
+    return Ok(CompactResult{
+      before_tokens: 0,
+      after_tokens: 0,
+      compacted_items: 0,
+      messages_before: 0,
+      messages_after: 0,
+    })
+  }
+
+  var cur_msgs = s0.messages
+  var compacted = 0
+
+  // 1. Run Ambient `compactor` service with tight budget (clip all older tool results).
+  var msg_json: List[json.Value] = []
+  for m in cur_msgs {
+    msg_json.push(ambient.jobj([("role", ambient.jstr(m.role)), ("content", m.content)]))
+  }
+  match rt.call_service("compactor", ambient.jobj([
+    ("messages", ambient.jlist(msg_json)),
+    ("budget_chars", ambient.jint(1024)),
+  ])) {
+    Ok(res_v) => {
+      match res_v.get("messages") {
+        Some(json.Value.List(new_ms)) => {
+          var replaced: List[ChatMsg] = []
+          for nm in new_ms {
+            replaced.push(ChatMsg{role: ambient.get_str(nm, "role"), content: nm.get("content") ?? ambient.jstr("")})
+          }
+          let nc = ambient.get_int(res_v, "compacted", 0)
+          if nc > 0 {
+            cur_msgs = replaced
+            compacted = compacted + nc
+          }
+        }
+        _ => {}
+      }
+    }
+    Err(_) => {}
+  }
+
+  // 2. If more than 4 messages exist, fold earlier messages into a concise recap block
+  //    keeping the most recent 4 messages intact so continuity stays sharp.
+  if cur_msgs.len() > 4 {
+    let keep = 4
+    let fold_n = cur_msgs.len() - keep
+    var recap: List[Str] = ["[Compacted earlier context (${fold_n} messages summarized)]"]
+    if focus_note.trim() != "" {
+      recap.push("Focus: ${focus_note.trim()}")
+    }
+    var i = 0
+    while i < fold_n {
+      let m = cur_msgs[i]
+      let snippet = match m.content {
+        json.Value.Str(s) => truncate_head_tail(s.replace("\n", " ").trim(), 180)
+        json.Value.List(blks) => {
+          var parts: List[Str] = []
+          for b in blks {
+            let bt = ambient.get_str(b, "type")
+            if bt == "text" {
+              parts.push(truncate_head_tail(ambient.get_str(b, "text").replace("\n", " ").trim(), 120))
+            } else if bt == "tool_use" {
+              parts.push("tool:${ambient.get_str(b, "name")}")
+            } else if bt == "tool_result" {
+              parts.push("tool_result(${ambient.get_str(b, "content").len()}c)")
+            } else if bt == "image" {
+              parts.push("[image]")
+            }
+          }
+          parts.join("; ")
+        }
+        other => truncate_head_tail(other.encode(), 140)
+      }
+      if snippet != "" {
+        recap.push("- ${m.role}: ${snippet}")
+      }
+      i = i + 1
+    }
+    var folded: List[ChatMsg] = [ChatMsg{role: "user", content: ambient.jstr(recap.join("\n"))}]
+    var k = fold_n
+    while k < cur_msgs.len() {
+      folded.push(cur_msgs[k])
+      k = k + 1
+    }
+    cur_msgs = folded
+    compacted = compacted + fold_n
+  } else if focus_note.trim() != "" {
+    cur_msgs.push(ChatMsg{role: "user", content: ambient.jstr("[Compaction focus note]: ${focus_note.trim()}")})
+  }
+
+  let _ = st.apply_compacted_messages(sid, cur_msgs)
+  let _ = st.persist_session_file(fs, sid).ignore_err("persist after compact")
+  let after_chars = messages_char_len(cur_msgs)
+  Ok(CompactResult{
+    before_tokens: before_tok,
+    after_tokens: (after_chars + 3) / 4,
+    compacted_items: compacted,
+    messages_before: msgs_before,
+    messages_after: cur_msgs.len(),
+  })
 }

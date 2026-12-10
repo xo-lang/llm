@@ -167,8 +167,10 @@ pub fn build_daemon_router(
   cfg: AgentxConfig,
   jobs: Chan[WorkJob],
   prof_ctrl: ProfileController? = None,
+  cfg_box: Mutex[AgentxConfig]? = None,
 ) -> http.Router uses (clock, fs, sync) {
   var r = http.router()
+  let web_msg_seq = Atomic.new(0)
 
   r.handle("GET /", fn(_req: http.Request) -> http.Response ! Str {
     let html = render_web_ui_html(rt, cfg, "")
@@ -297,8 +299,8 @@ pub fn build_daemon_router(
   r.handle("POST /mode", fn(req: http.Request) -> http.Response ! Str {
     let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
     let mode = ambient.get_str(v, "mode").trim()
-    if mode != "edit" && mode != "plan" {
-      return Ok(json_err(400, "mode must be 'edit' or 'plan'"))
+    if mode != "edit" && mode != "plan" && mode != "ask" {
+      return Ok(json_err(400, "mode must be 'ask', 'edit', or 'plan'"))
     }
     rt.set_label("mode", mode)
     let tools = active_tool_defs(rt)
@@ -308,6 +310,23 @@ pub fn build_daemon_router(
       ("mode", ambient.jstr(mode)),
       ("active_tools", ambient.jlist(tnames)),
     ]).encode()))
+  })
+
+  r.handle("POST /model", fn(req: http.Request) -> http.Response ! Str {
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let next_model = ambient.get_str(v, "model").trim()
+    if next_model == "" {
+      return Ok(json_err(400, "missing 'model'"))
+    }
+    match cfg_box {
+      Some(cb) => {
+        var c = read_cfg_box(cb)
+        c.model = next_model
+        write_cfg_box(cb, c)
+        Ok(json_resp(200, ambient.jobj([("model", ambient.jstr(c.model)), ("api_format", ambient.jstr(c.api_format))]).encode()))
+      }
+      None => Ok(json_err(400, "live model switching not configured"))
+    }
   })
 
   r.handle("GET /sessions", fn(_req: http.Request) -> http.Response ! Str {
@@ -336,8 +355,15 @@ pub fn build_daemon_router(
     let ws0 = ambient.get_str(v, "workspace").trim()
     let ws = if ws0 != "" { ws0 } else { cfg.workspace }
     let m0 = ambient.get_str(v, "mode").trim()
-    let mode = if m0 == "plan" { "plan" } else { "edit" }
-    let s = st.create_session(os.clock, ws, mode)
+    let mode = if m0 == "plan" { "plan" } else if m0 == "ask" { "ask" } else { "edit" }
+    let init_name = ambient.get_str(v, "name").trim()
+    var s = st.create_session(os.clock, ws, mode)
+    if init_name != "" {
+      match st.rename_session(s.id, init_name) {
+        Some(rs) => s = rs
+        None => {}
+      }
+    }
     let _ = st.persist_session_file(os.fs, s.id).ignore_err("persist new session")
     Ok(json_resp(201, json.encode_str(s.summary())))
   })
@@ -518,6 +544,64 @@ pub fn build_daemon_router(
     if res == "not_found" { return Ok(json_err(404, "approval not found: ${aid}")) }
     if res == "forbidden" { return Ok(json_err(403, "approval does not belong to session ${sid}")) }
     Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("allowed", ambient.jbool(allow))]).encode()))
+  })
+
+  r.handle("POST /sessions/{id}/rename", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let _ = ensure_session_loaded(os, st, sid)
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let name = ambient.get_str(v, "name").trim()
+    if name == "" {
+      return Ok(json_err(400, "missing 'name'"))
+    }
+    match st.rename_session(sid, name) {
+      Some(s) => {
+        let _ = st.persist_session_file(os.fs, sid).ignore_err("persist after web rename")
+        Ok(json_resp(200, json.encode_str(s.summary())))
+      }
+      None => Ok(json_err(404, "session not found: ${sid}"))
+    }
+  })
+
+  r.handle("POST /sessions/{id}/compact", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let _ = ensure_session_loaded(os, st, sid)
+    let raw = req.body.to_str_lossy().trim()
+    let v = if raw == "" { ambient.jobj([]) } else { json.parse_value(raw) ?? e => return Ok(json_err(400, "invalid JSON: ${e}")) }
+    let focus = ambient.get_str(v, "instructions").trim()
+    match compact_session_now(os.fs, rt, st, sid, focus) {
+      Ok(cr) => Ok(json_resp(200, json.encode_str(cr)))
+      Err(e) => Ok(json_err(400, e))
+    }
+  })
+
+  r.handle("GET /sessions/{id}/context", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    match ensure_session_loaded(os, st, sid) {
+      Some(s) => {
+        let cur_cfg = match cfg_box {
+          Some(cb) => read_cfg_box(cb)
+          None => cfg
+        }
+        let bd = compute_context_breakdown(os.fs, rt, s, cur_cfg)
+        Ok(json_resp(200, json.encode_str(bd)))
+      }
+      None => Ok(json_err(404, "session not found: ${sid}"))
+    }
+  })
+
+  r.handle("POST /sessions/{id}/message_agent", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let _ = ensure_session_loaded(os, st, sid)
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let to_ref = ambient.get_str(v, "to").trim()
+    let body = ambient.get_str(v, "message").trim()
+    let wake = ambient.get_bool(v, "wake", true)
+    let res = deliver_peer_message(os, st, Some(jobs), sid, to_ref, body, wake, web_msg_seq)
+    if res.starts_with("error:") {
+      return Ok(json_err(400, res))
+    }
+    Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("result", ambient.jstr(res))]).encode()))
   })
 
   r.handle("POST /sessions/{id}/rewind", fn(req: http.Request) -> http.Response ! Str {

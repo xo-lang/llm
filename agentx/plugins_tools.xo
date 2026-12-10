@@ -300,14 +300,83 @@ fn snapshot_before_write(fs: Fs, st: SessionStore, sid: Str, turn: Int, rel: Str
   }
 }
 
+/// Format a compact unified diff block between `old_s` and `new_s` for inline TUI/Web preview.
+pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36) -> Str {
+  let old_ls = old_s.replace("\r\n", "\n").split("\n")
+  let new_ls = new_s.replace("\r\n", "\n").split("\n")
+  var pre = 0
+  while pre < old_ls.len() && pre < new_ls.len() && old_ls[pre] == new_ls[pre] {
+    pre = pre + 1
+  }
+  var o_end = old_ls.len()
+  var n_end = new_ls.len()
+  while o_end > pre && n_end > pre && old_ls[o_end - 1] == new_ls[n_end - 1] {
+    o_end = o_end - 1
+    n_end = n_end - 1
+  }
+  var out: List[Str] = [
+    "--- a/${fp}",
+    "+++ b/${fp}",
+    "@@ -${pre + 1},${o_end - pre} +${pre + 1},${n_end - pre} @@",
+  ]
+  if pre > 0 {
+    out.push(" ${old_ls[pre - 1]}")
+  }
+  var shown = 0
+  var oi = pre
+  while oi < o_end {
+    if shown >= max_lines {
+      out.push("... (${o_end - oi} more removed lines)")
+      break
+    }
+    out.push("-${old_ls[oi]}")
+    shown = shown + 1
+    oi = oi + 1
+  }
+  var ni = pre
+  while ni < n_end {
+    if shown >= max_lines {
+      out.push("... (${n_end - ni} more added lines)")
+      break
+    }
+    out.push("+${new_ls[ni]}")
+    shown = shown + 1
+    ni = ni + 1
+  }
+  if o_end < old_ls.len() && shown < max_lines {
+    out.push(" ${old_ls[o_end]}")
+  }
+  out.join("\n")
+}
+
 fn exec_write_file(fs: Fs, st: SessionStore, sid: Str, turn: Int, ws: Str, args: json.Value) -> Str uses fs {
   let fp = ambient.get_str(args, "file_path")
   let content = ambient.get_str(args, "content")
   let abs_p = resolve_safe_path(fs, ws, fp) ?? e => return "error: ${e}"
+  let prev_opt: Str? = match fs.read_text(abs_p) {
+    Ok(t) => Some(t)
+    Err(_) => None
+  }
   snapshot_before_write(fs, st, sid, turn, fp, abs_p)
   let _ = fs.create_dir_all(path.dir(abs_p)).ignore_err("mkdir parent")
   fs.write(abs_p, content.bytes()) ?? e => return "error: write ${fp}: ${e}"
-  "Wrote ${fp} (${content.len()} bytes)"
+  match prev_opt {
+    Some(old_t) => "Wrote ${fp} (${content.len()} bytes)\n${format_unified_diff(fp, old_t, content, 20)}"
+    None => {
+      let ls = content.replace("\r\n", "\n").split("\n")
+      var prev_lines: List[Str] = ["Wrote ${fp} (${content.len()} bytes, ${ls.len()} lines)", "+++ b/${fp}"]
+      let lim = if ls.len() < 10 { ls.len() } else { 10 }
+      var i = 0
+      while i < lim {
+        prev_lines.push("+${ls[i]}")
+        i = i + 1
+      }
+      if ls.len() > lim {
+        prev_lines.push("... (+${ls.len() - lim} more lines)")
+      }
+      prev_lines.join("\n")
+    }
+  }
 }
 
 fn exec_edit_file(fs: Fs, st: SessionStore, sid: Str, turn: Int, ws: Str, args: json.Value) -> Str uses fs {
@@ -329,7 +398,7 @@ fn exec_edit_file(fs: Fs, st: SessionStore, sid: Str, turn: Int, ws: Str, args: 
   snapshot_before_write(fs, st, sid, turn, fp, abs_p)
   let updated = parts[0] + new_s + parts[1]
   fs.write(abs_p, updated.bytes()) ?? e => return "error: write ${fp}: ${e}"
-  "Edited ${fp}"
+  "Edited ${fp}\n${format_unified_diff(fp, old_s, new_s, 36)}"
 }
 
 fn exec_bash_cmd(os: Os, ws: Str, args: json.Value, default_timeout_s: Int, max_bytes: Int) -> Str uses (clock, fs.read, proc) {
@@ -373,92 +442,259 @@ fn exec_bash_cmd(os: Os, ws: Str, args: json.Value, default_timeout_s: Int, max_
   }
 }
 
-/// Actor loop owning OS FS/proc tool execution and `/rewind` file restoration.
+struct BgTask {
+  id: Str
+  command: Str
+  workdir: Str
+  log_path: Str
+  pid_path: Str
+  status: Str
+  exit_code: Int
+  output: Str
+  started_ms: Int
+}
+
+fn tail_lines_text(raw: Str, max_lines: Int) -> Str {
+  let ls = raw.split("\n")
+  if ls.len() <= max_lines { return raw }
+  ls[ls.len() - max_lines..ls.len()].join("\n")
+}
+
+fn bg_task_get(m: Mutex[Map[Str, BgTask]], id: Str) -> BgTask? {
+  m.with(fn(tbl: Map[Str, BgTask]) -> BgTask? { tbl.get(id) })
+}
+
+fn bg_task_put(m: Mutex[Map[Str, BgTask]], id: Str, t: BgTask) {
+  let _ = m.with(fn(var tbl: Map[Str, BgTask]) -> Int { tbl.put(id, t); 0 })
+}
+
+fn bg_task_list_ids(m: Mutex[Map[Str, BgTask]]) -> List[BgTask] {
+  m.with(fn(tbl: Map[Str, BgTask]) -> List[BgTask] {
+    var out: List[BgTask] = []
+    for (_, v) in tbl { out.push(v) }
+    out
+  })
+}
+
+fn kill_bg_pid_file(os: Os, pid_path: Str) uses (fs.read, proc) {
+  let raw_pid = (os.fs.read_text(pid_path) ?? _ => "").trim()
+  if raw_pid == "" { return }
+  let _ = os.proc.cmd("sh", ["-c", "kill -9 -${raw_pid} 2>/dev/null; pkill -9 -P ${raw_pid} 2>/dev/null; kill -9 ${raw_pid} 2>/dev/null || true"]).output().ignore_err("kill bg task")
+}
+
+/// Actor loop owning OS FS/proc tool execution, background Bash tasks, and `/rewind` file restoration.
 pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) uses (clock, fs, proc, sync) {
-  while true {
-    match b.ch.recv() {
-      Some(OsToolOp.Exec(kind: kind, sid: sid, turn: turn, workspace: ws, args: args, reply: rch)) => {
-        let out_txt = if kind == "Read" {
-          exec_read_file(os.fs, ws, args, cfg.read_max_lines, cfg.read_max_bytes)
-        } else if kind == "Grep" {
-          exec_grep_files(os.fs, ws, args, cfg.grep_max_bytes)
-        } else if kind == "Glob" {
-          exec_glob_files(os.fs, ws, args)
-        } else if kind == "Write" {
-          exec_write_file(os.fs, st, sid, turn, ws, args)
-        } else if kind == "Edit" {
-          exec_edit_file(os.fs, st, sid, turn, ws, args)
-        } else if kind == "Bash" {
-          let cflag = match st.get_session(sid) {
-            Some(s) => s.cancel_flag
-            None => Atomic.new(false)
-          }
-          if cflag.get() {
-            "canceled"
-          } else {
-            let t_req = ambient.get_int(args, "timeout", cfg.bash_timeout_s)
-            let timeout_s = if t_req < 1 { 1 } else if t_req > 300 { 300 } else { t_req }
-            let hard_deadline_ms = os.clock.now().unix_millis() + (timeout_s + 5) * 1000
-            let res_box: Mutex[Str] = Mutex.new("canceled")
-            let done = Atomic.new(false)
-            let timed_out = Atomic.new(false)
-            scope bsc {
-              bsc.spawn(fn() uses (clock, sync) {
-                while !done.get() {
-                  if cflag.get() {
-                    bsc.cancel()
-                    break
-                  }
-                  if os.clock.now().unix_millis() >= hard_deadline_ms {
-                    timed_out.set(true)
-                    bsc.cancel()
-                    break
-                  }
-                  os.clock.sleep(20ms)
-                }
-              })
-              bsc.spawn(fn() uses (clock, fs, proc, sync) {
-                let r = exec_bash_cmd(os, ws, args, cfg.bash_timeout_s, cfg.bash_max_bytes)
-                let _ = res_box.with(fn(var v: Str) -> Int { v = r; 0 })
-                done.set(true)
-              })
-            }
-            if cflag.get() {
-              "canceled"
-            } else if timed_out.get() {
-              "error: bash command timed out after ${timeout_s}s"
-            } else {
-              res_box.with(fn(v: Str) -> Str { v })
-            }
-          }
-        } else {
-          "error: unknown tool '${kind}'"
-        }
-        let _ = rch.send(Ok(ambient.jstr(out_txt)))
-      }
-      Some(OsToolOp.RewindFiles(workspace: ws, snaps: snaps, reply: rch)) => {
-        var restored = 0
-        // Unwind file snapshots in strict LIFO order!
-        var i = snaps.len() - 1
-        while i >= 0 {
-          let sn = snaps[i]
-          match resolve_safe_path(os.fs, ws, sn.rel_path) {
-            Ok(abs_p) => {
-              if sn.existed {
-                let _ = os.fs.create_dir_all(path.dir(abs_p)).ignore_err("mkdir rewind parent")
-                let _ = os.fs.write(abs_p, sn.content.bytes()).ignore_err("rewind write")
+  let bg_tasks: Mutex[Map[Str, BgTask]] = Mutex.new({})
+  let bg_seq = Atomic.new(0)
+  let run_nonce = os.clock.now().unix_millis()
+  scope bg_sc {
+    while true {
+      match b.ch.recv() {
+        Some(OsToolOp.Exec(kind: kind, sid: sid, turn: turn, workspace: ws, args: args, reply: rch)) => {
+          let out_txt = if kind == "Read" {
+            exec_read_file(os.fs, ws, args, cfg.read_max_lines, cfg.read_max_bytes)
+          } else if kind == "Grep" {
+            exec_grep_files(os.fs, ws, args, cfg.grep_max_bytes)
+          } else if kind == "Glob" {
+            exec_glob_files(os.fs, ws, args)
+          } else if kind == "Write" {
+            exec_write_file(os.fs, st, sid, turn, ws, args)
+          } else if kind == "Edit" {
+            exec_edit_file(os.fs, st, sid, turn, ws, args)
+          } else if kind == "TaskOutput" {
+            let tid = ambient.get_str(args, "task_id").trim()
+            if tid == "" {
+              let all = bg_task_list_ids(bg_tasks)
+              if all.is_empty() {
+                "(no background tasks)"
               } else {
-                let _ = os.fs.remove(abs_p).ignore_err("rewind remove created file")
+                var rows: List[Str] = []
+                for tk in all {
+                  rows.push("${tk.id} [${tk.status} exit=${tk.exit_code}] ${truncate_head_tail(tk.command, 80)}")
+                }
+                rows.join("\n")
               }
-              restored = restored + 1
+            } else {
+              let wait_req = ambient.get_int(args, "wait_s", 0)
+              let wait_s = if wait_req < 0 { 0 } else if wait_req > 30 { 30 } else { wait_req }
+              let tail_n = ambient.get_int(args, "tail_lines", 80)
+              let deadline = os.clock.now().unix_millis() + wait_s * 1000
+              var cur_opt = bg_task_get(bg_tasks, tid)
+              while wait_s > 0 && os.clock.now().unix_millis() < deadline {
+                match cur_opt {
+                  Some(tk) => if tk.status != "running" { break }
+                  None => break
+                }
+                os.clock.sleep(100ms)
+                cur_opt = bg_task_get(bg_tasks, tid)
+              }
+              match cur_opt {
+                Some(tk) => {
+                  let live_log = os.fs.read_text(tk.log_path) ?? _ => tk.output
+                  let body = truncate_head_tail(tail_lines_text(live_log, if tail_n > 0 { tail_n } else { 80 }), cfg.bash_max_bytes)
+                  let shown = if body.trim() == "" { "(no output yet)" } else { body }
+                  "task=${tk.id} status=${tk.status} exit=${tk.exit_code}\n${shown}"
+                }
+                None => "error: background task not found: ${tid}"
+              }
             }
-            Err(_) => {}
+          } else if kind == "TaskStop" {
+            let tid = ambient.get_str(args, "task_id").trim()
+            match bg_task_get(bg_tasks, tid) {
+              Some(tk0) => {
+                kill_bg_pid_file(os, tk0.pid_path)
+                var tk = tk0
+                if tk.status == "running" {
+                  tk.status = "stopped"
+                  tk.exit_code = 137
+                  tk.output = os.fs.read_text(tk.log_path) ?? _ => tk.output
+                  bg_task_put(bg_tasks, tid, tk)
+                }
+                "Stopped background task ${tid}"
+              }
+              None => "error: background task not found: ${tid}"
+            }
+          } else if kind == "Bash" {
+            let is_bg = ambient.get_bool(args, "background", false)
+            if is_bg {
+              let cmd_s = ambient.get_str(args, "command").trim()
+              if cmd_s == "" {
+                "error: Bash requires non-empty command"
+              } else {
+                let sub = ambient.get_str(args, "workdir").trim()
+                let run_dir_res = if sub != "" {
+                  resolve_safe_path(os.fs, ws, sub)
+                } else {
+                  Ok(canonicalize_path(os.fs, ws))
+                }
+                match run_dir_res {
+                  Err(e) => "error: ${e}"
+                  Ok(run_dir) => {
+                    let n = bg_seq.add(1)
+                    let tid = "bg-${n}"
+                    let log_p = "/tmp/hxo-bg-${run_nonce}-${n}.log"
+                    let pid_p = "/tmp/hxo-bg-${run_nonce}-${n}.pid"
+                    let t_req = ambient.get_int(args, "timeout", 300)
+                    let timeout_s = if t_req < 5 { 5 } else if t_req > 600 { 600 } else { t_req }
+                    let tk0 = BgTask{
+                      id: tid,
+                      command: cmd_s,
+                      workdir: run_dir,
+                      log_path: log_p,
+                      pid_path: pid_p,
+                      status: "running",
+                      exit_code: 0,
+                      output: "",
+                      started_ms: os.clock.now().unix_millis(),
+                    }
+                    bg_task_put(bg_tasks, tid, tk0)
+                    let wrapped = "set -m\n( ${cmd_s} ) > \"${log_p}\" 2>&1 &\nP=$!\necho $P > \"${pid_p}\"\n( sleep ${timeout_s}; kill -9 -$P 2>/dev/null; pkill -9 -P $P 2>/dev/null; kill -9 $P 2>/dev/null ) </dev/null >/dev/null 2>&1 &\nW=$!\nwait $P\nRC=$?\npkill -P $W 2>/dev/null || true\nkill $W 2>/dev/null || true\nexit $RC"
+                    bg_sc.spawn(fn() uses (clock, fs, proc, sync) {
+                      let rc = match os.proc.cmd("sh", ["-c", wrapped]).dir(run_dir).output() {
+                        Ok(out) => out.code
+                        Err(_) => 1
+                      }
+                      let final_out = os.fs.read_text(log_p) ?? _ => ""
+                      match bg_task_get(bg_tasks, tid) {
+                        Some(cur0) => {
+                          var cur = cur0
+                          if cur.status == "running" {
+                            cur.status = "done"
+                            cur.exit_code = rc
+                          }
+                          cur.output = final_out
+                          bg_task_put(bg_tasks, tid, cur)
+                        }
+                        None => {}
+                      }
+                    })
+                    "Started background task ${tid} (command: ${truncate_head_tail(cmd_s, 120)}). Call TaskOutput(task_id='${tid}') to inspect output or TaskStop(task_id='${tid}') to stop it."
+                  }
+                }
+              }
+            } else {
+              let cflag = match st.get_session(sid) {
+                Some(s) => s.cancel_flag
+                None => Atomic.new(false)
+              }
+              if cflag.get() {
+                "canceled"
+              } else {
+                let t_req = ambient.get_int(args, "timeout", cfg.bash_timeout_s)
+                let timeout_s = if t_req < 1 { 1 } else if t_req > 300 { 300 } else { t_req }
+                let hard_deadline_ms = os.clock.now().unix_millis() + (timeout_s + 5) * 1000
+                let res_box: Mutex[Str] = Mutex.new("canceled")
+                let done = Atomic.new(false)
+                let timed_out = Atomic.new(false)
+                scope bsc {
+                  bsc.spawn(fn() uses (clock, sync) {
+                    while !done.get() {
+                      if cflag.get() {
+                        bsc.cancel()
+                        break
+                      }
+                      if os.clock.now().unix_millis() >= hard_deadline_ms {
+                        timed_out.set(true)
+                        bsc.cancel()
+                        break
+                      }
+                      os.clock.sleep(20ms)
+                    }
+                  })
+                  bsc.spawn(fn() uses (clock, fs, proc, sync) {
+                    let r = exec_bash_cmd(os, ws, args, cfg.bash_timeout_s, cfg.bash_max_bytes)
+                    let _ = res_box.with(fn(var v: Str) -> Int { v = r; 0 })
+                    done.set(true)
+                  })
+                }
+                if cflag.get() {
+                  "canceled"
+                } else if timed_out.get() {
+                  "error: bash command timed out after ${timeout_s}s"
+                } else {
+                  res_box.with(fn(v: Str) -> Str { v })
+                }
+              }
+            }
+          } else {
+            "error: unknown tool '${kind}'"
           }
-          i = i - 1
+          let _ = rch.send(Ok(ambient.jstr(out_txt)))
         }
-        let _ = rch.send(Ok(restored))
+        Some(OsToolOp.RewindFiles(workspace: ws, snaps: snaps, reply: rch)) => {
+          var restored = 0
+          // Unwind file snapshots in strict LIFO order!
+          var i = snaps.len() - 1
+          while i >= 0 {
+            let sn = snaps[i]
+            match resolve_safe_path(os.fs, ws, sn.rel_path) {
+              Ok(abs_p) => {
+                if sn.existed {
+                  let _ = os.fs.create_dir_all(path.dir(abs_p)).ignore_err("mkdir rewind parent")
+                  let _ = os.fs.write(abs_p, sn.content.bytes()).ignore_err("rewind write")
+                } else {
+                  let _ = os.fs.remove(abs_p).ignore_err("rewind remove created file")
+                }
+                restored = restored + 1
+              }
+              Err(_) => {}
+            }
+            i = i - 1
+          }
+          let _ = rch.send(Ok(restored))
+        }
+        Some(OsToolOp.Shutdown) | None => {
+          for tk in bg_task_list_ids(bg_tasks) {
+            if tk.status == "running" {
+              kill_bg_pid_file(os, tk.pid_path)
+            }
+            let _ = os.fs.remove(tk.log_path).ignore_err("cleanup bg log")
+            let _ = os.fs.remove(tk.pid_path).ignore_err("cleanup bg pid")
+          }
+          bg_sc.cancel()
+          break
+        }
       }
-      Some(OsToolOp.Shutdown) | None => break
     }
   }
 }
@@ -512,6 +748,20 @@ pub fn readonly_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
         ]),
         read_only: true,
       }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Glob", inp) })
+
+      register_tool(ctx, ToolDef{
+        name: "TaskOutput",
+        description: "Inspect status and output of a background Bash task (pass task_id='bg-1', optional wait_s and tail_lines; omit task_id to list all background tasks).",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("task_id", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("wait_s", ambient.jobj([("type", ambient.jstr("integer"))])),
+            ("tail_lines", ambient.jobj([("type", ambient.jstr("integer"))])),
+          ])),
+        ]),
+        read_only: true,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("TaskOutput", inp) })
       Ok(())
     },
   }
@@ -556,18 +806,32 @@ pub fn edit_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
 
       register_tool(ctx, ToolDef{
         name: "Bash",
-        description: "Execute a shell command inside the workspace with bounded timeout and output.",
+        description: "Execute a shell command inside the workspace with bounded timeout and output. Pass background=true to run a long-lived build/server asynchronously and inspect it via TaskOutput.",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),
           ("properties", ambient.jobj([
             ("command", ambient.jobj([("type", ambient.jstr("string"))])),
             ("workdir", ambient.jobj([("type", ambient.jstr("string"))])),
             ("timeout", ambient.jobj([("type", ambient.jstr("integer"))])),
+            ("background", ambient.jobj([("type", ambient.jstr("boolean"))])),
           ])),
           ("required", ambient.jlist([ambient.jstr("command")])),
         ]),
         read_only: false,
       }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Bash", inp) })
+
+      register_tool(ctx, ToolDef{
+        name: "TaskStop",
+        description: "Stop a running background Bash task by task_id (kills its entire process group).",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("task_id", ambient.jobj([("type", ambient.jstr("string"))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("task_id")])),
+        ]),
+        read_only: false,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("TaskStop", inp) })
       Ok(())
     },
   }

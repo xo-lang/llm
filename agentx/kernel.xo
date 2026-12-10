@@ -317,6 +317,7 @@ pub fn run_agentx_turn(
   var s = s0
   s.status = "running"
   s.cancel_flag.set(false)
+  s.soft_interrupt_latch.set(false)
   let turn_start_offset = s.messages.len()
   let next_user_turn = s.turns + 1
   s.turn_msg_offsets.put(next_user_turn, turn_start_offset)
@@ -352,6 +353,15 @@ pub fn run_agentx_turn(
     let pre_steers = st.drain_steers(sid)
     if !pre_steers.is_empty() {
       append_steer_messages(os, rt, st, sid, s.turns, s.messages, pre_steers)
+      let _ = st.save_session_preserving_live(sid, s)
+    }
+    let pre_mail = drain_all_agent_messages(os.fs, st, sid)
+    if !pre_mail.is_empty() {
+      for am in pre_mail {
+        let who = if am.from_name != "" { "${am.from_name} (${am.from_id})" } else { am.from_id }
+        st.push_event(os.clock, sid, "agent_msg", s.turns, "received from ${who}: ${truncate_head_tail(am.body, 220)}")
+      }
+      s.messages.push(ChatMsg{role: "user", content: ambient.jstr(format_agent_messages_for_prompt(pre_mail))})
       let _ = st.save_session_preserving_live(sid, s)
     }
     turn_i = turn_i + 1
@@ -505,8 +515,10 @@ pub fn run_agentx_turn(
       s.synced_msg_count = s.messages.len()
     }
 
-    // 5. No tool calls -> drain mid-run steering first, else run `before_finish` pipeline.
+    // 5. No tool calls -> model answered in text, so clear soft-interrupt latch,
+    //    drain any newly arrived mid-run steering, else run `before_finish`.
     if reply.calls.is_empty() {
+      st.clear_soft_interrupt(sid)
       let post_steers = st.drain_steers(sid)
       if !post_steers.is_empty() && turn_i < cfg.max_turns {
         append_steer_messages(os, rt, st, sid, s.turns, s.messages, post_steers)
@@ -533,12 +545,15 @@ pub fn run_agentx_turn(
       break
     }
 
-    // 6. Execute tool batch (parallel read-only fast path when all tools are read-only & allowed).
-    var all_ro = reply.calls.len() >= 2 && !st.has_pending_steer(sid)
+    // 6. Execute tool batch (parallel read-only + researcher Agent fast path when all allowed).
+    var all_ro = reply.calls.len() >= 2 && !st.has_pending_steer(sid) && !st.is_soft_interrupted(sid)
     if all_ro {
       for c in reply.calls {
         match tool_map.get(c.name) {
-          Some(td) => if !td.read_only { all_ro = false }
+          Some(td) => {
+            let par_ok = td.read_only || (td.name == "Agent" && ambient.get_str(c.input, "role").trim().to_lower() != "worker")
+            if !par_ok { all_ro = false }
+          }
           None => all_ro = false
         }
       }
@@ -552,6 +567,8 @@ pub fn run_agentx_turn(
       for c in reply.calls {
         let chk_in = ambient.jobj([
           ("session_id", ambient.jstr(sid)),
+          ("mode", ambient.jstr(s.mode)),
+          ("soft_interrupted", ambient.jbool(st.is_soft_interrupted(sid))),
           ("tool", ambient.jstr(c.name)),
           ("input", c.input),
           ("decision", ambient.jstr("allow")),
@@ -605,7 +622,8 @@ pub fn run_agentx_turn(
           let at_out = rt.run_pipeline("after_tool", at_in) ?? _ => at_in
           out_txt = ambient.get_str(at_out, "output")
           let is_err = ambient.get_bool(at_out, "is_error", is_tool_error_text(c.name, out_txt))
-          st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, 240)}")
+          let done_limit = if c.name == "Edit" || c.name == "Write" { 1600 } else { 240 }
+      st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, done_limit)}")
           results.push(make_tool_result(c.id, out_txt, is_err))
         }
         s.messages.push(ChatMsg{role: "user", content: ambient.jlist(results)})
@@ -633,6 +651,8 @@ pub fn run_agentx_turn(
 
       let bt_tool_in = ambient.jobj([
         ("session_id", ambient.jstr(sid)),
+        ("mode", ambient.jstr(s.mode)),
+        ("soft_interrupted", ambient.jbool(st.is_soft_interrupted(sid))),
         ("tool", ambient.jstr(c.name)),
         ("input", c.input),
         ("decision", ambient.jstr("allow")),
@@ -702,7 +722,8 @@ pub fn run_agentx_turn(
       let at_out = rt.run_pipeline("after_tool", at_in) ?? _ => at_in
       out_txt = ambient.get_str(at_out, "output")
       let is_err = ambient.get_bool(at_out, "is_error", !permitted || is_tool_error_text(c.name, out_txt))
-      st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, 240)}")
+      let done_limit = if c.name == "Edit" || c.name == "Write" { 1600 } else { 240 }
+      st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, done_limit)}")
       results.push(make_tool_result(c.id, out_txt, is_err))
 
       if ambient.get_bool(at_out, "abort", false) {

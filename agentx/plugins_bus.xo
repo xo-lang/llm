@@ -1,0 +1,293 @@
+// Ambient peer-to-peer Agent Messaging Bus (`agent_bus` plugin).
+//
+// Enables any agent session (including independent non-subagent sessions in
+// `hxo daemon` or separate `hxo` CLI terminals sharing the same workspace
+// `.xo-agentx` state directory, as well as parent/child subagents) to:
+//   - Discover named/active peer sessions (`ListAgents`)
+//   - Send direct or broadcast messages by session name or ID (`SendMessage`)
+//   - Read incoming messages (`ReadMessages`, plus automatic pre-turn delivery)
+use github.com/xo-lang/ambient
+use std/json
+
+pub enum BusOp {
+  ListAgents(sender_sid: Str, reply: Chan[Str])
+  SendMessage(sender_sid: Str, to_ref: Str, body: Str, wake: Bool, reply: Chan[Str])
+  ReadMessages(sender_sid: Str, reply: Chan[Str])
+  Stop
+}
+
+pub struct AgentBus {
+  pub ch: Chan[BusOp]
+  pub wake_jobs: Chan[WorkJob]? = None
+}
+
+pub fn new_agent_bus(wake_jobs: Chan[WorkJob]? = None) -> AgentBus {
+  AgentBus{ch: Chan.new(64), wake_jobs: wake_jobs}
+}
+
+pub fn (bus: AgentBus) stop() uses sync {
+  bus.ch.send(BusOp.Stop)
+}
+
+pub fn (bus: AgentBus) list_agents(inp: json.Value) -> json.Value ! Str uses sync {
+  let sid = ambient.get_str(inp, "session_id")
+  let rch: Chan[Str] = Chan.new(1)
+  bus.ch.send(BusOp.ListAgents(sender_sid: sid, reply: rch))
+  match rch.recv() {
+    Some(txt) => Ok(ambient.jstr(txt))
+    None => Err("agent bus closed")
+  }
+}
+
+pub fn (bus: AgentBus) send_message(inp: json.Value) -> json.Value ! Str uses sync {
+  let sid = ambient.get_str(inp, "session_id")
+  let args = inp.get("args") ?? ambient.jobj([])
+  let to_ref = ambient.get_str(args, "to").trim()
+  let body = ambient.get_str(args, "message").trim()
+  let wake = ambient.get_bool(args, "wake", true)
+  let rch: Chan[Str] = Chan.new(1)
+  bus.ch.send(BusOp.SendMessage(sender_sid: sid, to_ref: to_ref, body: body, wake: wake, reply: rch))
+  match rch.recv() {
+    Some(txt) => Ok(ambient.jstr(txt))
+    None => Err("agent bus closed")
+  }
+}
+
+pub fn (bus: AgentBus) read_messages(inp: json.Value) -> json.Value ! Str uses sync {
+  let sid = ambient.get_str(inp, "session_id")
+  let rch: Chan[Str] = Chan.new(1)
+  bus.ch.send(BusOp.ReadMessages(sender_sid: sid, reply: rch))
+  match rch.recv() {
+    Some(txt) => Ok(ambient.jstr(txt))
+    None => Err("agent bus closed")
+  }
+}
+
+/// Helper for direct CLI/Web `/msg <target> <text>` delivery from a human or session.
+pub fn deliver_peer_message(
+  os: Os,
+  st: SessionStore,
+  wake_jobs: Chan[WorkJob]?,
+  sender_sid: Str,
+  to_ref: Str,
+  body: Str,
+  wake: Bool,
+  seq_counter: Atomic[Int],
+) -> Str uses (clock, fs, sync) {
+  let tgt_ref = to_ref.trim()
+  let msg_body = body.trim()
+  if tgt_ref == "" {
+    return "error: SendMessage requires a non-empty 'to' (session name, session ID, or '*')"
+  }
+  if msg_body == "" {
+    return "error: SendMessage requires a non-empty 'message'"
+  }
+  let (from_id, from_name) = match st.get_session(sender_sid) {
+    Some(s) => (s.id, s.name)
+    None => (if sender_sid != "" { sender_sid } else { "external" }, "")
+  }
+  let from_label = if from_name != "" { "${from_name} (${from_id})" } else { from_id }
+  let now = os.clock.now().unix_millis()
+
+  // Resolve target list: "*" broadcasts to all other known sessions; otherwise resolve one peer.
+  var targets: List[(Str, Str)] = []
+  var seen: Map[Str, Bool] = {}
+  if tgt_ref == "*" {
+    for ss in st.list_sessions() {
+      if ss.id != from_id && !(seen.get(ss.id) ?? false) {
+        seen.put(ss.id, true)
+        targets.push((ss.id, ss.name))
+      }
+    }
+    for sv in list_saved_sessions(os.fs, st.state_dir, 50) {
+      if sv.id != from_id && !(seen.get(sv.id) ?? false) {
+        seen.put(sv.id, true)
+        targets.push((sv.id, sv.name))
+      }
+    }
+    if targets.is_empty() {
+      return "No other peer sessions found to broadcast to."
+    }
+  } else {
+    var resolved_id = ""
+    var resolved_name = ""
+    match st.resolve_session_id(tgt_ref) {
+      Some(rid) => {
+        resolved_id = rid
+        match st.get_session(rid) {
+          Some(ts) => resolved_name = ts.name
+          None => {}
+        }
+      }
+      None => {
+        let needle_lo = tgt_ref.to_lower()
+        for sv in list_saved_sessions(os.fs, st.state_dir, 50) {
+          if sv.id == tgt_ref || (sv.name != "" && sv.name.to_lower() == needle_lo) {
+            resolved_id = sv.id
+            resolved_name = sv.name
+            break
+          }
+        }
+      }
+    }
+    if resolved_id == "" {
+      return "error: peer session '${tgt_ref}' not found (call ListAgents to see available sessions and names)"
+    }
+    targets.push((resolved_id, resolved_name))
+  }
+
+  var delivered: List[Str] = []
+  for (tid, tname) in targets {
+    let mid = "msg-${now}-${seq_counter.add(1)}"
+    let am = AgentMessage{
+      id: mid,
+      from_id: from_id,
+      from_name: from_name,
+      to_id: tid,
+      to_name: tname,
+      body: msg_body,
+      ts_ms: now,
+    }
+    let to_label = if tname != "" { "${tname} (${tid})" } else { tid }
+    let in_mem = st.enqueue_agent_message(tid, am)
+    if !in_mem {
+      // Cross-process peer: write durable mailbox JSONL so the other CLI/daemon picks it up.
+      append_mailbox_file(os.fs, st.state_dir, tid, am)
+    } else {
+      // Push live UI event on recipient session.
+      st.push_event(os.clock, tid, "agent_msg", 0, "from ${from_label}: ${truncate_head_tail(msg_body, 220)}")
+      // If running inside daemon with a job queue and recipient is idle, wake it!
+      if wake {
+        match wake_jobs {
+          Some(jobs_ch) => {
+            match st.get_session(tid) {
+              Some(ts) => {
+                if ts.status == "idle" {
+                  // Drain the just-enqueued inbox so the prompt isn't delivered twice, and trigger a turn.
+                  let _ = st.drain_agent_inbox(tid)
+                  let wake_prompt = "[Message from agent ${from_label}]:\n${msg_body}"
+                  jobs_ch.send(WorkJob{sid: tid, prompt: wake_prompt})
+                }
+              }
+              None => {}
+            }
+          }
+          None => {}
+        }
+      }
+    }
+    if sender_sid != "" {
+      st.push_event(os.clock, sender_sid, "agent_msg", 0, "to ${to_label}: ${truncate_head_tail(msg_body, 220)}")
+    }
+    delivered.push(to_label)
+  }
+  "Delivered message to ${delivered.join(", ")}"
+}
+
+/// Format all incoming agent messages for `sid` (draining both in-memory inbox and durable mailbox).
+pub fn drain_all_agent_messages(fs: Fs, st: SessionStore, sid: Str) -> List[AgentMessage] uses fs {
+  var all = st.drain_agent_inbox(sid)
+  for fm in drain_mailbox_file(fs, st.state_dir, sid) {
+    all.push(fm)
+  }
+  all
+}
+
+pub fn format_agent_messages_for_prompt(msgs: List[AgentMessage]) -> Str {
+  var lines: List[Str] = []
+  for m in msgs {
+    let who = if m.from_name != "" { "${m.from_name} (${m.from_id})" } else { m.from_id }
+    lines.push("[Incoming message from agent ${who}]:\n${m.body}")
+  }
+  lines.join("\n\n")
+}
+
+/// Actor loop owning OS FS/clock effects for the peer-to-peer `AgentBus`.
+pub fn run_agent_bus(os: Os, st: SessionStore, bus: AgentBus) uses (clock, fs, sync) {
+  let msg_seq = Atomic.new(0)
+  while true {
+    match bus.ch.recv() {
+      Some(BusOp.ListAgents(sender_sid: sid, reply: rch)) => {
+        var rows: List[Str] = []
+        var seen: Map[Str, Bool] = {}
+        for ss in st.list_sessions() {
+          seen.put(ss.id, true)
+          let me = if ss.id == sid { " (you)" } else { "" }
+          let nm = if ss.name != "" { "name=\"${ss.name}\" " } else { "" }
+          rows.push("- ${nm}id=${ss.id}${me} status=${ss.status} mode=${ss.mode} turns=${ss.turns}")
+        }
+        for sv in list_saved_sessions(os.fs, st.state_dir, 40) {
+          if seen.get(sv.id) ?? false { continue }
+          seen.put(sv.id, true)
+          let me = if sv.id == sid { " (you)" } else { "" }
+          let nm = if sv.name != "" { "name=\"${sv.name}\" " } else { "" }
+          rows.push("- ${nm}id=${sv.id}${me} status=saved mode=${sv.mode} turns=${sv.turns}")
+        }
+        let txt = if rows.is_empty() {
+          "(no peer sessions registered)"
+        } else {
+          "Available agent sessions:\n${rows.join("\n")}"
+        }
+        rch.send(txt)
+      }
+      Some(BusOp.SendMessage(sender_sid: sid, to_ref: to_ref, body: body, wake: wake, reply: rch)) => {
+        let res = deliver_peer_message(os, st, bus.wake_jobs, sid, to_ref, body, wake, msg_seq)
+        rch.send(res)
+      }
+      Some(BusOp.ReadMessages(sender_sid: sid, reply: rch)) => {
+        let msgs = drain_all_agent_messages(os.fs, st, sid)
+        let txt = if msgs.is_empty() {
+          "(no unread messages)"
+        } else {
+          format_agent_messages_for_prompt(msgs)
+        }
+        rch.send(txt)
+      }
+      Some(BusOp.Stop) | None => break
+    }
+  }
+}
+
+/// Ambient plugin providing peer-to-peer cross-session messaging (`ListAgents`, `SendMessage`, `ReadMessages`).
+pub fn agent_bus_plugin(bus: AgentBus) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "agent_bus",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_tool(ctx, ToolDef{
+        name: "ListAgents",
+        description: "List active and saved peer agent sessions (with their session IDs and human names) so you can coordinate or message other agents.",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([])),
+        ]),
+        read_only: true,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { bus.list_agents(inp) })
+
+      register_tool(ctx, ToolDef{
+        name: "SendMessage",
+        description: "Send a message to another agent session by session name, session ID, or '*' to broadcast to all peer sessions (works across non-subagent sessions and separate CLI/daemon terminals).",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("to", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("message", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("wake", ambient.jobj([("type", ambient.jstr("boolean"))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("to"), ambient.jstr("message")])),
+        ]),
+        read_only: false,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { bus.send_message(inp) })
+
+      register_tool(ctx, ToolDef{
+        name: "ReadMessages",
+        description: "Check and read any unread messages sent to this session by peer agents.",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([])),
+        ]),
+        read_only: true,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { bus.read_messages(inp) })
+      Ok(())
+    },
+  }
+}
