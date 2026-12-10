@@ -194,6 +194,7 @@ fn call_llm_cancellable(
   sid: Str,
   cur_turn: Int,
   cancel_flag: Atomic[Bool],
+  live_stream_chars: Atomic[Int],
   cfg: AgentxConfig,
   sys_prompt: Str,
   reminder: Str,
@@ -205,6 +206,7 @@ fn call_llm_cancellable(
   if cancel_flag.get() {
     return Err("canceled")
   }
+  live_stream_chars.set(0)
   let timeout_s = if cfg.llm_timeout_s > 0 { cfg.llm_timeout_s } else { 180 }
   let deadline_ms = os.clock.now().unix_millis() + timeout_s * 1000
   let res_box: Mutex[Result[LlmReply, Str]] = Mutex.new(Err("canceled"))
@@ -227,8 +229,13 @@ fn call_llm_cancellable(
     })
     lsc.spawn(fn() uses (clock, net.dial, sync) {
       let r = call_llm(os.net, cfg, sys_prompt, reminder, msgs, tools, seed, fn(dk: Str, dv: Str) {
-        if dk == "text" && !cancel_flag.get() {
-          st.push_event(os.clock, sid, "text_delta", cur_turn, dv)
+        if !cancel_flag.get() {
+          if dk == "text" || dk == "thinking" || dk == "tool_json" {
+            let _ = live_stream_chars.add(dv.len())
+          }
+          if dk == "text" {
+            st.push_event(os.clock, sid, "text_delta", cur_turn, dv)
+          }
         }
       }, prev_rid)
       let _ = res_box.with(fn(var v: Result[LlmReply, Str]) -> Int { v = r; 0 })
@@ -356,18 +363,19 @@ pub fn run_agentx_turn(
     let use_delta = call_cfg.api_format == "responses" && call_cfg.responses_stateful && s.last_response_id != "" && s.synced_msg_count > 0 && s.synced_msg_count < s.messages.len()
     let send_msgs = if use_delta { s.messages[s.synced_msg_count..s.messages.len()] } else { s.messages }
     let prev_rid = if use_delta { s.last_response_id } else { "" }
-    let call_res = call_llm_cancellable(os, st, sid, cur_turn, s.cancel_flag, call_cfg, sys_prompt, reminder, send_msgs, tools, cfg.seed + s.turns, prev_rid)
+    let call_res = call_llm_cancellable(os, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, call_cfg, sys_prompt, reminder, send_msgs, tools, cfg.seed + s.turns, prev_rid)
     let call_res2 = match call_res {
       Ok(r) => Ok(r)
       Err(e) => if !s.cancel_flag.get() && use_delta && (e.contains("404") || e.contains("previous_response_id")) {
         s.last_response_id = ""
         s.synced_msg_count = 0
-        call_llm_cancellable(os, st, sid, cur_turn, s.cancel_flag, call_cfg, sys_prompt, reminder, s.messages, tools, cfg.seed + s.turns, "")
+        call_llm_cancellable(os, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, call_cfg, sys_prompt, reminder, s.messages, tools, cfg.seed + s.turns, "")
       } else {
         Err(e)
       }
     }
     if s.cancel_flag.get() {
+      s.live_stream_chars.set(0)
       stopped_by = "canceled"
       st.push_event(os.clock, sid, "canceled", s.turns, "Canceled by caller")
       break
@@ -375,6 +383,7 @@ pub fn run_agentx_turn(
     let reply = match call_res2 {
       Ok(r) => r
       Err(e) => {
+        s.live_stream_chars.set(0)
         run_err = e
         stopped_by = "error"
         st.push_event(os.clock, sid, "error", s.turns, e)
@@ -383,6 +392,8 @@ pub fn run_agentx_turn(
     }
     s.input_tokens = s.input_tokens + reply.input_tokens
     s.output_tokens = s.output_tokens + reply.output_tokens
+    let _ = st.save_session_preserving_live(sid, s)
+    s.live_stream_chars.set(0)
 
     // 4. `after_llm` interceptor pipeline (e.g. auto_continue on max_tokens truncation!).
     let al_in = ambient.jobj([

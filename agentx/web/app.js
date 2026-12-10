@@ -834,7 +834,8 @@ function renderEvent(ev) {
   } else if (ev.kind === 'policy_hint') {
     const d = document.createElement('div');
     d.className = 'card';
-    d.textContent = `↪ [tool_hint] ${ev.message}`;
+    d.style.borderColor = 'var(--warn)';
+    d.innerHTML = `<span style="color:var(--warn);font-weight:600;">◆ Tool Hint:</span> ${esc(ev.message)}`;
     chat.appendChild(d);
   } else if (ev.kind === 'user_steer') {
     if (state.pendingUser !== null) {
