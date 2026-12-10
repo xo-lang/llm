@@ -63,33 +63,202 @@ fn split_shell_segments(cmd: Str) -> List[Str] {
   segs
 }
 
+fn split_shell_words(seg: Str) -> List[Str] {
+  var words: List[Str] = []
+  let bs = seg.bytes()
+  let n = bs.len()
+  var i = 0
+  while i < n {
+    while i < n && (Int(bs[i]) == 32 || Int(bs[i]) == 9) {
+      i = i + 1
+    }
+    if i >= n { break }
+    var sb = StrBuilder.new()
+    var quote = 0
+    var chunk = i
+    while i < n {
+      let b = Int(bs[i])
+      if quote != 0 {
+        if b == quote {
+          if i > chunk { sb.write(seg[chunk..i]) }
+          quote = 0
+          i = i + 1
+          chunk = i
+          continue
+        }
+        if quote == 34 && b == 92 && i + 1 < n {
+          if i > chunk { sb.write(seg[chunk..i]) }
+          i = i + 1
+          chunk = i
+          i = i + 1
+          continue
+        }
+        i = i + 1
+        continue
+      }
+      if b == 32 || b == 9 { break }
+      if b == 39 || b == 34 {
+        if i > chunk { sb.write(seg[chunk..i]) }
+        quote = b
+        i = i + 1
+        chunk = i
+        continue
+      }
+      if b == 92 && i + 1 < n {
+        if i > chunk { sb.write(seg[chunk..i]) }
+        i = i + 1
+        chunk = i
+        i = i + 1
+        continue
+      }
+      i = i + 1
+    }
+    if i > chunk { sb.write(seg[chunk..i]) }
+    let w = sb.freeze()
+    if w != "" { words.push(w) }
+  }
+  words
+}
+
+fn is_ascii_alpha(b: Int) -> Bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_ascii_alnum(b: Int) -> Bool {
+  is_ascii_alpha(b) || (b >= 48 && b <= 57)
+}
+
+/// True when `op` is clearly an explicit file or single-level file-extension glob
+/// (e.g. `README.md`, `agentx/tui/*.xo`, `Makefile`), and NOT a directory, `.`,
+/// `..`, or recursive `**` glob.
+fn is_explicit_file_operand(op: Str) -> Bool {
+  if op == "" || op == "." || op == ".." || op == "/" || op == "~" {
+    return false
+  }
+  if op.ends_with("/") || op.contains("**") {
+    return false
+  }
+  let base = match op.rfind("/") {
+    Some(p) => op[p + 1..op.len()]
+    None => op
+  }
+  if base == "" || base == "." || base == ".." || base == "*" {
+    return false
+  }
+  if base == "Makefile" || base == "Dockerfile" || base == "LICENSE" || base == "Justfile" {
+    return true
+  }
+  match base.rfind(".") {
+    Some(dot) => {
+      if dot <= 0 || dot + 1 >= base.len() {
+        return false
+      }
+      let ext = base[dot + 1..base.len()]
+      let ebs = ext.bytes()
+      if ebs.len() < 1 || ebs.len() > 12 {
+        return false
+      }
+      if !is_ascii_alpha(Int(ebs[0])) {
+        return false
+      }
+      var i = 1
+      while i < ebs.len() {
+        if !is_ascii_alnum(Int(ebs[i])) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    None => false
+  }
+}
+
+fn grep_short_flag_takes_arg(tk: Str) -> Bool {
+  let bs = tk.bytes()
+  if bs.len() < 2 { return false }
+  let last = Int(bs[bs.len() - 1])
+  // -e, -f, -m, -A, -B, -C, -D, -d take a following argument when last in cluster
+  last == 101 || last == 102 || last == 109 || last == 65 || last == 66 || last == 67 || last == 68 || last == 100
+}
+
+fn grep_long_flag_takes_arg(tk: Str) -> Bool {
+  tk == "--regexp" || tk == "--file" || tk == "--max-count" || tk == "--after-context" || tk == "--before-context" || tk == "--context" || tk == "--include" || tk == "--exclude" || tk == "--exclude-dir" || tk == "--exclude-from" || tk == "--label" || tk == "--binary-files" || tk == "--directories" || tk == "--devices" || tk == "--color" || tk == "--colour"
+}
+
 /// Detect unbounded recursive `grep -r` / `find .` commands in Bash so policy can
 /// reject them and redirect the model to built-in `Grep` / `Glob` (which skip
 /// `.git`, `bin/`, binaries, and multi-GB checkpoints). Allows `git grep`,
-/// non-recursive piped `grep`, and shallow `find -maxdepth 1|2`.
+/// non-recursive piped `grep`, `grep -rn` whose operands are all explicit files
+/// or file-extension globs (`agentx/tui/*.xo`), and shallow `find -maxdepth 1|2`.
 pub fn is_unbounded_recursive_bash_search(cmd: Str) -> Bool {
   for seg in split_shell_segments(cmd) {
-    var toks: List[Str] = []
-    for t in seg.split(" ") {
-      let tr = t.trim()
-      if tr != "" { toks.push(tr) }
-    }
+    let toks = split_shell_words(seg)
     if toks.is_empty() { continue }
     let bin = toks[0]
     if bin == "grep" || bin == "egrep" || bin == "fgrep" {
+      var is_rec = false
+      var has_explicit_pat = false
+      var after_dd = false
+      var pos: List[Str] = []
       var ti = 1
       while ti < toks.len() {
         let tk = toks[ti]
-        if tk == "--" { break }
+        if after_dd {
+          pos.push(tk)
+          ti = ti + 1
+          continue
+        }
+        if tk == "--" {
+          after_dd = true
+          ti = ti + 1
+          continue
+        }
         if tk == "--recursive" || tk == "--dereference-recursive" {
+          is_rec = true
+          ti = ti + 1
+          continue
+        }
+        if tk.starts_with("--") {
+          if tk == "--regexp" || tk.starts_with("--regexp=") || tk == "--file" || tk.starts_with("--file=") {
+            has_explicit_pat = true
+          }
+          if grep_long_flag_takes_arg(tk) {
+            ti = ti + 2
+          } else {
+            ti = ti + 1
+          }
+          continue
+        }
+        if tk.starts_with("-") && tk.len() >= 2 {
+          if tk.contains("r") || tk.contains("R") {
+            is_rec = true
+          }
+          if tk.contains("e") || tk.contains("f") {
+            has_explicit_pat = true
+          }
+          if grep_short_flag_takes_arg(tk) {
+            ti = ti + 2
+          } else {
+            ti = ti + 1
+          }
+          continue
+        }
+        pos.push(tk)
+        ti = ti + 1
+      }
+      if is_rec {
+        let path_start = if has_explicit_pat { 0 } else { 1 }
+        if pos.len() <= path_start {
           return true
         }
-        if tk.starts_with("-") && !tk.starts_with("--") {
-          if tk.contains("r") || tk.contains("R") {
+        var pi = path_start
+        while pi < pos.len() {
+          if !is_explicit_file_operand(pos[pi]) {
             return true
           }
+          pi = pi + 1
         }
-        ti = ti + 1
       }
     } else if bin == "find" {
       var shallow = false
@@ -167,7 +336,7 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
               ("tool", ambient.jstr(tool)),
               ("input", inp),
               ("decision", ambient.jstr("deny")),
-              ("reason", ambient.jstr("use built-in Grep/Glob tools (or git grep) instead of recursive Bash grep/find so .git, binaries, and large checkpoints are skipped")),
+              ("reason", ambient.jstr("use built-in Grep/Glob tools (Grep supports glob and files_only), git grep (for regex), or non-recursive grep on explicit files instead of recursive Bash grep/find so .git, binaries, and large checkpoints are skipped")),
             ]))
           }
           for pat in ask_bash {

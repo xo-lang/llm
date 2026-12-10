@@ -142,19 +142,65 @@ fn walk_files(fs: Fs, root: Str, dir: Str, var out: List[Str], max_files: Int) u
   }
 }
 
+fn wildcard_match_bytes(s: Bytes, p: Bytes) -> Bool {
+  var si = 0
+  var pi = 0
+  var star_p = -1
+  var star_s = 0
+  let sn = s.len()
+  let pn = p.len()
+  while si < sn {
+    if pi < pn && (Int(p[pi]) == 63 || p[pi] == s[si]) {
+      si = si + 1
+      pi = pi + 1
+    } else if pi < pn && Int(p[pi]) == 42 {
+      star_p = pi
+      star_s = si
+      pi = pi + 1
+    } else if star_p >= 0 {
+      pi = star_p + 1
+      star_s = star_s + 1
+      si = star_s
+    } else {
+      return false
+    }
+  }
+  while pi < pn && Int(p[pi]) == 42 {
+    pi = pi + 1
+  }
+  pi == pn
+}
+
+/// Match a workspace-relative path against a glob pattern (`*.md`, `*_test.xo`, `agentx/tui/*.xo`, `**/*.xo`).
+pub fn matches_file_glob(rel: Str, pat_raw: Str) -> Bool {
+  var p = pat_raw.trim()
+  if p == "" || p == "*" || p == "**/*" {
+    return true
+  }
+  while p.starts_with("**/") {
+    p = p[3..p.len()]
+  }
+  if p.contains("/") {
+    return wildcard_match_bytes(rel.bytes(), p.bytes())
+  }
+  let base = match rel.rfind("/") {
+    Some(idx) => rel[idx + 1..rel.len()]
+    None => rel
+  }
+  if p.contains("*") || p.contains("?") {
+    return wildcard_match_bytes(base.bytes(), p.bytes())
+  }
+  rel.contains(p)
+}
+
 fn exec_glob_files(fs: Fs, ws: Str, args: json.Value) -> Str uses fs.read {
   let pat = ambient.get_str(args, "pattern").trim()
   let ws_root = canonicalize_path(fs, ws)
   var files: List[Str] = []
-  walk_files(fs, ws_root, ws_root, files, 500)
+  walk_files(fs, ws_root, ws_root, files, 1000)
   var matched: List[Str] = []
   for f in files.sort() {
-    if pat == "" || pat == "*" || pat == "**/*" {
-      matched.push(f)
-    } else if pat.starts_with("*.") {
-      let ext = pat[1..pat.len()]
-      if f.ends_with(ext) { matched.push(f) }
-    } else if f.contains(pat.replace("*", "")) {
+    if matches_file_glob(f, pat) {
       matched.push(f)
     }
   }
@@ -170,6 +216,8 @@ fn exec_grep_files(fs: Fs, ws: Str, args: json.Value, max_bytes: Int) -> Str use
     return "error: Grep requires non-empty pattern"
   }
   let sub = ambient.get_str(args, "path").trim()
+  let glob_pat = ambient.get_str(args, "glob").trim()
+  let files_only = ambient.get_bool(args, "files_only", false)
   let ws_root = canonicalize_path(fs, ws)
   let base_dir = if sub != "" {
     resolve_safe_path(fs, ws, sub) ?? e => return "error: ${e}"
@@ -180,7 +228,8 @@ fn exec_grep_files(fs: Fs, ws: Str, args: json.Value, max_bytes: Int) -> Str use
   match fs.stat(base_dir) {
     Ok(Some(st_info)) => {
       if st_info.is_dir {
-        walk_files(fs, ws_root, base_dir, files, 400)
+        let cap = if glob_pat != "" { 1500 } else { 500 }
+        walk_files(fs, ws_root, base_dir, files, cap)
       } else {
         let root_s = if ws_root.ends_with("/") { ws_root } else { "${ws_root}/" }
         let rel = if base_dir.starts_with(root_s) { base_dir[root_s.len()..base_dir.len()] } else { base_dir }
@@ -192,6 +241,7 @@ fn exec_grep_files(fs: Fs, ws: Str, args: json.Value, max_bytes: Int) -> Str use
   }
   var hits: List[Str] = []
   for rel in files.sort() {
+    if glob_pat != "" && !matches_file_glob(rel, glob_pat) { continue }
     if is_likely_binary_ext(rel) { continue }
     let full = path.join(ws_root, rel)
     match fs.stat(full) {
@@ -203,6 +253,10 @@ fn exec_grep_files(fs: Fs, ws: Str, args: json.Value, max_bytes: Int) -> Str use
     let txt = raw_bs.to_str_lossy()
     for (idx, ln) in txt.split("\n").indexed() {
       if ln.contains(pat) {
+        if files_only {
+          hits.push(rel)
+          break
+        }
         hits.push("${rel}:${idx + 1}: ${ln}")
         if hits.len() >= 200 {
           break
@@ -414,12 +468,14 @@ pub fn readonly_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
 
       register_tool(ctx, ToolDef{
         name: "Grep",
-        description: "Search for a literal substring across workspace files.",
+        description: "Search for a literal substring across workspace files (supports optional path, glob filter like '*.md' or 'agentx/tui/*.xo', and files_only).",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),
           ("properties", ambient.jobj([
             ("pattern", ambient.jobj([("type", ambient.jstr("string"))])),
             ("path", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("glob", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("files_only", ambient.jobj([("type", ambient.jstr("boolean"))])),
           ])),
           ("required", ambient.jlist([ambient.jstr("pattern")])),
         ]),
