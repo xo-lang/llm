@@ -180,7 +180,20 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
   p
 }
 
-/// Merge auto-discovered `<workspace>/.agentx.json` + explicit `--profile` files
+fn resolve_profile_hooks(fs: Fs, workspace: Str, explicit_paths: List[Str]) -> List[HookRule] uses fs.read {
+  var hooks: List[HookRule] = []
+  match load_profile_docs(fs, workspace, explicit_paths) {
+    Ok(docs) => {
+      for doc in docs {
+        for h in doc.hooks { hooks.push(h) }
+      }
+    }
+    Err(_) => {}
+  }
+  hooks
+}
+
+/// Merge auto-discovered `<workspace>/.agentx.json` + `<workspace>/.hxo.json` + explicit `--profile` files
 /// beneath CLI flags (explicit CLI flags always win over profile defaults).
 fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (AgentxConfig, Str, List[ambient.ProfileLayer], List[ambient.StdioPluginConfig], List[McpSpec]) ! Str uses (env, fs.read) {
   let docs = load_profile_docs(os.fs, cli.cfg.workspace, cli.profile_paths)?
@@ -383,12 +396,14 @@ fn run_with_runtime(
   ext_plugins: List[ambient.StdioPluginConfig],
   ext_mcps: List[McpSpec],
   body: fn(ambient.Ambient, SessionStore, ProfileController) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync),
+  ext_hooks: List[HookRule] = [],
 ) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
   let rt = ambient.new_ambient({"mode": init_mode})
   let st = new_session_store(cfg.state_dir)
   let bridge = new_os_bridge()
   let sub_bridge = new_subagent_bridge()
-  let facs = builtin_plugin_factories(st, bridge, Some(sub_bridge))
+  let ext_bridge = new_ext_bridge()
+  let facs = builtin_plugin_factories(st, bridge, Some(sub_bridge), Some(ext_bridge))
   let ctrl = new_profile_controller(facs, profile_layers)
   var rc = 0
   scope sc {
@@ -398,8 +413,18 @@ fn run_with_runtime(
     sc.spawn(fn() {
       run_subagent_bridge(os, st, bridge, cfg, sub_bridge)
     })
+    sc.spawn(fn() {
+      run_ext_bridge(os, ext_bridge)
+    })
     match ctrl.reconcile_current(rt) {
       Ok(_) => {
+        let ws_skills = discover_workspace_skills(os.fs, cfg.workspace)
+        if !ws_skills.is_empty() {
+          let _ = rt.mount(skills_plugin(ws_skills)).ignore_err("mount workspace skills")
+        }
+        if !ext_hooks.is_empty() {
+          let _ = rt.mount(hooks_plugin(ext_bridge, ext_hooks, cfg.workspace)).ignore_err("mount declarative hooks")
+        }
         for ep0 in ext_plugins {
           var ep = ep0
           if ep.command.contains("/") && !ep.command.starts_with("/") {
@@ -453,6 +478,7 @@ fn run_with_runtime(
       }
     }
     rt.shutdown()
+    ext_bridge.stop()
     sub_bridge.stop()
     bridge.stop()
   }
@@ -487,6 +513,7 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
     return 2
   }
   let json_mode = cli.json_out
+  let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths)
   run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, _ctrl: ProfileController) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
     let sid = if req_sid != "" {
       match st.load_session_file(os.fs, req_sid) {
@@ -496,9 +523,13 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
     } else {
       st.create_session(os.clock, cfg.workspace, mode).id
     }
+    let eff_prompt = match expand_skill_command(rt, prompt) {
+      Some((_, exp)) => exp
+      None => prompt
+    }
     let t0 = os.clock.now().unix_millis()
     if json_mode {
-      let out = run_agentx_turn(os, rt, st, sid, prompt, cfg)
+      let out = run_agentx_turn(os, rt, st, sid, eff_prompt, cfg)
       let elapsed_ms = os.clock.now().unix_millis() - t0
       let payload = ambient.jobj([
         ("session_id", ambient.jstr(sid)),
@@ -515,7 +546,7 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
       return if out.error != "" { 1 } else { 0 }
     }
     let interactive = cfg.approval_mode == "interactive"
-    let (out, streamed) = run_turn_live(os, rt, st, sid, prompt, cfg, interactive)
+    let (out, streamed) = run_turn_live(os, rt, st, sid, eff_prompt, cfg, interactive)
     if out.error != "" {
       if streamed { os.stdio.println("") }
       os.stdio.eprintln("error: ${out.error}")
@@ -524,7 +555,7 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
     if streamed { os.stdio.println("") } else if out.final_text != "" { os.stdio.println(tui.render_cli_markdown(out.final_text, active_cli_palette(rt))) }
     os.stdio.eprintln("--- session=${sid} stopped=${out.stopped_by} turns=${out.turns} tools=${out.tool_calls} in=${out.input_tokens}t out=${out.output_tokens}t ---")
     0
-  })
+  }, ext_hooks)
 }
 
 fn print_resume_hint(os: Os, pal: tui.CliPalette, sid: Str) uses stdio {
@@ -915,6 +946,16 @@ fn run_chat_tui(
           continue
         }
 
+        // Expand workspace skill slash command (`/<skill> [args]`) if matched.
+        var turn_prompt = raw_ln
+        match expand_skill_command(rt, raw_ln) {
+          Some((sk_name, expanded)) => {
+            scr.print_gutter(os.stdio, pal, "${pal.accent}✳${pal.reset} ", "  ", 2, 2, "${pal.muted}[skill] /${sk_name}${pal.reset}")
+            turn_prompt = expanded
+          }
+          None => {}
+        }
+
         // Execute multi-turn agent loop while streaming events & animated shimmer spinner.
         canceling.set(false)
         busy.set(true)
@@ -1087,7 +1128,7 @@ fn run_chat_tui(
             flush_assistant_md(os.stdio, scr, p3, md_st, assistant_open)
             if saw_stream { turn_streamed.set(true) }
           })
-          out = run_agentx_turn(os, rt, st, cur_sid, raw_ln, cfg, sub_p.image_paths)
+          out = run_agentx_turn(os, rt, st, cur_sid, turn_prompt, cfg, sub_p.image_paths)
           turn_done.set(true)
         }
         let p_end = active_cli_palette(rt)
@@ -1428,7 +1469,14 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
         continue
       }
       let t1 = os.clock.now().unix_millis()
-      let (out, streamed) = run_turn_live(os, rt, st, sid, raw_ln, cfg, interactive_ap)
+      let eff_ln = match expand_skill_command(rt, raw_ln) {
+        Some((sk, exp)) => {
+          os.stdio.eprintln("[skill] /${sk}")
+          exp
+        }
+        None => raw_ln
+      }
+      let (out, streamed) = run_turn_live(os, rt, st, sid, eff_ln, cfg, interactive_ap)
       if out.error != "" {
         if streamed { os.stdio.println("") }
         os.stdio.eprintln("error: ${out.error}")
@@ -1441,7 +1489,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
       os.stdio.eprintln(format_turn_done(tui.pick_think_word(t1), dt1, out, active_cli_palette(rt)))
     }
     0
-  })
+  }, resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths))
 }
 
 fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
@@ -1451,6 +1499,7 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
   }
   let addr = cli.addr
+  let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths)
   run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
     let jobs: Chan[WorkJob] = Chan.new(64)
     let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl))
@@ -1464,7 +1513,13 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
         wsc.spawn(fn() {
           while true {
             match jobs.recv() {
-              Some(job) => { let _ = run_agentx_turn(os, rt, st, job.sid, job.prompt, cfg, job.image_paths) }
+              Some(job) => {
+                let ep = match expand_skill_command(rt, job.prompt) {
+                  Some((_, exp)) => exp
+                  None => job.prompt
+                }
+                let _ = run_agentx_turn(os, rt, st, job.sid, ep, cfg, job.image_paths)
+              }
               None => break
             }
           }
@@ -1474,7 +1529,7 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
       jobs.close()
     }
     0
-  })
+  }, ext_hooks)
 }
 
 fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
@@ -1483,10 +1538,11 @@ fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, n
     Ok(r) => r
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
   }
+  let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths)
   run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, _st: SessionStore, _ctrl: ProfileController) -> Int uses (clock, fs, net.dial, net.listen, proc, stdio, sync) {
     print_plugins_table(os, rt)
     0
-  })
+  }, ext_hooks)
 }
 
 fn cmd_sessions(os: Os, args: List[Str]) -> Int uses (fs.read, stdio) {

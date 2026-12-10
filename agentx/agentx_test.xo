@@ -660,3 +660,95 @@ test "live xo mcp integration surfaces server instructions and executes explain 
     rt.dispose_plugin(pid)
   }
 }
+
+test "workspace .hxo/skills, declarative hooks (before/after/finish), and WebFetch tool plugin" uses (clock, fs, net.dial, net.listen, proc) {
+  let ws = "/tmp/xo_agentx_ext_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all("${ws}/.hxo/skills/audit")?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup ext test ws") }
+  os.fs.write("${ws}/.hxo/skills/review.md", "---\nname: review\ndescription: Review git diff for bugs\n---\nInspect all staged changes carefully.\n".bytes())?
+  os.fs.write("${ws}/.hxo/skills/audit/SKILL.md", "# Security Audit\nCheck all inputs and paths.\n".bytes())?
+  os.fs.write("${ws}/.hxo.json", "{\"hooks\":[{\"event\":\"before_tool\",\"tool\":\"Write\",\"command\":\"echo 'use Edit instead'; exit 2\"},{\"event\":\"after_tool\",\"tool\":\"Read\",\"command\":\"echo formatted_ok\"}]}\n".bytes())?
+
+  // 1. Skills discovery + slash registration + expansion
+  let skills = discover_workspace_skills(os.fs, ws)
+  expect(skills.len()) == 2
+  let rt = ambient.new_ambient({"mode": "edit"})
+  let _ = rt.mount(skills_plugin(skills))?
+  expect(rt.get_service("slash:review").is_some()) == true
+  expect(rt.get_service("slash:audit").is_some()) == true
+  match expand_skill_command(rt, "/review focus on kernel.xo") {
+    Some((nm, exp)) => {
+      expect(nm) == "review"
+      expect(exp.contains("Inspect all staged changes carefully.")) == true
+      expect(exp.contains("focus on kernel.xo")) == true
+    }
+    None => fault("expected /review skill expansion")
+  }
+
+  // 2. Profile hooks parsing
+  let docs = load_profile_docs(os.fs, ws, [])?
+  expect(docs.len()) == 1
+  expect(docs[0].hooks.len()) == 2
+
+  // 3. Live hooks execution + WebFetch HTML-to-text over local mock HTTP server
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let eb = new_ext_bridge()
+    var mr = http.router()
+    mr.handle("GET /doc", fn(_req: http.Request) -> http.Response ! Str {
+      Ok(http.text(200, "<html><head><style>body{color:red}</style><script>alert(1)</script></head><body><h1>Xo Docs</h1><p>Fast &amp; safe.</p></body></html>")
+        .with_header("Content-Type", "text/html; charset=utf-8"))
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() { run_ext_bridge(o, eb) })
+      sc.spawn(fn() { let _ = http.server(ln, mr).with_stopper(stopper).serve().ignore_err("mock web stop") })
+      let _ = rt.mount(hooks_plugin(eb, docs[0].hooks, ws))?
+      let _ = rt.mount(webfetch_plugin(eb))?
+
+      // before_tool hook exits 2 -> soft redirect (`tool_hint`)!
+      let bh = rt.run_pipeline("before_tool", ambient.jobj([
+        ("session_id", ambient.jstr("s1")),
+        ("tool", ambient.jstr("Write")),
+        ("input", ambient.jobj([("file_path", ambient.jstr("a.xo"))])),
+        ("decision", ambient.jstr("allow")),
+      ]))?
+      expect(ambient.get_str(bh, "decision")) == "redirect"
+      expect(ambient.get_str(bh, "policy_class")) == "tool_hint"
+      expect(ambient.get_str(bh, "reason").contains("use Edit instead")) == true
+
+      // after_tool hook appends `[hook] formatted_ok`
+      let ah = rt.run_pipeline("after_tool", ambient.jobj([
+        ("session_id", ambient.jstr("s1")),
+        ("tool", ambient.jstr("Read")),
+        ("input", ambient.jobj([("file_path", ambient.jstr("a.xo"))])),
+        ("output", ambient.jstr("file body")),
+        ("is_error", ambient.jbool(false)),
+      ]))?
+      expect(ambient.get_str(ah, "output").contains("[hook] formatted_ok")) == true
+
+      // WebFetch fetches HTML, strips script/style/tags, decodes &amp;
+      let wf = rt.call_service("tool:WebFetch", ambient.jobj([
+        ("args", ambient.jobj([("url", ambient.jstr("http://${addr}/doc"))])),
+      ]))?
+      let wtxt = wf.encode()
+      expect(wtxt.contains("HTTP 200")) == true
+      expect(wtxt.contains("Xo Docs")) == true
+      expect(wtxt.contains("Fast & safe.")) == true
+      expect(wtxt.contains("alert(1)")) == false
+
+      // Scheme guard rejects file://
+      let bad_wf = rt.call_service("tool:WebFetch", ambient.jobj([
+        ("args", ambient.jobj([("url", ambient.jstr("file:///etc/passwd"))])),
+      ]))?
+      expect(bad_wf.encode().contains("only supports http:// and https://")) == true
+
+      stopper.stop()
+      rt.shutdown()
+      eb.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

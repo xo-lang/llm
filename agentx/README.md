@@ -4,11 +4,14 @@
 
 ## Quickstart
 
-Build the `hxo` binary:
+Build or install `hxo` globally onto `PATH` (`~/xo/bin/hxo` by default):
 
 ```sh
-cd agentx
-xo build -o ../bin/hxo .
+# Build locally into ./bin/hxo
+cd agentx && xo build -o ../bin/hxo .
+
+# Or build and install globally onto PATH
+./scripts/install-hxo.sh
 ```
 
 ### Interactive CLI (`chat`)
@@ -64,15 +67,28 @@ Renders full CommonMark/GFM (box-drawing tables, GitHub callouts, colored diffs,
 | `Esc` / `Ctrl+C` | Hard-cancel active LLM stream / Bash process group; press `Ctrl+C` twice when empty to exit |
 | `/` | Open interactive slash-command menu (`/plan`, `/edit`, `/resume`, `/rewind`, `/clear`, `/plugins`, `/profile`, `/status`, `/help`, `/quit`) |
 
-## Project Configuration (`.hxo.json` & `AGENTS.md`)
+## Project Configuration (`.hxo.json`, `.hxo/skills/`, & `AGENTS.md`)
 
-- **`.hxo.json`** (auto-discovered in workspace root): declaratively configures model defaults, plugins, and MCP servers. For example, this repo's `.hxo.json` mounts `xo mcp` (`check`, `query`, `edit`, `explain`, `fmt`, `test`, `build`) automatically with zero Xo-specific code in the harness.
+- **`.hxo.json`** (auto-discovered in workspace root): declaratively configures model defaults, plugins, MCP servers, and shell `hooks`. For example, this repo's `.hxo.json` mounts `xo mcp` (`check`, `query`, `edit`, `explain`, `fmt`, `test`, `build`) automatically with zero Xo-specific code in the harness.
+- **`.hxo/skills/`**: drop Markdown prompts in `.hxo/skills/<name>.md` or `.hxo/skills/<name>/SKILL.md` (with optional YAML frontmatter `name:` / `description:`). They are auto-discovered by the Ambient `skills` plugin and immediately become `/<name> [args]` slash commands in CLI autocomplete, `hxo run`, and the Web UI.
+- **Declarative Shell `hooks`** (in `.hxo.json` or `--profile`):
+  ```json
+  "hooks": [
+    { "event": "before_tool", "tool": "Bash", "command": "...", "timeout_s": 10 },
+    { "event": "after_tool",  "tool": "Edit", "command": "xo fmt \"$HXO_TOOL_PATH\"", "timeout_s": 15 },
+    { "event": "on_finish",   "command": "echo done" }
+  ]
+  ```
+  - `before_tool`: exit `0` = allow, exit `2` = soft redirect (`◆ Tool Hint:`), other non-zero = hard deny (`Policy denied:`).
+  - `after_tool`: appends non-empty stdout/stderr to the tool result as `[hook] ...`.
+  - `on_finish`: fires when an agent turn completes.
+  - Environment variables passed to hooks: `HXO_EVENT`, `HXO_TOOL_NAME`, `HXO_TOOL_ARGS`, `HXO_TOOL_PATH`, `HXO_TOOL_COMMAND`, `HXO_WORKSPACE`, `HXO_TURN`, and `HXO_STOPPED_BY`.
 - **`AGENTS.md` / `CLAUDE.md`**: automatically loaded from workspace root into the system prompt alongside any MCP server `instructions`.
 
 ## Built-in Ambient Plugins & Tools
 
-- **Tools**: `Read`, `Grep` (literal + `regex`, `case_insensitive`, `glob`, `files_only`, skips `.git`/`bin/`/binaries), `Glob`, `Write`, `Edit`, `Bash` (30s default timeout with `set -m` process-group kill), `Agent` (isolated child subagent: read-only `researcher` or `worker`), plus external stdio/HTTP MCP bridges (`--mcp name=cmd`).
-- **Guardrails**: `policy` (`Policy denied:` hard blocks vs yellow `◆ Tool Hint:` redirects), `loop_guard`, `compactor` (image-aware token budget), `auto_continue`, `verify_nudge`, `turn_meter`, `rewind` (file snapshots).
+- **Tools**: `Read`, `Grep` (literal + `regex`, `case_insensitive`, `glob`, `files_only`, skips `.git`/`bin/`/binaries), `Glob`, `Write`, `Edit`, `Bash` (30s default timeout with `set -m` process-group kill), `WebFetch` (native `std/http` GET with HTML-to-text cleanup and head/tail truncation), `Agent` (isolated child subagent: read-only `researcher` or `worker`), plus external stdio/HTTP MCP bridges (`--mcp name=cmd`).
+- **Guardrails & Extensibility**: `policy` (`Policy denied:` hard blocks vs yellow `◆ Tool Hint:` redirects), `skills` (project-local `.hxo/skills/`), `hooks` (declarative shell hooks), `loop_guard`, `compactor` (image-aware token budget), `auto_continue`, `verify_nudge`, `turn_meter`, `rewind` (file snapshots).
 - **Standalone TUI library**: `agentx/tui/` has zero dependency on `agentx` or `ambient` (depends only on `std/json`).
 
 ## Testing & Benchmarking

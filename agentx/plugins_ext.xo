@@ -1,0 +1,498 @@
+// Extended Ambient plugins for Hxo:
+// - `skills`:         auto-discovers `.hxo/skills/*.md` and registers `/<name>` slash commands
+// - `hooks`:          declarative shell hooks (`before_tool`, `after_tool`, `on_finish`) from `.hxo.json`
+// - `tools.webfetch`: built-in read-only `WebFetch` tool with native HTML-to-text extraction
+use github.com/xo-lang/ambient
+use std/http
+use std/json
+use std/path
+
+// ---------------------------------------------------------------------------
+// 1. Project-local Skills (`.hxo/skills/*.md` and `.hxo/skills/<name>/SKILL.md`)
+// ---------------------------------------------------------------------------
+
+pub struct SkillDef {
+  pub name: Str
+  pub description: Str
+  pub body: Str
+  pub file_path: Str
+}
+
+fn parse_skill_markdown(default_name: Str, raw: Str, file_path: Str) -> SkillDef {
+  let text = raw.replace("\r\n", "\n")
+  let lines = text.split("\n")
+  var name = default_name
+  var desc = ""
+  var body_start = 0
+
+  if !lines.is_empty() && lines[0].trim() == "---" {
+    var j = 1
+    var found_end = false
+    while j < lines.len() {
+      let tr = lines[j].trim()
+      if tr == "---" {
+        found_end = true
+        j = j + 1
+        break
+      }
+      if tr.to_lower().starts_with("name:") {
+        let v = tr[5..tr.len()].trim()
+        if v != "" { name = v }
+      } else if tr.to_lower().starts_with("description:") {
+        let v = tr[12..tr.len()].trim()
+        if v != "" { desc = v }
+      }
+      j = j + 1
+    }
+    if found_end {
+      body_start = j
+    }
+  }
+
+  var body_lines: List[Str] = []
+  var i = body_start
+  while i < lines.len() {
+    let ln = lines[i]
+    if desc == "" {
+      let tr = ln.trim()
+      if tr != "" {
+        var d0 = tr
+        while d0.starts_with("#") { d0 = d0[1..d0.len()].trim() }
+        if d0.len() > 80 { d0 = truncate_head_tail(d0, 80) }
+        desc = d0
+      }
+    }
+    body_lines.push(ln)
+    i = i + 1
+  }
+  if desc == "" { desc = "Run skill /${name}" }
+  let body = body_lines.join("\n").trim()
+  SkillDef{name: name, description: desc, body: body, file_path: file_path}
+}
+
+/// Discover markdown skills from `<workspace>/.hxo/skills/` and `<workspace>/.agentx/skills/`.
+/// Supports both `<name>.md` and `<name>/SKILL.md`. `.hxo/skills` takes priority on duplicate names.
+pub fn discover_workspace_skills(fs: Fs, workspace: Str) -> List[SkillDef] uses fs.read {
+  let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
+  var out: List[SkillDef] = []
+  var seen: Map[Str, Bool] = {}
+  for rel_dir in [".hxo/skills", ".agentx/skills"] {
+    let sdir = path.join(ws, rel_dir)
+    let entries = fs.read_dir(sdir) ?? _ => continue
+    var names: List[Str] = []
+    var is_dirs: Map[Str, Bool] = {}
+    for ent in entries {
+      names.push(ent.name)
+      is_dirs.put(ent.name, ent.is_dir)
+    }
+    for ename in names.sort() {
+      let full = path.join(sdir, ename)
+      if is_dirs.get(ename) ?? false {
+        let smd = path.join(full, "SKILL.md")
+        match fs.read_text(smd) {
+          Ok(raw) => {
+            let sk = parse_skill_markdown(ename, raw, smd)
+            if sk.name != "" && !(seen.get(sk.name) ?? false) {
+              seen.put(sk.name, true)
+              out.push(sk)
+            }
+          }
+          Err(_) => {}
+        }
+      } else if ename.ends_with(".md") && ename.len() > 3 {
+        let stem = ename[0..ename.len() - 3]
+        match fs.read_text(full) {
+          Ok(raw) => {
+            let sk = parse_skill_markdown(stem, raw, full)
+            if sk.name != "" && !(seen.get(sk.name) ?? false) {
+              seen.put(sk.name, true)
+              out.push(sk)
+            }
+          }
+          Err(_) => {}
+        }
+      }
+    }
+  }
+  out
+}
+
+/// Ambient plugin exposing discovered `.hxo/skills/*.md` as `/<name>` slash commands.
+pub fn skills_plugin(skills: List[SkillDef]) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "skills",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      for sk in skills {
+        let _ = ctx.provide("slash:${sk.name}", ambient.jobj([
+          ("name", ambient.jstr("/${sk.name}")),
+          ("description", ambient.jstr("[skill] ${sk.description}")),
+          ("needs_arg", ambient.jbool(false)),
+        ]))
+        let _ = ctx.provide("skill_body:${sk.name}", ambient.jobj([
+          ("name", ambient.jstr(sk.name)),
+          ("description", ambient.jstr(sk.description)),
+          ("body", ambient.jstr(sk.body)),
+        ]))
+      }
+      Ok(())
+    },
+  }
+}
+
+/// If `raw_ln` invokes a mounted `/<skill> [args]` slash command, expand it into
+/// `(skill_name, full_prompt_for_agent)`. Returns `None` for normal prompts or built-in commands.
+pub fn expand_skill_command(rt: ambient.Ambient, raw_ln: Str) -> (Str, Str)? uses sync {
+  let tr = raw_ln.trim()
+  if !tr.starts_with("/") || tr.len() < 2 {
+    return None
+  }
+  let (cmd, rest) = match tr.find(" ") {
+    Some(sp) => (tr[1..sp].trim(), tr[sp + 1..tr.len()].trim())
+    None => (tr[1..tr.len()].trim(), "")
+  }
+  if cmd == "" { return None }
+  match rt.get_service("skill_body:${cmd}") {
+    Some(v) => {
+      let body = ambient.get_str(v, "body")
+      if body == "" { return None }
+      let prompt = if rest != "" {
+        "[Skill /${cmd}]\n${body}\n\nUser request:\n${rest}"
+      } else {
+        "[Skill /${cmd}]\n${body}"
+      }
+      Some((cmd, prompt))
+    }
+    None => None
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Declarative Shell Hooks + WebFetch Bridge Actor
+// ---------------------------------------------------------------------------
+
+pub struct HookRule {
+  pub event: Str          // "before_tool", "after_tool", "on_finish"
+  pub tool: Str = "*"     // tool name or "*"
+  pub command: Str
+  pub timeout_s: Int = 15
+}
+
+pub enum ExtOp {
+  RunHook(cmd: Str, workdir: Str, timeout_s: Int, env_pairs: List[(Str, Str)], reply: Chan[(Int, Str)])
+  WebFetch(args: json.Value, reply: Chan[Str])
+  Stop
+}
+
+pub struct ExtBridge {
+  pub ch: Chan[ExtOp]
+}
+
+pub fn new_ext_bridge() -> ExtBridge {
+  ExtBridge{ch: Chan.new(32)}
+}
+
+pub fn (eb: ExtBridge) stop() uses sync {
+  eb.ch.send(ExtOp.Stop)
+}
+
+pub fn (eb: ExtBridge) run_hook(
+  cmd: Str,
+  workdir: Str,
+  timeout_s: Int,
+  env_pairs: List[(Str, Str)],
+) -> (Int, Str) uses sync {
+  let rch: Chan[(Int, Str)] = Chan.new(1)
+  eb.ch.send(ExtOp.RunHook(cmd: cmd, workdir: workdir, timeout_s: timeout_s, env_pairs: env_pairs, reply: rch))
+  match rch.recv() {
+    Some(res) => res
+    None => (1, "hook bridge closed")
+  }
+}
+
+pub fn (eb: ExtBridge) exec_webfetch(inp: json.Value) -> json.Value ! Str uses sync {
+  let args = inp.get("args") ?? ambient.jobj([])
+  let rch: Chan[Str] = Chan.new(1)
+  eb.ch.send(ExtOp.WebFetch(args: args, reply: rch))
+  match rch.recv() {
+    Some(txt) => Ok(ambient.jstr(txt))
+    None => Err("webfetch bridge closed")
+  }
+}
+
+fn find_tag_ci(s_lo: Str, needle: Str, start: Int) -> Int? {
+  if start >= s_lo.len() { return None }
+  match s_lo[start..s_lo.len()].find(needle) {
+    Some(off) => Some(start + off)
+    None => None
+  }
+}
+
+fn strip_html_blocks(raw: Str, tag: Str) -> Str {
+  var cur = raw
+  let open_tag = "<${tag}"
+  let close_tag = "</${tag}>"
+  while true {
+    let lo = cur.to_lower()
+    match lo.find(open_tag) {
+      Some(p1) => {
+        match find_tag_ci(lo, close_tag, p1 + open_tag.len()) {
+          Some(p2) => {
+            cur = cur[0..p1] + " " + cur[p2 + close_tag.len()..cur.len()]
+          }
+          None => break
+        }
+      }
+      None => break
+    }
+  }
+  cur
+}
+
+/// Convert HTML into clean, compact readable text (UTF-8 safe).
+pub fn strip_html_to_text(raw: Str) -> Str {
+  var s = strip_html_blocks(raw, "script")
+  s = strip_html_blocks(s, "style")
+  s = strip_html_blocks(s, "noscript")
+  let bs = s.bytes()
+  let n = bs.len()
+  var out = StrBuilder.new()
+  var i = 0
+  var chunk = 0
+  while i < n {
+    if Int(bs[i]) == 60 {
+      if i > chunk { out.write(s[chunk..i]) }
+      var j = i + 1
+      while j < n && Int(bs[j]) != 62 { j = j + 1 }
+      if j < n {
+        let tag_raw = s[i + 1..j].trim().to_lower()
+        let is_brk = tag_raw.starts_with("br") || tag_raw.starts_with("/p") || tag_raw.starts_with("/div") || tag_raw.starts_with("/li") || tag_raw.starts_with("/h") || tag_raw.starts_with("/tr") || tag_raw.starts_with("p ") || tag_raw == "p" || tag_raw.starts_with("li")
+        if is_brk { out.write("\n") }
+        i = j + 1
+        chunk = i
+        continue
+      }
+    }
+    i = i + 1
+  }
+  if i > chunk { out.write(s[chunk..i]) }
+  var txt = out.freeze()
+  txt = txt.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
+  var clean_lines: List[Str] = []
+  var prev_blank = true
+  for ln in txt.replace("\r\n", "\n").split("\n") {
+    let tr = ln.trim()
+    if tr == "" {
+      if !prev_blank {
+        clean_lines.push("")
+        prev_blank = true
+      }
+    } else {
+      clean_lines.push(tr)
+      prev_blank = false
+    }
+  }
+  clean_lines.join("\n").trim()
+}
+
+fn header_ci_ext(headers: Map[Str, Str], key: Str) -> Str {
+  let k_lo = key.to_lower()
+  for (hk, hv) in headers {
+    if hk.to_lower() == k_lo { return hv }
+  }
+  ""
+}
+
+fn exec_web_fetch_now(net: Net, args: json.Value) -> Str uses net.dial {
+  let url = ambient.get_str(args, "url").trim()
+  if url == "" {
+    return "error: WebFetch requires a non-empty 'url'"
+  }
+  if !url.starts_with("http://") && !url.starts_with("https://") {
+    return "error: WebFetch only supports http:// and https:// URLs"
+  }
+  let req_max = ambient.get_int(args, "max_bytes", 24576)
+  let max_b = if req_max < 1024 { 1024 } else if req_max > 65536 { 65536 } else { req_max }
+  let c = http.client(net, 20s)
+  let req = http.new_request("GET", url, {"User-Agent": "hxo/0.1", "Accept": "text/markdown, text/plain, text/html, application/json;q=0.9"}, b"")
+  let resp = match c.send(req) {
+    Ok(r) => r
+    Err(e) => return "error: WebFetch ${url}: ${e}"
+  }
+  let ct = header_ci_ext(resp.headers, "content-type").to_lower()
+  let raw = resp.body.to_str_lossy()
+  let trimmed = raw.trim()
+  let is_html = ct.contains("text/html") || trimmed.to_lower().starts_with("<!doctype") || trimmed.to_lower().starts_with("<html")
+  let body = if is_html { strip_html_to_text(raw) } else { trimmed }
+  "HTTP ${resp.status} ${url}\n\n${truncate_head_tail(body, max_b)}"
+}
+
+fn exec_hook_now(os: Os, cmd_s: Str, workdir: Str, timeout_s: Int, env_pairs: List[(Str, Str)]) -> (Int, Str) uses (fs.read, proc) {
+  let t = if timeout_s < 1 { 1 } else if timeout_s > 60 { 60 } else { timeout_s }
+  let run_dir = if workdir.trim() != "" { canonicalize_path(os.fs, workdir) } else { "." }
+  let wrapped = "set -m\n( ${cmd_s} ) &\nP=$!\n( sleep ${t}; kill -9 -$P 2>/dev/null; pkill -9 -P $P 2>/dev/null; kill -9 $P 2>/dev/null ) </dev/null >/dev/null 2>&1 &\nW=$!\nwait $P\nRC=$?\npkill -P $W 2>/dev/null || true\nkill $W 2>/dev/null || true\nexit $RC"
+  var cmd = os.proc.cmd("sh", ["-c", wrapped]).dir(run_dir)
+  for (k, v) in env_pairs {
+    cmd = cmd.set_env(k, v)
+  }
+  match cmd.output() {
+    Ok(out) => {
+      let body = (out.stdout.to_str_lossy() + out.stderr.to_str_lossy()).trim()
+      (out.code, truncate_head_tail(body, 4096))
+    }
+    Err(e) => (1, "hook exec failed: ${e}")
+  }
+}
+
+/// Actor loop owning proc + net.dial effects for declarative hooks and `WebFetch`.
+pub fn run_ext_bridge(os: Os, eb: ExtBridge) uses (clock, fs.read, net.dial, proc, sync) {
+  while true {
+    match eb.ch.recv() {
+      Some(ExtOp.RunHook(cmd: cmd, workdir: wd, timeout_s: ts, env_pairs: env_p, reply: rch)) => {
+        let res = exec_hook_now(os, cmd, wd, ts, env_p)
+        rch.send(res)
+      }
+      Some(ExtOp.WebFetch(args: args, reply: rch)) => {
+        let txt = exec_web_fetch_now(os.net, args)
+        rch.send(txt)
+      }
+      Some(ExtOp.Stop) | None => break
+    }
+  }
+}
+
+fn hook_matches_tool(rule_tool: Str, tool: Str) -> Bool {
+  let rt = rule_tool.trim()
+  rt == "" || rt == "*" || rt == tool
+}
+
+/// Ambient plugin running declarative shell hooks (`before_tool`, `after_tool`, `on_finish`).
+pub fn hooks_plugin(eb: ExtBridge, rules: List[HookRule], workspace: Str) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "hooks",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      var pre: List[HookRule] = []
+      var post: List[HookRule] = []
+      var fin: List[HookRule] = []
+      for r in rules {
+        let ev = r.event.trim().to_lower()
+        if ev == "before_tool" {
+          pre.push(r)
+        } else if ev == "after_tool" {
+          post.push(r)
+        } else if ev == "on_finish" || ev == "turn_finished" {
+          fin.push(r)
+        }
+      }
+      if !pre.is_empty() {
+        let _ = ctx.intercept("before_tool", 15, fn(v: json.Value) -> json.Value ! Str uses sync {
+          if ambient.get_str(v, "decision") == "deny" { return Ok(v) }
+          let sid = ambient.get_str(v, "session_id")
+          let tool = ambient.get_str(v, "tool")
+          let inp = v.get("input") ?? ambient.jobj([])
+          let fp = ambient.get_str(inp, "file_path")
+          for r in pre {
+            if !hook_matches_tool(r.tool, tool) { continue }
+            let env_p = [
+              ("HXO_EVENT", "before_tool"),
+              ("HXO_SESSION_ID", sid),
+              ("HXO_TOOL", tool),
+              ("HXO_WORKSPACE", workspace),
+              ("HXO_FILE_PATH", fp),
+              ("HXO_INPUT_JSON", inp.encode()),
+            ]
+            let (code, msg) = eb.run_hook(r.command, workspace, r.timeout_s, env_p)
+            if code != 0 {
+              let dec = if code == 2 { "redirect" } else { "deny" }
+              let pcls = if code == 2 { "tool_hint" } else { "forbidden" }
+              let reason = if msg != "" { msg } else { "blocked by before_tool hook (exit ${code})" }
+              return Ok(ambient.jobj([
+                ("session_id", ambient.jstr(sid)),
+                ("tool", ambient.jstr(tool)),
+                ("input", inp),
+                ("decision", ambient.jstr(dec)),
+                ("policy_class", ambient.jstr(pcls)),
+                ("reason", ambient.jstr(reason)),
+              ]))
+            }
+          }
+          Ok(v)
+        })
+      }
+      if !post.is_empty() {
+        let _ = ctx.intercept("after_tool", 25, fn(v: json.Value) -> json.Value ! Str uses sync {
+          let sid = ambient.get_str(v, "session_id")
+          let tool = ambient.get_str(v, "tool")
+          let inp = v.get("input") ?? ambient.jobj([])
+          var out_s = ambient.get_str(v, "output")
+          let is_err = ambient.get_bool(v, "is_error", false)
+          let fp = ambient.get_str(inp, "file_path")
+          for r in post {
+            if !hook_matches_tool(r.tool, tool) { continue }
+            let env_p = [
+              ("HXO_EVENT", "after_tool"),
+              ("HXO_SESSION_ID", sid),
+              ("HXO_TOOL", tool),
+              ("HXO_WORKSPACE", workspace),
+              ("HXO_FILE_PATH", fp),
+              ("HXO_IS_ERROR", if is_err { "true" } else { "false" }),
+              ("HXO_INPUT_JSON", inp.encode()),
+            ]
+            let (code, msg) = eb.run_hook(r.command, workspace, r.timeout_s, env_p)
+            if msg != "" {
+              let tag = if code == 0 { "hook" } else { "hook exit ${code}" }
+              out_s = "${out_s}\n[${tag}] ${msg}"
+            }
+          }
+          Ok(ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("tool", ambient.jstr(tool)),
+            ("input", inp),
+            ("output", ambient.jstr(out_s)),
+            ("is_error", ambient.jbool(is_err)),
+            ("abort", ambient.jbool(ambient.get_bool(v, "abort", false))),
+            ("abort_reason", ambient.jstr(ambient.get_str(v, "abort_reason"))),
+          ]))
+        })
+      }
+      if !fin.is_empty() {
+        let _ = ctx.on("turn_finished", fn(v: json.Value) {
+          let sid = ambient.get_str(v, "session_id")
+          let stopped = ambient.get_str(v, "stopped_by")
+          for r in fin {
+            let env_p = [
+              ("HXO_EVENT", "on_finish"),
+              ("HXO_SESSION_ID", sid),
+              ("HXO_STOPPED_BY", stopped),
+              ("HXO_WORKSPACE", workspace),
+            ]
+            let _ = eb.run_hook(r.command, workspace, r.timeout_s, env_p)
+          }
+        })
+      }
+      Ok(())
+    },
+  }
+}
+
+/// Ambient plugin providing the built-in read-only `WebFetch` tool.
+pub fn webfetch_plugin(eb: ExtBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "tools.webfetch",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_tool(ctx, ToolDef{
+        name: "WebFetch",
+        description: "Fetch a public http:// or https:// URL and return readable text (HTML tags stripped cleanly, JSON/Markdown preserved).",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("url", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("max_bytes", ambient.jobj([("type", ambient.jstr("integer"))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("url")])),
+        ]),
+        read_only: true,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { eb.exec_webfetch(inp) })
+      Ok(())
+    },
+  }
+}
