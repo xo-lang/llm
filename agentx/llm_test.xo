@@ -340,3 +340,72 @@ test "build_user_content encodes multimodal images and messages_char_len weights
   }
   expect(messages_char_len([big_img_msg]) < 10000) == true
 }
+
+test "OpenAI Chat SSE streaming handles reasoning, tool_calls, usage, and export_session_markdown" uses (clock, fs, net.dial, net.listen, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    var r = http.router()
+    r.handle("POST /v1/chat/completions", fn(_req: http.Request) -> http.Response ! Str {
+      Ok(http.stream(200, fn(w) -> () ! IoErr {
+        w.set_header("Content-Type", "text/event-stream")
+        let _ = w.write("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan \"}}]}\n\n".bytes())?
+        let _ = w.write("data: {\"choices\":[{\"delta\":{\"content\":\"Checking file.\"}}]}\n\n".bytes())?
+        let _ = w.write("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_oa1\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"file_path\\\":\"}}]}}]}\n\n".bytes())?
+        let _ = w.write("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.xo\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n".bytes())?
+        let _ = w.write("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":9}}\n\n".bytes())?
+        let _ = w.write("data: [DONE]\n\n".bytes())?
+        Ok(())
+      }))
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock oa sse") })
+      let cfg = AgentxConfig{llm_url: "http://${addr}/v1", api_format: "openai", model: "qwen4", stream: true}
+      let saw_think = Atomic.new(false)
+      let saw_tool_json = Atomic.new(false)
+      let reply = call_llm(o.net, cfg, "SYS", "", [ChatMsg{role: "user", content: ambient.jstr("hi")}], sample_tools(), 42, fn(dk: Str, dv: Str) {
+        if dk == "thinking" && dv != "" { saw_think.set(true) }
+        if dk == "tool_json" && dv != "" { saw_tool_json.set(true) }
+      })?
+      expect(saw_think.get()) == true
+      expect(saw_tool_json.get()) == true
+      expect(reply.thinking) == "plan"
+      expect(reply.text) == "Checking file."
+      expect(reply.calls.len()) == 1
+      expect(reply.calls[0].name) == "Read"
+      expect(reply.input_tokens) == 14
+      expect(reply.output_tokens) == 9
+      expect(reply.stop_reason) == "tool_use"
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+
+  // Verify export_session_markdown + list_saved_sessions + delete_session
+  let tmp = "/tmp/hxo_exp_sess_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup exp sess") }
+  let st = new_session_store(tmp)
+  var s = st.create_session(os.clock, tmp, "edit")
+  s.messages.push(ChatMsg{role: "user", content: ambient.jlist([
+    ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Inspect code"))]),
+    ambient.jobj([("type", ambient.jstr("image"))]),
+  ])})
+  s.messages.push(ChatMsg{role: "assistant", content: ambient.jlist([
+    ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Looks good."))]),
+    ambient.jobj([("type", ambient.jstr("tool_use")), ("name", ambient.jstr("Read"))]),
+  ])})
+  let _ = st.save_session_preserving_live(s.id, s)
+  let _ = st.persist_session_file(os.fs, s.id)?
+  let md = export_session_markdown(s)
+  expect(md.contains("Inspect code")) == true
+  expect(md.contains("[Image attachment]")) == true
+  expect(md.contains("Looks good.")) == true
+  expect(md.contains("Tool call: `Read`")) == true
+  let saved = list_saved_sessions(os.fs, tmp, 10)
+  expect(saved.len()) == 1
+  expect(saved[0].id) == s.id
+  expect(st.delete_session(os.fs, s.id)) == true
+}

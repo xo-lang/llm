@@ -19,7 +19,8 @@ step vulkan-lib sh "$LLM/engine/vulkan/build.sh"
 for d in engine/metal engine/mlx engine/vulkan engine/inkref engine/tokcheck serve/proxy agent train; do
   step "build $d" bash -c "cd '$LLM/$d' && '$XO' build -o '$LLM/bin/$(basename "$d")' ."
 done
-for d in engine/chat serve agent train; do
+step "build agentx" bash -c "cd '$LLM/agentx' && '$XO' build -o '$LLM/bin/hxo' ."
+for d in engine/chat serve agent agentx train; do
   step "test $d" bash -c "cd '$LLM/$d' && '$XO' test ./..."
 done
 step "check all" bash -c "cd '$LLM' && '$XO' check ./..."
