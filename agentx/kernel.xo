@@ -137,7 +137,8 @@ pub fn build_user_content(fs: Fs, prompt: Str, image_paths: List[Str]) -> json.V
 }
 
 /// Invoke `call_llm` inside a cancellable child scope watched by `cancel_flag`
-/// so pressing Ctrl-C / Esc / Stop aborts in-flight HTTP & SSE reads immediately.
+/// and a hard `cfg.llm_timeout_s` deadline so pressing Ctrl-C / Esc / Stop or
+/// hitting a wedged upstream socket aborts immediately.
 fn call_llm_cancellable(
   os: Os,
   st: SessionStore,
@@ -155,12 +156,20 @@ fn call_llm_cancellable(
   if cancel_flag.get() {
     return Err("canceled")
   }
+  let timeout_s = if cfg.llm_timeout_s > 0 { cfg.llm_timeout_s } else { 180 }
+  let deadline_ms = os.clock.now().unix_millis() + timeout_s * 1000
   let res_box: Mutex[Result[LlmReply, Str]] = Mutex.new(Err("canceled"))
   let done = Atomic.new(false)
+  let timed_out = Atomic.new(false)
   scope lsc {
     lsc.spawn(fn() uses (clock, sync) {
       while !done.get() {
         if cancel_flag.get() {
+          lsc.cancel()
+          break
+        }
+        if os.clock.now().unix_millis() >= deadline_ms {
+          timed_out.set(true)
           lsc.cancel()
           break
         }
@@ -179,6 +188,9 @@ fn call_llm_cancellable(
   }
   if cancel_flag.get() {
     return Err("canceled")
+  }
+  if timed_out.get() {
+    return Err("LLM request timed out after ${timeout_s}s")
   }
   let out_r: Result[LlmReply, Str] = res_box.with(fn(v: Result[LlmReply, Str]) -> Result[LlmReply, Str] { v })
   out_r

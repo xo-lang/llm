@@ -321,3 +321,59 @@ test "Ambient MCP stdio bridge mounts external MCP tools and cleans up on dispos
     expect(active_tool_defs(rt).len()) == 0
   }
 }
+
+test "policy blocks recursive Bash grep/find, Bash kills full pipeline on timeout, and Grep skips binaries" uses (clock, fs, proc) {
+  // 1. Recursive Bash search classifier + Ambient policy plugin
+  expect(is_unbounded_recursive_bash_search("grep -ril \"mermaid\" --include=\"*\" . | grep -v \".git/\" | head -50")) == true
+  expect(is_unbounded_recursive_bash_search("find . -name \"*.xo\"")) == true
+  expect(is_unbounded_recursive_bash_search("git grep \"mermaid\"")) == false
+  expect(is_unbounded_recursive_bash_search("git log --oneline | grep fix | head -10")) == false
+  expect(is_unbounded_recursive_bash_search("find . -maxdepth 1 -type f")) == false
+
+  let rt = ambient.new_ambient({})
+  let _ = rt.mount(policy_plugin())?
+  let p_deny = rt.run_pipeline("before_tool", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("tool", ambient.jstr("Bash")),
+    ("input", ambient.jobj([("command", ambient.jstr("grep -rn mermaid ."))])),
+    ("decision", ambient.jstr("allow")),
+  ]))?
+  expect(ambient.get_str(p_deny, "decision")) == "deny"
+  expect(ambient.get_str(p_deny, "reason").contains("Grep/Glob")) == true
+
+  let p_ok = rt.run_pipeline("before_tool", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("tool", ambient.jstr("Bash")),
+    ("input", ambient.jobj([("command", ambient.jstr("git grep mermaid"))])),
+    ("decision", ambient.jstr("allow")),
+  ]))?
+  expect(ambient.get_str(p_ok, "decision")) == "allow"
+
+  // 2. Real piped Bash timeout kills BOTH `sleep 30` and `cat` in ~1s (no pipe hang!).
+  let ws = "/tmp/hxo_timeout_test_${os.clock.now().unix_millis()}"
+  let _ = os.fs.create_dir_all("${ws}/bin").ignore_err("mkdir bin")
+  let _ = os.fs.create_dir_all("${ws}/src").ignore_err("mkdir src")
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup timeout test") }
+
+  let rc_t = testing.run_main(fn(o: Os) -> () ! Error {
+    let t0 = o.clock.now().unix_millis()
+    let bout = exec_bash_cmd(o, ws, ambient.jobj([
+      ("command", ambient.jstr("sleep 30 | cat")),
+      ("timeout", ambient.jint(1)),
+    ]), 30, 8192)
+    let elapsed = o.clock.now().unix_millis() - t0
+    expect(elapsed < 5000) == true
+    expect(bout.contains("timed out after 1s")) == true
+    Ok(())
+  }, os)
+  expect(rc_t) == 0
+
+  // 3. Built-in Grep skips `bin/` and binary files with NUL bytes, finding only `src/ok.xo`.
+  let _ = os.fs.write("${ws}/bin/ignored.xo", "needle".bytes()).ignore_err("write bin")
+  let _ = os.fs.write("${ws}/src/blob.dat", b"\x00\x01needle\x00").ignore_err("write blob")
+  let _ = os.fs.write("${ws}/src/ok.xo", "let x = \"needle\"\n".bytes()).ignore_err("write ok")
+  let gout = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("needle"))]), 8192)
+  expect(gout.contains("src/ok.xo:1:")) == true
+  expect(gout.contains("bin/ignored.xo")) == false
+  expect(gout.contains("blob.dat")) == false
+}
