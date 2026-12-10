@@ -14,9 +14,11 @@ use std/path
 fn usage(os: Os) uses stdio {
   os.stdio.println("hxo: Ambient-native composable coding agent harness")
   os.stdio.println("Usage:")
-  os.stdio.println("  hxo [chat] [--workspace DIR] [--profile FILE] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
+  os.stdio.println("  hxo [chat] [--workspace DIR] [--profile FILE] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--watch] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  hxo run [--workspace DIR] [--profile FILE] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
   os.stdio.println("  hxo daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD]")
+  os.stdio.println("  hxo init [--provider subconscious|anthropic|openai|local] [--global|--project] [--model MODEL] [--llm URL] [--mode ask|edit|plan] [--force]")
+  os.stdio.println("  hxo trace [ID|NAME] [--workspace DIR] [--jsonl] [--export FILE.jsonl]")
   os.stdio.println("  hxo plugins [--workspace DIR] [--profile FILE] [--mode ask|edit|plan] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  hxo sessions [--workspace DIR]")
   os.stdio.println("  hxo render <file.md>")
@@ -78,6 +80,7 @@ struct CliParsed {
   set_repeat: Bool = false
   no_tui: Bool = false
   json_out: Bool = false
+  watch_inbox: Bool = false
 }
 
 fn parse_cli_flags(args: List[Str]) -> CliParsed {
@@ -163,6 +166,9 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
       i = i + 1
     } else if a == "--json" {
       p.json_out = true
+      i = i + 1
+    } else if a == "--watch" {
+      p.watch_inbox = true
       i = i + 1
     } else if a == "--plugin" {
       match parse_cli_plugin_spec(flag_val(args, i), p.cfg.workspace) {
@@ -966,6 +972,7 @@ fn run_chat_tui(
   cfg: AgentxConfig,
   init_prompt: Str,
   interactive_ap: Bool,
+  init_watch: Bool = false,
 ) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
   let (rows, cols) = tui.detect_term_size(os)
   let init_mode = rt.get_label("mode") ?? "edit"
@@ -986,6 +993,8 @@ fn run_chat_tui(
   let msg_seq = Atomic.new(0)
   let busy = Atomic.new(false)
   let canceling = Atomic.new(false)
+  let watch_auto = Atomic.new(init_watch)
+  let tui_alive = Atomic.new(true)
   let pending_ap: Mutex[(Str, Str)?] = Mutex.new(None)
   if init_prompt != "" {
     scr.println(os.stdio, pal0, "")
@@ -995,6 +1004,30 @@ fn run_chat_tui(
   }
 
   scope sc {
+    // Live idle inbox watcher: prints incoming peer messages immediately while
+    // idle at the prompt, and auto-wakes the agent when `/watch on` is enabled.
+    sc.spawn(fn() {
+      while tui_alive.get() {
+        os.clock.sleep(250ms)
+        if !tui_alive.get() || busy.get() { continue }
+        let cur_sid = read_active_sid(active_sid)
+        let incoming = drain_all_agent_messages(os.fs, st, cur_sid)
+        if incoming.is_empty() { continue }
+        let p_in = active_cli_palette(rt)
+        for am in incoming {
+          let who = if am.from_name != "" { "${am.from_name} (${am.from_id})" } else { am.from_id }
+          scr.print_gutter(os.stdio, p_in, "${p_in.accent}✉${p_in.reset} ", "  ", 2, 2, "${p_in.bold}${who}:${p_in.reset} ${am.body}")
+        }
+        let formatted = format_agent_messages_for_prompt(incoming)
+        if watch_auto.get() {
+          let _ = prompt_ch.send(tui.SubmittedPrompt{display: "", expanded: formatted})
+        } else {
+          st.append_received_messages(cur_sid, formatted)
+          let _ = st.persist_session_file(os.fs, cur_sid).ignore_err("persist idle peer msg")
+        }
+      }
+    })
+
     // Worker task executes queued prompts & slash commands while streaming formatted Markdown above.
     sc.spawn(fn() {
       while true {
@@ -1166,6 +1199,20 @@ fn run_chat_tui(
             }
             Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[rewind] failed: ${e}${pal.reset}")
           }
+          continue
+        }
+        if raw_ln == "/watch" || raw_ln.starts_with("/watch ") {
+          let arg = if raw_ln == "/watch" { "" } else { raw_ln["/watch ".len()..raw_ln.len()].trim().to_lower() }
+          let next_w = if arg == "on" || arg == "true" {
+            true
+          } else if arg == "off" || arg == "false" {
+            false
+          } else {
+            !watch_auto.get()
+          }
+          watch_auto.set(next_w)
+          let stxt = if next_w { "ON (auto-replies to incoming peer messages)" } else { "OFF (displays incoming peer messages without auto-running)" }
+          scr.print_gutter(os.stdio, pal, "${pal.ok}✉${pal.reset} ", "  ", 2, 2, "Peer inbox watch: ${pal.bold}${stxt}${pal.reset}")
           continue
         }
         if raw_ln == "/status" {
@@ -1546,6 +1593,7 @@ fn run_chat_tui(
       }
       if should_quit { break }
     }
+    tui_alive.set(false)
     let exit_sid = read_active_sid(active_sid)
     let _ = st.cancel_session(exit_sid)
     prompt_ch.close()
@@ -1604,7 +1652,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
 
     let init_prompt = rest.join(" ").trim()
     if will_tui {
-      let tui_rc = run_chat_tui(os, rt, st, ctrl, sid, cfg, init_prompt, interactive_ap)
+      let tui_rc = run_chat_tui(os, rt, st, ctrl, sid, cfg, init_prompt, interactive_ap, cli.watch_inbox)
       if tui_rc >= 0 {
         return tui_rc
       }
@@ -1911,6 +1959,242 @@ fn cmd_render(os: Os, args: List[Str]) -> Int uses (fs.read, proc, stdio) {
   0
 }
 
+/// Build a starter `.hxo.json` / `~/.hxo/config.json` document for a named provider preset.
+pub fn build_init_config_json(
+  provider: Str,
+  model_ovr: Str = "",
+  llm_ovr: Str = "",
+  mode_ovr: Str = "",
+) -> (Str, Str) ! Str {
+  let p = provider.trim().to_lower()
+  var llm_url = ""
+  var api_fmt = ""
+  var model = ""
+  var max_tok = 16384
+  var budget_tok = 180000
+  var stateful = false
+  var key_hint = ""
+  if p == "subconscious" || p == "deepseek" || p == "1" {
+    llm_url = "https://api.subconscious.dev/v1"
+    api_fmt = "responses"
+    model = "subconscious/deepseek-v4.1-flash-marathon"
+    max_tok = 32768
+    budget_tok = 2000000
+    stateful = true
+    key_hint = "export SUBCONSCIOUS_API_KEY=..."
+  } else if p == "anthropic" || p == "claude" || p == "2" {
+    llm_url = "https://api.anthropic.com/v1"
+    api_fmt = "anthropic"
+    model = "claude-sonnet-4-6"
+    max_tok = 16384
+    budget_tok = 180000
+    key_hint = "export ANTHROPIC_API_KEY=..."
+  } else if p == "openai" || p == "gpt" || p == "3" {
+    llm_url = "https://api.openai.com/v1"
+    api_fmt = "responses"
+    model = "gpt-4.1"
+    max_tok = 16384
+    budget_tok = 180000
+    stateful = true
+    key_hint = "export OPENAI_API_KEY=..."
+  } else if p == "local" || p == "qwen" || p == "qwen4" || p == "ollama" || p == "4" {
+    llm_url = "http://127.0.0.1:18789/v1"
+    api_fmt = "anthropic"
+    model = "qwen4"
+    max_tok = 8192
+    budget_tok = 44000
+    key_hint = "(no API key needed for local inference server)"
+  } else {
+    return Err("unknown provider '${provider}' (choose: subconscious, anthropic, openai, local)")
+  }
+  if model_ovr.trim() != "" { model = model_ovr.trim() }
+  if llm_ovr.trim() != "" { llm_url = llm_ovr.trim() }
+  let mode = if mode_ovr == "ask" || mode_ovr == "plan" || mode_ovr == "edit" { mode_ovr } else { "edit" }
+  let stateful_line = if stateful { "\n  \"responses_stateful\": true," } else { "" }
+  let raw = "{\n  \"llm_url\": \"${llm_url}\",\n  \"api\": \"${api_fmt}\",\n  \"model\": \"${model}\",\n  \"mode\": \"${mode}\",${stateful_line}\n  \"max_tokens\": ${max_tok},\n  \"compact_budget_tokens\": ${budget_tok},\n  \"stream\": true,\n  \"permissions\": {\n    \"allow\": [\n      \"Bash(git status*)\",\n      \"Bash(git diff*)\"\n    ],\n    \"deny\": [\n      \"Bash(rm -rf /*)\"\n    ]\n  }\n}\n"
+  Ok((raw, key_hint))
+}
+
+fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, stdio) {
+  var provider = ""
+  var is_project = false
+  var workspace = "."
+  var model_ovr = ""
+  var llm_ovr = ""
+  var mode_ovr = ""
+  var force = false
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--provider" || a == "-p" {
+      provider = flag_val(args, i)
+      i = i + 2
+    } else if a == "--project" || a == "--local" {
+      is_project = true
+      i = i + 1
+    } else if a == "--global" {
+      is_project = false
+      i = i + 1
+    } else if a == "--workspace" {
+      workspace = flag_val(args, i)
+      is_project = true
+      i = i + 2
+    } else if a == "--model" {
+      model_ovr = flag_val(args, i)
+      i = i + 2
+    } else if a == "--llm" {
+      llm_ovr = flag_val(args, i)
+      i = i + 2
+    } else if a == "--mode" {
+      mode_ovr = flag_val(args, i)
+      i = i + 2
+    } else if a == "--force" || a == "-f" {
+      force = true
+      i = i + 1
+    } else if !a.starts_with("-") && provider == "" {
+      provider = a
+      i = i + 1
+    } else {
+      i = i + 1
+    }
+  }
+  if provider == "" {
+    if os.stdio.stdin_is_tty() {
+      os.stdio.println("Select a default provider for hxo:")
+      os.stdio.println("  1) subconscious (DeepSeek v4.1 Flash Marathon via Responses API)")
+      os.stdio.println("  2) anthropic    (Claude Sonnet 4.6 via Messages API)")
+      os.stdio.println("  3) openai       (GPT-4.1 via Responses API)")
+      os.stdio.println("  4) local        (Local Qwen4 / Ollama server on 127.0.0.1:18789)")
+      os.stdio.print("Choice [1]: ")
+      let raw_choice = match (os.stdio.read_line() ?? _ => None) {
+        Some(s) => s.trim()
+        None => "1"
+      }
+      provider = if raw_choice == "" { "subconscious" } else { raw_choice }
+    } else {
+      provider = "local"
+    }
+  }
+  let (cfg_json, key_hint) = match build_init_config_json(provider, model_ovr, llm_ovr, mode_ovr) {
+    Ok(r) => r
+    Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
+  }
+  let target_path = if is_project {
+    path.join(workspace, ".hxo.json")
+  } else {
+    let home = (os.env.get("HOME") ?? "").trim()
+    if home == "" {
+      os.stdio.eprintln("error: HOME is not set; pass --project to write ./.hxo.json")
+      return 1
+    }
+    path.join(path.join(home, ".hxo"), "config.json")
+  }
+  if !force {
+    match os.fs.read_text(target_path) {
+      Ok(_) => {
+        os.stdio.eprintln("error: ${target_path} already exists (pass --force to overwrite)")
+        return 1
+      }
+      Err(_) => {}
+    }
+  }
+  let parent = path.dir(target_path)
+  if parent != "" && parent != "." {
+    let _ = os.fs.create_dir_all(parent).ignore_err("mkdir init config parent")
+  }
+  match os.fs.write(target_path, cfg_json.bytes()) {
+    Ok(_) => {}
+    Err(e) => { os.stdio.eprintln("error: write ${target_path}: ${e}"); return 1 }
+  }
+  os.stdio.println("Wrote ${target_path}")
+  os.stdio.println("  API key: ${key_hint}")
+  os.stdio.println("  Next:    hxo")
+  0
+}
+
+fn cmd_trace(os: Os, args: List[Str]) -> Int uses (fs, stdio) {
+  var workspace = "."
+  var state_dir = ""
+  var jsonl = false
+  var export_path = ""
+  var target = ""
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--workspace" {
+      workspace = flag_val(args, i)
+      i = i + 2
+    } else if a == "--state" {
+      state_dir = flag_val(args, i)
+      i = i + 2
+    } else if a == "--jsonl" || a == "--json" {
+      jsonl = true
+      i = i + 1
+    } else if a == "--export" {
+      export_path = flag_val(args, i)
+      i = i + 2
+    } else if !a.starts_with("-") && target == "" {
+      target = a
+      i = i + 1
+    } else {
+      i = i + 1
+    }
+  }
+  if state_dir == "" {
+    state_dir = path.join(workspace, ".xo-agentx")
+  }
+  let is_tty = os.stdio.stdout_is_tty()
+  let pal = tui.CliPalette{
+    ansi: is_tty,
+    accent: if is_tty { "\x1b[38;2;217;119;87m" } else { "" },
+    bold: if is_tty { "\x1b[1m" } else { "" },
+    muted: if is_tty { "\x1b[38;2;158;150;139m" } else { "" },
+    ok: if is_tty { "\x1b[38;2;107;191;138m" } else { "" },
+    warn: if is_tty { "\x1b[38;2;224;169;82m" } else { "" },
+    err: if is_tty { "\x1b[38;2;224;108;101m" } else { "" },
+    reset: if is_tty { "\x1b[0m" } else { "" },
+  }
+  if target == "" {
+    let traces = list_session_traces(os.fs, state_dir, 20)
+    if traces.is_empty() {
+      os.stdio.println("No session traces found in ${state_dir}/traces.")
+      return 0
+    }
+    if jsonl {
+      for t in traces {
+        os.stdio.println(json.encode_str(t))
+      }
+      return 0
+    }
+    os.stdio.println("${pal.bold}Recent session traces:${pal.reset}")
+    for (idx, t) in traces.indexed() {
+      let nm = if t.session_name != "" { "${pal.accent}${t.session_name}${pal.reset} ${pal.muted}(${t.session_id})${pal.reset}" } else { "${pal.bold}${t.session_id}${pal.reset}" }
+      os.stdio.println("  ${pal.accent}${idx + 1}.${pal.reset} ${nm} ${pal.muted}${t.turns}t · ${t.tool_calls} tools (${t.tool_errors} err) · ${t.input_tokens}in/${t.output_tokens}out · ${t.total_elapsed_ms}ms${pal.reset}")
+    }
+    os.stdio.println("${pal.muted}Run 'hxo trace <id|name>' to inspect, or '--export out.jsonl' to export an eval trajectory.${pal.reset}")
+    return 0
+  }
+  let sid = resolve_resume_target(os.fs, state_dir, target)
+  if export_path != "" {
+    match export_eval_trajectory(os.fs, state_dir, sid, export_path) {
+      Ok(n) => {
+        os.stdio.println("Exported ${n} trajectory rows for ${sid} -> ${export_path}")
+        return 0
+      }
+      Err(e) => { os.stdio.eprintln("error: ${e}"); return 1 }
+    }
+  }
+  if jsonl {
+    match read_trace_raw(os.fs, state_dir, sid) {
+      Ok(raw) => { os.stdio.print(raw); return 0 }
+      Err(e) => { os.stdio.eprintln("error: ${e}"); return 1 }
+    }
+  }
+  let recs = read_trace_records(os.fs, state_dir, sid)
+  os.stdio.println(format_trace_report(sid, recs, pal))
+  0
+}
+
 pub fn main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
   let args = os.env.args()
   if args.is_empty() {
@@ -1931,6 +2215,10 @@ pub fn main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, std
     cmd_run(os, rest)
   } else if sub == "daemon" {
     cmd_daemon(os, rest)
+  } else if sub == "init" {
+    cmd_init(os, rest)
+  } else if sub == "trace" {
+    cmd_trace(os, rest)
   } else if sub == "plugins" {
     cmd_plugins(os, rest)
   } else if sub == "sessions" {

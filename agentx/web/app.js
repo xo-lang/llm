@@ -508,9 +508,75 @@ function renderRightPanels(panels) {
   const cur = panels.find((p) => p.id === state.rightTab) || panels[0];
   if (cur.kind === 'workspace_files') {
     loadWorkspaceFiles();
+  } else if (cur.kind === 'team_bus') {
+    loadTeamPanel();
   } else {
     el('right-body').innerHTML =
       cur.html || `<div style="color:var(--muted)">Plugin panel: ${esc(cur.title || cur.id)}</div>`;
+  }
+}
+
+async function loadTeamPanel() {
+  const rb = el('right-body');
+  if (!rb) return;
+  const [sr, mr] = await Promise.all([api('/sessions'), api('/team/messages')]);
+  const sessions = (sr.ok && Array.isArray(sr.data)) ? sr.data : [];
+  const msgs = (mr.ok && Array.isArray(mr.data)) ? mr.data : [];
+  const opts = [
+    `<option value="*">* (Broadcast all)</option>`,
+    ...sessions.map((s) => `<option value="${esc(s.name || s.id)}">${esc(s.name ? `${s.name} (${s.id})` : s.id)}</option>`),
+  ].join('');
+  let html =
+    `<div class="files-head"><span style="color:var(--muted)">${sessions.length} peer sessions</span>` +
+    `<button class="btn btn-sm" onclick="loadTeamPanel()">Refresh</button></div>`;
+  html += `<div style="display:flex;flex-direction:column;gap:4px;margin-bottom:10px;">` +
+    sessions.map((s) => {
+      const label = s.name ? `<strong>${esc(s.name)}</strong> <span style="color:var(--muted);font-size:11px;">${esc(s.id)}</span>` : `<span>${esc(s.id)}</span>`;
+      const active = s.id === state.sid ? ' style="border-color:var(--accent);"' : '';
+      return `<div class="file-row"${active} onclick="selectSession('${esc(s.id)}', true)">` +
+        `<div style="display:flex;justify-content:space-between;gap:6px;"><span>${label}</span>` +
+        `<span style="color:var(--muted);font-size:11px;">${esc(s.status)} · ${esc(s.mode)}</span></div></div>`;
+    }).join('') +
+    `</div>`;
+  html +=
+    `<div style="border-top:1px solid var(--border);padding-top:8px;margin-bottom:10px;">` +
+    `<div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">Send message from current session:</div>` +
+    `<select id="team-to" style="width:100%;margin-bottom:4px;padding:4px 6px;background:var(--surface-2);color:var(--text);border:1px solid var(--border);border-radius:6px;font-size:12px;">${opts}</select>` +
+    `<div style="display:flex;gap:4px;">` +
+    `<input id="team-msg" placeholder="Message peer agent..." style="flex:1;padding:4px 6px;background:var(--surface-2);color:var(--text);border:1px solid var(--border);border-radius:6px;font-size:12px;"/>` +
+    `<button class="btn btn-sm btn-accent" onclick="sendTeamPanelMsg()">Send</button>` +
+    `</div></div>`;
+  html += `<div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">Recent peer traffic (${msgs.length}):</div>`;
+  if (!msgs.length) {
+    html += `<div style="color:var(--muted);font-size:12px;">No peer messages yet. Use /msg or SendMessage.</div>`;
+  } else {
+    html += msgs.slice().reverse().map((m) => {
+      const fr = m.from_name || m.from_id;
+      const to = m.to_name || m.to_id;
+      return `<div class="card" style="margin-bottom:6px;padding:6px 8px;font-size:12px;">` +
+        `<div style="color:var(--accent);font-weight:600;">✉ ${esc(fr)} → ${esc(to)}</div>` +
+        `<div style="white-space:pre-wrap;margin-top:2px;">${esc(m.body)}</div></div>`;
+    }).join('');
+  }
+  rb.innerHTML = html;
+}
+
+async function sendTeamPanelMsg() {
+  const sid = await ensureSession(false);
+  const toEl = el('team-to');
+  const msgEl = el('team-msg');
+  if (!sid || !toEl || !msgEl) return;
+  const to = toEl.value.trim();
+  const message = msgEl.value.trim();
+  if (!to || !message) return;
+  msgEl.value = '';
+  const r = await api(`/sessions/${encodeURIComponent(sid)}/message_agent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ to, message, wake: true }),
+  });
+  if (r.ok) {
+    await loadTeamPanel();
   }
 }
 
@@ -912,6 +978,7 @@ function renderEvent(ev) {
     d.className = 'card';
     d.innerHTML = `<span style="color:var(--accent);font-weight:600;">✉ Agent Message:</span> ${esc(ev.message)}`;
     chat.appendChild(d);
+    if (state.rightTab === 'team') loadTeamPanel();
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled') {
     hideThinking();
     if (thinkStartMs > 0) {

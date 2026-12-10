@@ -1101,8 +1101,115 @@ test "session rename and cross-agent peer messaging (in-process wake + durable f
       expect(drained[0].from_name) == "backend"
       expect(drained[0].body) == "Run cargo bench next"
 
+      // Team sidebar bus endpoint returns the recorded peer messages!
+      let tm = router.call(http.new_request("GET", "http://x/team/messages", {}, b""))
+      expect(tm.status) == 200
+      expect(tm.body.to_str_lossy().contains("POST /api/v2 schema ready")) == true
+
       rt.shutdown()
       bus.stop()
+      jobs.close()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "hxo init presets and structured JSONL trace telemetry + eval trajectory export" uses (clock, fs, net.dial, net.listen, proc) {
+  // 1. Validate all 4 `hxo init` presets produce valid parseable profile JSON.
+  for prov in ["subconscious", "anthropic", "openai", "local"] {
+    let (raw, hint) = build_init_config_json(prov)?
+    expect(hint != "") == true
+    let doc = parse_agentx_profile("init-${prov}", raw)?
+    expect(doc.has_llm_url) == true
+    expect(doc.has_model) == true
+    expect(doc.permissions.allow.len() >= 1) == true
+    expect(doc.permissions.deny.len() >= 1) == true
+  }
+  expect(build_init_config_json("unknown-provider").is_err()) == true
+
+  // 2. Live turn records structured JSONL trace + daemon /trace + eval trajectory export!
+  let ws = "/tmp/xo_agentx_trace_${os.clock.now().unix_millis()}"
+  let state_dir = "${ws}/.state"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup trace ws") }
+  os.fs.write("${ws}/hi.txt", "hello trace\n".bytes())?
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store(state_dir)
+    let bridge = new_os_bridge()
+    let turn_n = Atomic.new(0)
+    var r = http.router()
+    r.handle("POST /v1/messages", fn(_req: http.Request) -> http.Response ! Str {
+      let n = turn_n.add(1)
+      if n == 1 {
+        let body = ambient.jobj([
+          ("content", ambient.jlist([ambient.jobj([
+            ("type", ambient.jstr("tool_use")),
+            ("id", ambient.jstr("t_read")),
+            ("name", ambient.jstr("Read")),
+            ("input", ambient.jobj([("file_path", ambient.jstr("hi.txt"))])),
+          ])])),
+          ("stop_reason", ambient.jstr("tool_use")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(100)), ("output_tokens", ambient.jint(20))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      let body = ambient.jobj([
+        ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Read hi.txt cleanly."))])])),
+        ("stop_reason", ambient.jstr("end_turn")),
+        ("usage", ambient.jobj([("input_tokens", ambient.jint(140)), ("output_tokens", ambient.jint(15))])),
+      ]).encode()
+      Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+    })
+
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    let cfg = AgentxConfig{llm_url: "http://${addr}/v1", workspace: ws, state_dir: state_dir, stream: false, max_turns: 4}
+    let jobs: Chan[WorkJob] = Chan.new(4)
+    let dr = build_daemon_router(o, rt, st, cfg, jobs)
+
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock trace llm stop") })
+      let _ = mount_default_plugins(rt, st, bridge)?
+
+      let s = st.create_session(o.clock, ws, "edit")
+      let _ = st.rename_session(s.id, "tracer")
+      let out = run_agentx_turn(o, rt, st, s.id, "read hi.txt", cfg)
+      expect(out.error) == ""
+
+      let recs = read_trace_records(o.fs, state_dir, s.id)
+      expect(recs.len() >= 4) == true
+      let sm = summarize_trace(s.id, recs)
+      expect(sm.turns) == 2
+      expect(sm.tool_calls) == 1
+      expect(sm.input_tokens) == 240
+      expect(sm.output_tokens) == 35
+      expect(sm.stopped_by) == "model"
+
+      let report = format_trace_report(s.id, recs, active_cli_palette(rt))
+      expect(report.contains("Read")) == true
+      expect(report.contains("tracer")) == true
+
+      // Daemon GET /sessions/{id}/trace endpoint
+      let tr_resp = dr.call(http.new_request("GET", "http://x/sessions/${s.id}/trace", {}, b""))
+      expect(tr_resp.status) == 200
+      expect(tr_resp.body.to_str_lossy().contains("\"turns\":2")) == true
+
+      // Export eval trajectory JSONL bundle
+      let exp_fp = "${ws}/exported.jsonl"
+      let rows = export_eval_trajectory(o.fs, state_dir, s.id, exp_fp)?
+      expect(rows >= 5) == true
+      let exp_raw = o.fs.read_text(exp_fp)?
+      expect(exp_raw.contains("\"kind\":\"trajectory_header\"")) == true
+      expect(exp_raw.contains("\"kind\":\"tool_call\"")) == true
+
+      stopper.stop()
+      rt.shutdown()
+      bridge.stop()
       jobs.close()
     }
     Ok(())

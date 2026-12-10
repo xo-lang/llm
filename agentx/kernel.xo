@@ -343,6 +343,7 @@ pub fn run_agentx_turn(
   var stopped_by = "max_turns"
   var pending_apr: ApprovalRequest? = None
   var turn_i = 0
+  let run_t0_ms = os.clock.now().unix_millis()
 
   while turn_i < cfg.max_turns {
     if s.cancel_flag.get() {
@@ -428,6 +429,7 @@ pub fn run_agentx_turn(
     let use_delta = call_cfg.api_format == "responses" && call_cfg.responses_stateful && s.last_response_id != "" && s.synced_msg_count > 0 && s.synced_msg_count < s.messages.len()
     let send_msgs = if use_delta { s.messages[s.synced_msg_count..s.messages.len()] } else { s.messages }
     let prev_rid = if use_delta { s.last_response_id } else { "" }
+    let llm_t0 = os.clock.now().unix_millis()
     let call_res = call_llm_cancellable(os, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, call_cfg, sys_prompt, reminder, send_msgs, tools, cfg.seed + s.turns, prev_rid)
     let call_res2 = match call_res {
       Ok(r) => Ok(r)
@@ -439,6 +441,7 @@ pub fn run_agentx_turn(
         Err(e)
       }
     }
+    let llm_lat_ms = os.clock.now().unix_millis() - llm_t0
     if s.cancel_flag.get() {
       s.live_stream_chars.set(0)
       stopped_by = "canceled"
@@ -459,6 +462,21 @@ pub fn run_agentx_turn(
     s.output_tokens = s.output_tokens + reply.output_tokens
     let _ = st.save_session_preserving_live(sid, s)
     s.live_stream_chars.set(0)
+    append_trace_record(os.fs, st.state_dir, sid, ambient.jobj([
+      ("kind", ambient.jstr("turn_llm")),
+      ("ts_ms", ambient.jint(os.clock.now().unix_millis())),
+      ("session_id", ambient.jstr(sid)),
+      ("session_name", ambient.jstr(s.name)),
+      ("turn", ambient.jint(s.turns)),
+      ("model", ambient.jstr(call_cfg.model)),
+      ("api_format", ambient.jstr(call_cfg.api_format)),
+      ("latency_ms", ambient.jint(llm_lat_ms)),
+      ("input_tokens", ambient.jint(reply.input_tokens)),
+      ("output_tokens", ambient.jint(reply.output_tokens)),
+      ("stop_reason", ambient.jstr(reply.stop_reason)),
+      ("calls_count", ambient.jint(reply.calls.len())),
+      ("has_thinking", ambient.jbool(reply.thinking != "")),
+    ]))
 
     // 4. `after_llm` interceptor pipeline (e.g. auto_continue on max_tokens truncation!).
     let al_in = ambient.jobj([
@@ -582,6 +600,7 @@ pub fn run_agentx_turn(
       }
       if all_allowed {
         let par_outs: Mutex[Map[Int, Str]] = Mutex.new({})
+        let par_t0 = os.clock.now().unix_millis()
         for c in reply.calls {
           s.tool_calls = s.tool_calls + 1
           st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_head_tail(c.input.encode(), 200)}")
@@ -610,6 +629,7 @@ pub fn run_agentx_turn(
             })
           }
         }
+        let par_dur_ms = os.clock.now().unix_millis() - par_t0
         for (idx, c) in reply.calls.indexed() {
           var out_txt = par_outs.with(fn(m: Map[Int, Str]) -> Str { m.get(idx) ?? "error: missing parallel result" })
           let at_in = ambient.jobj([
@@ -623,7 +643,20 @@ pub fn run_agentx_turn(
           out_txt = ambient.get_str(at_out, "output")
           let is_err = ambient.get_bool(at_out, "is_error", is_tool_error_text(c.name, out_txt))
           let done_limit = if c.name == "Edit" || c.name == "Write" { 1600 } else { 240 }
-      st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, done_limit)}")
+          st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, done_limit)}")
+          append_trace_record(os.fs, st.state_dir, sid, ambient.jobj([
+            ("kind", ambient.jstr("tool_call")),
+            ("ts_ms", ambient.jint(os.clock.now().unix_millis())),
+            ("session_id", ambient.jstr(sid)),
+            ("turn", ambient.jint(s.turns)),
+            ("tool", ambient.jstr(c.name)),
+            ("duration_ms", ambient.jint(par_dur_ms)),
+            ("decision", ambient.jstr("allow")),
+            ("policy_class", ambient.jstr("")),
+            ("is_error", ambient.jbool(is_err)),
+            ("output_bytes", ambient.jint(out_txt.len())),
+            ("parallel", ambient.jbool(true)),
+          ]))
           results.push(make_tool_result(c.id, out_txt, is_err))
         }
         s.messages.push(ChatMsg{role: "user", content: ambient.jlist(results)})
@@ -694,6 +727,7 @@ pub fn run_agentx_turn(
         }
       }
 
+      let tool_t0 = os.clock.now().unix_millis()
       if permitted {
         let call_inp = ambient.jobj([
           ("session_id", ambient.jstr(sid)),
@@ -709,6 +743,7 @@ pub fn run_agentx_turn(
           Err(e) => "error: ${e}"
         }
       }
+      let tool_dur_ms = os.clock.now().unix_millis() - tool_t0
 
       let at_in = ambient.jobj([
         ("session_id", ambient.jstr(sid)),
@@ -724,6 +759,19 @@ pub fn run_agentx_turn(
       let is_err = ambient.get_bool(at_out, "is_error", !permitted || is_tool_error_text(c.name, out_txt))
       let done_limit = if c.name == "Edit" || c.name == "Write" { 1600 } else { 240 }
       st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, done_limit)}")
+      append_trace_record(os.fs, st.state_dir, sid, ambient.jobj([
+        ("kind", ambient.jstr("tool_call")),
+        ("ts_ms", ambient.jint(os.clock.now().unix_millis())),
+        ("session_id", ambient.jstr(sid)),
+        ("turn", ambient.jint(s.turns)),
+        ("tool", ambient.jstr(c.name)),
+        ("duration_ms", ambient.jint(tool_dur_ms)),
+        ("decision", ambient.jstr(dec)),
+        ("policy_class", ambient.jstr(ambient.get_str(bt_tool_out, "policy_class"))),
+        ("is_error", ambient.jbool(is_err)),
+        ("output_bytes", ambient.jint(out_txt.len())),
+        ("parallel", ambient.jbool(false)),
+      ]))
       results.push(make_tool_result(c.id, out_txt, is_err))
 
       if ambient.get_bool(at_out, "abort", false) {
@@ -765,6 +813,20 @@ pub fn run_agentx_turn(
   st.push_event(os.clock, sid, "done", s.turns, if run_err != "" { run_err } else if pending_apr.is_some() { "waiting_approval" } else { "ok" })
   let final_s = st.save_session_preserving_live(sid, s)
   let _ = st.persist_session_file(os.fs, sid).ignore_err("persist agentx session")
+  append_trace_record(os.fs, st.state_dir, sid, ambient.jobj([
+    ("kind", ambient.jstr("run_summary")),
+    ("ts_ms", ambient.jint(s.updated_ms)),
+    ("session_id", ambient.jstr(sid)),
+    ("session_name", ambient.jstr(final_s.name)),
+    ("mode", ambient.jstr(final_s.mode)),
+    ("stopped_by", ambient.jstr(stopped_by)),
+    ("turns", ambient.jint(final_s.turns)),
+    ("tool_calls", ambient.jint(final_s.tool_calls)),
+    ("input_tokens", ambient.jint(final_s.input_tokens)),
+    ("output_tokens", ambient.jint(final_s.output_tokens)),
+    ("elapsed_ms", ambient.jint(s.updated_ms - run_t0_ms)),
+    ("error", ambient.jstr(run_err)),
+  ]))
   rt.emit("turn_finished", ambient.jobj([
     ("session_id", ambient.jstr(sid)),
     ("stopped_by", ambient.jstr(stopped_by)),

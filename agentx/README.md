@@ -12,22 +12,39 @@ cd agentx && xo build -o ../bin/hxo .
 
 # Or build and install globally onto PATH
 ./scripts/install-hxo.sh
+
+# Generate ~/.hxo/config.json (or pass --project for ./.hxo.json)
+hxo init --provider subconscious   # or anthropic | openai | local
 ```
 
 ### Interactive CLI (`chat`)
 
 ```sh
-# Local inference server (Anthropic Messages / OpenAI Chat)
-./bin/hxo --profile agentx/profiles/local-qwen4.json
+# Start directly using ~/.hxo/config.json + workspace .hxo.json
+hxo
 
-# Subconscious Responses API (set SUBCONSCIOUS_API_KEY in your shell)
-./bin/hxo --profile agentx/profiles/claude-subconscious.json
+# Or pass an explicit profile / name / autonomous peer watch mode
+hxo --profile agentx/profiles/local-qwen4.json --name backend --watch
 
-# Resume a previous session
-./bin/hxo --resume <session-id>
+# Resume a previous session by ID or human name
+hxo --resume backend
 
 # List recent saved sessions
-./bin/hxo sessions
+hxo sessions
+```
+
+### Structured Traces & Eval Export (`trace`)
+
+```sh
+# List recent session traces (turns, tools, errors, tokens, latency)
+hxo trace
+
+# Inspect a colored per-turn / per-tool timeline by session ID or name
+hxo trace backend
+
+# Dump raw structured JSONL or export a combined eval/RL trajectory bundle
+hxo trace backend --jsonl
+hxo trace backend --export /tmp/backend-trajectory.jsonl
 ```
 
 ### Single-Shot Run (`run`)
@@ -65,7 +82,7 @@ Renders full CommonMark/GFM (box-drawing tables, GitHub callouts, colored diffs,
 | `Ctrl+V` / drag image path | Attach clipboard or local image (`[Image #1]`) |
 | `Shift+Tab` | Cycle `ask` → `edit` → `plan` mode (`ask` prompts before writes/shell, `plan` unmounts mutating tools) |
 | `Esc` / `Ctrl+C` | Hard-cancel active LLM stream / Bash process group; press `Ctrl+C` twice when empty to exit |
-| `/` | Interactive slash menu: `/ask`, `/edit`, `/plan`, `/rename`, `/msg`, `/compact`, `/context`, `/diff`, `/model`, `/resume`, `/rewind`, `/clear`, `/plugins`, `/profile`, `/status`, `/help`, `/quit` |
+| `/` | Interactive slash menu: `/ask`, `/edit`, `/plan`, `/rename`, `/msg`, `/watch`, `/compact`, `/context`, `/diff`, `/model`, `/resume`, `/rewind`, `/clear`, `/plugins`, `/profile`, `/status`, `/help`, `/quit` |
 
 ## Project & Global Configuration (`~/.hxo/config.json`, `.hxo.json`, `.hxo/skills/`, & `AGENTS.md`)
 
@@ -94,7 +111,8 @@ Renders full CommonMark/GFM (box-drawing tables, GitHub callouts, colored diffs,
   - `on_finish`: fires when an agent turn completes.
 - **Session Rename & Peer Agent Messaging (`agent_bus`)**:
   - Name any session at launch (`hxo --name backend`), mid-session (`/rename backend`), or in the Web sidebar (`✎`), and resume by name (`hxo --resume backend` or `/resume backend`).
-  - Any agent session (even independent non-subagent sessions in `hxo daemon` or separate `hxo` CLI terminals sharing the workspace) can discover peers with `ListAgents`, send direct or broadcast (`"*"`) messages with `SendMessage`, and receive messages via `ReadMessages` or automatic pre-turn delivery (humans can also send via `/msg <name|id|*> <text>`).
+  - Any agent session (even independent non-subagent sessions in `hxo daemon` or separate `hxo` CLI terminals sharing the workspace) can discover peers with `ListAgents`, send direct or broadcast (`"*"`) messages with `SendMessage`, and receive messages via `ReadMessages` or automatic delivery (humans can also send via `/msg <name|id|*> <text>` or the Web UI **Team** sidebar panel).
+  - In CLI TUI, an idle inbox watcher prints incoming peer messages live above the composer; enable `/watch on` (or `--watch`) for autonomous cross-terminal replies.
 - **`AGENTS.md` / `CLAUDE.md`**: automatically loaded from workspace root into the system prompt alongside any MCP server `instructions`.
 
 ## Built-in Ambient Plugins & Tools
