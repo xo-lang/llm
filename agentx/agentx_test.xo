@@ -528,3 +528,109 @@ test "mid-run steering skips remaining tool batch and policy distinguishes Tool 
   }, os)
   expect(rc) == 0
 }
+
+test "Grep regex, AGENTS.md instructions, .hxo.json discovery, and Subagent Agent tool" uses (clock, fs, net.dial, net.listen, proc) {
+  let ws = "/tmp/xo_agentx_sub_re_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all("${ws}/src")?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup sub_re test ws") }
+  os.fs.write("${ws}/AGENTS.md", "Rule 1: always verify with xo test.\n".bytes())?
+  os.fs.write("${ws}/.hxo.json", "{\"effort\":\"medium\"}\n".bytes())?
+  os.fs.write("${ws}/src/ver.xo", "const VER = \"0.60.0\"\nconst OLD = \"0.48.2\"\n".bytes())?
+
+  // 1. Grep regex + case_insensitive
+  let re_out = exec_grep_files(os.fs, ws, ambient.jobj([
+    ("pattern", ambient.jstr("0\\.6[0-9]\\.[0-9]+")),
+    ("regex", ambient.jbool(true)),
+  ]), 8192)
+  expect(re_out.contains("src/ver.xo:1:")) == true
+  expect(re_out.contains("0.48.2")) == false
+
+  let ci_out = exec_grep_files(os.fs, ws, ambient.jobj([
+    ("pattern", ambient.jstr("const old")),
+    ("case_insensitive", ambient.jbool(true)),
+  ]), 8192)
+  expect(ci_out.contains("src/ver.xo:2:")) == true
+
+  // 2. AGENTS.md auto-loading + .hxo.json discovery
+  let instr = load_workspace_instructions(os.fs, ws)
+  expect(instr.contains("Project Instructions (AGENTS.md)")) == true
+  expect(instr.contains("always verify with xo test")) == true
+  let docs = load_profile_docs(os.fs, ws, [])?
+  expect(docs.len()) == 1
+  expect(docs[0].effort) == "medium"
+
+  // 3. Subagent `Agent` tool delegates read-only research to an isolated child runtime
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let bridge = new_os_bridge()
+    let sub_bridge = new_subagent_bridge()
+    let step = Atomic.new(0)
+    var r = http.router()
+    r.handle("POST /v1/messages", fn(req: http.Request) -> http.Response ! Str {
+      let cur = step.add(1) - 1
+      let btxt = req.body.to_str_lossy()
+      if cur == 0 {
+        // Parent Turn 1: delegates research to Agent subagent
+        let body = ambient.jobj([
+          ("content", ambient.jlist([
+            mk_tool_use("a1", "Agent", ambient.jobj([
+              ("task", ambient.jstr("Find the version in src/ver.xo")),
+              ("role", ambient.jstr("researcher")),
+              ("max_turns", ambient.jint(3)),
+            ])),
+          ])),
+          ("stop_reason", ambient.jstr("tool_use")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(10)), ("output_tokens", ambient.jint(8))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      if cur == 1 {
+        // Child subagent (researcher in plan mode -> no Edit/Write/Bash/Agent!)
+        expect(btxt.contains("\"name\":\"Read\"")) == true
+        expect(btxt.contains("\"name\":\"Bash\"")) == false
+        expect(btxt.contains("\"name\":\"Agent\"")) == false
+        let body = ambient.jobj([
+          ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Found VER = 0.60.0 in src/ver.xo:1"))])])),
+          ("stop_reason", ambient.jstr("end_turn")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(12)), ("output_tokens", ambient.jint(10))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      // Parent Turn 2: receives subagent summary and finishes
+      expect(btxt.contains("Found VER = 0.60.0 in src/ver.xo:1")) == true
+      let body = ambient.jobj([
+        ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Version is 0.60.0."))])])),
+        ("stop_reason", ambient.jstr("end_turn")),
+        ("usage", ambient.jobj([("input_tokens", ambient.jint(20)), ("output_tokens", ambient.jint(6))])),
+      ]).encode()
+      Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+    })
+
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    let cfg = AgentxConfig{llm_url: "http://${addr}/v1", workspace: ws, stream: false, max_turns: 4}
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      sc.spawn(fn() { run_subagent_bridge(o, st, bridge, cfg, sub_bridge) })
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock sub llm stop") })
+      let mres = mount_default_plugins(rt, st, bridge)
+      expect(mres.is_ok()) == true
+      let sres = rt.mount(subagent_plugin(sub_bridge))
+      expect(sres.is_ok()) == true
+
+      let s = st.create_session(o.clock, ws, "edit")
+      let out = run_agentx_turn(o, rt, st, s.id, "what version?", cfg)
+      expect(out.error) == ""
+      expect(out.final_text) == "Version is 0.60.0."
+
+      stopper.stop()
+      rt.shutdown()
+      sub_bridge.stop()
+      bridge.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

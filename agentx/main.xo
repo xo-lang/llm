@@ -9,6 +9,7 @@ use github.com/xo-lang/ambient
 use github.com/xo-lang/llm/agentx/tui
 use std/http
 use std/json
+use std/path
 
 fn usage(os: Os) uses stdio {
   os.stdio.println("hxo: Ambient-native composable coding agent harness")
@@ -17,6 +18,7 @@ fn usage(os: Os) uses stdio {
   os.stdio.println("  hxo run [--workspace DIR] [--profile FILE] [--session ID] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
   os.stdio.println("  hxo daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD]")
   os.stdio.println("  hxo plugins [--workspace DIR] [--profile FILE] [--mode edit|plan] [--mcp NAME=CMD] [--plugin NAME=CMD]")
+  os.stdio.println("  hxo sessions [--workspace DIR]")
   os.stdio.println("  hxo render <file.md>")
 }
 
@@ -188,7 +190,7 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (AgentxConfig, Str, List[
   var mode = "edit"
   var mcps: List[McpSpec] = []
   var plugins: List[ambient.StdioPluginConfig] = []
-  var layers: List[ambient.ProfileLayer] = [default_profile_layer()]
+  var layers: List[ambient.ProfileLayer] = [default_profile_layer(true)]
   for doc in docs {
     apply_profile_doc_defaults(doc, cfg, mode, mcps, plugins)
     if !doc.layer.rows.is_empty() {
@@ -310,6 +312,10 @@ fn print_live_events(
       flush_cli_md(os, pal, md_buf, in_code)
       streamed_turn = 0
       os.stdio.eprintln("${pal.accent}↳ [t${ev.turn} steer]${pal.reset} ${ev.message}")
+    } else if ev.kind == "subagent_start" || ev.kind == "subagent_done" {
+      flush_cli_md(os, pal, md_buf, in_code)
+      streamed_turn = 0
+      os.stdio.eprintln("${pal.accent}◎ [${ev.kind}]${pal.reset} ${pal.muted}${ev.message}${pal.reset}")
     } else if ev.kind == "compacted" || ev.kind == "auto_continue" || ev.kind == "verify_nudge" {
       flush_cli_md(os, pal, md_buf, in_code)
       streamed_turn = 0
@@ -377,12 +383,16 @@ fn run_with_runtime(
   let rt = ambient.new_ambient({"mode": init_mode})
   let st = new_session_store(cfg.state_dir)
   let bridge = new_os_bridge()
-  let facs = builtin_plugin_factories(st, bridge)
+  let sub_bridge = new_subagent_bridge()
+  let facs = builtin_plugin_factories(st, bridge, Some(sub_bridge))
   let ctrl = new_profile_controller(facs, profile_layers)
   var rc = 0
   scope sc {
     sc.spawn(fn() {
       run_os_bridge(os, st, cfg, bridge)
+    })
+    sc.spawn(fn() {
+      run_subagent_bridge(os, st, bridge, cfg, sub_bridge)
     })
     match ctrl.reconcile_current(rt) {
       Ok(_) => {
@@ -439,6 +449,7 @@ fn run_with_runtime(
       }
     }
     rt.shutdown()
+    sub_bridge.stop()
     bridge.stop()
   }
   rc
@@ -659,6 +670,76 @@ fn flush_assistant_md(
 
 /// Claude Code-style pinned-bottom TUI REPL loop: normal scrollback above +
 /// inline bottom-following multiline composer & live status footer.
+fn load_cli_history(fs: Fs, state_dir: Str) -> List[Str] uses fs.read {
+  if state_dir == "" || state_dir == ":memory:" { return [] }
+  let raw = fs.read_text(path.join(state_dir, "history.json")) ?? _ => return []
+  let v = json.parse_value(raw) ?? _ => return []
+  var out: List[Str] = []
+  match v {
+    json.Value.List(xs) => {
+      for x in xs {
+        match x {
+          json.Value.Str(s) => if s.trim() != "" { out.push(s) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+fn save_cli_history(fs: Fs, state_dir: Str, entries: List[Str]) uses fs {
+  if state_dir == "" || state_dir == ":memory:" || entries.is_empty() { return }
+  let _ = fs.create_dir_all(state_dir).ignore_err("mkdir history dir")
+  let start = if entries.len() > 200 { entries.len() - 200 } else { 0 }
+  var vals: List[json.Value] = []
+  var i = start
+  while i < entries.len() {
+    vals.push(ambient.jstr(entries[i]))
+    i = i + 1
+  }
+  let _ = fs.write(path.join(state_dir, "history.json"), ambient.jlist(vals).encode().bytes()).ignore_err("save cli history")
+}
+
+fn format_saved_sessions(fs: Fs, state_dir: Str, cur_sid: Str, pal: tui.CliPalette) -> Str uses fs.read {
+  let saved = list_saved_sessions(fs, state_dir, 15)
+  if saved.is_empty() {
+    return "${pal.muted}No saved sessions found in ${state_dir}/sessions.${pal.reset}"
+  }
+  var lines: List[Str] = ["${pal.bold}Recent sessions:${pal.reset}"]
+  for (i, s) in saved.indexed() {
+    let mark = if s.id == cur_sid { "${pal.ok}●${pal.reset}" } else { " " }
+    let prev = if s.preview != "" { "  ${pal.muted}\"${s.preview}\"${pal.reset}" } else { "" }
+    lines.push("  ${mark} ${pal.accent}${i + 1}.${pal.reset} ${pal.bold}${s.id}${pal.reset} ${pal.muted}(${s.turns}t · ${s.mode})${pal.reset}${prev}")
+  }
+  lines.push("${pal.muted}Run /resume <number|id> to switch sessions.${pal.reset}")
+  lines.join("\n")
+}
+
+fn resolve_resume_target(fs: Fs, state_dir: Str, arg: Str) -> Str uses fs.read {
+  let tr = arg.trim()
+  if tr == "" { return "" }
+  match Int.parse(tr) {
+    Some(idx) => {
+      let saved = list_saved_sessions(fs, state_dir, 30)
+      if idx >= 1 && idx <= saved.len() {
+        return saved[idx - 1].id
+      }
+      tr
+    }
+    None => tr
+  }
+}
+
+fn read_active_sid(m: Mutex[Str]) -> Str {
+  m.with(fn(v: Str) -> Str { v })
+}
+
+fn write_active_sid(m: Mutex[Str], next: Str) {
+  let _ = m.with(fn(var v: Str) -> Int { v = next; 0 })
+}
+
 fn run_chat_tui(
   os: Os,
   rt: ambient.Ambient,
@@ -678,10 +759,12 @@ fn run_chat_tui(
     return -1
   }
   let pal0 = active_cli_palette(rt)
+  scr.seed_history(load_cli_history(os.fs, cfg.state_dir))
   let banner = tui.render_tui_banner(pal0, cfg.model, cfg.api_format, cfg.workspace, sid, active_tool_defs(rt).len(), rt.status().len())
   scr.start(os.stdio, pal0, banner)
 
   let prompt_ch: Chan[tui.SubmittedPrompt] = Chan.new(16)
+  let active_sid: Mutex[Str] = Mutex.new(sid)
   let busy = Atomic.new(false)
   let canceling = Atomic.new(false)
   let pending_ap: Mutex[(Str, Str)?] = Mutex.new(None)
@@ -703,20 +786,40 @@ fn run_chat_tui(
         }
         let raw_ln = sub_p.expanded.trim()
         if raw_ln == "" && sub_p.image_paths.is_empty() { continue }
+        let cur_sid = read_active_sid(active_sid)
         let pal = active_cli_palette(rt)
         if raw_ln == "/plan" || raw_ln == "/edit" {
           let next_mode = if raw_ln == "/plan" { "plan" } else { "edit" }
           rt.set_label("mode", next_mode)
-          match st.get_session(sid) {
+          match st.get_session(cur_sid) {
             Some(s0) => {
               var s = s0
               s.mode = next_mode
-              let _ = st.save_session_preserving_live(sid, s)
+              let _ = st.save_session_preserving_live(cur_sid, s)
             }
             None => {}
           }
           scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, format_plugins_lines(rt))
           scr.set_mode(os.stdio, pal, next_mode)
+          continue
+        }
+        if raw_ln == "/resume" || raw_ln.starts_with("/resume ") {
+          let arg = if raw_ln == "/resume" { "" } else { raw_ln["/resume ".len()..raw_ln.len()].trim() }
+          if arg == "" {
+            scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, format_saved_sessions(os.fs, cfg.state_dir, cur_sid, pal))
+          } else {
+            let tgt = resolve_resume_target(os.fs, cfg.state_dir, arg)
+            match st.load_session_file(os.fs, tgt) {
+              Ok(loaded) => {
+                let _ = st.persist_session_file(os.fs, cur_sid).ignore_err("persist before switch")
+                write_active_sid(active_sid, loaded.id)
+                rt.set_label("mode", loaded.mode)
+                scr.set_mode(os.stdio, pal, loaded.mode)
+                scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Resumed session ${pal.bold}${loaded.id}${pal.reset} ${pal.muted}(turns=${loaded.turns}, msgs=${loaded.messages.len()}, mode=${loaded.mode})${pal.reset}")
+              }
+              Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[resume] ${e}${pal.reset}")
+            }
+          }
           continue
         }
         if raw_ln == "/plugins" {
@@ -745,7 +848,7 @@ fn run_chat_tui(
           continue
         }
         if raw_ln == "/clear" {
-          match st.get_session(sid) {
+          match st.get_session(cur_sid) {
             Some(s0) => {
               var s = s0
               s.messages = []
@@ -753,9 +856,9 @@ fn run_chat_tui(
               s.turns = 0
               s.last_response_id = ""
               s.synced_msg_count = 0
-              let _ = st.save_session_preserving_live(sid, s)
-              let _ = st.persist_session_file(os.fs, sid).ignore_err("persist after clear")
-              scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Cleared conversation context ${pal.muted}(session ${sid})${pal.reset}")
+              let _ = st.save_session_preserving_live(cur_sid, s)
+              let _ = st.persist_session_file(os.fs, cur_sid).ignore_err("persist after clear")
+              scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Cleared conversation context ${pal.muted}(session ${cur_sid})${pal.reset}")
             }
             None => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "[clear] session not found")
           }
@@ -769,12 +872,12 @@ fn run_chat_tui(
           let arg = raw_ln["/rewind".len()..raw_ln.len()].trim()
           let tgt = Int.parse(arg) ?? 1
           match rt.call_service("rewind", ambient.jobj([
-            ("session_id", ambient.jstr(sid)),
+            ("session_id", ambient.jstr(cur_sid)),
             ("target_turn", ambient.jint(tgt)),
             ("restore_files", ambient.jbool(true)),
           ])) {
             Ok(res) => {
-              let _ = st.persist_session_file(os.fs, sid).ignore_err("persist after rewind")
+              let _ = st.persist_session_file(os.fs, cur_sid).ignore_err("persist after rewind")
               scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "[rewind] ${res.encode()}")
             }
             Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[rewind] failed: ${e}${pal.reset}")
@@ -782,7 +885,7 @@ fn run_chat_tui(
           continue
         }
         if raw_ln == "/status" {
-          match st.get_session(sid) {
+          match st.get_session(cur_sid) {
             Some(s) => scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, "session=${s.id} mode=${s.mode} turns=${s.turns} msgs=${s.messages.len()} snaps=${s.snapshots.len()} tools=${s.tool_calls}")
             None => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "[status] session not found")
           }
@@ -798,7 +901,7 @@ fn run_chat_tui(
         let tip_txt = if show_tip { tui.pick_cli_tip(start_ms / 4000) } else { "" }
         scr.set_activity(os.stdio, pal, tui.format_spinner_line(0, word, "", 0, 0, pal), "")
         var init_seq = 0
-        match st.events_after(sid, 0) {
+        match st.events_after(cur_sid, 0) {
           Some((evs, _)) => {
             for ev in evs { if ev.seq > init_seq { init_seq = ev.seq } }
           }
@@ -818,13 +921,13 @@ fn run_chat_tui(
             var tick = 0
             var frame = 0
             var detail = ""
-            var max_tok_shown = match st.get_session(sid) {
+            var max_tok_shown = match st.get_session(cur_sid) {
               Some(s) => s.output_tokens
               None => 0
             }
             while !turn_done.get() {
               let p2 = active_cli_palette(rt)
-              match st.events_after(sid, cur) {
+              match st.events_after(cur_sid, cur) {
                 Some((evs, _)) => {
                   for ev in evs {
                     if ev.seq > cur { cur = ev.seq }
@@ -908,6 +1011,14 @@ fn run_chat_tui(
                       assistant_open = false
                       scr.set_status_line2(os.stdio, p2, "")
                       scr.print_gutter(os.stdio, p2, "${p2.accent}↳${p2.reset} ", "  ", 2, 2, "${p2.muted}[steering delivered]${p2.reset}")
+                    } else if ev.kind == "subagent_start" || ev.kind == "subagent_done" {
+                      if md_buf != "" {
+                        emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
+                        md_buf = ""
+                      }
+                      flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
+                      assistant_open = false
+                      scr.print_gutter(os.stdio, p2, "${p2.accent}◎${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
                     } else if ev.kind == "compacted" || ev.kind == "auto_continue" || ev.kind == "verify_nudge" {
                       flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
                       assistant_open = false
@@ -921,7 +1032,7 @@ fn run_chat_tui(
               if tick % 6 == 0 {
                 frame = frame + 1
                 let elapsed = (os.clock.now().unix_millis() - start_ms) / 1000
-                let est_tok = match st.get_session(sid) {
+                let est_tok = match st.get_session(cur_sid) {
                   Some(s) => s.output_tokens + (s.live_stream_chars.get() / 4)
                   None => max_tok_shown
                 }
@@ -933,7 +1044,7 @@ fn run_chat_tui(
               os.clock.sleep(25ms)
             }
             let p3 = active_cli_palette(rt)
-            match st.events_after(sid, cur) {
+            match st.events_after(cur_sid, cur) {
               Some((evs, _)) => {
                 for ev in evs {
                   if ev.seq > cur { cur = ev.seq }
@@ -953,7 +1064,7 @@ fn run_chat_tui(
             flush_assistant_md(os.stdio, scr, p3, md_st, assistant_open)
             if saw_stream { turn_streamed.set(true) }
           })
-          out = run_agentx_turn(os, rt, st, sid, raw_ln, cfg, sub_p.image_paths)
+          out = run_agentx_turn(os, rt, st, cur_sid, raw_ln, cfg, sub_p.image_paths)
           turn_done.set(true)
         }
         let p_end = active_cli_palette(rt)
@@ -1012,8 +1123,9 @@ fn run_chat_tui(
               _ => {}
             }
             if handled {
-              if always && tool != "" { st.approve_tool_for_session(sid, tool) }
-              let _ = st.resolve_approval(sid, aid, allow)
+              let kb_sid = read_active_sid(active_sid)
+              if always && tool != "" { st.approve_tool_for_session(kb_sid, tool) }
+              let _ = st.resolve_approval(kb_sid, aid, allow)
               let _ = pending_ap.with(fn(var ap: (Str, Str)?) -> Int { ap = None; 0 })
               scr.set_approval_prompt(os.stdio, pal, "")
               scr.println(os.stdio, pal, "${pal.muted}[approval] ${if allow { if always { "allowed for session" } else { "allowed" } } else { "denied" }}${pal.reset}")
@@ -1022,10 +1134,11 @@ fn run_chat_tui(
           }
           None => {}
         }
+        let kb_sid = read_active_sid(active_sid)
         match k {
           tui.KeyEvent.CtrlC => {
             if busy.get() {
-              let _ = st.cancel_session(sid)
+              let _ = st.cancel_session(kb_sid)
               last_ctrlc_ms = 0
               if !canceling.swap(true) {
                 scr.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
@@ -1067,11 +1180,11 @@ fn run_chat_tui(
             let cur_m = rt.get_label("mode") ?? "edit"
             let next_m = if cur_m == "edit" { "plan" } else { "edit" }
             rt.set_label("mode", next_m)
-            match st.get_session(sid) {
+            match st.get_session(kb_sid) {
               Some(s0) => {
                 var s = s0
                 s.mode = next_m
-                let _ = st.save_session_preserving_live(sid, s)
+                let _ = st.save_session_preserving_live(kb_sid, s)
               }
               None => {}
             }
@@ -1081,7 +1194,7 @@ fn run_chat_tui(
             if scr.slash_menu_open() {
               let _ = scr.apply_key(os.stdio, pal, tui.KeyEvent.Esc)
             } else if busy.get() {
-              let _ = st.cancel_session(sid)
+              let _ = st.cancel_session(kb_sid)
               if !canceling.swap(true) {
                 scr.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
               }
@@ -1112,7 +1225,7 @@ fn run_chat_tui(
                   scr.println(os.stdio, pal, "")
                   var steered = false
                   if busy.get() && !tr_exp.starts_with("/") {
-                    steered = st.enqueue_steer_if_running(sid, tr_exp, sp.image_paths)
+                    steered = st.enqueue_steer_if_running(kb_sid, tr_exp, sp.image_paths)
                   }
                   if steered {
                     scr.set_status_line2(os.stdio, pal, "steering message queued")
@@ -1128,15 +1241,18 @@ fn run_chat_tui(
       }
       if should_quit { break }
     }
-    let _ = st.cancel_session(sid)
+    let exit_sid = read_active_sid(active_sid)
+    let _ = st.cancel_session(exit_sid)
     prompt_ch.close()
   }
 
-  let _ = st.persist_session_file(os.fs, sid).ignore_err("persist on exit")
+  let final_sid = read_active_sid(active_sid)
+  save_cli_history(os.fs, cfg.state_dir, scr.history_entries())
+  let _ = st.persist_session_file(os.fs, final_sid).ignore_err("persist on exit")
   let p_exit = active_cli_palette(rt)
   scr.stop(os.stdio)
   let _ = os.stdio.raw_input(false)
-  print_resume_hint(os, p_exit, sid)
+  print_resume_hint(os, p_exit, final_sid)
   0
 }
 
@@ -1350,6 +1466,21 @@ fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, n
   })
 }
 
+fn cmd_sessions(os: Os, args: List[Str]) -> Int uses (fs.read, stdio) {
+  let cli = parse_cli_flags(args)
+  let state_dir = path.join(cli.cfg.workspace, ".xo-agentx")
+  let pal = tui.CliPalette{
+    ansi: os.stdio.stdout_is_tty(),
+    accent: if os.stdio.stdout_is_tty() { "\x1b[38;2;217;119;87m" } else { "" },
+    bold: if os.stdio.stdout_is_tty() { "\x1b[1m" } else { "" },
+    muted: if os.stdio.stdout_is_tty() { "\x1b[38;2;158;150;139m" } else { "" },
+    ok: if os.stdio.stdout_is_tty() { "\x1b[38;2;107;191;138m" } else { "" },
+    reset: if os.stdio.stdout_is_tty() { "\x1b[0m" } else { "" },
+  }
+  os.stdio.println(format_saved_sessions(os.fs, state_dir, "", pal))
+  0
+}
+
 fn cmd_render(os: Os, args: List[Str]) -> Int uses (fs.read, proc, stdio) {
   if args.is_empty() {
     os.stdio.eprintln("usage: hxo render <file.md>")
@@ -1415,6 +1546,8 @@ pub fn main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, std
     cmd_daemon(os, rest)
   } else if sub == "plugins" {
     cmd_plugins(os, rest)
+  } else if sub == "sessions" {
+    cmd_sessions(os, rest)
   } else if sub == "render" {
     cmd_render(os, rest)
   } else {

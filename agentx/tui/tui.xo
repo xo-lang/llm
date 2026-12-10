@@ -438,8 +438,78 @@ fn (var ed: LineEditor) move_vertical(delta: Int) -> Bool {
   true
 }
 
-/// Apply one `KeyEvent` to `LineEditor`. Returns `Some(submitted_line)` on Enter.
-pub fn (var ed: LineEditor) handle_key(k: KeyEvent) -> Str? {
+/// Move cursor up/down one visual row inside the composer (handling BOTH explicit
+/// `\n` newlines AND soft-wrapped rows at `body_w`). Returns `true` if moved
+/// inside the buffer, or `false` if already on the top/bottom visual row (allowing
+/// the caller to fall through to prompt history navigation).
+pub fn (var ed: LineEditor) move_vertical_wrapped(delta: Int, body_w: Int) -> Bool {
+  if body_w <= 0 {
+    return ed.move_vertical(delta)
+  }
+  let w = if body_w >= 12 { body_w } else { 12 }
+  var row_starts: List[Int] = [0]
+  var row_ends: List[Int] = []
+  var cur_cols = 0
+  var cur_row = 0
+  var cur_col = 0
+  var i = 0
+  while i < ed.buf.len() {
+    if i == ed.cursor {
+      cur_row = row_starts.len() - 1
+      cur_col = cur_cols
+    }
+    let tok = ed.buf[i]
+    if tok == "\n" {
+      row_ends.push(i)
+      row_starts.push(i + 1)
+      cur_cols = 0
+      i = i + 1
+      continue
+    }
+    let tw = utf8_col_len(tok)
+    if cur_cols > 0 && cur_cols + tw > w {
+      row_ends.push(i)
+      row_starts.push(i)
+      cur_cols = 0
+      if i == ed.cursor {
+        cur_row = row_starts.len() - 1
+        cur_col = 0
+      }
+    }
+    let fit_w = if tw > w { w } else { tw }
+    cur_cols = cur_cols + fit_w
+    i = i + 1
+  }
+  if ed.cursor >= ed.buf.len() {
+    cur_row = row_starts.len() - 1
+    cur_col = cur_cols
+  }
+  row_ends.push(ed.buf.len())
+
+  let target = cur_row + delta
+  if target < 0 || target >= row_starts.len() {
+    return false
+  }
+  let t_start = row_starts[target]
+  let t_end = row_ends[target]
+  var pos = t_start
+  var col = 0
+  while pos < t_end {
+    let tw = utf8_col_len(ed.buf[pos])
+    let fit_w = if tw > w { w } else { tw }
+    if col + fit_w > cur_col {
+      break
+    }
+    col = col + fit_w
+    pos = pos + 1
+  }
+  ed.cursor = pos
+  true
+}
+
+/// Apply one `KeyEvent` to `LineEditor` using `body_w` for wrapped visual-row
+/// vertical navigation (`Up`/`Down`). Returns `Some(submitted_line)` on Enter.
+pub fn (var ed: LineEditor) handle_key_width(k: KeyEvent, body_w: Int) -> Str? {
   match k {
     KeyEvent.Char(s: ch) => {
       ed.last_paste_chip = ""
@@ -549,7 +619,7 @@ pub fn (var ed: LineEditor) handle_key(k: KeyEvent) -> Str? {
       None
     }
     KeyEvent.Up => {
-      if ed.move_vertical(-1) { return None }
+      if ed.move_vertical_wrapped(-1, body_w) { return None }
       if !ed.history.is_empty() {
         if ed.hist_idx == -1 {
           ed.saved_draft = ed.buf
@@ -562,7 +632,7 @@ pub fn (var ed: LineEditor) handle_key(k: KeyEvent) -> Str? {
       None
     }
     KeyEvent.Down => {
-      if ed.move_vertical(1) { return None }
+      if ed.move_vertical_wrapped(1, body_w) { return None }
       if ed.hist_idx != -1 {
         if ed.hist_idx + 1 < ed.history.len() {
           ed.hist_idx = ed.hist_idx + 1
@@ -588,6 +658,11 @@ pub fn (var ed: LineEditor) handle_key(k: KeyEvent) -> Str? {
     }
     KeyEvent.CtrlC | KeyEvent.CtrlD | KeyEvent.CtrlV | KeyEvent.Tab | KeyEvent.ShiftTab | KeyEvent.Esc | KeyEvent.Unknown => None
   }
+}
+
+/// Apply one `KeyEvent` to `LineEditor`. Returns `Some(submitted_line)` on Enter.
+pub fn (var ed: LineEditor) handle_key(k: KeyEvent) -> Str? {
+  ed.handle_key_width(k, 0)
 }
 
 /// Detect terminal `(rows, cols)` using `os.stdio.width()` + `stty size` fallback.
@@ -841,8 +916,11 @@ pub fn format_tool_start_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
         let fp = json_str_field(v, "file_path")
         let pat = json_str_field(v, "pattern")
         let qry = json_str_field(v, "query")
+        let tsk = json_str_field(v, "task")
         if cmd != "" {
           arg_summary = cmd.replace("\n", " ")
+        } else if tsk != "" {
+          arg_summary = tsk.replace("\n", " ")
         } else if pth != "" {
           arg_summary = pth
         } else if fp != "" {
@@ -919,6 +997,7 @@ pub fn default_slash_commands() -> List[SlashCommand] {
     SlashCommand{name: "/plugins", description: "List active Ambient plugins, tools, and coeffects"},
     SlashCommand{name: "/profile", description: "Inspect or toggle Ambient plugins (/profile enable|disable <name>)"},
     SlashCommand{name: "/quit", description: "Save session and exit Hxo (prints --resume command)"},
+    SlashCommand{name: "/resume", description: "List or switch to a saved session (/resume [id|#])"},
     SlashCommand{name: "/rewind", description: "Restore conversation and files to an earlier turn (/rewind <turn>)", needs_arg: true},
     SlashCommand{name: "/status", description: "Show session ID, mode, turns, snapshots, and tool calls"},
   ]
@@ -1606,7 +1685,8 @@ pub fn (tui: TuiScreen) apply_key(io: Stdio, pal: CliPalette, k: KeyEvent) -> Su
           }
         }
         _ => {
-          let _ = st.editor.handle_key(k)
+          let body_w = if st.cols > 4 { st.cols - 3 } else { 16 }
+          let _ = st.editor.handle_key_width(k, body_w)
           if st.status_line2 == "paste again to expand" {
             st.status_line2 = ""
           }
@@ -1667,6 +1747,19 @@ pub fn (tui: TuiScreen) print_gutter(
 
 pub fn (tui: TuiScreen) editor_is_empty() -> Bool uses sync {
   tui.mu.with(fn(st: TuiState) -> Bool { st.editor.buf.is_empty() })
+}
+
+pub fn (tui: TuiScreen) seed_history(entries: List[Str]) uses sync {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int {
+    for e in entries {
+      st.editor.push_history(e)
+    }
+    0
+  })
+}
+
+pub fn (tui: TuiScreen) history_entries() -> List[Str] uses sync {
+  tui.mu.with(fn(st: TuiState) -> List[Str] { st.editor.history })
 }
 
 pub fn (tui: TuiScreen) clear_editor(io: Stdio, pal: CliPalette) uses (stdio, sync) {

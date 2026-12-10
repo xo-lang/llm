@@ -1,0 +1,129 @@
+// Ambient-native Subagent delegation plugin (`Agent` tool).
+//
+// Spawns an isolated child Ambient runtime + session (read-only `researcher`
+// in `plan` mode or full `worker` in `edit` mode) with its own turn budget
+// and without mounting `subagent` recursively so heavy exploration or subtasks
+// stay bounded and never bloat the parent's context window.
+use github.com/xo-lang/ambient
+use std/json
+
+pub enum SubagentOp {
+  Run(parent_sid: Str, workspace: Str, args: json.Value, reply: Chan[Str])
+  Stop
+}
+
+pub struct SubagentBridge {
+  pub ch: Chan[SubagentOp]
+}
+
+pub fn new_subagent_bridge() -> SubagentBridge {
+  SubagentBridge{ch: Chan.new(16)}
+}
+
+pub fn (sb: SubagentBridge) stop() uses sync {
+  let _ = sb.ch.send(SubagentOp.Stop)
+}
+
+pub fn (sb: SubagentBridge) exec_subagent(inp: json.Value) -> json.Value ! Str uses sync {
+  let psid = ambient.get_str(inp, "session_id")
+  let ws = ambient.get_str(inp, "workspace")
+  let args = inp.get("args") ?? ambient.jobj([])
+  let rch: Chan[Str] = Chan.new(1)
+  sb.ch.send(SubagentOp.Run(parent_sid: psid, workspace: ws, args: args, reply: rch))
+  match rch.recv() {
+    Some(txt) => Ok(ambient.jstr(txt))
+    None => Err("subagent reply closed")
+  }
+}
+
+/// Actor loop owning OS/network effects for child subagent runs.
+pub fn run_subagent_bridge(
+  os: Os,
+  parent_st: SessionStore,
+  os_bridge: OsBridge,
+  base_cfg: AgentxConfig,
+  sb: SubagentBridge,
+) uses (clock, fs, net.dial, proc, sync) {
+  while true {
+    match sb.ch.recv() {
+      Some(SubagentOp.Run(parent_sid: psid, workspace: ws, args: args, reply: rch)) => {
+        let task = ambient.get_str(args, "task").trim()
+        if task == "" {
+          let _ = rch.send("error: Agent requires a non-empty 'task'")
+          continue
+        }
+        let role0 = ambient.get_str(args, "role").trim().to_lower()
+        let role = if role0 == "worker" { "worker" } else { "researcher" }
+        let child_mode = if role == "worker" { "edit" } else { "plan" }
+        let req_turns = ambient.get_int(args, "max_turns", 12)
+        let max_t = if req_turns < 1 { 1 } else if req_turns > 24 { 24 } else { req_turns }
+
+        if psid != "" {
+          parent_st.push_event(os.clock, psid, "subagent_start", 0, "[${role}] ${truncate_head_tail(task, 160)}")
+        }
+
+        let child_rt = ambient.new_ambient({"mode": child_mode})
+        let child_st = new_session_store("")
+        let _ = child_rt.mount(readonly_tools_plugin(os_bridge)).ignore_err("child readonly")
+        let _ = child_rt.mount(edit_tools_plugin(os_bridge)).ignore_err("child edit")
+        let _ = child_rt.mount(policy_plugin()).ignore_err("child policy")
+        let _ = child_rt.mount(loop_guard_plugin()).ignore_err("child loop_guard")
+        let _ = child_rt.mount(compactor_plugin()).ignore_err("child compactor")
+        let _ = child_rt.mount(auto_continue_plugin()).ignore_err("child auto_continue")
+
+        var child_cfg = base_cfg.clone_config()
+        child_cfg.workspace = if ws != "" { ws } else { base_cfg.workspace }
+        child_cfg.max_turns = max_t
+        child_cfg.stream = false
+        child_cfg.responses_stateful = false
+
+        let cs = child_st.create_session(os.clock, child_cfg.workspace, child_mode)
+        let prompt_body = if role == "researcher" {
+          "You are a focused read-only research subagent. Investigate the task concisely and return exact file paths, line numbers, and findings.\n\nTask:\n${task}"
+        } else {
+          "You are a focused worker subagent. Complete the task cleanly and report exact files changed and verification results.\n\nTask:\n${task}"
+        }
+        let out = run_agentx_turn(os, child_rt, child_st, cs.id, prompt_body, child_cfg)
+        child_rt.shutdown()
+
+        let header = "[Subagent (${role} · ${out.turns} turns · ${out.tool_calls} tools · stopped=${out.stopped_by})]"
+        let body = if out.error != "" {
+          "error: ${out.error}"
+        } else if out.final_text.trim() != "" {
+          truncate_head_tail(out.final_text.trim(), 16000)
+        } else {
+          "(no text output)"
+        }
+        if psid != "" {
+          parent_st.push_event(os.clock, psid, "subagent_done", 0, "${header} ${truncate_head_tail(body, 140)}")
+        }
+        let _ = rch.send("${header}\n${body}")
+      }
+      Some(SubagentOp.Stop) | None => break
+    }
+  }
+}
+
+/// Ambient plugin providing the `Agent` subagent-delegation tool.
+pub fn subagent_plugin(sb: SubagentBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "subagent",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_tool(ctx, ToolDef{
+        name: "Agent",
+        description: "Delegate a focused subtask or codebase exploration to an isolated child subagent (role='researcher' read-only by default, or role='worker' for edits) so heavy searches don't clutter main context.",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("task", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("role", ambient.jobj([("type", ambient.jstr("string")), ("enum", ambient.jlist([ambient.jstr("researcher"), ambient.jstr("worker")]))])),
+            ("max_turns", ambient.jobj([("type", ambient.jstr("integer"))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("task")])),
+        ]),
+        read_only: false,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { sb.exec_subagent(inp) })
+      Ok(())
+    },
+  }
+}
