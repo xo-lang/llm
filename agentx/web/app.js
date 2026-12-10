@@ -150,6 +150,82 @@ function renderBlocks(chunk) {
   return out.join('');
 }
 
+let mermaidLoadPromise = null;
+let mermaidSeq = 0;
+
+function ensureMermaid() {
+  if (window.mermaid) return Promise.resolve(window.mermaid);
+  if (mermaidLoadPromise) return mermaidLoadPromise;
+  mermaidLoadPromise = new Promise((resolve) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js';
+    s.async = true;
+    s.onload = () => resolve(window.mermaid || null);
+    s.onerror = () => resolve(null);
+    document.head.appendChild(s);
+  });
+  return mermaidLoadPromise;
+}
+
+function toggleMermaidSource(btn) {
+  const card = btn.closest('.md-mermaid');
+  if (!card) return;
+  const svgBox = card.querySelector('.mermaid-svg');
+  const srcBox = card.querySelector('.mermaid-src');
+  if (!svgBox || !srcBox) return;
+  const showingSrc = !srcBox.hidden;
+  srcBox.hidden = showingSrc;
+  svgBox.hidden = !showingSrc;
+  btn.textContent = showingSrc ? 'Source' : 'Diagram';
+}
+
+function copyMermaid(btn) {
+  const card = btn.closest('.md-mermaid');
+  const pre = card && card.querySelector('.mermaid-src code');
+  if (!pre) return;
+  if (navigator.clipboard) navigator.clipboard.writeText(pre.textContent || '');
+  const old = btn.textContent;
+  btn.textContent = 'Copied';
+  setTimeout(() => { btn.textContent = old; }, 1200);
+}
+
+async function renderMermaidBlocks(root) {
+  const scope = root || el('chat');
+  if (!scope) return;
+  const nodes = Array.from(scope.querySelectorAll('.md-mermaid'));
+  if (nodes.length === 0) return;
+  const m = await ensureMermaid();
+  if (!m) return;
+  const theme = state.palette === 'dark' ? 'dark' : 'default';
+  try {
+    m.initialize({ startOnLoad: false, theme, securityLevel: 'strict' });
+  } catch (_) {}
+  for (const card of nodes) {
+    const srcEl = card.querySelector('.mermaid-src code');
+    const svgBox = card.querySelector('.mermaid-svg');
+    const srcBox = card.querySelector('.mermaid-src');
+    if (!srcEl || !svgBox || !srcBox) continue;
+    const src = srcEl.textContent || '';
+    if (!src.trim()) continue;
+    if (card.dataset.renderedTheme === theme && card.dataset.renderedSrc === src) continue;
+    try {
+      const uid = `mmd_${++mermaidSeq}`;
+      const res = await m.render(uid, src);
+      svgBox.innerHTML = res.svg || '';
+      svgBox.hidden = false;
+      srcBox.hidden = true;
+      card.dataset.renderedTheme = theme;
+      card.dataset.renderedSrc = src;
+      const tog = card.querySelector('.mermaid-toggle');
+      if (tog) { tog.hidden = false; tog.textContent = 'Source'; }
+    } catch (_) {
+      // Keep raw source visible if Mermaid syntax is invalid or incomplete.
+      svgBox.hidden = true;
+      srcBox.hidden = false;
+    }
+  }
+}
+
 function renderMarkdown(raw) {
   const text = String(raw || '').replace(/\r\n/g, '\n');
   const parts = text.split('```');
@@ -162,11 +238,24 @@ function renderMarkdown(raw) {
       const nl = block.indexOf('\n');
       const lang = nl >= 0 ? block.slice(0, nl).trim() : '';
       const code = nl >= 0 ? block.slice(nl + 1) : block;
-      html +=
-        `<div class="md-code">` +
-        `<div class="md-code-head"><span>${esc(lang || 'code')}</span>` +
-        `<button class="btn btn-sm" onclick="copyCode(this)">Copy</button></div>` +
-        `<pre><code>${esc(code)}</code></pre></div>`;
+      const closed = i + 1 < parts.length;
+      if (closed && lang.toLowerCase() === 'mermaid') {
+        html +=
+          `<div class="md-code md-mermaid">` +
+          `<div class="md-code-head"><span>mermaid</span>` +
+          `<div style="display:flex;gap:6px;">` +
+          `<button class="btn btn-sm mermaid-toggle" hidden onclick="toggleMermaidSource(this)">Source</button>` +
+          `<button class="btn btn-sm" onclick="copyMermaid(this)">Copy</button>` +
+          `</div></div>` +
+          `<div class="mermaid-svg" hidden></div>` +
+          `<pre class="mermaid-src"><code>${esc(code)}</code></pre></div>`;
+      } else {
+        html +=
+          `<div class="md-code">` +
+          `<div class="md-code-head"><span>${esc(lang || 'code')}</span>` +
+          `<button class="btn btn-sm" onclick="copyCode(this)">Copy</button></div>` +
+          `<pre><code>${esc(code)}</code></pre></div>`;
+      }
     }
   }
   return html;
@@ -374,6 +463,7 @@ async function toggleMode() {
 function togglePalette() {
   state.palette = state.palette === 'dark' ? 'light' : 'dark';
   document.documentElement.setAttribute('data-palette', state.palette);
+  renderMermaidBlocks(el('chat'));
 }
 
 async function refreshHealth() {
@@ -619,6 +709,7 @@ async function selectSession(sid, pushUrl, keepDraft) {
       if (item.seq > state.after) state.after = item.seq;
       renderEvent(item);
     }
+    renderMermaidBlocks(el('chat'));
   }
   connectStream(sid);
 }
@@ -669,6 +760,7 @@ function renderEvent(ev) {
     }
     state.liveNode = null;
     state.liveRaw = '';
+    renderMermaidBlocks(chat);
     chat.scrollTop = chat.scrollHeight;
     return;
   }
@@ -750,6 +842,7 @@ function renderEvent(ev) {
       chat.appendChild(doneEl);
       thinkStartMs = 0;
     }
+    renderMermaidBlocks(chat);
     loadSessions();
   }
   chat.scrollTop = chat.scrollHeight;
