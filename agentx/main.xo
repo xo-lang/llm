@@ -592,26 +592,54 @@ fn try_read_clipboard_text(os: Os) -> Str uses proc {
   }
 }
 
+fn emit_md_lines(
+  io: Stdio,
+  tui: TuiScreen,
+  lines: List[CliMdLine],
+  p: CliPalette,
+  var assistant_open: Bool,
+) uses (stdio, sync) {
+  let c = tui.cols()
+  for rl in lines {
+    if rl.text.trim() == "" {
+      tui.println(io, p, "")
+      continue
+    }
+    let pfx = if !assistant_open {
+      assistant_open = true
+      if p.ansi { "\x1b[38;2;245;242;237m⏺\x1b[0m " } else { "⏺ " }
+    } else {
+      "  "
+    }
+    if rl.preformatted {
+      tui.println(io, p, "${pfx}${rl.text}")
+    } else {
+      tui.println(io, p, wrap_gutter_line(pfx, "  ", 2, 2, rl.text, c).join("\n"))
+    }
+  }
+}
+
 fn emit_assistant_md_line(
   io: Stdio,
   tui: TuiScreen,
   ln: Str,
   p: CliPalette,
-  var in_code: Bool,
+  var md_st: CliMdStreamState,
   var assistant_open: Bool,
 ) uses (stdio, sync) {
-  let rendered = render_cli_markdown_line(ln, p, in_code)
-  if rendered.trim() == "" {
-    tui.println(io, p, "")
-    return
-  }
-  let pfx = if !assistant_open {
-    assistant_open = true
-    if p.ansi { "\x1b[38;2;245;242;237m⏺\x1b[0m " } else { "⏺ " }
-  } else {
-    "  "
-  }
-  tui.println(io, p, wrap_gutter_line(pfx, "  ", 2, 2, rendered, tui.cols()).join("\n"))
+  let lines = md_st.feed_line(ln, p, tui.cols())
+  emit_md_lines(io, tui, lines, p, assistant_open)
+}
+
+fn flush_assistant_md(
+  io: Stdio,
+  tui: TuiScreen,
+  p: CliPalette,
+  var md_st: CliMdStreamState,
+  var assistant_open: Bool,
+) uses (stdio, sync) {
+  let lines = md_st.flush(p, tui.cols())
+  emit_md_lines(io, tui, lines, p, assistant_open)
 }
 
 /// Claude Code-style pinned-bottom TUI REPL loop: normal scrollback above via
@@ -768,7 +796,7 @@ fn run_chat_tui(
           tsc.spawn(fn() {
             var cur = init_seq
             var md_buf = ""
-            var in_code = false
+            var md_st = CliMdStreamState{}
             var saw_stream = false
             var after_tool = false
             var assistant_open = false
@@ -795,16 +823,17 @@ fn run_chat_tui(
                           Some(nl) => {
                             let ln = md_buf[0..nl]
                             md_buf = if nl + 1 < md_buf.len() { md_buf[nl + 1..md_buf.len()] } else { "" }
-                            emit_assistant_md_line(os.stdio, tui, ln, p2, in_code, assistant_open)
+                            emit_assistant_md_line(os.stdio, tui, ln, p2, md_st, assistant_open)
                           }
                           None => break
                         }
                       }
                     } else if ev.kind == "approval_required" {
                       if md_buf != "" {
-                        emit_assistant_md_line(os.stdio, tui, md_buf, p2, in_code, assistant_open)
+                        emit_assistant_md_line(os.stdio, tui, md_buf, p2, md_st, assistant_open)
                         md_buf = ""
                       }
+                      flush_assistant_md(os.stdio, tui, p2, md_st, assistant_open)
                       assistant_open = false
                       let av = json.parse_value(ev.message) ?? _ => ambient.jobj([])
                       let aid = ambient.get_str(av, "id")
@@ -818,9 +847,10 @@ fn run_chat_tui(
                       }
                     } else if ev.kind == "tool_start" {
                       if md_buf != "" {
-                        emit_assistant_md_line(os.stdio, tui, md_buf, p2, in_code, assistant_open)
+                        emit_assistant_md_line(os.stdio, tui, md_buf, p2, md_st, assistant_open)
                         md_buf = ""
                       }
+                      flush_assistant_md(os.stdio, tui, p2, md_st, assistant_open)
                       if assistant_open || after_tool {
                         tui.println(os.stdio, p2, "")
                       }
@@ -837,12 +867,14 @@ fn run_chat_tui(
                       assistant_open = false
                     } else if ev.kind == "error" || ev.kind == "policy_denied" {
                       if md_buf != "" {
-                        emit_assistant_md_line(os.stdio, tui, md_buf, p2, in_code, assistant_open)
+                        emit_assistant_md_line(os.stdio, tui, md_buf, p2, md_st, assistant_open)
                         md_buf = ""
                       }
+                      flush_assistant_md(os.stdio, tui, p2, md_st, assistant_open)
                       assistant_open = false
                       tui.print_gutter(os.stdio, p2, "${p2.err}✕${p2.reset} ", "  ", 2, 2, "${p2.err}[t${ev.turn} ${ev.kind}]${p2.reset} ${ev.message}")
                     } else if ev.kind == "compacted" || ev.kind == "auto_continue" || ev.kind == "verify_nudge" {
+                      flush_assistant_md(os.stdio, tui, p2, md_st, assistant_open)
                       assistant_open = false
                       tui.print_gutter(os.stdio, p2, "${p2.muted}✳${p2.reset} ", "  ", 2, 2, "${p2.muted}[t${ev.turn} ${ev.kind}] ${ev.message}${p2.reset}")
                     }
@@ -879,9 +911,10 @@ fn run_chat_tui(
             }
             if md_buf != "" {
               for ln in md_buf.split("\n") {
-                emit_assistant_md_line(os.stdio, tui, ln, p3, in_code, assistant_open)
+                emit_assistant_md_line(os.stdio, tui, ln, p3, md_st, assistant_open)
               }
             }
+            flush_assistant_md(os.stdio, tui, p3, md_st, assistant_open)
             if saw_stream { turn_streamed.set(true) }
           })
           out = run_agentx_turn(os, rt, st, sid, raw_ln, cfg, sub_p.image_paths)
@@ -892,8 +925,12 @@ fn run_chat_tui(
         if out.error != "" {
           tui.print_gutter(os.stdio, p_end, "${p_end.err}✕${p_end.reset} ", "  ", 2, 2, "${p_end.err}${out.error}${p_end.reset}")
         } else if !turn_streamed.get() && out.final_text != "" {
-          let wdot = if p_end.ansi { "\x1b[38;2;245;242;237m⏺\x1b[0m " } else { "⏺ " }
-          tui.print_gutter(os.stdio, p_end, wdot, "  ", 2, 2, render_cli_markdown(out.final_text, p_end))
+          var end_st = CliMdStreamState{}
+          var end_open = false
+          for ln in out.final_text.split("\n") {
+            emit_assistant_md_line(os.stdio, tui, ln, p_end, end_st, end_open)
+          }
+          flush_assistant_md(os.stdio, tui, p_end, end_st, end_open)
         }
         let elapsed_total = (os.clock.now().unix_millis() - start_ms) / 1000
         tui.println(os.stdio, p_end, "")

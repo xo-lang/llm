@@ -1,8 +1,14 @@
-// Lightweight native Xo Markdown-to-ANSI renderer for `hxo` CLI output.
+// Native Xo CommonMark/GFM Markdown-to-ANSI renderer for `hxo` CLI output.
 //
-// Supports headings, fenced code blocks, inline code, bold, italic, bullet &
-// numbered lists, blockquotes, horizontal rules, and links. Automatically
-// degrades to clean plain text when the `ui.cli.claude` plugin is disabled.
+// Supports:
+//   - CommonMark N-backtick inline code spans (1, 2, 3+ backticks + space stripping)
+//   - Recursive bold (**...** / __...__), italic (*...*), strikethrough (~~...~~),
+//     escaped punctuation, and links with proper outer-style restoration (so backticks
+//     inside headings or **bold** stay bolded!)
+//   - GFM Unicode box-drawing tables (`┌─┬─┐`, `│`, `├─┼─┤`, `└─┴─┘`) with per-column
+//     alignment, inline Markdown inside cells, cell wrapping, and streaming buffering
+//   - Headings (# .. ######), fenced code blocks (``` / ~~~), blockquotes, bullet /
+//     ordered / task lists, and horizontal rules.
 use std/json
 
 /// Active ANSI palette tokens resolved from Ambient's `ui:cli_theme` service.
@@ -15,6 +21,14 @@ pub struct CliPalette {
   pub warn: Str = ""
   pub err: Str = ""
   pub reset: Str = ""
+}
+
+/// One rendered output line from `CliMdStreamState`.
+/// When `preformatted` is true (e.g. box-drawing table rows or rules), callers
+/// should indent it into the 2-column gutter directly without re-wrapping.
+pub struct CliMdLine {
+  pub text: Str
+  pub preformatted: Bool = false
 }
 
 fn find_from(s: Str, needle: Str, start: Int) -> Int? {
@@ -39,16 +53,125 @@ fn utf8_char_len(b: Int) -> Int {
   }
 }
 
-/// Format inline Markdown spans (inline code, **bold**, *italic*, [label](url)),
-/// advancing strictly on UTF-8 codepoint boundaries so emojis and Unicode never split.
-pub fn render_cli_inline(s: Str, pal: CliPalette) -> Str {
+fn md_repeat(s: Str, n: Int) -> Str {
+  if n <= 0 { return "" }
+  var sb = StrBuilder.new()
+  var i = 0
+  while i < n {
+    sb.write(s)
+    i = i + 1
+  }
+  sb.freeze()
+}
+
+/// Measure visible terminal columns of an ANSI-styled string (ignoring CSI escapes).
+pub fn ansi_vis_cols(s: Str) -> Int {
+  let bs = s.bytes()
+  let n = bs.len()
+  var i = 0
+  var cols = 0
+  while i < n {
+    let b = Int(bs[i])
+    if b == 27 && i + 1 < n && Int(bs[i + 1]) == 91 {
+      var j = i + 2
+      while j < n && !(Int(bs[j]) >= 64 && Int(bs[j]) <= 126) { j = j + 1 }
+      i = if j < n { j + 1 } else { n }
+      continue
+    }
+    let step = utf8_char_len(b)
+    i = if i + step <= n { i + step } else { n }
+    cols = cols + 1
+  }
+  cols
+}
+
+fn is_ascii_punct(b: Int) -> Bool {
+  (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+/// Find the closing run of EXACTLY `ticks` consecutive backticks starting at `start`.
+fn find_exact_backticks(s: Str, start: Int, ticks: Int) -> Int? {
+  let bs = s.bytes()
+  let n = bs.len()
+  var i = start
+  while i < n {
+    if Int(bs[i]) == 96 {
+      var run = 0
+      while i + run < n && Int(bs[i + run]) == 96 {
+        run = run + 1
+      }
+      if run == ticks {
+        return Some(i)
+      }
+      i = i + run
+    } else {
+      i = i + 1
+    }
+  }
+  None
+}
+
+/// Find a closing ASCII delimiter (`**`, `__`, `~~`, `*`) outside backtick code spans.
+fn find_closing_delim(s: Str, start: Int, delim: Str) -> Int? {
+  let bs = s.bytes()
+  let dbs = delim.bytes()
+  let n = bs.len()
+  let dlen = dbs.len()
+  var i = start
+  while i + dlen <= n {
+    let b = Int(bs[i])
+    if b >= 128 {
+      let step = utf8_char_len(b)
+      i = if i + step <= n { i + step } else { n }
+      continue
+    }
+    if b == 92 && i + 1 < n {
+      let next_b = Int(bs[i + 1])
+      let step = if next_b >= 128 { utf8_char_len(next_b) } else { 1 }
+      i = if i + 1 + step <= n { i + 1 + step } else { n }
+      continue
+    }
+    if b == 96 {
+      var ticks = 0
+      while i + ticks < n && Int(bs[i + ticks]) == 96 { ticks = ticks + 1 }
+      match find_exact_backticks(s, i + ticks, ticks) {
+        Some(end_t) => { i = end_t + ticks; continue }
+        None => { i = i + ticks; continue }
+      }
+    }
+    var matched = true
+    var k = 0
+    while k < dlen {
+      if bs[i + k] != dbs[k] {
+        matched = false
+        break
+      }
+      k = k + 1
+    }
+    if matched {
+      // For single `*`, skip `**` so bold inside italic doesn't prematurely close italic.
+      if dlen == 1 && b == 42 && i + 1 < n && Int(bs[i + 1]) == 42 {
+        i = i + 2
+        continue
+      }
+      return Some(i)
+    }
+    i = i + 1
+  }
+  None
+}
+
+/// Format inline Markdown spans while preserving an outer `base_style` (e.g.
+/// bold heading style or `**...**` bold), handling CommonMark N-backtick code
+/// spans, escaped punctuation, nested bold/italic/strikethrough, and links.
+pub fn render_cli_inline_styled(s: Str, pal: CliPalette, base_style: Str) -> Str {
   if !pal.ansi {
     return s
   }
-  let code_bg = "\x1b[48;2;46;42;38m\x1b[38;2;236;230;220m"
+  let code_fg = "\x1b[38;2;140;166;248m"
   let italic_on = "\x1b[3m"
-  let italic_off = "\x1b[23m"
-  let bold_off = "\x1b[22m"
+  let strike_on = "\x1b[9m"
+  let restore = pal.reset + base_style
   var sb = StrBuilder.new()
   let bs = s.bytes()
   let n = bs.len()
@@ -63,28 +186,62 @@ pub fn render_cli_inline(s: Str, pal: CliPalette) -> Str {
       i = end_c
       continue
     }
-    // Inline code: `...` (ASCII 96)
+    // Backslash escape for ASCII punctuation (`\*`, `\``, `\\`, `\|`, etc.)
+    if b0 == 92 && i + 1 < n && is_ascii_punct(Int(bs[i + 1])) {
+      sb.write(s[i + 1..i + 2])
+      i = i + 2
+      continue
+    }
+    // CommonMark N-backtick inline code span (`...`, ``...``, ```...```)
     if b0 == 96 {
-      match find_from(s, "`", i + 1) {
+      var ticks = 0
+      while i + ticks < n && Int(bs[i + ticks]) == 96 { ticks = ticks + 1 }
+      match find_exact_backticks(s, i + ticks, ticks) {
         Some(end_i) => {
-          sb.write(code_bg)
-          sb.write(s[i + 1..end_i])
-          sb.write(pal.reset)
-          i = end_i + 1
+          var inner = s[i + ticks..end_i]
+          // CommonMark §6.1: strip one leading & trailing space if both present and not all spaces.
+          if inner.len() >= 2 && inner.starts_with(" ") && inner.ends_with(" ") && inner.trim() != "" {
+            inner = inner[1..inner.len() - 1]
+          }
+          sb.write(code_fg)
+          sb.write(inner)
+          sb.write(restore)
+          i = end_i + ticks
           continue
+        }
+        None => {
+          sb.write(s[i..i + ticks])
+          i = i + ticks
+          continue
+        }
+      }
+    }
+    // Bold: **...** or __...__
+    if (b0 == 42 || b0 == 95) && i + 1 < n && Int(bs[i + 1]) == b0 {
+      let delim = if b0 == 42 { "**" } else { "__" }
+      match find_closing_delim(s, i + 2, delim) {
+        Some(end_i) => {
+          if end_i > i + 2 {
+            let next_base = base_style + pal.bold
+            sb.write(pal.bold)
+            sb.write(render_cli_inline_styled(s[i + 2..end_i], pal, next_base))
+            sb.write(restore)
+            i = end_i + 2
+            continue
+          }
         }
         None => {}
       }
     }
-    // Bold: **...** (ASCII 42), rendering nested inline code/spans cleanly
-    if b0 == 42 && i + 1 < n && Int(bs[i + 1]) == 42 {
-      match find_from(s, "**", i + 2) {
+    // Strikethrough: ~~...~~
+    if b0 == 126 && i + 1 < n && Int(bs[i + 1]) == 126 {
+      match find_closing_delim(s, i + 2, "~~") {
         Some(end_i) => {
           if end_i > i + 2 {
-            let inner = render_cli_inline(s[i + 2..end_i], pal)
-            sb.write(pal.bold)
-            sb.write(inner.replace(pal.reset, pal.reset + pal.bold))
-            sb.write(bold_off)
+            let next_base = base_style + strike_on
+            sb.write(strike_on)
+            sb.write(render_cli_inline_styled(s[i + 2..end_i], pal, next_base))
+            sb.write(restore)
             i = end_i + 2
             continue
           }
@@ -94,12 +251,13 @@ pub fn render_cli_inline(s: Str, pal: CliPalette) -> Str {
     }
     // Italic: *...* (not ** and not space after opening *)
     if b0 == 42 && (i + 1 >= n || (Int(bs[i + 1]) != 42 && Int(bs[i + 1]) != 32)) {
-      match find_from(s, "*", i + 1) {
+      match find_closing_delim(s, i + 1, "*") {
         Some(end_i) => {
           if end_i > i + 1 && Int(bs[end_i - 1]) != 32 {
+            let next_base = base_style + italic_on
             sb.write(italic_on)
-            sb.write(s[i + 1..end_i])
-            sb.write(italic_off)
+            sb.write(render_cli_inline_styled(s[i + 1..end_i], pal, next_base))
+            sb.write(restore)
             i = end_i + 1
             continue
           }
@@ -107,7 +265,7 @@ pub fn render_cli_inline(s: Str, pal: CliPalette) -> Str {
         None => {}
       }
     }
-    // Link: [label](url) (ASCII 91)
+    // Link: [label](url)
     if b0 == 91 {
       match find_from(s, "](", i + 1) {
         Some(mid) => {
@@ -117,14 +275,14 @@ pub fn render_cli_inline(s: Str, pal: CliPalette) -> Str {
               let url = s[mid + 2..end_i]
               if label != "" && url != "" && !url.contains(" ") {
                 sb.write(pal.accent)
-                sb.write(label)
-                sb.write(pal.reset)
+                sb.write(render_cli_inline_styled(label, pal, base_style + pal.accent))
+                sb.write(restore)
                 sb.write(" ")
                 sb.write(pal.muted)
                 sb.write("(")
                 sb.write(url)
                 sb.write(")")
-                sb.write(pal.reset)
+                sb.write(restore)
                 i = end_i + 1
                 continue
               }
@@ -139,6 +297,11 @@ pub fn render_cli_inline(s: Str, pal: CliPalette) -> Str {
     i = i + 1
   }
   sb.freeze()
+}
+
+/// Format inline Markdown spans with default base style.
+pub fn render_cli_inline(s: Str, pal: CliPalette) -> Str {
+  render_cli_inline_styled(s, pal, "")
 }
 
 fn is_ordered_list_prefix(s: Str) -> Int {
@@ -157,14 +320,325 @@ fn is_ordered_list_prefix(s: Str) -> Int {
   0
 }
 
-/// Render a single line of Markdown into ANSI-formatted terminal output,
-/// updating `in_code` across fenced code blocks (```` ``` ````).
+fn parse_heading(tr: Str) -> (Int, Str) {
+  let bs = tr.bytes()
+  var lvl = 0
+  while lvl < bs.len() && lvl < 6 && Int(bs[lvl]) == 35 {
+    lvl = lvl + 1
+  }
+  if lvl > 0 && lvl < bs.len() && Int(bs[lvl]) == 32 {
+    (lvl, tr[lvl + 1..tr.len()].trim())
+  } else {
+    (0, "")
+  }
+}
+
+/// Split a GFM table row into cell strings, respecting `\|` escapes and
+/// pipes inside backtick code spans.
+fn split_table_cells(line: Str) -> List[Str] {
+  var s = line.trim()
+  if s.starts_with("|") { s = s[1..s.len()] }
+  if s.ends_with("|") && !s.ends_with("\\|") { s = s[0..s.len() - 1] }
+  let bs = s.bytes()
+  let n = bs.len()
+  var out: List[Str] = []
+  var cur = StrBuilder.new()
+  var i = 0
+  while i < n {
+    let b = Int(bs[i])
+    if b == 92 && i + 1 < n && Int(bs[i + 1]) == 124 {
+      cur.write("|")
+      i = i + 2
+      continue
+    }
+    if b == 96 {
+      var ticks = 0
+      while i + ticks < n && Int(bs[i + ticks]) == 96 { ticks = ticks + 1 }
+      match find_exact_backticks(s, i + ticks, ticks) {
+        Some(end_i) => {
+          cur.write(s[i..end_i + ticks])
+          i = end_i + ticks
+          continue
+        }
+        None => {
+          cur.write(s[i..i + ticks])
+          i = i + ticks
+          continue
+        }
+      }
+    }
+    if b == 124 {
+      out.push(cur.freeze().trim())
+      cur = StrBuilder.new()
+      i = i + 1
+      continue
+    }
+    let step = utf8_char_len(b)
+    let end_c = if i + step <= n { i + step } else { n }
+    cur.write(s[i..end_c])
+    i = end_c
+  }
+  out.push(cur.freeze().trim())
+  out
+}
+
+fn is_table_candidate_line(line: Str) -> Bool {
+  let tr = line.trim()
+  if tr == "" || !tr.contains("|") { return false }
+  if tr.starts_with("```") || tr.starts_with("~~~") { return false }
+  // Either starts with `|` or contains at least one `|` separating cells.
+  split_table_cells(tr).len() >= 2
+}
+
+/// Check if `line` is a valid GFM table separator row (e.g. `| --- | :---: | ---: |`).
+/// Returns per-column alignment codes (`"l"`, `"c"`, `"r"`) or empty list if invalid.
+fn parse_table_separator(line: Str) -> List[Str] {
+  let tr = line.trim()
+  if !tr.contains("|") || !tr.contains("-") { return [] }
+  let cells = split_table_cells(tr)
+  if cells.is_empty() { return [] }
+  var aligns: List[Str] = []
+  for cell in cells {
+    let c = cell.trim()
+    if c.len() < 1 { return [] }
+    let left_col = c.starts_with(":")
+    let right_col = c.ends_with(":")
+    let s0 = if left_col { 1 } else { 0 }
+    let s1 = if right_col && c.len() > s0 { c.len() - 1 } else { c.len() }
+    if s1 <= s0 { return [] }
+    let mid = c[s0..s1]
+    var dashes = 0
+    for b in mid.bytes() {
+      if Int(b) != 45 { return [] }
+      dashes = dashes + 1
+    }
+    if dashes < 1 { return [] }
+    if left_col && right_col {
+      aligns.push("c")
+    } else if right_col {
+      aligns.push("r")
+    } else {
+      aligns.push("l")
+    }
+  }
+  aligns
+}
+
+/// Pad an ANSI-styled cell string to exact visible width `w` with alignment `"l"`, `"c"`, `"r"`.
+fn pad_aligned_cell(styled: Str, w: Int, align: Str) -> Str {
+  let vis = ansi_vis_cols(styled)
+  if vis >= w { return styled }
+  let rem = w - vis
+  if align == "c" {
+    let left = rem / 2
+    let right = rem - left
+    md_repeat(" ", left) + styled + md_repeat(" ", right)
+  } else if align == "r" {
+    md_repeat(" ", rem) + styled
+  } else {
+    styled + md_repeat(" ", rem)
+  }
+}
+
+/// Wrap an ANSI-styled cell text to fit inside `max_w` columns cleanly.
+fn wrap_cell_text(styled: Str, max_w: Int) -> List[Str] {
+  if max_w <= 2 || ansi_vis_cols(styled) <= max_w {
+    return [styled]
+  }
+  // Reuse ANSI-aware wrapping with zero gutter prefix!
+  wrap_gutter_line("", "", 0, 0, styled, if max_w >= 20 { max_w } else { 20 })
+}
+
+/// Clip an ANSI-styled cell line to at most `max_w` visible columns (for narrow columns < 20).
+fn clip_ansi_cell(styled: Str, max_w: Int, reset: Str) -> Str {
+  if ansi_vis_cols(styled) <= max_w { return styled }
+  let limit = if max_w > 1 { max_w - 1 } else { 1 }
+  let bs = styled.bytes()
+  let n = bs.len()
+  var sb = StrBuilder.new()
+  var i = 0
+  var cols = 0
+  var saw_esc = false
+  while i < n && cols < limit {
+    let b = Int(bs[i])
+    if b == 27 && i + 1 < n && Int(bs[i + 1]) == 91 {
+      var j = i + 2
+      while j < n && !(Int(bs[j]) >= 64 && Int(bs[j]) <= 126) { j = j + 1 }
+      let end_e = if j < n { j + 1 } else { n }
+      sb.write(styled[i..end_e])
+      saw_esc = true
+      i = end_e
+      continue
+    }
+    let step = utf8_char_len(b)
+    let end_c = if i + step <= n { i + step } else { n }
+    sb.write(styled[i..end_c])
+    cols = cols + 1
+    i = end_c
+  }
+  sb.write("…")
+  if saw_esc { sb.write(reset) }
+  sb.freeze()
+}
+
+/// Render a validated GFM table into Claude Code-style Unicode box-drawing lines.
+pub fn render_md_table(raw_lines: List[Str], pal: CliPalette, max_cols: Int) -> List[CliMdLine] {
+  if raw_lines.len() < 2 {
+    return []
+  }
+  let aligns = parse_table_separator(raw_lines[1])
+  if aligns.is_empty() {
+    return []
+  }
+  let header_raw = split_table_cells(raw_lines[0])
+  var ncols = aligns.len()
+  if header_raw.len() > ncols { ncols = header_raw.len() }
+  var body_rows: List[List[Str]] = []
+  var r = 2
+  while r < raw_lines.len() {
+    let cells = split_table_cells(raw_lines[r])
+    if cells.len() > ncols { ncols = cells.len() }
+    body_rows.push(cells)
+    r = r + 1
+  }
+
+  // Render inline Markdown inside every cell and compute natural column widths.
+  var col_w: List[Int] = []
+  var c = 0
+  while c < ncols { col_w.push(3); c = c + 1 }
+
+  var header_styled: List[Str] = []
+  c = 0
+  while c < ncols {
+    let raw_c = if c < header_raw.len() { header_raw[c] } else { "" }
+    let st = if pal.ansi {
+      "${pal.bold}${render_cli_inline_styled(raw_c, pal, pal.bold)}${pal.reset}"
+    } else {
+      raw_c
+    }
+    let vw = ansi_vis_cols(st)
+    if vw > col_w[c] { col_w[c] = vw }
+    header_styled.push(st)
+    c = c + 1
+  }
+
+  var body_styled: List[List[Str]] = []
+  for brow in body_rows {
+    var srow: List[Str] = []
+    c = 0
+    while c < ncols {
+      let raw_c = if c < brow.len() { brow[c] } else { "" }
+      let st = render_cli_inline_styled(raw_c, pal, "")
+      let vw = ansi_vis_cols(st)
+      if vw > col_w[c] { col_w[c] = vw }
+      srow.push(st)
+      c = c + 1
+    }
+    body_styled.push(srow)
+  }
+
+  // Shrink widest columns proportionally if total width exceeds terminal budget.
+  // Total rendered width = 1 + sum(col_w[c] + 3) = 1 + 3*ncols + sum(col_w).
+  let budget = if max_cols >= 30 { max_cols - 2 } else { 78 }
+  let overhead = 1 + 3 * ncols
+  let max_content = if budget > overhead + ncols * 4 { budget - overhead } else { ncols * 4 }
+  while true {
+    var sum_w = 0
+    var max_i = 0
+    var max_v = 0
+    c = 0
+    while c < ncols {
+      sum_w = sum_w + col_w[c]
+      if col_w[c] > max_v {
+        max_v = col_w[c]
+        max_i = c
+      }
+      c = c + 1
+    }
+    if sum_w <= max_content || max_v <= 6 { break }
+    col_w[max_i] = col_w[max_i] - 1
+  }
+
+  let border = fn(left: Str, mid: Str, right: Str) -> CliMdLine {
+    var sb = StrBuilder.new()
+    sb.write(pal.muted)
+    sb.write(left)
+    var ci = 0
+    while ci < ncols {
+      if ci > 0 { sb.write(mid) }
+      sb.write(md_repeat("─", col_w[ci] + 2))
+      ci = ci + 1
+    }
+    sb.write(right)
+    sb.write(pal.reset)
+    CliMdLine{text: sb.freeze(), preformatted: true}
+  }
+
+  let emit_row = fn(cells: List[Str], is_header: Bool) -> List[CliMdLine] {
+    var wrapped_cols: List[List[Str]] = []
+    var max_lines = 1
+    var ci = 0
+    while ci < ncols {
+      let w = col_w[ci]
+      let cell = cells[ci]
+      let lines_c = if ansi_vis_cols(cell) <= w {
+        [cell]
+      } else if w >= 12 {
+        wrap_cell_text(cell, w)
+      } else {
+        [clip_ansi_cell(cell, w, pal.reset)]
+      }
+      if lines_c.len() > max_lines { max_lines = lines_c.len() }
+      wrapped_cols.push(lines_c)
+      ci = ci + 1
+    }
+    var row_out: List[CliMdLine] = []
+    var li = 0
+    while li < max_lines {
+      var sb = StrBuilder.new()
+      sb.write("${pal.muted}│${pal.reset}")
+      ci = 0
+      while ci < ncols {
+        let w = col_w[ci]
+        let raw_seg = if li < wrapped_cols[ci].len() { wrapped_cols[ci][li] } else { "" }
+        let seg = if ansi_vis_cols(raw_seg) > w { clip_ansi_cell(raw_seg, w, pal.reset) } else { raw_seg }
+        let al = if is_header {
+          "c"
+        } else if ci < aligns.len() {
+          aligns[ci]
+        } else {
+          "l"
+        }
+        sb.write(" ")
+        sb.write(pad_aligned_cell(seg, w, al))
+        sb.write(" ${pal.muted}│${pal.reset}")
+        ci = ci + 1
+      }
+      row_out.push(CliMdLine{text: sb.freeze(), preformatted: true})
+      li = li + 1
+    }
+    row_out
+  }
+
+  var out: List[CliMdLine] = []
+  out.push(border("┌", "┬", "┐"))
+  for hl in emit_row(header_styled, true) { out.push(hl) }
+  for brow in body_styled {
+    out.push(border("├", "┼", "┤"))
+    for bl in emit_row(brow, false) { out.push(bl) }
+  }
+  out.push(border("└", "┴", "┘"))
+  out
+}
+
+/// Render a single non-table line of Markdown into ANSI-formatted terminal output,
+/// updating `in_code` across fenced code blocks (```` ``` ```` / `~~~`).
 pub fn render_cli_markdown_line(line: Str, pal: CliPalette, var in_code: Bool) -> Str {
   if !pal.ansi {
     return line
   }
   let tr = line.trim()
-  if tr.starts_with("```") {
+  if tr.starts_with("```") || tr.starts_with("~~~") {
     if !in_code {
       in_code = true
       let lang = tr[3..tr.len()].trim()
@@ -181,22 +655,15 @@ pub fn render_cli_markdown_line(line: Str, pal: CliPalette, var in_code: Bool) -
   if tr == "---" || tr == "***" || tr == "___" {
     return "${pal.muted}────────────────────────────────────────${pal.reset}"
   }
-  // Headings (# .. ####)
-  if tr.starts_with("#### ") {
-    return "${pal.accent}${pal.bold}${render_cli_inline(tr[5..tr.len()], pal)}${pal.reset}"
-  }
-  if tr.starts_with("### ") {
-    return "${pal.accent}${pal.bold}${render_cli_inline(tr[4..tr.len()], pal)}${pal.reset}"
-  }
-  if tr.starts_with("## ") {
-    return "${pal.accent}${pal.bold}${render_cli_inline(tr[3..tr.len()], pal)}${pal.reset}"
-  }
-  if tr.starts_with("# ") {
-    return "${pal.accent}${pal.bold}${render_cli_inline(tr[2..tr.len()], pal)}${pal.reset}"
+  // Headings (# .. ######) — preserve bold & accent across nested inline code!
+  let (hlvl, htxt) = parse_heading(tr)
+  if hlvl > 0 {
+    let hstyle = pal.accent + pal.bold
+    return "${hstyle}${render_cli_inline_styled(htxt, pal, hstyle)}${pal.reset}"
   }
   // Blockquotes
   if tr.starts_with("> ") {
-    return "${pal.accent}│${pal.reset} ${pal.muted}${render_cli_inline(tr[2..tr.len()], pal)}${pal.reset}"
+    return "${pal.accent}│${pal.reset} ${pal.muted}${render_cli_inline_styled(tr[2..tr.len()], pal, pal.muted)}${pal.reset}"
   }
   // Leading indent preservation for nested lists (inspect bytes to stay UTF-8 safe).
   let lbs = line.bytes()
@@ -206,7 +673,13 @@ pub fn render_cli_markdown_line(line: Str, pal: CliPalette, var in_code: Bool) -
   }
   let indent = line[0..lead]
   let rest = line[lead..line.len()]
-  if rest.starts_with("- ") || rest.starts_with("* ") {
+  if rest.starts_with("- [x] ") || rest.starts_with("- [X] ") {
+    return "${indent}${pal.ok}☑${pal.reset} ${render_cli_inline(rest[6..rest.len()], pal)}"
+  }
+  if rest.starts_with("- [ ] ") {
+    return "${indent}${pal.muted}☐${pal.reset} ${render_cli_inline(rest[6..rest.len()], pal)}"
+  }
+  if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
     return "${indent}${pal.accent}•${pal.reset} ${render_cli_inline(rest[2..rest.len()], pal)}"
   }
   let ol = is_ordered_list_prefix(rest)
@@ -217,15 +690,72 @@ pub fn render_cli_markdown_line(line: Str, pal: CliPalette, var in_code: Bool) -
   render_cli_inline(line, pal)
 }
 
-/// Render a full multi-line Markdown string into ANSI-formatted CLI text.
-pub fn render_cli_markdown(md: Str, pal: CliPalette) -> Str {
+/// Stateful streaming CLI Markdown renderer (handles fenced code blocks and
+/// buffers GFM tables until complete so they render as aligned box-drawing tables).
+pub struct CliMdStreamState {
+  pub in_code: Bool = false
+  pub table_lines: List[Str] = []
+}
+
+pub fn (var st: CliMdStreamState) flush(pal: CliPalette, max_cols: Int) -> List[CliMdLine] {
+  if st.table_lines.is_empty() {
+    return []
+  }
+  let buffered = st.table_lines
+  st.table_lines = []
+  if pal.ansi && buffered.len() >= 2 && !parse_table_separator(buffered[1]).is_empty() {
+    return render_md_table(buffered, pal, max_cols)
+  }
+  var out: List[CliMdLine] = []
+  for ln in buffered {
+    out.push(CliMdLine{text: render_cli_markdown_line(ln, pal, st.in_code), preformatted: false})
+  }
+  out
+}
+
+pub fn (var st: CliMdStreamState) feed_line(line: Str, pal: CliPalette, max_cols: Int) -> List[CliMdLine] {
+  if !st.in_code && pal.ansi && is_table_candidate_line(line) {
+    if st.table_lines.is_empty() {
+      st.table_lines.push(line)
+      return []
+    }
+    if st.table_lines.len() == 1 {
+      if !parse_table_separator(line).is_empty() {
+        st.table_lines.push(line)
+        return []
+      }
+      // Line 1 was not a separator — flush line 0 and check if current line starts a new table.
+      let prev = st.flush(pal, max_cols)
+      st.table_lines.push(line)
+      return prev
+    }
+    // Already inside a validated table: keep collecting body rows.
+    st.table_lines.push(line)
+    return []
+  }
+  var out = st.flush(pal, max_cols)
+  let was_code = st.in_code
+  let rendered = render_cli_markdown_line(line, pal, st.in_code)
+  let pre = was_code || st.in_code
+  out.push(CliMdLine{text: rendered, preformatted: pre})
+  out
+}
+
+/// Render a full multi-line Markdown string into ANSI-formatted CLI text
+/// (including aligned Unicode box-drawing GFM tables).
+pub fn render_cli_markdown(md: Str, pal: CliPalette, max_cols: Int = 100) -> Str {
   if !pal.ansi {
     return md
   }
-  var in_code = false
+  var st = CliMdStreamState{}
   var out: List[Str] = []
   for ln in md.split("\n") {
-    out.push(render_cli_markdown_line(ln, pal, in_code))
+    for rl in st.feed_line(ln, pal, max_cols) {
+      out.push(rl.text)
+    }
+  }
+  for rl in st.flush(pal, max_cols) {
+    out.push(rl.text)
   }
   out.join("\n")
 }
