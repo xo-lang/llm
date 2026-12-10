@@ -325,6 +325,36 @@ pub fn render_cli_inline_styled(s: Str, pal: CliPalette, base_style: Str) -> Str
         None => {}
       }
     }
+    // Image: ![alt](url) -> `[image: alt] (url)`
+    if b0 == 33 && i + 1 < n && Int(bs[i + 1]) == 91 {
+      match find_from(s, "](", i + 2) {
+        Some(mid) => {
+          match find_from(s, ")", mid + 2) {
+            Some(end_i) => {
+              let alt = s[i + 2..mid].trim()
+              let raw_target = s[mid + 2..end_i].trim()
+              let url = match raw_target.find(" ") {
+                Some(sp) => raw_target[0..sp].trim()
+                None => raw_target
+              }
+              if url != "" {
+                let lbl = if alt != "" { "[image: ${alt}]" } else { "[image]" }
+                sb.write(pal.muted)
+                sb.write(lbl)
+                sb.write(" (")
+                sb.write(url)
+                sb.write(")")
+                sb.write(restore)
+                i = end_i + 1
+                continue
+              }
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
     // Link: [label](url) or [label](url "title")
     if b0 == 91 {
       match find_from(s, "](", i + 1) {
@@ -698,37 +728,74 @@ pub fn render_md_table(raw_lines: List[Str], pal: CliPalette, max_cols: Int) -> 
   out
 }
 
-/// Render a single non-table line of Markdown into ANSI-formatted terminal output,
-/// updating `in_code` across fenced code blocks (```` ``` ```` / `~~~`).
-pub fn render_cli_markdown_line(line: Str, pal: CliPalette, var in_code: Bool) -> Str {
-  if !pal.ansi {
-    return line
+fn strip_hard_break_backslash(line: Str) -> Str {
+  if line.ends_with("\\") && !line.ends_with("\\\\") {
+    line[0..line.len() - 1]
+  } else {
+    line
   }
-  let tr = line.trim()
+}
+
+fn callout_style_and_label(tag: Str, pal: CliPalette) -> (Str, Str) {
+  let u = tag.trim().to_upper()
+  if u == "[!NOTE]" {
+    ("\x1b[38;2;120;170;255m", "ℹ Note")
+  } else if u == "[!TIP]" {
+    (pal.ok, "✦ Tip")
+  } else if u == "[!IMPORTANT]" {
+    ("\x1b[38;2;186;148;255m", "◆ Important")
+  } else if u == "[!WARNING]" {
+    (pal.warn, "▲ Warning")
+  } else if u == "[!CAUTION]" {
+    (pal.err, "✕ Caution")
+  } else {
+    ("", "")
+  }
+}
+
+fn render_md_line_full(
+  raw_line: Str,
+  pal: CliPalette,
+  var in_code: Bool,
+  var code_lang: Str,
+  var callout_color: Str,
+) -> Str {
+  if !pal.ansi {
+    return raw_line
+  }
+  let tr = raw_line.trim()
   if tr.starts_with("```") || tr.starts_with("~~~") {
+    callout_color = ""
     if !in_code {
       in_code = true
       let lang = tr[3..tr.len()].trim()
+      code_lang = lang.to_lower()
       let label = if lang != "" { "── ${lang} " } else { "── code " }
       return "${pal.muted}${label}────────────────────────${pal.reset}"
     } else {
       in_code = false
+      code_lang = ""
       return "${pal.muted}────────────────────────────────${pal.reset}"
     }
   }
   if in_code {
-    return "${pal.muted}│${pal.reset} \x1b[38;2;236;230;220m${line}${pal.reset}"
+    if code_lang == "diff" || code_lang == "patch" {
+      let fg = if raw_line.starts_with("+++") || raw_line.starts_with("---") {
+        "${pal.muted}${pal.bold}"
+      } else if raw_line.starts_with("@@") {
+        pal.accent
+      } else if raw_line.starts_with("+") {
+        pal.ok
+      } else if raw_line.starts_with("-") {
+        pal.err
+      } else {
+        "\x1b[38;2;236;230;220m"
+      }
+      return "${pal.muted}│${pal.reset} ${fg}${raw_line}${pal.reset}"
+    }
+    return "${pal.muted}│${pal.reset} \x1b[38;2;236;230;220m${raw_line}${pal.reset}"
   }
-  if tr == "---" || tr == "***" || tr == "___" {
-    return "${pal.muted}────────────────────────────────────────${pal.reset}"
-  }
-  // Headings (# .. ######) — preserve bold & accent across nested inline code!
-  let (hlvl, htxt) = parse_heading(tr)
-  if hlvl > 0 {
-    let hstyle = pal.accent + pal.bold
-    return "${hstyle}${render_cli_inline_styled(htxt, pal, hstyle)}${pal.reset}"
-  }
-  // Blockquotes (bare `>`, `> text`, and nested `> > text` / `>> text`)
+  // Blockquotes & GitHub Callouts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`)
   if tr == ">" || tr.starts_with("> ") || tr.starts_with(">>") {
     var depth = 0
     var rest_q = tr
@@ -739,16 +806,49 @@ pub fn render_cli_markdown_line(line: Str, pal: CliPalette, var in_code: Bool) -
         rest_q = rest_q[1..rest_q.len()]
       }
     }
+    let (c_col, c_lbl) = callout_style_and_label(rest_q, pal)
+    if c_col != "" {
+      callout_color = c_col
+      var bars = StrBuilder.new()
+      var d = 0
+      while d < depth {
+        bars.write("${c_col}│${pal.reset} ")
+        d = d + 1
+      }
+      return "${bars.freeze()}${c_col}${pal.bold}${c_lbl}${pal.reset}"
+    }
+    let bar_col = if callout_color != "" { callout_color } else { pal.accent }
     var bars = StrBuilder.new()
     var d = 0
     while d < depth {
-      bars.write("${pal.accent}│${pal.reset} ")
+      bars.write("${bar_col}│${pal.reset} ")
       d = d + 1
     }
-    if rest_q.trim() == "" {
+    let clean_q = strip_hard_break_backslash(rest_q)
+    if clean_q.trim() == "" {
       return bars.freeze().trim()
     }
-    return "${bars.freeze()}${pal.muted}${render_cli_inline_styled(rest_q, pal, pal.muted)}${pal.reset}"
+    return "${bars.freeze()}${pal.muted}${render_cli_inline_styled(clean_q, pal, pal.muted)}${pal.reset}"
+  }
+  callout_color = ""
+  let line = strip_hard_break_backslash(raw_line)
+  let tr2 = line.trim()
+  if tr2 == "---" || tr2 == "***" || tr2 == "___" {
+    return "${pal.muted}────────────────────────────────────────${pal.reset}"
+  }
+  // Headings (# .. ######) with visual hierarchy while keeping nested inline code bold!
+  let (hlvl, htxt) = parse_heading(tr2)
+  if hlvl > 0 {
+    let hstyle = if hlvl == 1 {
+      "${pal.accent}${pal.bold}\x1b[4m"
+    } else if hlvl == 2 {
+      "${pal.accent}${pal.bold}"
+    } else if hlvl == 3 {
+      "\x1b[38;2;245;242;237m${pal.bold}"
+    } else {
+      "${pal.muted}${pal.bold}"
+    }
+    return "${hstyle}${render_cli_inline_styled(htxt, pal, hstyle)}${pal.reset}"
   }
   // Leading indent preservation for nested lists (inspect bytes to stay UTF-8 safe).
   let lbs = line.bytes()
@@ -775,10 +875,20 @@ pub fn render_cli_markdown_line(line: Str, pal: CliPalette, var in_code: Bool) -
   render_cli_inline(line, pal)
 }
 
-/// Stateful streaming CLI Markdown renderer (handles fenced code blocks and
-/// buffers GFM tables until complete so they render as aligned box-drawing tables).
+/// Render a single non-table line of Markdown into ANSI-formatted terminal output,
+/// updating `in_code` across fenced code blocks (```` ``` ```` / `~~~`).
+pub fn render_cli_markdown_line(line: Str, pal: CliPalette, var in_code: Bool) -> Str {
+  var lang = ""
+  var ccol = ""
+  render_md_line_full(line, pal, in_code, lang, ccol)
+}
+
+/// Stateful streaming CLI Markdown renderer (handles fenced code blocks with
+/// diff highlighting, GitHub callouts, and buffered GFM box-drawing tables).
 pub struct CliMdStreamState {
   pub in_code: Bool = false
+  pub code_lang: Str = ""
+  pub callout_color: Str = ""
   pub table_lines: List[Str] = []
 }
 
@@ -793,13 +903,14 @@ pub fn (var st: CliMdStreamState) flush(pal: CliPalette, max_cols: Int) -> List[
   }
   var out: List[CliMdLine] = []
   for ln in buffered {
-    out.push(CliMdLine{text: render_cli_markdown_line(ln, pal, st.in_code), preformatted: false})
+    out.push(CliMdLine{text: render_md_line_full(ln, pal, st.in_code, st.code_lang, st.callout_color), preformatted: false})
   }
   out
 }
 
 pub fn (var st: CliMdStreamState) feed_line(line: Str, pal: CliPalette, max_cols: Int) -> List[CliMdLine] {
   if !st.in_code && pal.ansi && is_table_candidate_line(line) {
+    st.callout_color = ""
     if st.table_lines.is_empty() {
       st.table_lines.push(line)
       return []
@@ -820,7 +931,7 @@ pub fn (var st: CliMdStreamState) feed_line(line: Str, pal: CliPalette, max_cols
   }
   var out = st.flush(pal, max_cols)
   let was_code = st.in_code
-  let rendered = render_cli_markdown_line(line, pal, st.in_code)
+  let rendered = render_md_line_full(line, pal, st.in_code, st.code_lang, st.callout_color)
   let pre = was_code || st.in_code
   out.push(CliMdLine{text: rendered, preformatted: pre})
   out
