@@ -157,6 +157,16 @@ run_one() {
     agent_api="$API"
     [ "$agent_api" = "responses" ] && agent_api="openai"
     "$LLM_ROOT/bin/agent" run --workspace "$ws" --llm "$LLM_URL" --api "$agent_api" --model "$MODEL" --effort "$EFFORT" --max-turns "$MAX_TURNS" "$prompt" >"$TMPD/${harness}_${task}.log" 2>&1 || true
+    sum_ln=$(grep "turns=" "$TMPD/${harness}_${task}.log" | tail -n 1 || true)
+    if [ -n "$sum_ln" ]; then
+      turns=$(printf '%s' "$sum_ln" | sed -n 's/.*turns=\([0-9]*\).*/\1/p')
+      tools=$(printf '%s' "$sum_ln" | sed -n 's/.*tools=\([0-9]*\).*/\1/p')
+      in_t=$(printf '%s' "$sum_ln" | sed -n 's/.*in=\([0-9]*\)t.*/\1/p')
+      out_t=$(printf '%s' "$sum_ln" | sed -n 's/.*out=\([0-9]*\)t.*/\1/p')
+      [ -z "$turns" ] && turns="-"
+      [ -z "$tools" ] && tools="-"
+      [ -n "$in_t" ] && [ -n "$out_t" ] && toks="${in_t}/${out_t}"
+    fi
   else
     if [ "$USE_XO_MCP" -eq 1 ]; then
       "$LLM_ROOT/bin/hxo" run --json --workspace "$ws" --llm "$LLM_URL" --api "$API" --model "$MODEL" --effort "$EFFORT" --max-turns "$MAX_TURNS" --mcp "xo=xo mcp" "$prompt" >"$TMPD/${harness}_${task}.json" 2>"$TMPD/${harness}_${task}.err" || true
@@ -184,13 +194,15 @@ run_one() {
   fi
   line=$(printf '| %s | %s | %s | %s | %s | %s | %s |' "$task" "$harness" "$pass" "$dt" "$turns" "$tools" "$toks")
   echo "$line"
-  [ -n "$OUT_FILE" ] && echo "$line" >> "$OUT_FILE"
+  if [ -n "$OUT_FILE" ]; then
+    echo "$line" >> "$OUT_FILE"
+  fi
 }
 
-[ -n "$OUT_FILE" ] && {
+if [ -n "$OUT_FILE" ]; then
   printf '| Task | Harness | Pass | Time (s) | Turns | Tools | Tokens (in/out) |\n' > "$OUT_FILE"
   printf '|---|---|---|---:|---:|---:|---:|\n' >> "$OUT_FILE"
-}
+fi
 
 for task in $TASKS; do
   run_one agent "$task"
