@@ -831,6 +831,28 @@ function renderEvent(ev) {
     d.className = 'card tool-err';
     d.textContent = `[${ev.kind}] ${ev.message}`;
     chat.appendChild(d);
+  } else if (ev.kind === 'policy_hint') {
+    const d = document.createElement('div');
+    d.className = 'card';
+    d.textContent = `↪ [tool_hint] ${ev.message}`;
+    chat.appendChild(d);
+  } else if (ev.kind === 'user_steer') {
+    if (state.pendingUser !== null) {
+      if (state.pendingBar) {
+        state.pendingBar.innerHTML = `<span>↳ Steered at turn ${ev.turn}</span>`;
+      }
+      state.pendingUser = null;
+      state.pendingBar = null;
+    } else {
+      const d = document.createElement('div');
+      d.className = 'msg msg-user';
+      d.textContent = ev.message;
+      const bar = document.createElement('div');
+      bar.className = 'turn-bar';
+      bar.innerHTML = `<span>↳ Steered at turn ${ev.turn}</span>`;
+      chat.appendChild(d);
+      chat.appendChild(bar);
+    }
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled') {
     hideThinking();
     if (thinkStartMs > 0) {

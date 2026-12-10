@@ -46,7 +46,7 @@ pub fn active_tool_defs(rt: ambient.Ambient) -> List[ToolDef] uses sync {
 }
 
 fn is_tool_error_text(tool_name: Str, out_txt: Str) -> Bool {
-  if out_txt.starts_with("error:") || out_txt.starts_with("Policy denied:") || out_txt.starts_with("Approval denied") || out_txt.starts_with("mcp error") {
+  if out_txt.starts_with("error:") || out_txt.starts_with("Policy denied:") || out_txt.starts_with("Tool hint:") || out_txt.starts_with("Approval denied") || out_txt.starts_with("mcp error") {
     return true
   }
   if tool_name == "Bash" && out_txt.starts_with("exit ") {
@@ -134,6 +134,55 @@ pub fn build_user_content(fs: Fs, prompt: Str, image_paths: List[Str]) -> json.V
     return ambient.jstr(prompt)
   }
   ambient.jlist(blocks)
+}
+
+fn content_to_blocks(v: json.Value) -> List[json.Value] {
+  match v {
+    json.Value.List(bs) => {
+      var out: List[json.Value] = []
+      for b in bs { out.push(b) }
+      out
+    }
+    json.Value.Str(s) => [ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr(s))])]
+    _ => []
+  }
+}
+
+/// Merge mid-run user steering messages into `msgs` (preserving strict user/assistant
+/// alternation for Anthropic while emitting tool results + user message on OpenAI/Responses).
+fn append_steer_messages(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  sid: Str,
+  turn: Int,
+  var msgs: List[ChatMsg],
+  steers: List[SteerMsg],
+) uses (clock, fs.read, sync) {
+  for sm in steers {
+    let body = if sm.text.trim() != "" {
+      "[User message received mid-run]:\n${sm.text}"
+    } else {
+      "[User attachment received mid-run]"
+    }
+    let ucontent = build_user_content(os.fs, body, sm.image_paths)
+    if !msgs.is_empty() && msgs[msgs.len() - 1].role == "user" {
+      var merged = content_to_blocks(msgs[msgs.len() - 1].content)
+      for blk in content_to_blocks(ucontent) {
+        merged.push(blk)
+      }
+      msgs[msgs.len() - 1] = ChatMsg{role: "user", content: ambient.jlist(merged)}
+    } else {
+      msgs.push(ChatMsg{role: "user", content: ucontent})
+    }
+    let preview = if sm.text.trim() != "" { truncate_head_tail(sm.text, 400) } else { "[Image]" }
+    st.push_event(os.clock, sid, "user_steer", turn, preview)
+    rt.emit("user_steer", ambient.jobj([
+      ("session_id", ambient.jstr(sid)),
+      ("turn", ambient.jint(turn)),
+      ("text", ambient.jstr(preview)),
+    ]))
+  }
 }
 
 /// Invoke `call_llm` inside a cancellable child scope watched by `cancel_flag`
@@ -237,6 +286,11 @@ pub fn run_agentx_turn(
       stopped_by = "canceled"
       st.push_event(os.clock, sid, "canceled", s.turns, "Canceled by caller")
       break
+    }
+    let pre_steers = st.drain_steers(sid)
+    if !pre_steers.is_empty() {
+      append_steer_messages(os, rt, st, sid, s.turns, s.messages, pre_steers)
+      let _ = st.save_session_preserving_live(sid, s)
     }
     turn_i = turn_i + 1
     s.turns = s.turns + 1
@@ -369,8 +423,14 @@ pub fn run_agentx_turn(
       s.synced_msg_count = s.messages.len()
     }
 
-    // 5. No tool calls -> run `before_finish` pipeline (e.g. verify_nudge plugin!).
+    // 5. No tool calls -> drain mid-run steering first, else run `before_finish` pipeline.
     if reply.calls.is_empty() {
+      let post_steers = st.drain_steers(sid)
+      if !post_steers.is_empty() && turn_i < cfg.max_turns {
+        append_steer_messages(os, rt, st, sid, s.turns, s.messages, post_steers)
+        let _ = st.save_session_preserving_live(sid, s)
+        continue
+      }
       let bf_in = ambient.jobj([
         ("session_id", ambient.jstr(sid)),
         ("turn", ambient.jint(s.turns)),
@@ -392,7 +452,7 @@ pub fn run_agentx_turn(
     }
 
     // 6. Execute tool batch (parallel read-only fast path when all tools are read-only & allowed).
-    var all_ro = reply.calls.len() >= 2
+    var all_ro = reply.calls.len() >= 2 && !st.has_pending_steer(sid)
     if all_ro {
       for c in reply.calls {
         match tool_map.get(c.name) {
@@ -467,6 +527,10 @@ pub fn run_agentx_turn(
           results.push(make_tool_result(c.id, out_txt, is_err))
         }
         s.messages.push(ChatMsg{role: "user", content: ambient.jlist(results)})
+        let ro_steers = st.drain_steers(sid)
+        if !ro_steers.is_empty() {
+          append_steer_messages(os, rt, st, sid, s.turns, s.messages, ro_steers)
+        }
         let _ = st.save_session_preserving_live(sid, s)
         continue
       }
@@ -476,6 +540,10 @@ pub fn run_agentx_turn(
       if s.cancel_flag.get() {
         stopped_by = "canceled"
         batch_abort = "canceled before execution"
+        break
+      }
+      if st.has_pending_steer(sid) {
+        batch_abort = "interrupted by new user message before execution"
         break
       }
       s.tool_calls = s.tool_calls + 1
@@ -498,6 +566,10 @@ pub fn run_agentx_turn(
         permitted = false
         out_txt = "Policy denied: ${reason}"
         st.push_event(os.clock, sid, "policy_denied", s.turns, "${c.name}: ${reason}")
+      } else if dec == "redirect" {
+        permitted = false
+        out_txt = "Tool hint: ${reason}"
+        st.push_event(os.clock, sid, "policy_hint", s.turns, "${c.name}: ${reason}")
       } else if dec == "ask" {
         if st.is_tool_approved_for_session(sid, c.name) {
           st.push_event(os.clock, sid, "approval_cached", s.turns, "${c.name} allowed by session approval")
@@ -565,6 +637,12 @@ pub fn run_agentx_turn(
       fill_missing_results(reply.calls, results, if batch_abort != "" { batch_abort } else { "skipped" })
     }
     s.messages.push(ChatMsg{role: "user", content: ambient.jlist(results)})
+    if run_err == "" && stopped_by != "canceled" && pending_apr.is_none() {
+      let mid_steers = st.drain_steers(sid)
+      if !mid_steers.is_empty() {
+        append_steer_messages(os, rt, st, sid, s.turns, s.messages, mid_steers)
+      }
+    }
     let _ = st.save_session_preserving_live(sid, s)
     if run_err != "" || stopped_by == "canceled" || pending_apr.is_some() {
       break

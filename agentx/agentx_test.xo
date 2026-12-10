@@ -343,14 +343,24 @@ test "policy blocks recursive Bash grep/find, Bash kills full pipeline on timeou
 
   let rt = ambient.new_ambient({})
   let _ = rt.mount(policy_plugin())?
-  let p_deny = rt.run_pipeline("before_tool", ambient.jobj([
+  let p_hint = rt.run_pipeline("before_tool", ambient.jobj([
     ("session_id", ambient.jstr("s1")),
     ("tool", ambient.jstr("Bash")),
     ("input", ambient.jobj([("command", ambient.jstr("grep -rn mermaid ."))])),
     ("decision", ambient.jstr("allow")),
   ]))?
+  expect(ambient.get_str(p_hint, "decision")) == "redirect"
+  expect(ambient.get_str(p_hint, "policy_class")) == "tool_hint"
+  expect(ambient.get_str(p_hint, "reason").contains("Grep/Glob")) == true
+
+  let p_deny = rt.run_pipeline("before_tool", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("tool", ambient.jstr("Bash")),
+    ("input", ambient.jobj([("command", ambient.jstr("rm -rf /"))])),
+    ("decision", ambient.jstr("allow")),
+  ]))?
   expect(ambient.get_str(p_deny, "decision")) == "deny"
-  expect(ambient.get_str(p_deny, "reason").contains("Grep/Glob")) == true
+  expect(ambient.get_str(p_deny, "policy_class")) == "forbidden"
 
   let p_ok = rt.run_pipeline("before_tool", ambient.jobj([
     ("session_id", ambient.jstr("s1")),
@@ -403,4 +413,118 @@ test "policy blocks recursive Bash grep/find, Bash kills full pipeline on timeou
     ("files_only", ambient.jbool(true)),
   ]), 8192)
   expect(gout_files) == "src/ok.xo"
+}
+
+test "mid-run steering skips remaining tool batch and policy distinguishes Tool hint vs Policy denied" uses (clock, fs, net.dial, net.listen, proc) {
+  let ws = "/tmp/xo_agentx_steer_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup steer test ws") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let bridge = new_os_bridge()
+    let s = st.create_session(o.clock, ws, "edit")
+    let sid = s.id
+
+    // Idle session rejects enqueue_steer_if_running
+    expect(st.enqueue_steer_if_running(sid, "too early")) == false
+
+    let ran_first = Atomic.new(0)
+    let ran_second = Atomic.new(0)
+    let seen_req2 = Mutex.new("")
+    let step = Atomic.new(0)
+
+    var r = http.router()
+    r.handle("POST /v1/messages", fn(req: http.Request) -> http.Response ! Str {
+      let cur = step.add(1) - 1
+      let body_txt = req.body.to_str_lossy()
+      if cur == 0 {
+        // Turn 1: emits one policy redirect (grep -r .), one hard deny (rm -rf /),
+        // then step_one (which enqueues a mid-run steer), then step_two (must be skipped!).
+        let body = ambient.jobj([
+          ("content", ambient.jlist([
+            mk_tool_use("c1", "Bash", ambient.jobj([("command", ambient.jstr("grep -rn needle ."))])),
+            mk_tool_use("c2", "Bash", ambient.jobj([("command", ambient.jstr("rm -rf /"))])),
+            mk_tool_use("c3", "StepOne", ambient.jobj([])),
+            mk_tool_use("c4", "StepTwo", ambient.jobj([])),
+          ])),
+          ("stop_reason", ambient.jstr("tool_use")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(10)), ("output_tokens", ambient.jint(10))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      let _ = seen_req2.with(fn(var slot: Str) -> Int { slot = body_txt; 0 })
+      let body = ambient.jobj([
+        ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Stopped and pivoted per your steering."))])])),
+        ("stop_reason", ambient.jstr("end_turn")),
+        ("usage", ambient.jobj([("input_tokens", ambient.jint(20)), ("output_tokens", ambient.jint(8))])),
+      ]).encode()
+      Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+    })
+
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, AgentxConfig{workspace: ws}, bridge) })
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock steer llm stop") })
+      let mres = mount_default_plugins(rt, st, bridge)
+      expect(mres.is_ok()) == true
+      let smres = rt.mount(ambient.PluginSpec{
+        name: "test.steer_tools",
+        apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+          register_tool(ctx, ToolDef{name: "StepOne", description: "first", input_schema: ambient.jobj([("type", ambient.jstr("object"))]), read_only: false}, fn(_inp: json.Value) -> json.Value ! Str uses sync {
+            let _ = ran_first.add(1)
+            let ok_q = st.enqueue_steer_if_running(sid, "stop now and summarize")
+            Ok(ambient.jstr("step_one_ok queued=${ok_q}"))
+          })
+          register_tool(ctx, ToolDef{name: "StepTwo", description: "second", input_schema: ambient.jobj([("type", ambient.jstr("object"))]), read_only: false}, fn(_inp: json.Value) -> json.Value ! Str uses sync {
+            let _ = ran_second.add(1)
+            Ok(ambient.jstr("step_two_should_not_run"))
+          })
+          Ok(())
+        },
+      })
+      expect(smres.is_ok()) == true
+
+      let cfg = AgentxConfig{llm_url: "http://${addr}/v1", workspace: ws, stream: false, max_turns: 4}
+      let out = run_agentx_turn(o, rt, st, sid, "start work", cfg)
+      expect(out.error) == ""
+      expect(out.stopped_by) == "model"
+      expect(out.final_text) == "Stopped and pivoted per your steering."
+      expect(ran_first.get()) == 1
+      expect(ran_second.get()) == 0
+
+      let req2 = seen_req2.with(fn(v: Str) -> Str { v })
+      expect(req2.contains("Tool hint:")) == true
+      expect(req2.contains("Policy denied:")) == true
+      expect(req2.contains("interrupted by new user message before execution")) == true
+      expect(req2.contains("stop now and summarize")) == true
+
+      // Verify distinct events emitted for policy_hint, policy_denied, and user_steer
+      var saw_hint = false
+      var saw_deny = false
+      var saw_steer = false
+      match st.events_after(sid, 0) {
+        Some((evs, _)) => {
+          for ev in evs {
+            if ev.kind == "policy_hint" { saw_hint = true }
+            if ev.kind == "policy_denied" { saw_deny = true }
+            if ev.kind == "user_steer" { saw_steer = true }
+          }
+        }
+        None => {}
+      }
+      expect(saw_hint) == true
+      expect(saw_deny) == true
+      expect(saw_steer) == true
+
+      stopper.stop()
+      rt.shutdown()
+      bridge.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
 }
