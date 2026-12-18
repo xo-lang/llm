@@ -129,7 +129,49 @@ digits are single tokens). `stop` ("]") ends at the first box; a full `prefix` s
 decoded tokens but forces a box in every tile, and the short prefix "```json\n[" made every
 tile answer with a box.
 
-## 7. Reproduce
+## 7. Making the loop faster and general (`bin/metal vm-drive`, in Xo)
+
+The scratch driver is now `engine/metal/vm_drive.xo`: the models in-process, Visor through
+`visor vm ctl` (std `Cmd`), every step timed. Findings, in the order tried:
+
+- **Batched tile decoding (negative).** `gv_answer_batch` prefills each tile into its own KV
+  slot and decodes them together with `gemma_multi` (`vision-serve` `{"batch": [...]}`). Same
+  answers, but slower: two live sequences decode at ~10 ms a step vs ~6 ms alone, so 330 ms
+  together vs 360 ms one after the other, and prefill (4 x 109 ms) is not batched. 970 ms vs
+  880 ms for the 4 tiles. Kept as an API; the driver does not use it.
+- **Smaller budget per tile.** 140 soft tokens: 515 ms per screenshot but Start found 3/5;
+  70: 0/5. 280 stays.
+- **Point answers.** `"point": [y, x]` instead of `box_2d`: 40 vs 62 decoded tokens per
+  screenshot, 803 vs 940 ms, Start found 5/5 (within 7 px). Terse "answer with only [...]"
+  prompts made every tile answer `[]` (0/5).
+- **The cursor hides what it clicked.** After a click the guest-drawn arrow and the hover
+  state sit on the button; the model then missed it (0/5). Parking the cursor (`MouseMove`
+  abs 32000, 11000) before reading the screen fixed it; parking right after the post-click
+  frame hides the hover fade behind the model's check.
+- **Settle sweep** (6 trials each, Start menu, cursor parked):
+
+  | `settle_ms` | trials ok | settle returned after | notes |
+  | ---: | ---: | --- | --- |
+  | 150 | 6/6 | 743-814 ms | |
+  | 80 | 6/6 | 670-710 ms | the safe minimum |
+  | 40 | 6/6 | 172-646 ms | 3 checks said yes on a half-drawn menu |
+  | 20 | 6/6 with a recheck | 71-98 ms | the first check always no; recheck after 300 ms quiet: yes |
+
+- **A second target.** "the File Explorer icon (a yellow folder) in the taskbar": no 2x2 tile
+  finds it; 4x4 tiles (360x225) give (839, 872), 7 px off. The verify question "is X in this
+  image?" said no to it at 64, 96 and 128 px crops; "is the icon at the center of this image
+  X?" on a 128 px crop at budget 140 said yes to both targets and no to both decoys, 85 ms.
+  The driver now escalates 2x2 -> 4x4 when nothing verifies. Explorer opened in 5.8 s (the
+  first check came while the window was drawing; the recheck said yes).
+- **A busy screen.** With Explorer open over the bottom-left tile, the 2x2 pass returned the
+  weather widget and the Explorer icon (both rejected) and the 4x4 pass found Start: 6/6 but
+  ~6 s a trial.
+
+Per trial on the clean desktop (`settle_ms` 80): screenshot 50-60 ms, "already open?" (the
+negative control) 200-300 ms, detect 2x2 ~785 ms, verify ~65 ms, click ~15 ms, settle ~700
+ms, check ~210 ms: **2.1-2.2 s**.
+
+## 8. Reproduce
 
 ```
 # reference (scratch venv, not in the repo): pixels, stage dumps, prompt ids, greedy answer
@@ -143,4 +185,7 @@ bin/metal vision-ask training/work/models/gemma-4-e4b-it-4bit-aligned REF --max 
 bin/metal vision-ask training/work/models/gemma-4-e4b-it-4bit-aligned --image F.png --ask Q [--budget N] [--crop x,y,w,h]
 bin/metal vision-bench training/work/models/gemma-4-e4b-it-4bit REF 1 --image F.png --budget 280   # pixel parity
 bin/metal vision-serve training/work/models/gemma-4-e4b-it-4bit-aligned   # JSON lines on stdin
+bin/metal vm-drive training/work/models/gemma-4-e4b-it-4bit-aligned VM --visor PATH/visor --out DIR \
+  --target "the Windows Start button (the blue four-square logo)" \
+  --expect "the open Windows Start menu (a panel with pinned apps and a search box)" --settle 80 --trials 6
 ```

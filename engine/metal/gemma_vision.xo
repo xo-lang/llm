@@ -880,16 +880,23 @@ pub fn gv_flag(args: List[Str], name: Str) -> Str? {
   None
 }
 
-/// The `box_2d` arrays ([ymin, xmin, ymax, xmax], 0..1000 of the image the model saw) in an
-/// answer, each as its center in pixels of the original image: the view (x, y, w, h) the
-/// model was shown is mapped back. Malformed entries are skipped.
+/// The `box_2d` arrays ([ymin, xmin, ymax, xmax]) and `point` arrays ([y, x]), 0..1000 of the
+/// image the model saw, in an answer: each as its center in pixels of the original image (the
+/// view (x, y, w, h) the model was shown mapped back). Malformed entries are skipped.
 pub fn gv_box_centers(text: Str, view: (Int, Int, Int, Int)) -> List[(Int, Int)] {
   let (vx, vy, vw, vh) = view
   var out: List[(Int, Int)] = []
   var rest = text
   while true {
-    let at = rest.find("box_2d") ?? break
-    rest = rest[at + 6..rest.len()]
+    // the next "box_2d" ([ymin, xmin, ymax, xmax]) or "point" ([y, x]), whichever comes first
+    let ab = rest.find("box_2d") ?? -1
+    let ap = rest.find("point") ?? -1
+    if ab < 0 && ap < 0 {
+      break
+    }
+    let is_box = ap < 0 || (ab >= 0 && ab < ap)
+    let at = if is_box { ab + 6 } else { ap + 5 }
+    rest = rest[at..rest.len()]
     let open = rest.find("[") ?? break
     let close = rest.find("]") ?? break
     if close < open {
@@ -897,9 +904,6 @@ pub fn gv_box_centers(text: Str, view: (Int, Int, Int, Int)) -> List[(Int, Int)]
     }
     let nums = rest[open + 1..close].split(",")
     rest = rest[close + 1..rest.len()]
-    if nums.len() != 4 {
-      continue
-    }
     var v: List[Int] = []
     for n in nums {
       match Int.parse(n.trim()) {
@@ -907,12 +911,11 @@ pub fn gv_box_centers(text: Str, view: (Int, Int, Int, Int)) -> List[(Int, Int)]
         None => {}
       }
     }
-    if v.len() != 4 {
-      continue
+    if is_box && v.len() == 4 && nums.len() == 4 {
+      out.push(((v[1] + v[3]) * vw / 2000 + vx, (v[0] + v[2]) * vh / 2000 + vy))
+    } else if !is_box && v.len() == 2 && nums.len() == 2 {
+      out.push((v[1] * vw / 1000 + vx, v[0] * vh / 1000 + vy))
     }
-    let cy = (v[0] + v[2]) * vh / 2000 + vy
-    let cx = (v[1] + v[3]) * vw / 2000 + vx
-    out.push((cx, cy))
   }
   out
 }
@@ -993,7 +996,84 @@ pub struct GvImageCache {
   h: Int
 }
 
+// A request's crop ([x, y, w, h]) or (0, 0, 0, 0).
+fn gv_req_crop(req: json.Value) -> (Int, Int, Int, Int) {
+  match req.get("crop") {
+    Some(json.Value.List(items)) => {
+      var v: List[Int] = []
+      for it in items {
+        match it {
+          json.Value.Int(n) => v.push(n)
+          json.Value.Num(f) => v.push(Int(f))
+          _ => {}
+        }
+      }
+      if v.len() == 4 { (v[0], v[1], v[2], v[3]) } else { (0, 0, 0, 0) }
+    }
+    _ => (0, 0, 0, 0)
+  }
+}
+
+fn gv_centers_json(answer: Str, view: (Int, Int, Int, Int)) -> json.Value {
+  var boxes: List[json.Value] = []
+  for (cx, cy) in gv_box_centers(answer, view) {
+    boxes.push(json.Value.List(items: [json.Value.Int(n: cx), json.Value.Int(n: cy)]))
+  }
+  json.Value.List(items: boxes)
+}
+
+// {"batch": [request...]}: "max" and "stop" from the first request.
+fn gv_serve_batch(var vis: GemmaVision, var g: Gemma, tk: chat.Tokenizer, fs: Fs, clock: Clock, reqs: List[json.Value], var cache: GvImageCache) -> json.Value ! Str uses (fs.read, clock, ffi) {
+  if reqs.is_empty() {
+    return Err("an empty batch")
+  }
+  let tpre = clock.now()
+  var items: List[GvItem] = []
+  var views: List[(Int, Int, Int, Int)] = []
+  for req in reqs {
+    let path = gv_jstr(req, "image", "")
+    let ask = gv_jstr(req, "ask", "")
+    if path == "" || ask == "" {
+      return Err("want \"image\" and \"ask\" in each batch entry")
+    }
+    if cache.path != path {
+      let (rgb, fw0, fh0) = gv_read_rgb(fs, path)?
+      cache = GvImageCache{path: path, rgb: rgb, w: fw0, h: fh0}
+    }
+    let crop = gv_req_crop(req)
+    let (px, h, w, fw, fh) = gv_rgb_pixels(cache.rgb, cache.w, cache.h, gv_jint(req, "budget", 280), crop)?
+    let (_a, _b, _c, _d, nt) = gv_dims(h, w)?
+    items.push(GvItem{pixels: px, h: h, w: w, ids: gv_prompt_ids(tk.encode(ask), nt)})
+    let (_x, _y, cw, _h2) = crop
+    views.push(if cw > 0 { crop } else { (0, 0, fw, fh) })
+  }
+  let pre_ms = clock.since(tpre).millis()
+  let (answers, counts, vus, pus, dus) = gv_answer_batch(vis, g, tk, clock, items, gv_jint(reqs[0], "max", 80), gv_jstr(reqs[0], "stop", ""))?
+  var replies: List[json.Value] = []
+  for (i, a) in answers.indexed() {
+    replies.push(json.Value.Object(fields: [
+      ("answer", json.Value.Str(s: a)),
+      ("centers", gv_centers_json(a, views[i])),
+      ("tokens", json.Value.Int(n: counts[i])),
+    ]))
+  }
+  Ok(json.Value.Object(fields: [
+    ("ok", json.Value.Bool(b: true)),
+    ("replies", json.Value.List(items: replies)),
+    ("prep_ms", json.Value.Int(n: pre_ms)),
+    ("vision_ms", json.Value.Int(n: vus / 1000)),
+    ("prefill_ms", json.Value.Int(n: pus / 1000)),
+    ("decode_ms", json.Value.Int(n: dus / 1000)),
+  ]))
+}
+
 fn gv_serve_one(var vis: GemmaVision, var g: Gemma, tk: chat.Tokenizer, fs: Fs, clock: Clock, req: json.Value, var cache: GvImageCache) -> json.Value ! Str uses (fs.read, clock, ffi) {
+  match req.get("batch") {
+    Some(json.Value.List(reqs)) => {
+      return gv_serve_batch(vis, g, tk, fs, clock, reqs, cache)
+    }
+    _ => {}
+  }
   let path = gv_jstr(req, "image", "")
   let ask = gv_jstr(req, "ask", "")
   if path == "" || ask == "" {
@@ -1067,7 +1147,7 @@ pub fn cmd_vision_serve(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, f
   let dir = args.get(1) ?? return Err("usage: vision-serve MODEL_DIR")
   let tk = chat.load_tokenizer(os.fs, dir)?
   var vis = load_gemma_vision(os.fs, dir, false)?
-  var g = load_gemma_l(os.fs, dir, false, false, 0, 1, "")?
+  var g = load_gemma_l(os.fs, dir, false, false, 0, 4, "")?
   // a warm-up question so the first real one runs at speed (pipelines, first touch)
   let wpx = Bytes.zeroed(3 * 48 * 48 * 4)
   let _w = gv_answer(vis, g, tk, os.clock, wpx, 48, 48, gv_prompt_ids(tk.encode("ok"), 1), 1)?
@@ -1089,4 +1169,116 @@ pub fn cmd_vision_serve(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, f
     os.stdio.println(reply.encode())
   }
   Ok(())
+}
+
+// Points g's key and value aliases at conversation slot s (lm.xo's bind for Gemma).
+fn gv_bind(g: Gemma, s: Int) {
+  let rows = s * G_MAX_POS
+  for ly in g.layers {
+    if ly.own {
+      let w = g.kvh * (if ly.full { g.full_hd } else { g.hd })
+      mg.xg_point_at(ly.keys, mg.xg_target(ly.keys), rows * w * 4)
+      mg.xg_point_at(ly.values, mg.xg_target(ly.values), rows * w * 4)
+    }
+  }
+}
+
+/// One question of a batch: [3, h, w] pixels and the prompt ids.
+pub struct GvItem {
+  pixels: Bytes
+  h: Int
+  w: Int
+  ids: List[Int]
+}
+
+/// Several image questions at once: each one's tower and prefill in its own conversation
+/// slot (one after the other), then greedy decoding of all of them together, a batch step
+/// a token (gemma_multi). g needs a slot an item. Returns (answers, tokens decoded each,
+/// vision us, prefill us, decode us).
+pub fn gv_answer_batch(var vis: GemmaVision, var g: Gemma, tk: chat.Tokenizer, clock: Clock, items: List[GvItem], max_tokens: Int, stop: Str = "") -> (List[Str], List[Int], Int, Int, Int) ! Str uses (clock, ffi) {
+  if items.len() > g.slots {
+    return Err("${items.len()} questions, ${g.slots} conversation slots")
+  }
+  var vis_us = 0
+  var pre_us = 0
+  var toks: List[Int] = []
+  var poss: List[Int] = []
+  for (i, it) in items.indexed() {
+    let (at, count) = gv_image_run(it.ids, 258880)
+    let (_ph, _pw, _n, _tp, ntok) = gv_dims(it.h, it.w)?
+    if count != ntok {
+      return Err("question ${i}: the prompt has ${count} image tokens, the image makes ${ntok}")
+    }
+    let tv = clock.now()
+    let (_feats, _us) = vis.encode_image(it.pixels, it.h, it.w)?
+    vis_us += clock.since(tv).micros()
+    g.img = vis.bufs[GB_OUT]
+    g.img_k = vis.ks.rows_copy
+    g.img_at = at
+    g.img_n = count
+    gv_bind(g, i)
+    let tp = clock.now()
+    let tok = gemma_read(g, it.ids, 0, true)
+    pre_us += clock.since(tp).micros()
+    g.img = 0
+    if tok < 0 {
+      gv_bind(g, 0)
+      return Err("prefill ${i}: ${mg.xg_last_error()}")
+    }
+    toks.push(tok)
+    poss.push(it.ids.len())
+  }
+  // the batch kernels take each conversation's first row with the aliases at the start
+  gv_bind(g, 0)
+  var outs: List[List[Int]] = []
+  var done: List[Bool] = []
+  for _i in 0..items.len() {
+    outs.push([])
+    done.push(false)
+  }
+  let td = clock.now()
+  while true {
+    var ids: List[Int] = []
+    var bases: List[Int] = []
+    var ps: List[Int] = []
+    var who: List[Int] = []
+    for i in 0..items.len() {
+      if done[i] {
+        continue
+      }
+      let t = toks[i]
+      if t < 0 || g.eos.contains(t) || outs[i].len() >= max_tokens {
+        done[i] = true
+        continue
+      }
+      outs[i].push(t)
+      if stop != "" && tk.decode([t]).contains(stop) {
+        done[i] = true
+        continue
+      }
+      ids.push(t)
+      bases.push(i * G_MAX_POS)
+      ps.push(poss[i])
+      who.push(i)
+    }
+    if ids.is_empty() {
+      break
+    }
+    let (next, _us) = if ids.len() >= g.multi_from { gemma_multi2(g, ids, bases, ps) } else { gemma_multi(g, ids, bases, ps) }
+    if next.len() != ids.len() {
+      return Err("batch step: ${mg.xg_last_error()}")
+    }
+    for (j, i) in who.indexed() {
+      toks[i] = next[j]
+      poss[i] = poss[i] + 1
+    }
+  }
+  let dec_us = clock.since(td).micros()
+  var answers: List[Str] = []
+  var counts: List[Int] = []
+  for o in outs {
+    answers.push(tk.decode(o))
+    counts.push(o.len())
+  }
+  Ok((answers, counts, vis_us, pre_us, dec_us))
 }

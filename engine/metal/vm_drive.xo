@@ -1,0 +1,279 @@
+// vm-drive: a closed computer-use loop on a Visor VM, all local. Gemma 4's vision tower and
+// text model (gemma_vision.xo) find a described target on the VM's screen, the mouse clicks
+// it through `visor vm ctl`, Visor's WaitScreen waits for the screen to settle, and the model
+// says whether the expected result is on screen. Results in
+// bench/results/gemma4-e4b-vision-2026-12-18.md.
+use std/json
+use github.com/xo-lang/llm/engine/chat
+
+/// The n x n tiles of a w x h screen, each (x, y, w, h), row by row: E4B places a target
+/// well on a crop and badly on a full frame (its priors win), so detection runs a tile at a
+/// time; a small target (a 24 px taskbar icon) needs 4x4 where the Start button needs 2x2.
+pub fn vd_tiles(w: Int, h: Int, n: Int = 2) -> List[(Int, Int, Int, Int)] {
+  var out: List[(Int, Int, Int, Int)] = []
+  for r in 0..n {
+    for c in 0..n {
+      let x0 = w * c / n
+      let y0 = h * r / n
+      out.push((x0, y0, w * (c + 1) / n - x0, h * (r + 1) / n - y0))
+    }
+  }
+  out
+}
+
+/// The questions vm-drive asks: (detect on a tile, verify on a 128 px crop centered on a
+/// candidate, check a screen). The verify question names the center: "is X in this image"
+/// said no to the File Explorer icon at every crop size and yes to a Search icon whose crop
+/// held part of the Start logo.
+pub fn vd_prompts(target: Str, expect: Str) -> (Str, Str, Str) {
+  (
+    "Point to ${target} if it is visible. Output a JSON list where each entry has \"point\" as [y, x] normalized to 0-1000; output [] if it is not visible.",
+    "Is the icon at the center of this image ${target}? Answer only yes or no.",
+    "Is ${expect} in this screenshot? Answer only yes or no.",
+  )
+}
+
+/// Whether a short answer is yes.
+pub fn vd_yes(answer: Str) -> Bool {
+  answer.trim().to_lower().starts_with("yes")
+}
+
+/// The candidates not within `near` pixels of one already in `seen`, in order, each once.
+pub fn vd_fresh(cands: List[(Int, Int)], seen: List[(Int, Int)], near: Int) -> List[(Int, Int)] {
+  var out: List[(Int, Int)] = []
+  for (x, y) in cands {
+    var dup = false
+    for (sx, sy) in seen + out {
+      if (x - sx).abs() <= near && (y - sy).abs() <= near {
+        dup = true
+      }
+    }
+    if !dup {
+      out.push((x, y))
+    }
+  }
+  out
+}
+
+/// The last line of `visor vm ctl` output that parses as a JSON object.
+pub fn vd_last_json(text: Str) -> json.Value ! Str {
+  let lines = text.split("\n")
+  var i = lines.len()
+  while i > 0 {
+    i -= 1
+    let l = lines[i].trim()
+    if l.starts_with("{") {
+      return json.parse_value(l) ?? e => Err("visor reply: ${e}")
+    }
+  }
+  Err("no reply from visor: ${text.trim()}")
+}
+
+/// Where the cursor waits while the screen is read (0..32767 "abs" units): the right edge,
+/// a third down, over the desktop of a usual Windows layout and away from the taskbar.
+const VD_PARK_X = 32000
+const VD_PARK_Y = 11000
+
+struct VdEnv {
+  visor: Str
+  vm: Str
+}
+
+fn vd_ctl(p: Proc, e: VdEnv, cmd: json.Value) -> json.Value ! Str uses proc {
+  let out = p.cmd(e.visor, ["vm", "ctl", e.vm, cmd.encode()]).output() ?? err => return Err("visor: ${err.display()}")
+  let v = vd_last_json(out.stdout.to_str_lossy() + "\n" + out.stderr.to_str_lossy())?
+  match v.get("ok") {
+    Some(json.Value.Bool(false)) => Err("visor ${cmd.encode()}: ${v.encode()}")
+    _ => Ok(v)
+  }
+}
+
+fn vd_park(p: Proc, e: VdEnv) -> () ! Str uses proc {
+  let _m = vd_ctl(p, e, vd_cmd("MouseMove", [("x", json.Value.Int(n: VD_PARK_X)), ("y", json.Value.Int(n: VD_PARK_Y)), ("units", json.Value.Str(s: "abs"))]))?
+  Ok(())
+}
+
+fn vd_cmd(name: Str, fields: List[(Str, json.Value)]) -> json.Value {
+  json.Value.Object(fields: [("cmd", json.Value.Str(s: name))] + fields)
+}
+
+fn vd_int(v: json.Value, key: Str, def: Int) -> Int {
+  match v.get(key) {
+    Some(json.Value.Int(n)) => n
+    Some(json.Value.Num(f)) => Int(f)
+    _ => def
+  }
+}
+
+fn vd_key(p: Proc, e: VdEnv, code: Int) -> () ! Str uses proc {
+  let _d = vd_ctl(p, e, vd_cmd("Key", [("code", json.Value.Int(n: code)), ("down", json.Value.Bool(b: true))]))?
+  let _u = vd_ctl(p, e, vd_cmd("Key", [("code", json.Value.Int(n: code)), ("down", json.Value.Bool(b: false))]))?
+  Ok(())
+}
+
+// The loaded models and the last decoded screenshot.
+struct VdModel {
+  vis: GemmaVision
+  g: Gemma
+  tk: chat.Tokenizer
+}
+
+// One question about a file (a crop of it when crop's w > 0): (answer, the points and box
+// centers in the file's pixels, ms).
+fn vd_ask(var m: VdModel, fs: Fs, clock: Clock, rgb: (Bytes, Int, Int), crop: (Int, Int, Int, Int), budget: Int, q: Str, max_tokens: Int, stop: Str) -> (Str, List[(Int, Int)], Int) ! Str uses (clock, ffi) {
+  let t0 = clock.now()
+  let (bytes, fw, fh) = rgb
+  let (px, h, w, _w0, _h0) = gv_rgb_pixels(bytes, fw, fh, budget, crop)?
+  let (_a, _b, _c, _d, nt) = gv_dims(h, w)?
+  let ids = gv_prompt_ids(m.tk.encode(q), nt)
+  let (answer, _v, _p, _dd, _n) = gv_answer(m.vis, m.g, m.tk, clock, px, h, w, ids, max_tokens, stop)?
+  let (_x, _y, cw, _ch) = crop
+  let view = if cw > 0 { crop } else { (0, 0, fw, fh) }
+  Ok((answer, gv_box_centers(answer, view), clock.since(t0).millis()))
+}
+
+/// `vm-drive MODEL_DIR VM --target TEXT --expect TEXT [--visor PATH] [--out DIR] [--settle MS]
+/// [--trials N] [--tries N] [--reset-key CODE]`: per trial, a screenshot; if the expected
+/// result is already on screen, nothing to do; else the target's candidates (2x2 tiles,
+/// "point" answers), each verified on a 128x128 crop, clicked, the screen let settle, and the
+/// expected result checked; a miss presses the reset key and tries the next candidate.
+/// Between trials the reset key (Escape, 53) undoes the result.
+pub fn cmd_vm_drive(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, fs.read, proc, stdio) {
+  let usage = "usage: vm-drive MODEL_DIR VM --target TEXT --expect TEXT [--visor PATH] [--out DIR] [--settle MS] [--trials N] [--tries N] [--reset-key CODE]"
+  let dir = args.get(1) ?? return Err(usage)
+  let vm = args.get(2) ?? return Err(usage)
+  let target = gv_flag(args, "--target") ?? return Err(usage)
+  let expect = gv_flag(args, "--expect") ?? return Err(usage)
+  let e = VdEnv{visor: gv_flag(args, "--visor") ?? "visor", vm: vm}
+  let out = gv_flag(args, "--out") ?? "."
+  let settle = Int.parse(gv_flag(args, "--settle") ?? "150") ?? 150
+  let trials = Int.parse(gv_flag(args, "--trials") ?? "1") ?? 1
+  let tries = Int.parse(gv_flag(args, "--tries") ?? "3") ?? 3
+  let reset = Int.parse(gv_flag(args, "--reset-key") ?? "53") ?? 53
+  let (q_detect, q_verify, q_check) = vd_prompts(target, expect)
+  let tl = os.clock.now()
+  var m = VdModel{
+    tk: chat.load_tokenizer(os.fs, dir)?,
+    vis: load_gemma_vision(os.fs, dir, false)?,
+    g: load_gemma_l(os.fs, dir, false, false, 0, 1, "")?,
+  }
+  // a warm-up question: pipelines and first touch out of the first trial's times
+  let _w = gv_answer(m.vis, m.g, m.tk, os.clock, Bytes.zeroed(3 * 48 * 48 * 4), 48, 48, gv_prompt_ids(m.tk.encode("ok"), 1), 1)?
+  os.stdio.println("models ready in ${os.clock.since(tl).millis()} ms")
+  var wins = 0
+  // whether the cursor is parked (vd_park) and its hover fade has had time to end
+  var parked = false
+  for trial in 0..trials {
+    let t0 = os.clock.now()
+    var log: List[Str] = []
+    var tried: List[(Int, Int)] = []
+    var done = false
+    var attempt = 0
+    while attempt < tries && !done {
+      attempt += 1
+      let shot = "${out}/vd_t${trial}_a${attempt}_before.jpg"
+      let ts = os.clock.now()
+      // the cursor parked away from the targets first: left on the button it clicked, its
+      // arrow and the hover state hide the button from the model (0/5 found, 2026-12-18)
+      if !parked {
+        let pseq = vd_int(vd_ctl(os.proc, e, vd_cmd("Stats", []))?, "display_seq", 0)
+        vd_park(os.proc, e)?
+        let _pw = vd_ctl(os.proc, e, vd_cmd("WaitScreen", [("since", json.Value.Int(n: pseq)), ("settle_ms", json.Value.Int(n: 80)), ("timeout_ms", json.Value.Int(n: 400))]))?
+        parked = true
+      }
+      let sv = vd_ctl(os.proc, e, vd_cmd("Screenshot", [("path", json.Value.Str(s: shot))]))?
+      let sw = vd_int(sv, "width", 0)
+      let sh = vd_int(sv, "height", 0)
+      let before = gv_read_rgb(os.fs, shot)?
+      log.push("screenshot ${os.clock.since(ts).millis()}")
+      if attempt == 1 {
+        // the negative control: is the result already on screen?
+        let (a0, _c0, ms0) = vd_ask(m, os.fs, os.clock, before, (0, 0, 0, 0), 280, q_check, 3, "")?
+        log.push("already? ${ms0} ${a0.trim()}")
+        if vd_yes(a0) {
+          log.push("ALREADY")
+          done = true
+          break
+        }
+      }
+      // 2x2 tiles, then 4x4 when no candidate passes verification
+      var pick: (Int, Int)? = None
+      for n in [2, 4] {
+        var cands: List[(Int, Int)] = []
+        var dms = 0
+        for tile in vd_tiles(sw, sh, n) {
+          let (_a, cs, ms) = vd_ask(m, os.fs, os.clock, before, tile, 280, q_detect, 40, "]")?
+          dms += ms
+          cands = cands + cs
+        }
+        let fresh = vd_fresh(cands, tried, 16)
+        var fs_txt: List[Str] = []
+        for (fx, fy) in fresh {
+          fs_txt.push("(${fx}, ${fy})")
+        }
+        log.push("detect ${n}x${n} ${dms} [${fs_txt.join(" ")}]")
+        var vms = 0
+        for (x, y) in fresh {
+          tried.push((x, y))
+          let (a, _cs, ms) = vd_ask(m, os.fs, os.clock, before, (x - 64, y - 64, 128, 128), 140, q_verify, 3, "")?
+          vms += ms
+          if vd_yes(a) {
+            pick = Some((x, y))
+            break
+          }
+        }
+        log.push("verify ${vms}")
+        if pick.is_some() {
+          break
+        }
+      }
+      let (px, py) = pick ?? {
+        log.push("no candidate")
+        break
+      }
+      log.push("pick (${px}, ${py})")
+      let seq = vd_int(vd_ctl(os.proc, e, vd_cmd("Stats", []))?, "display_seq", 0)
+      let tc = os.clock.now()
+      let _c = vd_ctl(os.proc, e, vd_cmd("MouseClick", [("button", json.Value.Int(n: 0)), ("x", json.Value.Int(n: px)), ("y", json.Value.Int(n: py)), ("units", json.Value.Str(s: "px"))]))?
+      log.push("click ${os.clock.since(tc).millis()}")
+      let after = "${out}/vd_t${trial}_a${attempt}_after.jpg"
+      let tw = os.clock.now()
+      let wv = vd_ctl(os.proc, e, vd_cmd("WaitScreen", [("since", json.Value.Int(n: seq)), ("settle_ms", json.Value.Int(n: settle)), ("timeout_ms", json.Value.Int(n: 5000)), ("path", json.Value.Str(s: after))]))?
+      log.push("settle ${os.clock.since(tw).millis()} ${vd_int(wv, "waited_ms", -1)}")
+      // parked now: the hover fade ends while the model reads the frame
+      vd_park(os.proc, e)?
+      parked = true
+      var (a2, _c2, ms2) = vd_ask(m, os.fs, os.clock, gv_read_rgb(os.fs, after)?, (0, 0, 0, 0), 280, q_check, 3, "")?
+      log.push("check ${ms2} ${a2.trim()}")
+      if !vd_yes(a2) {
+        // a short settle can end inside an animation (a half-drawn menu): wait for a longer
+        // quiet spell and look again before calling the click a miss
+        let rseq = vd_int(vd_ctl(os.proc, e, vd_cmd("Stats", []))?, "display_seq", 0)
+        let again = "${out}/vd_t${trial}_a${attempt}_again.jpg"
+        let tr = os.clock.now()
+        let _rw = vd_ctl(os.proc, e, vd_cmd("WaitScreen", [("since", json.Value.Int(n: rseq)), ("settle_ms", json.Value.Int(n: 300)), ("timeout_ms", json.Value.Int(n: 1500))]))?
+        let _rs = vd_ctl(os.proc, e, vd_cmd("Screenshot", [("path", json.Value.Str(s: again))]))?
+        let (a3, _c3, ms3) = vd_ask(m, os.fs, os.clock, gv_read_rgb(os.fs, again)?, (0, 0, 0, 0), 280, q_check, 3, "")?
+        log.push("recheck ${os.clock.since(tr).millis()} (${ms3}) ${a3.trim()}")
+        a2 = a3
+      }
+      if vd_yes(a2) {
+        done = true
+      } else {
+        log.push("MISS")
+        vd_key(os.proc, e, reset)?
+        os.clock.sleep(Duration.from_millis(800))
+      }
+    }
+    if done {
+      wins += 1
+    }
+    os.stdio.println("trial ${trial}: ${if done { "ok" } else { "FAILED" }} in ${os.clock.since(t0).millis()} ms; ${log.join("; ")}")
+    if trial + 1 < trials {
+      vd_key(os.proc, e, reset)?
+      os.clock.sleep(Duration.from_millis(1000))
+    }
+  }
+  os.stdio.println("${wins}/${trials} trials reached the expected screen")
+  Ok(())
+}
