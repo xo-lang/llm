@@ -21,6 +21,38 @@ pub fn vd_tiles(w: Int, h: Int, n: Int = 2) -> List[(Int, Int, Int, Int)] {
   out
 }
 
+/// The 720x225-pixel tile (smaller screens: half the width, a quarter of the height) around a
+/// remembered point, inside the screen: one detection there costs ~185 ms against ~785 ms for
+/// the 2x2 tiles.
+fn vd_clamp(v: Int, lo: Int, hi: Int) -> Int {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn vd_around(x: Int, y: Int, w: Int, h: Int) -> (Int, Int, Int, Int) {
+  let tw = if w >= 1440 { 720 } else { w / 2 }
+  let th = if h >= 900 { 225 } else { h / 4 }
+  let x0 = vd_clamp(x - tw / 2, 0, w - tw)
+  let y0 = vd_clamp(y - th / 2, 0, h - th)
+  (x0, y0, tw, th)
+}
+
+/// A remembered target position from a --cache file ({"x": X, "y": Y, "target": TEXT}), when
+/// it is for this target.
+pub fn vd_cache_parse(text: Str, target: Str) -> (Int, Int)? {
+  let v = json.parse_value(text) ?? _e => return None
+  match v.get("target") {
+    Some(json.Value.Str(t)) => {
+      if t != target {
+        return None
+      }
+    }
+    _ => return None
+  }
+  let x = vd_int(v, "x", -1)
+  let y = vd_int(v, "y", -1)
+  if x < 0 || y < 0 { None } else { Some((x, y)) }
+}
+
 /// The questions vm-drive asks: (detect on a tile, verify on a 128 px crop centered on a
 /// candidate, check a screen). The verify question names the center: "is X in this image"
 /// said no to the File Explorer icon at every crop size and yes to a Search icon whose crop
@@ -120,13 +152,18 @@ struct VdModel {
 
 // One question about a file (a crop of it when crop's w > 0): (answer, the points and box
 // centers in the file's pixels, ms).
-fn vd_ask(var m: VdModel, fs: Fs, clock: Clock, rgb: (Bytes, Int, Int), crop: (Int, Int, Int, Int), budget: Int, q: Str, max_tokens: Int, stop: Str) -> (Str, List[(Int, Int)], Int) ! Str uses (clock, ffi) {
+fn vd_ask(var m: VdModel, fs: Fs, clock: Clock, rgb: (Bytes, Int, Int), crop: (Int, Int, Int, Int), budget: Int, q: Str, max_tokens: Int, stop: Str, prefix: Str = "") -> (Str, List[(Int, Int)], Int) ! Str uses (clock, ffi) {
   let t0 = clock.now()
   let (bytes, fw, fh) = rgb
   let (px, h, w, _w0, _h0) = gv_rgb_pixels(bytes, fw, fh, budget, crop)?
   let (_a, _b, _c, _d, nt) = gv_dims(h, w)?
-  let ids = gv_prompt_ids(m.tk.encode(q), nt)
-  let (answer, _v, _p, _dd, _n) = gv_answer(m.vis, m.g, m.tk, clock, px, h, w, ids, max_tokens, stop)?
+  var ids = gv_prompt_ids(m.tk.encode(q), nt)
+  if prefix != "" {
+    // the answer's start read with the prompt: only the numbers are decoded
+    ids = ids + m.tk.encode(prefix)
+  }
+  let (decoded, _v, _p, _dd, _n) = gv_answer(m.vis, m.g, m.tk, clock, px, h, w, ids, max_tokens, stop)?
+  let answer = prefix + decoded
   let (_x, _y, cw, _ch) = crop
   let view = if cw > 0 { crop } else { (0, 0, fw, fh) }
   Ok((answer, gv_box_centers(answer, view), clock.since(t0).millis()))
@@ -138,8 +175,8 @@ fn vd_ask(var m: VdModel, fs: Fs, clock: Clock, rgb: (Bytes, Int, Int), crop: (I
 /// "point" answers), each verified on a 128x128 crop, clicked, the screen let settle, and the
 /// expected result checked; a miss presses the reset key and tries the next candidate.
 /// Between trials the reset key (Escape, 53) undoes the result.
-pub fn cmd_vm_drive(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, fs.read, proc, stdio) {
-  let usage = "usage: vm-drive MODEL_DIR VM --target TEXT --expect TEXT [--visor PATH] [--out DIR] [--settle MS] [--trials N] [--tries N] [--reset-key CODE]"
+pub fn cmd_vm_drive(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, fs.read, fs.write, proc, stdio) {
+  let usage = "usage: vm-drive MODEL_DIR VM --target TEXT --expect TEXT [--visor PATH] [--out DIR] [--settle MS] [--trials N] [--tries N] [--reset-key CODE] [--cache FILE] [--precheck] [--settle-area N]"
   let dir = args.get(1) ?? return Err(usage)
   let vm = args.get(2) ?? return Err(usage)
   let target = gv_flag(args, "--target") ?? return Err(usage)
@@ -150,6 +187,22 @@ pub fn cmd_vm_drive(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, fs.re
   let trials = Int.parse(gv_flag(args, "--trials") ?? "1") ?? 1
   let tries = Int.parse(gv_flag(args, "--tries") ?? "3") ?? 3
   let reset = Int.parse(gv_flag(args, "--reset-key") ?? "53") ?? 53
+  // whether the expected screen is already there is asked when the state is unknown: the
+  // first trial and every retry (a click on an already-open menu closes it); --precheck asks
+  // before every action (~210 ms each)
+  let precheck = args.contains("--precheck")
+  // --settle-area N: only screen changes of N pixels or more count toward the settle (Visor's
+  // WaitScreen settle_area): a button's press animation or a caret does not hold it open
+  let settle_area = Int.parse(gv_flag(args, "--settle-area") ?? "0") ?? 0
+  // --cache FILE: the target's last clicked position, tried first (a verify, ~85 ms)
+  let cache_path = gv_flag(args, "--cache") ?? ""
+  var known: (Int, Int)? = None
+  if cache_path != "" {
+    match os.fs.read_text(cache_path) {
+      Ok(t) => known = vd_cache_parse(t, target)
+      Err(_) => {}
+    }
+  }
   let (q_detect, q_verify, q_check) = vd_prompts(target, expect)
   let tl = os.clock.now()
   var m = VdModel{
@@ -186,7 +239,7 @@ pub fn cmd_vm_drive(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, fs.re
       let sh = vd_int(sv, "height", 0)
       let before = gv_read_rgb(os.fs, shot)?
       log.push("screenshot ${os.clock.since(ts).millis()}")
-      if attempt == 1 {
+      if precheck || trial == 0 || attempt > 1 {
         // the negative control: is the result already on screen?
         let (a0, _c0, ms0) = vd_ask(m, os.fs, os.clock, before, (0, 0, 0, 0), 280, q_check, 3, "")?
         log.push("already? ${ms0} ${a0.trim()}")
@@ -196,9 +249,40 @@ pub fn cmd_vm_drive(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, fs.re
           break
         }
       }
-      // 2x2 tiles, then 4x4 when no candidate passes verification
       var pick: (Int, Int)? = None
+      // the remembered position first: a verify there; then one detection on the tile around it
+      match known {
+        Some((kx, ky)) => {
+          if vd_fresh([(kx, ky)], tried, 16).len() == 1 {
+            tried.push((kx, ky))
+            let (a, _cs, ms) = vd_ask(m, os.fs, os.clock, before, (kx - 64, ky - 64, 128, 128), 140, q_verify, 3, "")?
+            log.push("known ${ms} ${a.trim()}")
+            if vd_yes(a) {
+              pick = Some((kx, ky))
+            } else {
+              let tile = vd_around(kx, ky, sw, sh)
+              let (_a2, cs, ms2) = vd_ask(m, os.fs, os.clock, before, tile, 280, q_detect, 12, "]", "```json\n[\n  {\"point\": [")?
+              let near = vd_fresh(cs, tried, 16)
+              log.push("around ${ms2} ${near.len()}")
+              for (x, y) in near {
+                tried.push((x, y))
+                let (a3, _c3, ms3) = vd_ask(m, os.fs, os.clock, before, (x - 64, y - 64, 128, 128), 140, q_verify, 3, "")?
+                log.push("verify ${ms3}")
+                if vd_yes(a3) {
+                  pick = Some((x, y))
+                  break
+                }
+              }
+            }
+          }
+        }
+        None => {}
+      }
+      // 2x2 tiles, then 4x4 when no candidate passes verification
       for n in [2, 4] {
+        if pick.is_some() {
+          break
+        }
         var cands: List[(Int, Int)] = []
         var dms = 0
         for tile in vd_tiles(sw, sh, n) {
@@ -236,10 +320,16 @@ pub fn cmd_vm_drive(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, fs.re
       let tc = os.clock.now()
       let _c = vd_ctl(os.proc, e, vd_cmd("MouseClick", [("button", json.Value.Int(n: 0)), ("x", json.Value.Int(n: px)), ("y", json.Value.Int(n: py)), ("units", json.Value.Str(s: "px"))]))?
       log.push("click ${os.clock.since(tc).millis()}")
+      // see to act: from the screenshot request to the click's return
+      log.push("ACT ${os.clock.since(ts).millis()}")
       let after = "${out}/vd_t${trial}_a${attempt}_after.jpg"
       let tw = os.clock.now()
-      let wv = vd_ctl(os.proc, e, vd_cmd("WaitScreen", [("since", json.Value.Int(n: seq)), ("settle_ms", json.Value.Int(n: settle)), ("timeout_ms", json.Value.Int(n: 5000)), ("path", json.Value.Str(s: after))]))?
-      log.push("settle ${os.clock.since(tw).millis()} ${vd_int(wv, "waited_ms", -1)}")
+      var wfields: List[(Str, json.Value)] = [("since", json.Value.Int(n: seq)), ("settle_ms", json.Value.Int(n: settle)), ("timeout_ms", json.Value.Int(n: 5000)), ("path", json.Value.Str(s: after))]
+      if settle_area > 0 {
+        wfields.push(("settle_area", json.Value.Int(n: settle_area)))
+      }
+      let wv = vd_ctl(os.proc, e, vd_cmd("WaitScreen", wfields))?
+      log.push("settle ${os.clock.since(tw).millis()} (change at ${vd_int(wv, "change_ms", -1)})")
       // parked now: the hover fade ends while the model reads the frame
       vd_park(os.proc, e)?
       parked = true
@@ -259,6 +349,11 @@ pub fn cmd_vm_drive(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, fs.re
       }
       if vd_yes(a2) {
         done = true
+        known = Some((px, py))
+        if cache_path != "" {
+          let cj = json.Value.Object(fields: [("target", json.Value.Str(s: target)), ("x", json.Value.Int(n: px)), ("y", json.Value.Int(n: py))])
+          os.fs.write(cache_path, cj.encode().bytes()) ?? err => return Err("cache: ${err}")
+        }
       } else {
         log.push("MISS")
         vd_key(os.proc, e, reset)?

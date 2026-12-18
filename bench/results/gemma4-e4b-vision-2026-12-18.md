@@ -171,7 +171,42 @@ Per trial on the clean desktop (`settle_ms` 80): screenshot 50-60 ms, "already o
 negative control) 200-300 ms, detect 2x2 ~785 ms, verify ~65 ms, click ~15 ms, settle ~700
 ms, check ~210 ms: **2.1-2.2 s**.
 
-## 8. Reproduce
+## 8. Under 500 ms: a remembered position, `settle_area`, animations off
+
+Target: a response under 500 ms. Measured pieces:
+
+- **One lookup on a known strip** (720x225 around the target, budget 280, the answer's start
+  prefilled so only the numbers decode): 184 ms warm (prep 10, vision 20, prefill 108, decode
+  48), 8 px off. Budget 140: 122 ms but 230 px off.
+- **A remembered position** (`vm-drive --cache FILE`): the last clicked point is verified
+  first (128 px crop, ~85-220 ms; the spread looks like the GPU clocking down during the
+  settle wait); if that fails, one detection on the strip around it, then the 2x2/4x4 search.
+  Screenshot to click with a cache hit: **179-337 ms**.
+- **The wait after the click was the Windows UI, then Visor.** With animations off
+  (`SystemParametersInfo(SPI_SETCLIENTAREAANIMATION, 0)` through `visor vm exec`) the menu is
+  drawn 125 ms after the click, but the settle still ended at ~700 ms: the 24x24 Start icon's
+  press animation and the search caret kept restarting the settle clock. Visor's `WaitScreen`
+  now takes `settle_area` (Visor ADR 0027 revision): only frame-to-frame changes of that many
+  pixels count. Counting pixels matters: a bounding-box test saw the pointer leaving its
+  parked corner plus the icon press as one big change and settled before the menu (1 trial).
+- **Skipping the "already open?" check is unsafe when the state is unknown:** a run that
+  started with the menu open clicked it shut. The check now runs on the first trial and on
+  every retry (or always with `--precheck`).
+
+Start menu, cached position, `settle_ms` 80, trials after the first:
+
+| animations | `settle_area` | screenshot to click | wait after click | whole loop |
+| --- | --- | ---: | ---: | ---: |
+| on | none | 179-337 ms | 689-851 ms | 1141-1270 ms |
+| off | none | 171-235 ms | 705-721 ms | 1081-1191 ms |
+| on | 4096 | 230-327 ms | 343-408 ms | 809-907 ms |
+| off | 4096 | **181-291 ms** | **178-226 ms** | **589-678 ms** |
+
+The last row went 10/10 with the first check saying yes every time. Under 500 ms holds for
+screenshot to click; the whole loop including Windows drawing the menu and the model
+confirming it is ~600-680 ms. The cold first action (no cache, 2x2 search) is ~1.3 s.
+
+## 9. Reproduce
 
 ```
 # reference (scratch venv, not in the repo): pixels, stage dumps, prompt ids, greedy answer
@@ -187,5 +222,6 @@ bin/metal vision-bench training/work/models/gemma-4-e4b-it-4bit REF 1 --image F.
 bin/metal vision-serve training/work/models/gemma-4-e4b-it-4bit-aligned   # JSON lines on stdin
 bin/metal vm-drive training/work/models/gemma-4-e4b-it-4bit-aligned VM --visor PATH/visor --out DIR \
   --target "the Windows Start button (the blue four-square logo)" \
-  --expect "the open Windows Start menu (a panel with pinned apps and a search box)" --settle 80 --trials 6
+  --expect "the open Windows Start menu (a panel with pinned apps and a search box)" --settle 80 --trials 6 \
+  [--cache DIR/start.json] [--settle-area 4096]
 ```
