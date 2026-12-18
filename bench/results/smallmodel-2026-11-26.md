@@ -189,7 +189,7 @@ At 131,548 tokens the Xo engine still has no row without a mark: four rows of tw
 all void for other processes' CPU (corespotlightd each time); a row there takes five minutes. The two of this
 window agree to 0.06%.
 
-Rerun on 2026-11-27, 00:09 to 00:19, the build of main 625939de9f, after `a local directory` was excluded from Spotlight
+Rerun on 2026-11-27, 00:09 to 00:19, the build of main 625939de9f, after `~/xo-ai` was excluded from Spotlight
 (owner, decision #486): both rows void again. Row 1: read 266,470 ms, 30.17 tokens a second, footprint 26,718 MB,
 other processes at 581% CPU (busiest corespotlightd, spotlightknowledged.updater, BiomeAgent). Row 2: 266,598 ms,
 30.22 tokens a second, 26,709 MB, others at 305% (corespotlightd, WindowServer, an agent's claude). The two agree

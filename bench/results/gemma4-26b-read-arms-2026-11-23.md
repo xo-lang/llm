@@ -177,7 +177,7 @@ xoffp (PA=1): each expert's run is padded to two 64-row tiles, so no tile pair s
 
 ## s335: mlx dense products at 2560 positions (2026-11-23)
 
-a local script: mx.quantized_matmul (4 bit, group 64, bfloat16) on the 26B dense shapes (25 sliding layers: q 4096, k 2048, v 2048, o from 4096; 5 full: q 8192, k 1024, v 1024, o from 8192; 30 shared MLP: gate and up 2112, down from 2112; k 2816). 30 layers sum to 123.9 ms a 2560 batch (48 to 87 TFLOPS a shape). xo's dense products (qmm128ha 78 + qmm128hb 37, s324) are about 115 ms, so the dense side is not behind mlx. The natural read's gap is the expert product: xqmm64hb 124.3 ms a batch on natural text against mlx's 111.6 (s324), about 12.7 ms over 3.1 batches, roughly the 36 ms nat gap to mlx-lm's 1048.
+~/xo-ai/mlxdense.py: mx.quantized_matmul (4 bit, group 64, bfloat16) on the 26B dense shapes (25 sliding layers: q 4096, k 2048, v 2048, o from 4096; 5 full: q 8192, k 1024, v 1024, o from 8192; 30 shared MLP: gate and up 2112, down from 2112; k 2816). 30 layers sum to 123.9 ms a 2560 batch (48 to 87 TFLOPS a shape). xo's dense products (qmm128ha 78 + qmm128hb 37, s324) are about 115 ms, so the dense side is not behind mlx. The natural read's gap is the expert product: xqmm64hb 124.3 ms a batch on natural text against mlx's 111.6 (s324), about 12.7 ms over 3.1 batches, roughly the 36 ms nat gap to mlx-lm's 1048.
 
 ## s336: XO_METAL_PROF with W2=1 the default (2026-11-23)
 
@@ -195,7 +195,7 @@ xqmm64h6 (W2=6): xqmm64h5 plus a 16 row matmul2d for tails of at most 16 rows. T
 
 ## s341: mlx gather_qmm on xo's own expert counts (2026-11-23)
 
-XO_MOE_TSTAT=1 now also prints each layer's 128 expert counts (TCNT). a local script runs mlx's gather_qmm (4 bit, group 64, bf16, sorted indices; gate, up, gelu times up, down) on those counts, a 2560 batch, 30 layers. mlx takes 107.2 ms nat and 101.2 rep. xo, profiled, takes xqmm64h5 + geglub = 122.2 + 5.0 = 127.2 nat and 114.6 + 5.0 = 119.6 rep. That is about 20 ms a batch, roughly 60 ms an 8000 read: the whole remaining gap. mlx's kernel (affine_gather_qmm_rhs_nax, bm 32 or 64, bn 64, bk 64, wm 2 wn 2) masks rows past an expert's end instead of padding, pads its threadgroup W tile to BK + 8, and accumulates in float.
+XO_MOE_TSTAT=1 now also prints each layer's 128 expert counts (TCNT). ~/xo-ai/mlxexp.py runs mlx's gather_qmm (4 bit, group 64, bf16, sorted indices; gate, up, gelu times up, down) on those counts, a 2560 batch, 30 layers. mlx takes 107.2 ms nat and 101.2 rep. xo, profiled, takes xqmm64h5 + geglub = 122.2 + 5.0 = 127.2 nat and 114.6 + 5.0 = 119.6 rep. That is about 20 ms a batch, roughly 60 ms an 8000 read: the whole remaining gap. mlx's kernel (affine_gather_qmm_rhs_nax, bm 32 or 64, bn 64, bk 64, wm 2 wn 2) masks rows past an expert's end instead of padding, pads its threadgroup W tile to BK + 8, and accumulates in float.
 
 ## s342: W tile rows padded to 72 (2026-11-23, W2=7 now the default)
 
@@ -288,7 +288,7 @@ rq8m: rq8 (64 experts by 64 positions, W's 8 bit values unpacked into threadgrou
 
 ## s367: mlx gather_qmm on the expert products (2026-11-24, task #836)
 
-a local script: mlx 0.32.4 gather_qmm, 4 bit, group 64, bfloat16, sorted indices (mlx-lm's prefill path), 2560 positions by top 8 of 128 experts. gate 704 x 2816 1.239 ms (65.5 TFLOPS), up 1.214 ms (66.9), down 2816 x 704 2.477 ms (32.8); the 30 layers 147.9 ms a batch. xo's xqmm64ha (gate, up and down, 90 runs) 108.1 ms a batch at s363: 0.73 of mlx's time. With the dense products (108 against mlx's 123.9, s335), the products are about 291 of the 357 ms a profiled batch.
+~/xo-ai/mlxexpert.py: mlx 0.32.4 gather_qmm, 4 bit, group 64, bfloat16, sorted indices (mlx-lm's prefill path), 2560 positions by top 8 of 128 experts. gate 704 x 2816 1.239 ms (65.5 TFLOPS), up 1.214 ms (66.9), down 2816 x 704 2.477 ms (32.8); the 30 layers 147.9 ms a batch. xo's xqmm64ha (gate, up and down, 90 runs) 108.1 ms a batch at s363: 0.73 of mlx's time. With the dense products (108 against mlx's 123.9, s335), the products are about 291 of the 357 ms a profiled batch.
 
 ## s368 to s370: the expert products split, gate and up fused again (2026-11-24, task #836; none kept)
 
@@ -304,7 +304,7 @@ s367's mlxexpert.py spreads 20,480 picks evenly at random over the 128 experts; 
 
 ## s371: Xo against mlx-lm, back to back (2026-11-24)
 
-The 8000 read as s297, Xo built at 03b7fdfcc1 (today's defaults) and mlx-lm bfloat16 (a local script, its second pass), alternating, 3 rounds, load average 6.7 to 9.6. Xo nat 952, 953, 958 ms, rep 926, 930, 931; then 40 tokens at 164.7 to 169.3 tok/s. mlx-lm nat 1086, 1088, 1099 ms, rep 1078, 1077, 1091 (first pass 1206 to 1250); then 118.4 to 133.6 tok/s; peak 16.1 GB. Xo's read takes 0.87 of mlx-lm's time on natural text (953 against 1088, the medians) and 0.86 on repeated ids (930 against 1078); generation is about 1.3 times mlx-lm's rate.
+The 8000 read as s297, Xo built at 03b7fdfcc1 (today's defaults) and mlx-lm bfloat16 (~/xo-ai/mlx26nat.py, its second pass), alternating, 3 rounds, load average 6.7 to 9.6. Xo nat 952, 953, 958 ms, rep 926, 930, 931; then 40 tokens at 164.7 to 169.3 tok/s. mlx-lm nat 1086, 1088, 1099 ms, rep 1078, 1077, 1091 (first pass 1206 to 1250); then 118.4 to 133.6 tok/s; peak 16.1 GB. Xo's read takes 0.87 of mlx-lm's time on natural text (953 against 1088, the medians) and 0.86 on repeated ids (930 against 1078); generation is about 1.3 times mlx-lm's rate.
 
 ## s372 to s375: the expert side's gather, combine and activation passes (2026-11-24, task #857)
 
@@ -340,7 +340,7 @@ Not kept, s380: the same unpack for the dense products (qmm128ua and qmm128ub, X
 
 ## s381, s382: the server's prefix reuse and its read's piece (2026-11-24, task #876)
 
-`metal serve` on Gemma 4 26B at 6c277e312d, the server's defaults, a chat request of 9,821 prompt tokens (30,000 characters of spec/core.md and a question, a local script), 8 tokens generated, two rounds, load average 10 to 14; times from the server's log line.
+`metal serve` on Gemma 4 26B at 6c277e312d, the server's defaults, a chat request of 9,821 prompt tokens (30,000 characters of spec/core.md and a question, ~/xo-ai/pre26.py), 8 tokens generated, two rounds, load average 10 to 14; times from the server's log line.
 
 Prefix reuse (serve.xo take_session): the same request again runs 1 token in 6.1 to 6.4 ms (9,820 from cache, "cut"), 58 to 62 ms for the whole request at the client; another question after the same document runs 12 tokens in 31 to 33 ms (9,805 from cache); the first question again 16 tokens in 40 ms.
 
@@ -370,7 +370,7 @@ The 26B default is 2560 from task #884 (owner, 2026-11-24, question #381). With 
 
 ## s387: a generating conversation while the server reads another's cold prompt (2026-11-24, task #885)
 
-a local script against `metal serve` at 8af8993460: conversation A streams a 2,175 token reply; one second after its first piece B sends a cold prompt of 9,826 tokens (8 generated). A's pieces (one a token) are timed at the client. Two rounds a PIECE, load average 8 to 10. Before B, A gets 210 to 217 pieces a second (gaps 4.6 to 4.7 ms).
+~/xo-ai/conc26.py against `metal serve` at 8af8993460: conversation A streams a 2,175 token reply; one second after its first piece B sends a cold prompt of 9,826 tokens (8 generated). A's pieces (one a token) are timed at the client. Two rounds a PIECE, load average 8 to 10. Before B, A gets 210 to 217 pieces a second (gaps 4.6 to 4.7 ms).
 
 | PIECE | B's request, ms | A's pieces during B | A's gaps during B, ms: median, largest | A's whole reply, ms |
 |---|---|---|---|---|
@@ -390,7 +390,7 @@ The short step's largest kernel, xmdh (0.89 ms a token: the 8 chosen experts' ga
 
 ## s391 to s396: the step by positions held, the weights' read alone, PIECE above 2560 (2026-11-24, task #887; no change)
 
-A conversation's rate after another's read (s391, a local script, A's pieces in each second of its 2,175 token reply, two rounds): alone 220, 196, 192, 198, 192, 192, 194, 189, 189, 187, 179 and 209, 187, 185, 173, 159, 179, 183, 183, 184, 183, 180; with a 15 token B at 1 s the same curve (218, 183, 191, 192, ...); with the 9,825 token B 215, 6, 130, 181, 188, 187, ... So the 177 to 191 a second s387 saw after B is A's own curve, not B's doing.
+A conversation's rate after another's read (s391, ~/xo-ai/conc26b.py, A's pieces in each second of its 2,175 token reply, two rounds): alone 220, 196, 192, 198, 192, 192, 194, 189, 189, 187, 179 and 209, 187, 185, 173, 159, 179, 183, 183, 184, 183, 180; with a 15 token B at 1 s the same curve (218, 183, 191, 192, ...); with the 9,825 token B 215, 6, 130, 181, 188, 187, ... So the 177 to 191 a second s387 saw after B is A's own curve, not B's doing.
 
 That curve is the step's time by positions held (s392, moetimes, XO_MOE_TN=1, unprofiled, two rounds, us): 32 held 4123, 4107; 64 4215, 4153; 128 4376, 4351; 192 4559, 4537; 256 4830, 4659; 320 4823, 4821; 384 4965, 4901; 512 4865, 4708; 768 4869, 4822; 1024 4954, 4935; 2048 5124, 4985; 4096 5255, 5152 (8000: 5551 to 5923 at s389). Below 512 held the attention is xscores and xattend (profiled 233 and 275 us at 32, 341 and 1008 at 384); from 512 xscores4, xssoft, xattend3 and xasum4 (1179 in all at 512). With the long path from 256 (XO_MOE_ROWS=256, s394) the profiled attention at 320 held is 1115 us against 1187 to 1195, about 0.1 ms of a 4.8 ms token between 256 and 512 held only; XO_MOE_ROWS also places the read's cut, and the two paths add in different orders, so the switch stays at 512.
 
@@ -428,9 +428,9 @@ Kept, attendb8 (under XO_GEMMA_AT=8, the default): gemma.metal's attendb, the ba
 
 Not kept: the 26B mix's chunk at 16 or 32 keys (s408, XO_MOE_PER; 200 tokens after 600, 1,100 and 4,000 tokens: 64 keys 204.8 to 208.6, 200.6 to 203.4, 187.7 to 193.5 tokens a second; 32 keys 197.5 to 201.6, 188.8 to 196.6, 183.8 to 188.1; 16 keys 204.9 to 210.9, 196.9 to 202.8, 183.1 to 193.5). attend3c (s410: attend3b, the batched mix from 256 keys seen, with 4 keys' loads before their terms): profiled 1536 us a token against 1267, and slower at 1 and 8 conversations; not in the tree. In E2B's batched step the weights' products are 7.1 of 8.6 ms a batch (s409: wq1 at 4 conversations, qmrti16 at 8), attend3b 1.3 ms whatever the batch.
 
-The 26B server with several conversations generating (s412, a local script, 8 slots of 2,048 positions, 397 pieces a conversation, two rounds, pieces a second while all generate): one 208.8, 210.2; two 206.6, 208.6 in all (103.3 and 104.3 each); four 208.8, 208.5 in all (52.0 to 52.3 each). xlm.xo's multi makes a step a conversation, one after the other: the total does not grow with the conversations (E2B's batched step: 549 to 554 at 4 for about 260 alone).
+The 26B server with several conversations generating (s412, ~/xo-ai/conc26c.py, 8 slots of 2,048 positions, 397 pieces a conversation, two rounds, pieces a second while all generate): one 208.8, 210.2; two 206.6, 208.6 in all (103.3 and 104.3 each); four 208.8, 208.5 in all (52.0 to 52.3 each). xlm.xo's multi makes a step a conversation, one after the other: the total does not grow with the conversations (E2B's batched step: 549 to 554 at 4 for about 260 alone).
 
-Xo against mlx-lm again (s413, Xo's 26B kernels as at 357610c965, mlx-lm bfloat16 by a local script, back to back, 2 rounds, load average 4 to 7, 100 tokens generated by Xo): a 300 token prompt, Xo 92 and 97 ms then 222.7 and 226.4 tokens a second, mlx-lm 100 and 77 ms (first pass 277, 224) then 108.4 to 128.4 and 167.8 to 168.4; the 8000 nat prompt, Xo 949 and 947 ms then 166.5 and 177.2, mlx-lm 1127 and 1082 ms then 110.9 to 134.7 and 136.6 to 138.5; the 8000 rep prompt, Xo 924 and 924 ms then 172.3 and 176.1, mlx-lm 1103 and 1067 ms then 117.8 to 135.4 and 136.2 to 138.2.
+Xo against mlx-lm again (s413, Xo's 26B kernels as at 357610c965, mlx-lm bfloat16 by ~/xo-ai/mlx26nat.py, back to back, 2 rounds, load average 4 to 7, 100 tokens generated by Xo): a 300 token prompt, Xo 92 and 97 ms then 222.7 and 226.4 tokens a second, mlx-lm 100 and 77 ms (first pass 277, 224) then 108.4 to 128.4 and 167.8 to 168.4; the 8000 nat prompt, Xo 949 and 947 ms then 166.5 and 177.2, mlx-lm 1127 and 1082 ms then 110.9 to 134.7 and 136.6 to 138.5; the 8000 rep prompt, Xo 924 and 924 ms then 172.3 and 176.1, mlx-lm 1103 and 1067 ms then 117.8 to 135.4 and 136.2 to 138.2.
 
 ## s414 to s419: the short read (2026-11-24, task #896; no change)
 
@@ -452,7 +452,7 @@ A step for several conversations needs 7 kernels with a row's own slot and posit
 
 The dense products of a batch of 2 to 32 positions (s421, moetimes at 300 held, profiled us a batch, two rounds): by wq1 (the default below 64 positions; 4 positions a thread) 6,656 to 6,680 at 2 positions, 7,046 to 7,126 at 4, 9,337 to 9,456 at 8, 19,539 to 19,829 at 16, 34,911 to 35,042 at 32; by the 16 position tiles (qmm16h, XO_MOE_TILEN=2, a probe) 14,554 to 15,542 whatever the batch. The whole batch unprofiled: 2 positions 11,957 and 12,630 against 22,041 and 21,843; 4 positions 13,158 against 23,691; 8 positions 15,925 against 26,268; 16 positions 23,716 against 31,250; 32 positions 66,681 and 60,849 against 62,285 and 61,996. The tiles pay about 14.5 ms a batch to unpack every dense W (and the output table), so wq1 stays below 32 positions; neither brings 2 to 4 rows under a step each (4.4 ms a row), and the per row kernels for several conversations were not built.
 
-The bf16 batch path below 256 positions (s417's one output for every prompt): wq2 takes the 16 position tiles below 256 positions whatever the types of a and c, so the bfloat buffers of the bf16 path are read as float. With the 64 position bfloat tiles whenever a or c is bfloat (the probe a local script, not in the tree) and XO_MOE_BFN=64 the outputs are a prompt's own again (b49eb30a, fa234340, bf154e3e for 100, 150 and 200 tokens), and the reads take 54 and 62 ms against 64 at 100 tokens (a first run 139), 61 and 67 against 76 and 73 at 150, 82 and 67 against 90 and 84 at 200. moeprec, the largest score difference against float32 a token at a time in parts in a million of the RMS: 100 positions 1,771,317 from 64 for 1,921,242 from 512; 150 positions 2,058,377 for 2,583,901 (the same pick false for true); 200 positions 1,564,668 for 926,299. The threshold stays 512 (the owner's choice, s419).
+The bf16 batch path below 256 positions (s417's one output for every prompt): wq2 takes the 16 position tiles below 256 positions whatever the types of a and c, so the bfloat buffers of the bf16 path are read as float. With the 64 position bfloat tiles whenever a or c is bfloat (the probe ~/xo-ai/bfn-probe.diff, not in the tree) and XO_MOE_BFN=64 the outputs are a prompt's own again (b49eb30a, fa234340, bf154e3e for 100, 150 and 200 tokens), and the reads take 54 and 62 ms against 64 at 100 tokens (a first run 139), 61 and 67 against 76 and 73 at 150, 82 and 67 against 90 and 84 at 200. moeprec, the largest score difference against float32 a token at a time in parts in a million of the RMS: 100 positions 1,771,317 from 64 for 1,921,242 from 512; 150 positions 2,058,377 for 2,583,901 (the same pick false for true); 200 positions 1,564,668 for 926,299. The threshold stays 512 (the owner's choice, s419).
 
 ## s423, s424: the experts' tile rows on short reads; the server gets the kept kernels (2026-11-24, task #900)
 
@@ -470,7 +470,7 @@ The `moe` command reads a long prompt's first 511 positions as a batch of their 
 
 Gemma 4 E2B's and E4B's loader has no such fault as 26B's (s424): gemma.xo's struct defaults are the values main.xo's commands set (split, at, mr, n1, wide, rows_from, rows_from_b, multi_from, kparts, qr, qro).
 
-Xo at c40c9972ba (`moe`, whose settings are now the server's) and mlx-lm bfloat16 (a local script), back to back, 2 rounds, load average 6 to 8, 100 tokens generated by Xo: a 300 token prompt, Xo 123 (the first run) and 72 ms then 226.5 and 228.1 tokens a second, mlx-lm 77 and 75 ms then 164.5 to 168.9; 500 tokens, Xo 94 and 86 ms then 209.0 and 212.2, mlx-lm 102 and 97 ms then 151.7 to 162.1; the 8000 token nat prompt, Xo 934 and 926 ms then 158.2 and 178.3, mlx-lm 1103 and 1077 ms then 126.6 to 137.4; the 8000 rep prompt, Xo 905 and 896 ms then 161.7 and 177.2, mlx-lm 1085 and 1062 ms then 133.1 to 137.8.
+Xo at c40c9972ba (`moe`, whose settings are now the server's) and mlx-lm bfloat16 (~/xo-ai/mlx26nat.py), back to back, 2 rounds, load average 6 to 8, 100 tokens generated by Xo: a 300 token prompt, Xo 123 (the first run) and 72 ms then 226.5 and 228.1 tokens a second, mlx-lm 77 and 75 ms then 164.5 to 168.9; 500 tokens, Xo 94 and 86 ms then 209.0 and 212.2, mlx-lm 102 and 97 ms then 151.7 to 162.1; the 8000 token nat prompt, Xo 934 and 926 ms then 158.2 and 178.3, mlx-lm 1103 and 1077 ms then 126.6 to 137.4; the 8000 rep prompt, Xo 905 and 896 ms then 161.7 and 177.2, mlx-lm 1085 and 1062 ms then 133.1 to 137.8.
 
 ## s427 to s429: a batched step for several 26B conversations, the short path (2026-11-24, task #902)
 

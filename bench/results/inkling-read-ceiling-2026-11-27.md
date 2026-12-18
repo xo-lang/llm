@@ -148,7 +148,7 @@ evals after 3 (an eval carries MLX's own dispatch, so short products read low).
   product runs at 17.6 with float32 inputs and 23.3 with 16 bit ones.
 - mlx-lm's rate with float32 inputs (17.6) is Xo's float32 rate with the reduced-precision flag at tiles of 64
   rows (17.4). Its kernels set that flag and unpack weights to a 16 bit type
-  (a local log has the source lines); llama.cpp's do the same with half.
+  (~/xo-lead/notes/xo-ai/mlx-qmm-notes.md has the source lines); llama.cpp's do the same with half.
 - bfloat and half run at the same rate. A float32 left operand with a 16 bit right one gains nothing in exact
   mode (12.3 against 11.9, `dev`): the fast path needs both operands in 16 bits, or the flag.
 - In exact float32 the tile's row count is the lever left: the `tg` form goes from 5.5 at tiles of 16 rows to
@@ -166,8 +166,8 @@ each; no spread.
 
 ## Source
 
-`a local script` (`mmb1mg mmbench`, examples/llm/metal/mmbench.xo before its tiles of 32 and 48 rows, 07:24),
-`a local script` (`mmb3mg mmbench`, 1985a80321, 07:37) for the tile heights, `a local script`
+`~/xo-ai/mmb/run1.txt` (`mmb1mg mmbench`, examples/llm/metal/mmbench.xo before its tiles of 32 and 48 rows, 07:24),
+`~/xo-ai/mmb/run2.txt` (`mmb3mg mmbench`, 1985a80321, 07:37) for the tile heights, `~/xo-ai/mmb/run3.txt`
 (`mmb4mg mmbench`, with the `dev64` form, 13:02) for the device operands at 64 rows,
-`a local script` and `mlxkern2.log` (`mlxkern.py` through bench/qwen-lowbit/guard.sh, 07:25),
-`a local script` and `run-rp16-16k-xh31.txt` for the engine's kernels.
+`~/xo-ai/mmb/mlxkern1.log` and `mlxkern2.log` (`mlxkern.py` through bench/qwen-lowbit/guard.sh, 07:25),
+`~/xo-ai/ink1001/run-rp18-16k.txt` and `run-rp16-16k-xh31.txt` for the engine's kernels.

@@ -1,0 +1,554 @@
+// Gemma 4 vision tower (`gemma4_vision`, the image encoder of E2B/E4B and the larger Gemma 4
+// checkpoints) on Metal: pixels -> soft tokens in the text model's embedding space.
+//
+//   patches (16 x 16 x 3, 2p - 1) -> input_proj (BF16) + 2D position table
+//   16 x [ norm -> clipped q/k/v -> q/k norms, v plain norm -> 2D RoPE (theta 100)
+//          -> bidirectional attention (scale 1) -> clipped o -> norm, residual
+//          -> norm -> clipped gate/up -> gelu_tanh(gate) * up -> clipped down -> norm, residual ]
+//   3 x 3 average pool by position, times sqrt(768) -> plain RMS norm -> Q4 projection (2560)
+//
+// FP32 activations with BF16 weights; reference mlx_vlm/models/gemma4/vision.py (which runs
+// BF16 activations, so parity is by cosine, see `vision-bench`). The image must already be
+// resized so both sides are multiples of 48 (the processor's aspect-preserving resize).
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/safetensors
+use github.com/xo-lang/llm/engine/chat
+
+const K_GVISION: Str = embed("kernels/gemma_vision.metal")
+
+struct GvKernels {
+  patchify: Int
+  posadd: Int
+  clip: Int
+  norm: Int
+  heads: Int
+  heads_h: Int
+  qk: Int
+  softmax: Int
+  pv: Int
+  merge: Int
+  geglu: Int
+  pool: Int
+  linear: Int
+  flash: Int
+  rows_copy: Int
+}
+
+// A clipped linear: y = clamp(clamp(x, in) W^T, out).
+struct GvLinear {
+  w: Int
+  in_lo: Float
+  in_hi: Float
+  out_lo: Float
+  out_hi: Float
+}
+
+struct GvLayer {
+  ln_in: Int
+  ln_attn: Int
+  ln_pre_ff: Int
+  ln_post_ff: Int
+  q_norm: Int
+  k_norm: Int
+  q: GvLinear
+  k: GvLinear
+  v: GvLinear
+  o: GvLinear
+  gate: GvLinear
+  up: GvLinear
+  down: GvLinear
+}
+
+pub struct GemmaVision {
+  fks: TrainFwdKernels
+  ks: GvKernels
+  patch_w: Int
+  pos_tab: Int
+  pos_size: Int
+  layers: List[GvLayer]
+  proj: BaseWeight
+  text_hidden: Int
+  eps: Float
+  theta: Float
+  keep: List[Bytes]
+  // the training kernels' exact FP32 linear in place of gv_linear (vision-bench --strict)
+  strict: Bool
+  // the fused attention (gv_flash); off (vision-bench --unfused) writes the Tp x Tp scores
+  flash: Bool
+  // profiling: leave the attention out (vision-bench --skip-attn; parity fails)
+  skip_attn: Bool
+  // scratch, sized for cap_tp rows
+  cap_tp: Int
+  bufs: List[Int]
+}
+
+// Scratch indices into GemmaVision.bufs.
+const GB_X: Int = 0
+const GB_XN: Int = 1
+const GB_TMP: Int = 2
+const GB_Q: Int = 3
+const GB_K: Int = 4
+const GB_V: Int = 5
+const GB_QH: Int = 6
+const GB_KH: Int = 7
+const GB_VH: Int = 8
+const GB_OH: Int = 9
+const GB_AO: Int = 10
+const GB_G: Int = 11
+const GB_U: Int = 12
+const GB_S: Int = 13
+const GB_POOL: Int = 14
+const GB_OUT: Int = 15
+const GB_PIX: Int = 16
+
+const GV_HIDDEN: Int = 768
+const GV_HEADS: Int = 12
+const GV_FF: Int = 3072
+const GV_POOL: Int = 3
+
+/// Rows padded to a whole 64-row tile.
+pub fn gv_pad64(n: Int) -> Int {
+  (n + 63) / 64 * 64
+}
+
+/// The patch grid, padded rows and soft tokens of an H x W image (sides multiples of 48).
+pub fn gv_dims(h: Int, w: Int) -> (Int, Int, Int, Int, Int) ! Str {
+  if h <= 0 || w <= 0 || h % 48 != 0 || w % 48 != 0 {
+    return Err("image ${w}x${h}: both sides must be positive multiples of 48")
+  }
+  let ph = h / 16
+  let pw = w / 16
+  let n = ph * pw
+  Ok((ph, pw, n, gv_pad64(n), n / (GV_POOL * GV_POOL)))
+}
+
+fn (l: Loader) bf16_scalar(name: Str) -> Float ! Str {
+  let t = l.f.get(name) ?? return Err("no tensor named ${name}")
+  if t.dtype != "BF16" {
+    return Err("${name} is ${t.dtype}, not BF16")
+  }
+  let b = l.f.mapped(l.fs, t) ?? e => return Err("${e}")
+  let bits = Int(b[1]) * 256 + Int(b[0])
+  Ok(Float(Float32.from_bits(UInt32(bits * 65536))))
+}
+
+fn (var l: Loader) clipped(name: Str) -> GvLinear ! Str {
+  Ok(GvLinear{
+    w: l.buf(name + ".linear.weight", "BF16")?,
+    in_lo: l.bf16_scalar(name + ".input_min")?,
+    in_hi: l.bf16_scalar(name + ".input_max")?,
+    out_lo: l.bf16_scalar(name + ".output_min")?,
+    out_hi: l.bf16_scalar(name + ".output_max")?,
+  })
+}
+
+/// Loads the vision tower and projector of a Gemma 4 MLX checkpoint (model.safetensors).
+pub fn load_gemma_vision(fs: Fs, dir: Str, strict: Bool) -> GemmaVision ! Str uses (fs.read, ffi) {
+  let f = safetensors.load(fs, "${dir}/model.safetensors") ?? e => return Err("${e}")
+  // copies: the MLX checkpoints' small BF16 tensors are not 4-byte aligned in the file, and
+  // the tower is only ~0.3 GB
+  var l = Loader{copy: true, fs: fs, f: f, keep: [], bytes: 0}
+  let src = metal_src(K_GVISION, "gemma_vision.metal", [if strict { "GV_RELAXED false" } else { "GV_RELAXED true" }])
+  let ks = GvKernels{
+    patchify: mk_kernel(src, "gv_patchify")?,
+    posadd: mk_kernel(src, "gv_posadd")?,
+    clip: mk_kernel(src, "gv_clip")?,
+    norm: mk_kernel(src, "gv_norm")?,
+    heads: mk_kernel(src, "gv_heads")?,
+    heads_h: mk_kernel(src, "gv_heads_h")?,
+    qk: mk_kernel(src, "gv_qk")?,
+    softmax: mk_kernel(src, "gv_softmax")?,
+    pv: mk_kernel(src, "gv_pv")?,
+    merge: mk_kernel(src, "gv_merge")?,
+    geglu: mk_kernel(src, "gv_geglu")?,
+    pool: mk_kernel(src, "gv_pool")?,
+    linear: mk_kernel(src, "gv_linear")?,
+    flash: mk_kernel(src, "gv_flash")?,
+    rows_copy: mk_kernel(src, "gv_rows_copy")?,
+  }
+  let pt = l.f.get("vision_tower.patch_embedder.position_embedding_table") ?? return Err("no vision tower in ${dir}")
+  let pos_size = pt.shape[1]
+  var layers: List[GvLayer] = []
+  var i = 0
+  while true {
+    let p = "vision_tower.encoder.layers.${i}"
+    if l.f.get(p + ".input_layernorm.weight") == None {
+      break
+    }
+    layers.push(GvLayer{
+      ln_in: l.buf(p + ".input_layernorm.weight", "BF16")?,
+      ln_attn: l.buf(p + ".post_attention_layernorm.weight", "BF16")?,
+      ln_pre_ff: l.buf(p + ".pre_feedforward_layernorm.weight", "BF16")?,
+      ln_post_ff: l.buf(p + ".post_feedforward_layernorm.weight", "BF16")?,
+      q_norm: l.buf(p + ".self_attn.q_norm.weight", "BF16")?,
+      k_norm: l.buf(p + ".self_attn.k_norm.weight", "BF16")?,
+      q: l.clipped(p + ".self_attn.q_proj")?,
+      k: l.clipped(p + ".self_attn.k_proj")?,
+      v: l.clipped(p + ".self_attn.v_proj")?,
+      o: l.clipped(p + ".self_attn.o_proj")?,
+      gate: l.clipped(p + ".mlp.gate_proj")?,
+      up: l.clipped(p + ".mlp.up_proj")?,
+      down: l.clipped(p + ".mlp.down_proj")?,
+    })
+    i += 1
+  }
+  if layers.len() == 0 {
+    return Err("no vision encoder layers in ${dir}")
+  }
+  let qp = l.qp("embed_vision.embedding_projection")?
+  let pw_t = l.f.get("embed_vision.embedding_projection.weight") ?? return Err("no embed_vision projection")
+  var g = GemmaVision{
+    fks: load_train_fwd_kernels()?,
+    ks: ks,
+    patch_w: l.buf("vision_tower.patch_embedder.input_proj.weight", "BF16")?,
+    pos_tab: l.buf("vision_tower.patch_embedder.position_embedding_table", "BF16")?,
+    pos_size: pos_size,
+    layers: layers,
+    proj: BaseWeight.Q4(w: qp.w, scales: qp.s, biases: qp.b),
+    text_hidden: pw_t.shape[0],
+    eps: 0.000001,
+    theta: 100.0,
+    keep: l.keep,
+    strict: strict,
+    flash: true,
+    skip_attn: false,
+    cap_tp: 0,
+    bufs: [],
+  }
+  Ok(g)
+}
+
+// Scratch for up to tp padded rows (grown, never shrunk).
+fn (var g: GemmaVision) ensure(tp: Int, pix: Int) -> () ! Str uses ffi {
+  if tp <= g.cap_tp && g.bufs.len() > 0 {
+    return Ok(())
+  }
+  let mp = gv_pad64(tp / (GV_POOL * GV_POOL))
+  let h = GV_HIDDEN
+  let sizes = [tp * h, tp * h, tp * GV_FF, tp * h, tp * h, tp * h, tp * h, tp * h, tp * h, tp * h, tp * h,
+    tp * GV_FF, tp * GV_FF, if g.flash { 1 } else { GV_HEADS * tp * tp }, mp * h, mp * g.text_hidden, pix]
+  var bs: List[Int] = []
+  for n in sizes {
+    bs.push(scratch(n)?)
+  }
+  g.bufs = bs
+  g.cap_tp = tp
+  Ok(())
+}
+
+fn gv_rows(k: Int, bufs: List[Int], rows: Int, threads: Int, ps: List[UInt32]) uses ffi {
+  let _r = mg.xg_add(k, view_of(bufs), rows * threads, 1, threads, view_of(ps))
+}
+
+fn (g: GemmaVision) clip(x: Int, y: Int, n: Int, lo: Float, hi: Float) uses ffi {
+  run_plain(g.ks.clip, [x, y], n, [u(n), fbits(lo), fbits(hi)])
+}
+
+// out = [r +] norm(x) [* w] for rows of d.
+fn (g: GemmaVision) norm(x: Int, w: Int, out: Int, r: Int, rows: Int, d: Int, mode: Int) uses ffi {
+  gv_rows(g.ks.norm, [x, w, out, r], rows, 32, [u(rows), u(d), fbits(g.eps), u(mode)])
+}
+
+// y = x W^T, W BF16 [d_out, d_in]; rows and d_out multiples of 64.
+fn (g: GemmaVision) mm(x: Int, w: Int, y: Int, rows: Int, d_out: Int, d_in: Int) uses ffi {
+  if g.strict {
+    dispatch_base_linear_fwd(g.fks, x, BaseWeight.BF16(w: w), y, rows, d_out, d_in, false)
+  } else {
+    let _r = mg.xg_add(g.ks.linear, view_of([x, w, y]), d_out / 64 * 128, rows / 64, 128, view_of([u(rows), u(d_out), u(d_in)]))
+  }
+}
+
+// y = clipped linear of x (x left alone; tmp holds the clamped input).
+fn (g: GemmaVision) lin(lw: GvLinear, x: Int, tmp: Int, y: Int, rows: Int, d_out: Int, d_in: Int) uses ffi {
+  g.clip(x, tmp, rows * d_in, lw.in_lo, lw.in_hi)
+  g.mm(tmp, lw.w, y, rows, d_out, d_in)
+  g.clip(y, y, rows * d_out, lw.out_lo, lw.out_hi)
+}
+
+/// Encodes the image in g.bufs[GB_PIX] ([3, h, w] floats in [0, 1]) into the open batch:
+/// the first `layers` encoder layers, then (when layers is all of them) the pool and the
+/// projection into GB_OUT. GB_X holds the encoder's rows, GB_POOL the pooled tokens.
+fn (g: GemmaVision) encode(h: Int, w: Int, layers: Int) -> () ! Str uses ffi {
+  let (_ph, pw, n, tp, ntok) = gv_dims(h, w)?
+  let b = g.bufs
+  let hd = GV_HIDDEN
+  let hh = GV_HEADS
+  run_plain(g.ks.patchify, [b[GB_PIX], b[GB_TMP]], tp * hd, [u(n), u(tp), u(h), u(w), u(pw)])
+  g.mm(b[GB_TMP], g.patch_w, b[GB_X], tp, hd, hd)
+  run_plain(g.ks.posadd, [b[GB_X], g.pos_tab], n * hd, [u(n), u(pw), u(g.pos_size)])
+  var li = 0
+  for ly in g.layers {
+    if li >= layers {
+      break
+    }
+    li += 1
+    g.norm(b[GB_X], ly.ln_in, b[GB_XN], b[GB_X], tp, hd, 1)
+    g.lin(ly.q, b[GB_XN], b[GB_TMP], b[GB_Q], tp, hd, hd)
+    g.lin(ly.k, b[GB_XN], b[GB_TMP], b[GB_K], tp, hd, hd)
+    g.lin(ly.v, b[GB_XN], b[GB_TMP], b[GB_V], tp, hd, hd)
+    g.norm(b[GB_Q], ly.q_norm, b[GB_Q], b[GB_Q], tp * hh, 64, 1)
+    g.norm(b[GB_K], ly.k_norm, b[GB_K], b[GB_K], tp * hh, 64, 1)
+    g.norm(b[GB_V], b[GB_V], b[GB_V], b[GB_V], tp * hh, 64, 0)
+    // head-major Q, K (2D RoPE) and V: half for the fused attention, float for the unfused
+    let hk = if g.flash { g.ks.heads_h } else { g.ks.heads }
+    run_plain(hk, [b[GB_Q], b[GB_QH]], tp * hh * 32, [u(n), u(tp), u(hh), u(pw), fbits(g.theta), u(1)])
+    run_plain(hk, [b[GB_K], b[GB_KH]], tp * hh * 32, [u(n), u(tp), u(hh), u(pw), fbits(g.theta), u(1)])
+    run_plain(hk, [b[GB_V], b[GB_VH]], tp * hh * 32, [u(n), u(tp), u(hh), u(pw), fbits(g.theta), u(0)])
+    if g.skip_attn {
+    } else if g.flash {
+      let fp = [u(tp), u(hh), u(n), fbits(ly.o.in_lo), fbits(ly.o.in_hi)]
+      let _f = mg.xg_add(g.ks.flash, view_of([b[GB_QH], b[GB_KH], b[GB_VH], b[GB_TMP]]), tp / 64 * 128, hh, 128, view_of(fp))
+    } else {
+      let tiles = tp / 64
+      let _a = mg.xg_add(g.ks.qk, view_of([b[GB_QH], b[GB_KH], b[GB_S]]), tiles * 128, hh * tiles, 128, view_of([u(tp)]))
+      gv_rows(g.ks.softmax, [b[GB_S]], hh * tp, 256, [u(hh * tp), u(tp), u(n)])
+      let _c = mg.xg_add(g.ks.pv, view_of([b[GB_S], b[GB_VH], b[GB_OH]]), 128, hh * tiles, 128, view_of([u(tp)]))
+      run_plain(g.ks.merge, [b[GB_OH], b[GB_TMP]], tp * hd, [u(tp), u(hh), fbits(ly.o.in_lo), fbits(ly.o.in_hi)])
+    }
+    g.mm(b[GB_TMP], ly.o.w, b[GB_AO], tp, hd, hd)
+    g.clip(b[GB_AO], b[GB_AO], tp * hd, ly.o.out_lo, ly.o.out_hi)
+    g.norm(b[GB_AO], ly.ln_attn, b[GB_X], b[GB_X], tp, hd, 3)
+    g.norm(b[GB_X], ly.ln_pre_ff, b[GB_XN], b[GB_X], tp, hd, 1)
+    g.clip(b[GB_XN], b[GB_TMP], tp * hd, ly.gate.in_lo, ly.gate.in_hi)
+    g.mm(b[GB_TMP], ly.gate.w, b[GB_G], tp, GV_FF, hd)
+    g.clip(b[GB_XN], b[GB_TMP], tp * hd, ly.up.in_lo, ly.up.in_hi)
+    g.mm(b[GB_TMP], ly.up.w, b[GB_U], tp, GV_FF, hd)
+    let gp = [u(tp * GV_FF), fbits(ly.gate.out_lo), fbits(ly.gate.out_hi), fbits(ly.up.out_lo), fbits(ly.up.out_hi),
+      fbits(ly.down.in_lo), fbits(ly.down.in_hi)]
+    run_plain(g.ks.geglu, [b[GB_G], b[GB_U], b[GB_TMP]], tp * GV_FF, gp)
+    g.mm(b[GB_TMP], ly.down.w, b[GB_AO], tp, hd, GV_FF)
+    g.clip(b[GB_AO], b[GB_AO], tp * hd, ly.down.out_lo, ly.down.out_hi)
+    g.norm(b[GB_AO], ly.ln_post_ff, b[GB_X], b[GB_X], tp, hd, 3)
+  }
+  if layers < g.layers.len() {
+    return Ok(())
+  }
+  let mp = gv_pad64(ntok)
+  run_plain(g.ks.pool, [b[GB_X], b[GB_POOL]], mp * hd, [u(ntok), u(mp), u(pw), u(GV_POOL), fbits(Float(hd).sqrt())])
+  g.norm(b[GB_POOL], b[GB_POOL], b[GB_XN], b[GB_POOL], mp, hd, 0)
+  dispatch_base_linear_fwd(g.fks, b[GB_XN], g.proj, b[GB_OUT], mp, g.text_hidden, hd, false)
+  Ok(())
+}
+
+/// Runs the tower on an image ([3, h, w] floats in [0, 1], the bytes of float32s) and
+/// returns the soft tokens ([ntok, text_hidden] float32 bytes) and the batch's GPU microseconds.
+pub fn (var g: GemmaVision) encode_image(pixels: Bytes, h: Int, w: Int) -> (Bytes, Int) ! Str uses ffi {
+  let (_ph, _pw, _n, tp, ntok) = gv_dims(h, w)?
+  if pixels.len() != 3 * h * w * 4 {
+    return Err("pixels: ${pixels.len()} bytes, want ${3 * h * w * 4}")
+  }
+  g.ensure(tp, 3 * h * w)?
+  mg.xg_write_at(g.bufs[GB_PIX], 0, pixels)
+  mg.xg_begin()
+  g.encode(h, w, g.layers.len())?
+  if mg.xg_commit() < 0 {
+    return Err("vision commit: ${mg.xg_last_error()}")
+  }
+  Ok((mg.xg_read_at(g.bufs[GB_OUT], 0, ntok * g.text_hidden * 4), mg.xg_last_gpu_us()))
+}
+
+/// Cosine similarity and the largest absolute difference of two float32 arrays (n values).
+pub fn gv_compare(a: Bytes, b: Bytes, n: Int) -> (Float, Float) {
+  let va = a.view[Float32]()
+  let vb = b.view[Float32]()
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var mx = 0.0
+  for i in 0..n {
+    let x = Float(va[i])
+    let y = Float(vb[i])
+    dot += x * y
+    na += x * x
+    nb += y * y
+    let d = (x - y).abs()
+    if d > mx {
+      mx = d
+    }
+  }
+  if na == 0.0 || nb == 0.0 {
+    return (0.0, mx)
+  }
+  (dot / (na.sqrt() * nb.sqrt()), mx)
+}
+
+// One stage against the reference file REF/name.f32 (first n values).
+fn gv_check(fs: Fs, stdio: Stdio, ref: Str, name: Str, got: Bytes, n: Int) -> Float uses (fs.read, stdio) {
+  match fs.read("${ref}/${name}.f32") {
+    Ok(want) => {
+      if want.len() < n * 4 {
+        stdio.println("  ${name}: reference has ${want.len() / 4} values, want ${n}")
+        return 0.0
+      }
+      let (cos, mx) = gv_compare(got, want, n)
+      stdio.println("  ${name}: cosine ${cos}, max abs diff ${mx}")
+      cos
+    }
+    Err(e) => {
+      stdio.println("  ${name}: ${e}")
+      0.0
+    }
+  }
+}
+
+/// `vision-bench MODEL_DIR REF_DIR [ROUNDS] [--strict] [--unfused] [--skip-attn]`: runs the Gemma 4 vision tower on REF_DIR/pixels.f32
+/// (shape in REF_DIR/shape.txt: "H W patches tokens", written by the mlx-vlm dump script) and
+/// reports parity per stage against the reference dumps and the median time of ROUNDS runs.
+pub fn cmd_vision_bench(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, stdio, clock, ffi) {
+  let dir = args.get(1) ?? return Err("usage: vision-bench MODEL_DIR REF_DIR [ROUNDS] [--strict] [--unfused] [--skip-attn]")
+  let ref = args.get(2) ?? return Err("usage: vision-bench MODEL_DIR REF_DIR [ROUNDS] [--strict] [--unfused] [--skip-attn]")
+  let rounds = Int.parse(args.get(3) ?? "10") ?? 10
+  let shape = fs.read_text("${ref}/shape.txt") ?? e => return Err("${ref}/shape.txt: ${e}")
+  let parts = shape.trim().split(" ")
+  if parts.len() < 2 {
+    return Err("shape.txt: want \"H W ...\"")
+  }
+  let h = Int.parse(parts[0]) ?? return Err("shape.txt: bad H")
+  let w = Int.parse(parts[1]) ?? return Err("shape.txt: bad W")
+  let pixels = fs.read("${ref}/pixels.f32") ?? e => return Err("${ref}/pixels.f32: ${e}")
+  let t0 = clock.now()
+  let strict = args.contains("--strict")
+  var g = load_gemma_vision(fs, dir, strict)?
+  g.flash = !args.contains("--unfused")
+  g.skip_attn = args.contains("--skip-attn")
+  stdio.println("loaded ${g.layers.len()} vision layers in ${clock.since(t0).millis()} ms")
+  let (_ph, _pw, n, tp, ntok) = gv_dims(h, w)?
+  stdio.println("image ${w}x${h}: ${n} patches (${tp} padded rows), ${ntok} soft tokens")
+  g.ensure(tp, 3 * h * w)?
+  mg.xg_write_at(g.bufs[GB_PIX], 0, pixels)
+  // stage parity: the patch embedding, one layer, all layers
+  for st in [0, 1, g.layers.len()] {
+    mg.xg_begin()
+    g.encode(h, w, st)?
+    if mg.xg_commit() < 0 {
+      return Err("commit: ${mg.xg_last_error()}")
+    }
+    let x = mg.xg_read_at(g.bufs[GB_X], 0, n * GV_HIDDEN * 4)
+    let name = if st == 0 { "embed" } else if st == 1 { "layer0" } else { "encoded" }
+    let _c = gv_check(fs, stdio, ref, name, x, n * GV_HIDDEN)
+  }
+  let pooled = mg.xg_read_at(g.bufs[GB_POOL], 0, ntok * GV_HIDDEN * 4)
+  let _p = gv_check(fs, stdio, ref, "tower", pooled, ntok * GV_HIDDEN)
+  var gpu: List[Int] = []
+  var wall: List[Int] = []
+  var out = Bytes.zeroed(0)
+  for _ in 0..rounds {
+    let t1 = clock.now()
+    let (o, us) = g.encode_image(pixels, h, w)?
+    wall.push(clock.since(t1).micros())
+    gpu.push(us)
+    out = o
+  }
+  let cos = gv_check(fs, stdio, ref, "proj", out, ntok * g.text_hidden)
+  let gm = mmb_median(gpu)
+  let wm = mmb_median(wall)
+  stdio.println("vision tower + projector: median ${gm} us GPU, ${wm} us wall over ${rounds} runs (${ntok} tokens, ${ntok * 1000000 / (if wm > 0 { wm } else { 1 })} tokens/s)")
+  if cos < 0.99 {
+    return Err("projected soft tokens cosine ${cos} < 0.99 against the reference")
+  }
+  Ok(())
+}
+
+/// dst rows d0 .. d0 + count = src rows s0 .. s0 + count (rows of h floats) by k, the
+/// vision tower's gv_rows_copy that gemma.xo holds as Gemma.img_k.
+/// @kernel_unchecked
+pub fn gv_copy_rows(k: Int, src: Int, dst: Int, h: Int, d0: Int, s0: Int, count: Int) uses ffi {
+  let _r = mg.xg_add(k, view_of([src, dst]), count * h, 1, 0, view_of([u(h), u(d0), u(s0), u(count)]))
+}
+
+/// The run of image tokens in a prompt: (first position, count), (0, 0) for none.
+pub fn gv_image_run(ids: List[Int], image_token: Int) -> (Int, Int) {
+  var at = -1
+  var n = 0
+  for i in 0..ids.len() {
+    if ids[i] == image_token {
+      if at < 0 {
+        at = i
+      }
+      if at + n == i {
+        n += 1
+      }
+    }
+  }
+  if at < 0 {
+    return (0, 0)
+  }
+  (at, n)
+}
+
+/// `vision-ask MODEL_DIR REF_DIR [MAX_TOKENS] [--ref-feats]`: the whole loop on the Xo engine: the vision
+/// tower on REF_DIR/pixels.f32, its soft tokens in place of the image tokens of the prompt
+/// REF_DIR/ids.txt (comma-separated ids as mlx-vlm's processor makes them), then greedy
+/// decoding with gemma.xo. Prints the answer, the times, and whether it matches
+/// REF_DIR/answer.txt (mlx-vlm's greedy answer).
+pub fn cmd_vision_ask(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, fs.read, stdio) {
+  let dir = args.get(1) ?? return Err("usage: vision-ask MODEL_DIR REF_DIR [MAX_TOKENS] [--ref-feats]")
+  let ref = args.get(2) ?? return Err("usage: vision-ask MODEL_DIR REF_DIR [MAX_TOKENS] [--ref-feats]")
+  let max_tokens = Int.parse(args.get(3) ?? "80") ?? 80
+  if max_tokens <= 0 {
+    return Err("MAX_TOKENS must be positive")
+  }
+  let shape = os.fs.read_text("${ref}/shape.txt") ?? e => return Err("${ref}/shape.txt: ${e}")
+  let parts = shape.trim().split(" ")
+  let h = Int.parse(parts.get(0) ?? "") ?? return Err("shape.txt: bad H")
+  let w = Int.parse(parts.get(1) ?? "") ?? return Err("shape.txt: bad W")
+  let pixels = os.fs.read("${ref}/pixels.f32") ?? e => return Err("${ref}/pixels.f32: ${e}")
+  let id_text = os.fs.read_text("${ref}/ids.txt") ?? e => return Err("${ref}/ids.txt: ${e}")
+  var ids: List[Int] = []
+  for part in id_text.trim().split(",") {
+    ids.push(Int.parse(part.trim()) ?? return Err("ids.txt: not an id: ${part}"))
+  }
+  // --ref-feats: mlx-vlm's soft tokens (REF_DIR/proj.f32) instead of the Xo tower's
+  let ref_feats = if args.contains("--ref-feats") { os.fs.read("${ref}/proj.f32") ?? e => return Err("${ref}/proj.f32: ${e}") } else { Bytes.zeroed(0) }
+  let tk = chat.load_tokenizer(os.fs, dir)?
+  let t0 = os.clock.now()
+  var vis = load_gemma_vision(os.fs, dir, false)?
+  var g = load_gemma_l(os.fs, dir, false, false, 0, 1, "")?
+  os.stdio.println("loaded the vision tower and the text model in ${os.clock.since(t0).millis()} ms")
+  let (_ph, _pw, _n, _tp, ntok) = gv_dims(h, w)?
+  let (at, count) = gv_image_run(ids, 258880)
+  if count != ntok {
+    return Err("the prompt has ${count} image tokens, the ${w}x${h} image makes ${ntok}")
+  }
+  var answer = ""
+  for round in 0..2 {
+    let tv = os.clock.now()
+    let (_feats, _us) = vis.encode_image(pixels, h, w)?
+    if ref_feats.len() > 0 {
+      // the reference's soft tokens in place of ours (is a difference the tower's or the text's?)
+      mg.xg_write_at(vis.bufs[GB_OUT], 0, ref_feats)
+    }
+    let vis_us = os.clock.since(tv).micros()
+    g.img = vis.bufs[GB_OUT]
+    g.img_k = vis.ks.rows_copy
+    g.img_at = at
+    g.img_n = count
+    let tp0 = os.clock.now()
+    var tok = gemma_read(g, ids, 0, true)
+    let pre_us = os.clock.since(tp0).micros()
+    if tok < 0 {
+      return Err("prefill: ${mg.xg_last_error()}")
+    }
+    g.img = 0
+    var out: List[Int] = []
+    var pos = ids.len()
+    let td = os.clock.now()
+    while tok >= 0 && !g.eos.contains(tok) && out.len() < max_tokens {
+      out.push(tok)
+      let (next, _gus) = gemma_step(g, [tok], pos, true)
+      pos += 1
+      tok = next
+    }
+    let dec_us = os.clock.since(td).micros()
+    answer = tk.decode(out)
+    let dn = if out.len() > 0 { out.len() } else { 1 }
+    os.stdio.println("round ${round}: vision ${vis_us / 1000} ms, prefill ${ids.len()} tokens ${pre_us / 1000} ms (${ids.len() * 1000000 / (if pre_us > 0 { pre_us } else { 1 })} tok/s), ${out.len()} tokens decoded in ${dec_us / 1000} ms (${dn * 1000000 / (if dec_us > 0 { dec_us } else { 1 })} tok/s), total ${(vis_us + pre_us + dec_us) / 1000} ms")
+  }
+  os.stdio.println("---")
+  os.stdio.println(answer)
+  match os.fs.read_text("${ref}/answer.txt") {
+    Ok(want) => os.stdio.println("--- matches mlx-vlm's greedy answer: ${want.trim() == answer.trim()}")
+    Err(_) => {}
+  }
+  Ok(())
+}

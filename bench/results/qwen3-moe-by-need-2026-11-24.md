@@ -1,6 +1,6 @@
 # Qwen3 MoE on the Metal kernels, and a model larger than memory by need (2026-11-24, task #916)
 
-Mac Studio, Apple M5 Ultra, 103 GB of memory. examples/llm/metal/qwen.xo and kernels/qwen.metal (a token at a time, plain float32 kernels), MLX's 4 bit files (mlx-community/Qwen3-30B-A3B-4bit, 17.2 GB; mlx-community/Qwen3-235B-A22B-4bit, 132.3 GB, 26 files) copied with 64 byte aligned tensors (mlxgen align) and read in place. The prompt is the chat form of "What is the capital of France? Answer in one sentence." (24 tokens, thinking off; a local script makes mlx-lm's reference).
+Mac Studio, Apple M5 Ultra, 103 GB of memory. examples/llm/metal/qwen.xo and kernels/qwen.metal (a token at a time, plain float32 kernels), MLX's 4 bit files (mlx-community/Qwen3-30B-A3B-4bit, 17.2 GB; mlx-community/Qwen3-235B-A22B-4bit, 132.3 GB, 26 files) copied with 64 byte aligned tensors (mlxgen align) and read in place. The prompt is the chat form of "What is the capital of France? Answer in one sentence." (24 tokens, thinking off; ~/xo-ai/mlxqwen.py makes mlx-lm's reference).
 
 ## Qwen3-30B-A3B (fits in memory)
 

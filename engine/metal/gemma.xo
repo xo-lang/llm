@@ -325,6 +325,14 @@ struct Gemma {
   pl: Int
   logits: Int
   in_place: Int
+  // image soft tokens (vision-ask, gemma_vision.xo): img_n rows of img ([img_n, hidden]
+  // floats) take the place of the embeddings at positions img_at .. img_at + img_n, and
+  // those positions' per-layer inputs are token 0's (as mlx-vlm's Gemma 4 does); img_k
+  // is gv_rows_copy. img 0: none.
+  img: Int
+  img_k: Int
+  img_at: Int
+  img_n: Int
 }
 
 const G_MAX_POS = 8192
@@ -833,6 +841,10 @@ fn load_gemma_l(fs: Fs, dir: Str, fast: Bool, copy: Bool, probe: Int, slots0: In
     lora_scale: lscale,
     lt: scratch(G_CHUNK * (if rank > 0 { rank } else { 1 }))?,
     in_place: l.bytes,
+    img: 0,
+    img_k: 0,
+    img_at: 0,
+    img_n: 0,
   })
 }
 
@@ -1312,9 +1324,16 @@ fn gemma_run(g: Gemma, ids: List[Int], pos: Int, want: Bool, upto: Int) -> (Int,
   let plw = nl * g.pl_dim
   var e1 = [u(h), fbits(Float(h).sqrt())]
   var e2 = [u(plw), fbits(Float(g.pl_dim).sqrt())]
-  for id in ids {
-    e1.push(u(id))
-    e2.push(u(id))
+  // the chunk's image rows: ids[ia..ib] are image rows ia - (img_at - pos) on
+  var ia = 0
+  var ib = 0
+  if g.img != 0 {
+    ia = if g.img_at > pos { g.img_at - pos } else { 0 }
+    ib = if g.img_at + g.img_n < pos + n { g.img_at + g.img_n - pos } else { n }
+  }
+  for i in 0..n {
+    e1.push(u(ids[i]))
+    e2.push(u(if i >= ia && i < ib { 0 } else { ids[i] }))
   }
   mg.xg_begin()
   if g.ring_from >= 0 && n == 1 {
@@ -1324,6 +1343,10 @@ fn gemma_run(g: Gemma, ids: List[Int], pos: Int, want: Bool, upto: Int) -> (Int,
     run(ks.plcomb, [g.plraw, g.pl_proj_norm, g.pltok, g.pl], n * plw, [u(g.pl_dim), u(nl), eps])
   } else if g.on(1) {
     run_plain(ks.qrow, [g.emb.w, g.emb.s, g.emb.b, g.x], n * h, e1)
+    if ib > ia {
+      // image rows in place of the embeddings, before the per-layer projection reads them
+      gv_copy_rows(g.img_k, g.img, g.x, h, ia, pos + ia - g.img_at, ib - ia)
+    }
     run_plain(ks.qrow, [g.emb_pl.w, g.emb_pl.s, g.emb_pl.b, g.pltok], n * plw, e2)
     g.lin(n, g.plm, plw, h, g.x, 0, g.plraw, 0, 0, 1.0 / Float(h).sqrt(), 0, 0, 0)
     run(ks.plcomb, [g.plraw, g.pl_proj_norm, g.pltok, g.pl], n * plw, [u(g.pl_dim), u(nl), eps])
@@ -2370,7 +2393,7 @@ fn gemma_adjoint(os: Os, g: Gemma) {
 }
 
 // gprec: our own whole-prompt path against our token at a time path,
-// as a local script does for mlx-lm: the last position's logits
+// as ~/xo-ai/batchprec.py does for mlx-lm: the last position's logits
 // after reading ids as one batch (the long batch kernels) and again a
 // token at a time (the generation kernels); the largest difference
 // over the logits' RMS.

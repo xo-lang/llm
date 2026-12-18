@@ -1,0 +1,187 @@
+// The Gemma 4 vision tower's shape helpers, and its fused attention (gv_flash) and 2D RoPE
+// (gv_heads) against plain CPU references on small synthetic inputs. The whole tower's
+// parity is `bin/metal vision-bench` against mlx-vlm's dumps (docs in bench/results).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+fn gvt_rand(seed: Int) -> (Int, Float) {
+  let s = (seed * 1103515245 + 12345) % 2147483648
+  (s, Float(s % 20000) / 10000.0 - 1.0)
+}
+
+fn gvt_half(x: Float) -> Float {
+  Float(Float32(Float16(Float32(x))))
+}
+
+fn gvt_kernels() -> GvKernels {
+  let src = metal_src(K_GVISION, "gemma_vision.metal", ["GV_RELAXED true"])
+  GvKernels{
+    patchify: mk_kernel(src, "gv_patchify") ?? e => fault(e),
+    posadd: mk_kernel(src, "gv_posadd") ?? e => fault(e),
+    clip: mk_kernel(src, "gv_clip") ?? e => fault(e),
+    norm: mk_kernel(src, "gv_norm") ?? e => fault(e),
+    heads: mk_kernel(src, "gv_heads") ?? e => fault(e),
+    heads_h: mk_kernel(src, "gv_heads_h") ?? e => fault(e),
+    qk: mk_kernel(src, "gv_qk") ?? e => fault(e),
+    softmax: mk_kernel(src, "gv_softmax") ?? e => fault(e),
+    pv: mk_kernel(src, "gv_pv") ?? e => fault(e),
+    merge: mk_kernel(src, "gv_merge") ?? e => fault(e),
+    geglu: mk_kernel(src, "gv_geglu") ?? e => fault(e),
+    pool: mk_kernel(src, "gv_pool") ?? e => fault(e),
+    linear: mk_kernel(src, "gv_linear") ?? e => fault(e),
+    flash: mk_kernel(src, "gv_flash") ?? e => fault(e),
+    rows_copy: mk_kernel(src, "gv_rows_copy") ?? e => fault(e),
+  }
+}
+
+test "gv_dims: patches, padded rows and soft tokens of a processor-sized image" {
+  let (ph, pw, n, tp, ntok) = gv_dims(624, 1008) ?? e => fault(e)
+  expect(ph) == 39
+  expect(pw) == 63
+  expect(n) == 2457
+  expect(tp) == 2496
+  expect(ntok) == 273
+  expect(gv_dims(100, 48).is_err()) == true
+  expect(gv_dims(0, 48).is_err()) == true
+  expect(gv_pad64(64)) == 64
+  expect(gv_pad64(65)) == 128
+}
+
+test "gv_image_run: the first run of image tokens" {
+  expect(gv_image_run([2, 255999, 258880, 258880, 258880, 258882, 7], 258880)) == (2, 3)
+  expect(gv_image_run([1, 2, 3], 258880)) == (0, 0)
+}
+
+test "gv_compare: cosine and largest difference" {
+  let a = f32_to_bytes([1.0, 2.0, 3.0])
+  let (c, m) = gv_compare(a, a, 3)
+  expect((c - 1.0).abs() < 0.000000001) == true
+  expect(m) == 0.0
+  let (c2, m2) = gv_compare(a, f32_to_bytes([-1.0, -2.0, -3.0]), 3)
+  expect((c2 + 1.0).abs() < 0.000000001) == true
+  expect(m2) == 6.0
+}
+
+// Bidirectional attention over the first n keys of tp, scale 1, against a CPU reference
+// on the same half-rounded inputs; keys past n hold large values that must be masked out.
+test "gv_flash: fused attention matches the CPU reference and masks padded keys" {
+  let ks = gvt_kernels()
+  let tp = 64
+  let hh = 2
+  let n = 50
+  var seed = 7
+  var qf: List[Float] = []
+  var kf: List[Float] = []
+  var vf: List[Float] = []
+  for i in 0..hh * tp * 64 {
+    let (s1, a) = gvt_rand(seed)
+    let (s2, b) = gvt_rand(s1)
+    let (s3, c) = gvt_rand(s2)
+    seed = s3
+    let t = (i / 64) % tp
+    qf.push(gvt_half(a * 2.0))
+    kf.push(gvt_half(if t >= n { 30.0 } else { b * 2.0 }))
+    vf.push(gvt_half(if t >= n { 1000.0 } else { c }))
+  }
+  var qb: List[Int] = []
+  var kb: List[Int] = []
+  var vb: List[Int] = []
+  for i in 0..qf.len() {
+    qb.push(Int(Float16(Float32(qf[i])).to_bits()))
+    kb.push(Int(Float16(Float32(kf[i])).to_bits()))
+    vb.push(Int(Float16(Float32(vf[i])).to_bits()))
+  }
+  let q = gpu_alloc_u16(qb) ?? e => fault(e)
+  let k = gpu_alloc_u16(kb) ?? e => fault(e)
+  let v = gpu_alloc_u16(vb) ?? e => fault(e)
+  let out = gpu_alloc_zero_f32(tp * hh * 64) ?? e => fault(e)
+  mg.xg_begin()
+  let ps = [u(tp), u(hh), u(n), fbits(-1000000.0), fbits(1000000.0)]
+  let _r = mg.xg_add(ks.flash, view_of([q, k, v, out]), tp / 64 * 128, hh, 128, view_of(ps))
+  expect(mg.xg_commit() >= 0) == true
+  let got = gpu_read_f32(out, tp * hh * 64)
+  var worst = 0.0
+  for h in 0..hh {
+    for t in 0..n {
+      var sc: List[Float] = []
+      var mx = -1000000000.0
+      for s in 0..n {
+        var d = 0.0
+        for c in 0..64 {
+          d += qf[(h * tp + t) * 64 + c] * kf[(h * tp + s) * 64 + c]
+        }
+        sc.push(d)
+        if d > mx {
+          mx = d
+        }
+      }
+      var sum = 0.0
+      for s in 0..n {
+        sum += (sc[s] - mx).exp()
+      }
+      for c in 0..64 {
+        var o = 0.0
+        for s in 0..n {
+          o += (sc[s] - mx).exp() / sum * vf[(h * tp + s) * 64 + c]
+        }
+        let d = (got[(t * hh + h) * 64 + c] - o).abs()
+        if d > worst {
+          worst = d
+        }
+      }
+    }
+  }
+  // half probabilities and relaxed tiles: within a few thousandths of values in [-1, 1]
+  expect(worst < 0.01) == true
+}
+
+// 2D RoPE: a head's first 32 channels turn by the patch's x, the last 32 by its y, pairs
+// (j, j + 16) at timescale theta^(2j / 32); the layout goes head-major.
+test "gv_heads: 2D RoPE and the head-major layout" {
+  let ks = gvt_kernels()
+  let tp = 64
+  let hh = 2
+  let n = 12
+  let pw = 4
+  let theta = 100.0
+  var xs: List[Float] = []
+  var seed = 3
+  for _ in 0..tp * hh * 64 {
+    let (s, a) = gvt_rand(seed)
+    seed = s
+    xs.push(a)
+  }
+  let x = gpu_alloc_f32(xs) ?? e => fault(e)
+  let y = gpu_alloc_zero_f32(tp * hh * 64) ?? e => fault(e)
+  mg.xg_begin()
+  run_plain(ks.heads, [x, y], tp * hh * 32, [u(n), u(tp), u(hh), u(pw), fbits(theta), u(1)])
+  expect(mg.xg_commit() >= 0) == true
+  let got = gpu_read_f32(y, tp * hh * 64)
+  var worst = 0.0
+  for t in 0..tp {
+    for h in 0..hh {
+      for i in 0..32 {
+        let d = i / 16
+        let j = i % 16
+        let c1 = d * 32 + j
+        let c2 = c1 + 16
+        let a = xs[(t * hh + h) * 64 + c1]
+        let b = xs[(t * hh + h) * 64 + c2]
+        var w1 = 0.0
+        var w2 = 0.0
+        if t < n {
+          let pos = Float(if d == 0 { t % pw } else { t / pw })
+          let ang = pos / theta.pow(Float(2 * j) / 32.0)
+          w1 = a * ang.cos() - b * ang.sin()
+          w2 = b * ang.cos() + a * ang.sin()
+        }
+        let o = (h * tp + t) * 64
+        let e = (got[o + c1] - w1).abs().max((got[o + c2] - w2).abs())
+        if e > worst {
+          worst = e
+        }
+      }
+    }
+  }
+  expect(worst < 0.0001) == true
+}

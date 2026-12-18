@@ -279,7 +279,7 @@ metal's suite (104) and chat's (40) pass; the kernels' unit tests compile the ex
 
 The owner's direction of the same afternoon: replicate mlx-lm's read by its own methods. mlx-lm runs every
 product with 16 bit operands (a bfloat16 stream and bfloat weight tiles) and reads a prompt 2,048 positions a
-step (a local log has the source lines). From this file's commit on, in the default
+step (~/xo-lead/notes/xo-ai/mlx-kernel-map.md has the source lines). From this file's commit on, in the default
 precision a batch's expert, dense and gate products take bfloat operands (`XO_INK_XH=15`; `XO_INK_XH16=half`
 for IEEE half, `XO_INK_XH=0` for float32 operands with the flag) and the read's batch is 2,048 positions
 (`XO_INK_BX=1024` for the batch of before). The checks of the change, guarded first looks, against main
@@ -356,18 +356,18 @@ router 290 to 39 ms, the gate's sums 376 to 102 ms.
 
 ## Source
 
-The fourth default's checks: `a local script` (`pd4.sh ink1045wmg d3bmg`).
+The fourth default's checks: `~/xo-ai/ink1001/pd4.out` (`pd4.sh ink1045wmg d3bmg`).
 
-The third default's checks: `a local script` (`pd3.sh d3amg d2bmg`); the kernel's rows `m12.out`.
+The third default's checks: `~/xo-ai/ink1001/pd3.out` (`pd3.sh d3amg d2bmg`); the kernel's rows `m12.out`.
 
-The second default's checks: `a local script` (`pd2.sh d2bmg ink1045qmg`).
+The second default's checks: `~/xo-ai/ink1001/pd2.out` (`pd2.sh d2bmg ink1045qmg`).
 
-The default's checks: `a local script` (`pd.sh pd1mg ink1043jmg`).
+The default's checks: `~/xo-ai/ink1001/pd.out` (`pd.sh pd1mg ink1043jmg`).
 
-The flag's section: `a local script` (`rd1.sh xr1mg`: tinkenv.sh through bench/qwen-lowbit/guard.sh;
+The flag's section: `~/xo-ai/ink1001/rd1.out` (`rd1.sh xr1mg`: tinkenv.sh through bench/qwen-lowbit/guard.sh;
 tfcmp.py on `tf488/rd1-xo20k-*.logits`), the binary built at this file's commit.
 
 Mac Studio (M5 Ultra), every run one model process through bench/qwen-lowbit/guard.sh. Outside the repository
-under a local directory: ink1001/h1runs.out (read by part), ink1001/k489.out and k489b.out (long context), ink1001/kp64.out
+under ~/xo-ai: ink1001/h1runs.out (read by part), ink1001/k489.out and k489b.out (long context), ink1001/kp64.out
 (the profile), tf488/tf488.out, tf488b.out, tf488c.out, tf488d.out (teacher-forced; tfcmp.py computes the
 tables), q488/*.jsonl (the task set, one line a reply). Weights: oMLX's oQ4e build.
