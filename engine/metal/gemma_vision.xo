@@ -12,6 +12,9 @@
 // resized so both sides are multiples of 48 (the processor's aspect-preserving resize).
 use c "xometal.h" link "libxometal.dylib" as mg
 use std/safetensors
+use std/png
+use std/jpeg
+use std/json
 use github.com/xo-lang/llm/engine/chat
 
 const K_GVISION: Str = embed("kernels/gemma_vision.metal")
@@ -391,12 +394,12 @@ fn gv_check(fs: Fs, stdio: Stdio, ref: Str, name: Str, got: Bytes, n: Int) -> Fl
   }
 }
 
-/// `vision-bench MODEL_DIR REF_DIR [ROUNDS] [--strict] [--unfused] [--skip-attn]`: runs the Gemma 4 vision tower on REF_DIR/pixels.f32
+/// `vision-bench MODEL_DIR REF_DIR [ROUNDS] [--strict] [--unfused] [--skip-attn] [--image PATH [--budget N]]`: runs the Gemma 4 vision tower on REF_DIR/pixels.f32
 /// (shape in REF_DIR/shape.txt: "H W patches tokens", written by the mlx-vlm dump script) and
 /// reports parity per stage against the reference dumps and the median time of ROUNDS runs.
-pub fn cmd_vision_bench(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, stdio, clock, ffi) {
-  let dir = args.get(1) ?? return Err("usage: vision-bench MODEL_DIR REF_DIR [ROUNDS] [--strict] [--unfused] [--skip-attn]")
-  let ref = args.get(2) ?? return Err("usage: vision-bench MODEL_DIR REF_DIR [ROUNDS] [--strict] [--unfused] [--skip-attn]")
+pub fn cmd_vision_bench(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
+  let dir = args.get(1) ?? return Err("usage: vision-bench MODEL_DIR REF_DIR [ROUNDS] [--strict] [--unfused] [--skip-attn] [--image PATH [--budget N]]")
+  let ref = args.get(2) ?? return Err("usage: vision-bench MODEL_DIR REF_DIR [ROUNDS] [--strict] [--unfused] [--skip-attn] [--image PATH [--budget N]]")
   let rounds = Int.parse(args.get(3) ?? "10") ?? 10
   let shape = fs.read_text("${ref}/shape.txt") ?? e => return Err("${ref}/shape.txt: ${e}")
   let parts = shape.trim().split(" ")
@@ -406,6 +409,31 @@ pub fn cmd_vision_bench(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> 
   let h = Int.parse(parts[0]) ?? return Err("shape.txt: bad H")
   let w = Int.parse(parts[1]) ?? return Err("shape.txt: bad W")
   let pixels = fs.read("${ref}/pixels.f32") ?? e => return Err("${ref}/pixels.f32: ${e}")
+  match gv_flag(args, "--image") {
+    Some(path) => {
+      // the Xo preprocessing against the processor's pixels, byte for byte
+      let budget = Int.parse(gv_flag(args, "--budget") ?? "280") ?? 280
+      let tpre = clock.now()
+      let (px, ph, pw, _fw, _fh) = gv_image_pixels(fs, path, budget)?
+      let pre_ms = clock.since(tpre).millis()
+      match gv_flag(args, "--dump") {
+        Some(dp) => fs.write(dp, px) ?? e => return Err("${dp}: ${e}")
+        None => {}
+      }
+      if ph != h || pw != w {
+        return Err("--image: Xo resized to ${pw}x${ph}, the reference is ${w}x${h}")
+      }
+      var differ = 0
+      for i in 0..px.len() {
+        if px[i] != pixels[i] {
+          differ += 1
+        }
+      }
+      let (cos, mx) = gv_compare(px, pixels, 3 * h * w)
+      stdio.println("  pixels (Xo decode + resize, ${pre_ms} ms): ${differ} of ${px.len()} bytes differ, cosine ${cos}, max abs diff ${mx}")
+    }
+    None => {}
+  }
   let t0 = clock.now()
   let strict = args.contains("--strict")
   var g = load_gemma_vision(fs, dir, strict)?
@@ -476,31 +504,65 @@ pub fn gv_image_run(ids: List[Int], image_token: Int) -> (Int, Int) {
   (at, n)
 }
 
-/// `vision-ask MODEL_DIR REF_DIR [MAX_TOKENS] [--ref-feats]`: the whole loop on the Xo engine: the vision
-/// tower on REF_DIR/pixels.f32, its soft tokens in place of the image tokens of the prompt
+/// `vision-ask MODEL_DIR (REF_DIR | --image PATH --ask TEXT [--budget N] [--crop x,y,w,h]) [--max N] [--ref-feats]`:
+/// the whole loop on the Xo engine. With --image, a PNG or JPEG prepared in Xo (gv_image_pixels)
+/// and the chat turn built by gv_prompt_ids. With REF_DIR: the vision tower on REF_DIR/pixels.f32, its soft tokens in place of the image tokens of the prompt
 /// REF_DIR/ids.txt (comma-separated ids as mlx-vlm's processor makes them), then greedy
 /// decoding with gemma.xo. Prints the answer, the times, and whether it matches
 /// REF_DIR/answer.txt (mlx-vlm's greedy answer).
 pub fn cmd_vision_ask(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, fs.read, stdio) {
-  let dir = args.get(1) ?? return Err("usage: vision-ask MODEL_DIR REF_DIR [MAX_TOKENS] [--ref-feats]")
-  let ref = args.get(2) ?? return Err("usage: vision-ask MODEL_DIR REF_DIR [MAX_TOKENS] [--ref-feats]")
-  let max_tokens = Int.parse(args.get(3) ?? "80") ?? 80
+  let usage = "usage: vision-ask MODEL_DIR (REF_DIR | --image PATH --ask TEXT [--budget N] [--crop x,y,w,h]) [--max N] [--ref-feats]"
+  let dir = args.get(1) ?? return Err(usage)
+  let max_tokens = Int.parse(gv_flag(args, "--max") ?? "80") ?? 80
   if max_tokens <= 0 {
-    return Err("MAX_TOKENS must be positive")
+    return Err("--max must be positive")
   }
-  let shape = os.fs.read_text("${ref}/shape.txt") ?? e => return Err("${ref}/shape.txt: ${e}")
-  let parts = shape.trim().split(" ")
-  let h = Int.parse(parts.get(0) ?? "") ?? return Err("shape.txt: bad H")
-  let w = Int.parse(parts.get(1) ?? "") ?? return Err("shape.txt: bad W")
-  let pixels = os.fs.read("${ref}/pixels.f32") ?? e => return Err("${ref}/pixels.f32: ${e}")
-  let id_text = os.fs.read_text("${ref}/ids.txt") ?? e => return Err("${ref}/ids.txt: ${e}")
+  let tk = chat.load_tokenizer(os.fs, dir)?
+  var ref = ""
+  var h = 0
+  var w = 0
+  var pixels = Bytes.zeroed(0)
   var ids: List[Int] = []
-  for part in id_text.trim().split(",") {
-    ids.push(Int.parse(part.trim()) ?? return Err("ids.txt: not an id: ${part}"))
+  // the part of the file the model sees (w 0: all of it), to map box_2d answers back
+  var view = (0, 0, 0, 0)
+  var full_w = 0
+  var full_h = 0
+  match gv_flag(args, "--image") {
+    Some(path) => {
+      // all in Xo: decode, the processor's size, PIL's bicubic, the chat turn
+      let question = gv_flag(args, "--ask") ?? return Err(usage)
+      let budget = Int.parse(gv_flag(args, "--budget") ?? "280") ?? 280
+      let tpre = os.clock.now()
+      let crop = match gv_flag(args, "--crop") {
+        Some(c) => gv_parse_rect(c)?
+        None => (0, 0, 0, 0)
+      }
+      let (px, ph, pw, fw, fh) = gv_image_pixels(os.fs, path, budget, crop)?
+      full_w = fw
+      full_h = fh
+      view = crop
+      pixels = px
+      h = ph
+      w = pw
+      let (_a, _b, _c, _d, nt) = gv_dims(h, w)?
+      ids = gv_prompt_ids(tk.encode(question), nt)
+      os.stdio.println("${path}: resized to ${w}x${h}, ${nt} soft tokens, prompt ${ids.len()} tokens, prepared in ${os.clock.since(tpre).millis()} ms")
+    }
+    None => {
+      ref = args.get(2) ?? return Err(usage)
+      let shape = os.fs.read_text("${ref}/shape.txt") ?? e => return Err("${ref}/shape.txt: ${e}")
+      let parts = shape.trim().split(" ")
+      h = Int.parse(parts.get(0) ?? "") ?? return Err("shape.txt: bad H")
+      w = Int.parse(parts.get(1) ?? "") ?? return Err("shape.txt: bad W")
+      pixels = os.fs.read("${ref}/pixels.f32") ?? e => return Err("${ref}/pixels.f32: ${e}")
+      let id_text = os.fs.read_text("${ref}/ids.txt") ?? e => return Err("${ref}/ids.txt: ${e}")
+      for part in id_text.trim().split(",") {
+        ids.push(Int.parse(part.trim()) ?? return Err("ids.txt: not an id: ${part}"))
+      }
+    }
   }
   // --ref-feats: mlx-vlm's soft tokens (REF_DIR/proj.f32) instead of the Xo tower's
-  let ref_feats = if args.contains("--ref-feats") { os.fs.read("${ref}/proj.f32") ?? e => return Err("${ref}/proj.f32: ${e}") } else { Bytes.zeroed(0) }
-  let tk = chat.load_tokenizer(os.fs, dir)?
+  let ref_feats = if args.contains("--ref-feats") && ref != "" { os.fs.read("${ref}/proj.f32") ?? e => return Err("${ref}/proj.f32: ${e}") } else { Bytes.zeroed(0) }
   let t0 = os.clock.now()
   var vis = load_gemma_vision(os.fs, dir, false)?
   var g = load_gemma_l(os.fs, dir, false, false, 0, 1, "")?
@@ -546,9 +608,485 @@ pub fn cmd_vision_ask(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, fs.
   }
   os.stdio.println("---")
   os.stdio.println(answer)
-  match os.fs.read_text("${ref}/answer.txt") {
-    Ok(want) => os.stdio.println("--- matches mlx-vlm's greedy answer: ${want.trim() == answer.trim()}")
-    Err(_) => {}
+  if gv_flag(args, "--image") != None {
+    let (_vx, _vy, vw, _vh) = view
+    let v = if vw > 0 { view } else { (0, 0, full_w, full_h) }
+    for (cx, cy) in gv_box_centers(answer, v) {
+      os.stdio.println("box center: ${cx},${cy}")
+    }
+  }
+  if ref != "" {
+    match os.fs.read_text("${ref}/answer.txt") {
+      Ok(want) => os.stdio.println("--- matches mlx-vlm's greedy answer: ${want.trim() == answer.trim()}")
+      Err(_) => {}
+    }
+  }
+  Ok(())
+}
+
+// ---- Image input on the CPU: decode, the processor's size, PIL's bicubic resize ----
+
+/// The size mlx-vlm's Gemma 4 processor resizes an h x w image to for a soft-token budget:
+/// the largest aspect-preserving size within budget * 9 patches of 16 px, both sides multiples
+/// of 48 (get_aspect_ratio_preserving_size).
+pub fn gv_target_size(h: Int, w: Int, budget: Int) -> (Int, Int) ! Str {
+  if h <= 0 || w <= 0 || budget <= 0 {
+    return Err("image ${w}x${h}, budget ${budget}: all must be positive")
+  }
+  let max_patches = budget * GV_POOL * GV_POOL
+  let target_px = Float(max_patches * 256)
+  let factor = (target_px / Float(h * w)).sqrt()
+  let side = GV_POOL * 16
+  var th = Int((factor * Float(h) / Float(side)).floor()) * side
+  var tw = Int((factor * Float(w) / Float(side)).floor()) * side
+  if th == 0 && tw == 0 {
+    return Err("image ${w}x${h} is too small to resize")
+  }
+  let max_side = (max_patches / (GV_POOL * GV_POOL)) * side
+  if th == 0 {
+    th = side
+    tw = (w / h * side).min(max_side)
+  } else if tw == 0 {
+    tw = side
+    th = (h / w * side).min(max_side)
+  }
+  Ok((th, tw))
+}
+
+// PIL's bicubic filter (a = -0.5), support 2.
+fn gv_cubic(x0: Float) -> Float {
+  let a = -0.5
+  let x = x0.abs()
+  if x < 1.0 {
+    return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
+  }
+  if x < 2.0 {
+    return (((x - 5.0) * x + 8.0) * x - 4.0) * a
+  }
+  0.0
+}
+
+// One axis of PIL's resample: for each output index its first input index, tap count and
+// 22-bit fixed-point weights (precompute_coeffs + normalize_coeffs_8bpc).
+fn gv_coeffs(in_size: Int, out_size: Int) -> (List[Int], List[Int], List[Int], Int) {
+  let scale = Float(in_size) / Float(out_size)
+  let fscale = if scale < 1.0 { 1.0 } else { scale }
+  let support = 2.0 * fscale
+  let ksize = Int(support.ceil()) * 2 + 1
+  var starts: List[Int] = []
+  var counts: List[Int] = []
+  var ks: List[Int] = []
+  let one = Float(1 << 22)
+  for xx in 0..out_size {
+    let center = (Float(xx) + 0.5) * scale
+    let ss = 1.0 / fscale
+    var xmin = Int(center - support + 0.5)
+    if xmin < 0 {
+      xmin = 0
+    }
+    var xmax = Int(center + support + 0.5)
+    if xmax > in_size {
+      xmax = in_size
+    }
+    xmax -= xmin
+    var ws: List[Float] = []
+    var total = 0.0
+    for x in 0..xmax {
+      let wv = gv_cubic((Float(x + xmin) - center + 0.5) * ss)
+      ws.push(wv)
+      total += wv
+    }
+    for x in 0..ksize {
+      var k = 0.0
+      if x < xmax && total != 0.0 {
+        k = ws[x] / total
+      }
+      // C's (int) truncates toward zero
+      ks.push(if k < 0.0 { Int(-0.5 + k * one) } else { Int(0.5 + k * one) })
+    }
+    starts.push(xmin)
+    counts.push(xmax)
+  }
+  (starts, counts, ks, ksize)
+}
+
+fn gv_clip8(v: Int) -> Int {
+  let s = v >> 22
+  if s < 0 { 0 } else if s > 255 { 255 } else { s }
+}
+
+/// PIL's Image.resize(..., BICUBIC) of an RGB image (w x h, 3 bytes a pixel): horizontal pass,
+/// then vertical, each rounded to 8 bits, so the result matches PIL's byte for byte.
+pub fn gv_resize_bicubic(rgb: Bytes, w: Int, h: Int, tw: Int, th: Int) -> Bytes {
+  var cur = rgb
+  var cw = w
+  if tw != w {
+    let (st, cn, ks, ksz) = gv_coeffs(w, tw)
+    var buf = BytesBuilder.with_capacity(tw * h * 3)
+    for y in 0..h {
+      let row = y * w * 3
+      for xx in 0..tw {
+        let s = st[xx]
+        let kb = xx * ksz
+        var r = 1 << 21
+        var g = 1 << 21
+        var b = 1 << 21
+        for x in 0..cn[xx] {
+          let k = ks[kb + x]
+          let p = row + (s + x) * 3
+          r += Int(cur[p]) * k
+          g += Int(cur[p + 1]) * k
+          b += Int(cur[p + 2]) * k
+        }
+        buf.write_byte(UInt8(gv_clip8(r)))
+        buf.write_byte(UInt8(gv_clip8(g)))
+        buf.write_byte(UInt8(gv_clip8(b)))
+      }
+    }
+    cur = buf.freeze()
+    cw = tw
+  }
+  if th != h {
+    let (st, cn, ks, ksz) = gv_coeffs(h, th)
+    var buf = BytesBuilder.with_capacity(cw * th * 3)
+    for yy in 0..th {
+      let s = st[yy]
+      let kb = yy * ksz
+      for x in 0..cw {
+        var r = 1 << 21
+        var g = 1 << 21
+        var b = 1 << 21
+        for y in 0..cn[yy] {
+          let k = ks[kb + y]
+          let p = ((s + y) * cw + x) * 3
+          r += Int(cur[p]) * k
+          g += Int(cur[p + 1]) * k
+          b += Int(cur[p + 2]) * k
+        }
+        buf.write_byte(UInt8(gv_clip8(r)))
+        buf.write_byte(UInt8(gv_clip8(g)))
+        buf.write_byte(UInt8(gv_clip8(b)))
+      }
+    }
+    cur = buf.freeze()
+  }
+  cur
+}
+
+/// An image file (PNG or JPEG) as packed RGB bytes and its size.
+pub fn gv_read_rgb(fs: Fs, path: Str) -> (Bytes, Int, Int) ! Str uses fs.read {
+  let data = fs.read(path) ?? e => return Err("${path}: ${e}")
+  let png_sig = data.len() >= 4 && Int(data[0]) == 137 && Int(data[1]) == 80
+  let img = if png_sig {
+    png.decode(data) ?? e => return Err("${path}: ${e.display()}")
+  } else {
+    jpeg.decode(data) ?? e => return Err("${path}: ${e.display()}")
+  }
+  let rgba = img.to_nrgba()
+  let w = rgba.width
+  let h = rgba.height
+  var buf = BytesBuilder.with_capacity(w * h * 3)
+  // (an Image's stride may be left 0: packed rows)
+  let stride = if rgba.stride > 0 { rgba.stride } else { w * 4 }
+  for y in 0..h {
+    let row = y * stride
+    for x in 0..w {
+      let p = row + x * 4
+      buf.write_byte(rgba.pix[p])
+      buf.write_byte(rgba.pix[p + 1])
+      buf.write_byte(rgba.pix[p + 2])
+    }
+  }
+  Ok((buf.freeze(), w, h))
+}
+
+/// RGB bytes (w x h) as the tower's input: [3, h, w] float32 bytes of v * (1 / 255) in float32,
+/// as the processor's rescale makes them.
+pub fn gv_planar_f32(rgb: Bytes, w: Int, h: Int) -> Bytes {
+  var bb = BytesBuilder.with_capacity(3 * w * h * 4)
+  let inv = Float32(1.0 / 255.0)
+  for c in 0..3 {
+    for i in 0..w * h {
+      bb.write_le(Int((Float32(Int(rgb[i * 3 + c])) * inv).to_bits()), 4)
+    }
+  }
+  bb.freeze()
+}
+
+/// The x, y, w, h rectangle of packed RGB bytes (w0 wide), clamped to the image.
+pub fn gv_crop_rgb(rgb: Bytes, w0: Int, h0: Int, x: Int, y: Int, w: Int, h: Int) -> (Bytes, Int, Int, Int, Int) {
+  let x0 = x.max(0).min(w0)
+  let y0 = y.max(0).min(h0)
+  let x1 = (x + w).max(x0).min(w0)
+  let y1 = (y + h).max(y0).min(h0)
+  var bb = BytesBuilder.with_capacity((x1 - x0) * (y1 - y0) * 3)
+  for yy in y0..y1 {
+    bb.write(rgb[(yy * w0 + x0) * 3..(yy * w0 + x1) * 3])
+  }
+  (bb.freeze(), x0, y0, x1 - x0, y1 - y0)
+}
+
+/// An image file prepared for the tower with a soft-token budget: ([3, h, w] floats, h, w,
+/// the file's width and height). With a crop (w > 0), only that rectangle of the file.
+pub fn gv_image_pixels(fs: Fs, path: Str, budget: Int, crop: (Int, Int, Int, Int) = (0, 0, 0, 0)) -> (Bytes, Int, Int, Int, Int) ! Str uses fs.read {
+  let (rgb0, w0, h0) = gv_read_rgb(fs, path)?
+  gv_rgb_pixels(rgb0, w0, h0, budget, crop)
+}
+
+/// gv_image_pixels on RGB bytes already decoded (w0 x h0).
+pub fn gv_rgb_pixels(rgb0: Bytes, w0: Int, h0: Int, budget: Int, crop: (Int, Int, Int, Int)) -> (Bytes, Int, Int, Int, Int) ! Str {
+  let (cx, cy, cw, ch) = crop
+  var rgb = rgb0
+  var w = w0
+  var h = h0
+  if cw > 0 && ch > 0 {
+    let (c, _x0, _y0, ww, hh) = gv_crop_rgb(rgb0, w0, h0, cx, cy, cw, ch)
+    if ww == 0 || hh == 0 {
+      return Err("crop ${cx},${cy},${cw},${ch} is outside the ${w0}x${h0} image")
+    }
+    rgb = c
+    w = ww
+    h = hh
+  }
+  let (th, tw) = gv_target_size(h, w, budget)?
+  let small = gv_resize_bicubic(rgb, w, h, tw, th)
+  Ok((gv_planar_f32(small, tw, th), th, tw, w0, h0))
+}
+
+/// A Gemma 4 user turn holding one image (ntok soft tokens) and a question, ready for the
+/// model's answer: <bos><|turn>user\n<|image>IMG..<image|>QUESTION<turn|>\n<|turn>model\n.
+pub fn gv_prompt_ids(question_ids: List[Int], ntok: Int) -> List[Int] {
+  var ids = [2, 105, 2364, 107, 255999]
+  for _ in 0..ntok {
+    ids.push(258880)
+  }
+  ids.push(258882)
+  for t in question_ids {
+    ids.push(t)
+  }
+  for t in [106, 107, 105, 4368, 107] {
+    ids.push(t)
+  }
+  ids
+}
+
+/// The value after a `--name` flag.
+pub fn gv_flag(args: List[Str], name: Str) -> Str? {
+  for i in 0..args.len() {
+    if args[i] == name && i + 1 < args.len() {
+      return Some(args[i + 1])
+    }
+  }
+  None
+}
+
+/// The `box_2d` arrays ([ymin, xmin, ymax, xmax], 0..1000 of the image the model saw) in an
+/// answer, each as its center in pixels of the original image: the view (x, y, w, h) the
+/// model was shown is mapped back. Malformed entries are skipped.
+pub fn gv_box_centers(text: Str, view: (Int, Int, Int, Int)) -> List[(Int, Int)] {
+  let (vx, vy, vw, vh) = view
+  var out: List[(Int, Int)] = []
+  var rest = text
+  while true {
+    let at = rest.find("box_2d") ?? break
+    rest = rest[at + 6..rest.len()]
+    let open = rest.find("[") ?? break
+    let close = rest.find("]") ?? break
+    if close < open {
+      continue
+    }
+    let nums = rest[open + 1..close].split(",")
+    rest = rest[close + 1..rest.len()]
+    if nums.len() != 4 {
+      continue
+    }
+    var v: List[Int] = []
+    for n in nums {
+      match Int.parse(n.trim()) {
+        Some(k) => v.push(k)
+        None => {}
+      }
+    }
+    if v.len() != 4 {
+      continue
+    }
+    let cy = (v[0] + v[2]) * vh / 2000 + vy
+    let cx = (v[1] + v[3]) * vw / 2000 + vx
+    out.push((cx, cy))
+  }
+  out
+}
+
+/// "x,y,w,h" as four integers.
+pub fn gv_parse_rect(s: Str) -> (Int, Int, Int, Int) ! Str {
+  let p = s.split(",")
+  if p.len() != 4 {
+    return Err("want x,y,w,h, got ${s}")
+  }
+  var v: List[Int] = []
+  for x in p {
+    v.push(Int.parse(x.trim()) ?? return Err("want x,y,w,h, got ${s}"))
+  }
+  Ok((v[0], v[1], v[2], v[3]))
+}
+
+/// One image question on loaded models: the tower on pixels ([3, h, w]), its soft tokens into
+/// the prompt ids (one run of image tokens), greedy decoding of at most max_tokens. Returns
+/// (answer, vision us, prefill us, decode us, tokens decoded). A non-empty stop ends decoding
+/// once the answer holds it (e.g. "]" after a first box_2d).
+pub fn gv_answer(var vis: GemmaVision, var g: Gemma, tk: chat.Tokenizer, clock: Clock, pixels: Bytes, h: Int, w: Int, ids: List[Int], max_tokens: Int, stop: Str = "") -> (Str, Int, Int, Int, Int) ! Str uses (clock, ffi) {
+  let (at, count) = gv_image_run(ids, 258880)
+  let (_ph, _pw, _n, _tp, ntok) = gv_dims(h, w)?
+  if count != ntok {
+    return Err("the prompt has ${count} image tokens, the ${w}x${h} image makes ${ntok}")
+  }
+  let tv = clock.now()
+  let (_feats, _us) = vis.encode_image(pixels, h, w)?
+  let vis_us = clock.since(tv).micros()
+  g.img = vis.bufs[GB_OUT]
+  g.img_k = vis.ks.rows_copy
+  g.img_at = at
+  g.img_n = count
+  let tp0 = clock.now()
+  var tok = gemma_read(g, ids, 0, true)
+  let pre_us = clock.since(tp0).micros()
+  g.img = 0
+  if tok < 0 {
+    return Err("prefill: ${mg.xg_last_error()}")
+  }
+  var out: List[Int] = []
+  var pos = ids.len()
+  let td = clock.now()
+  while tok >= 0 && !g.eos.contains(tok) && out.len() < max_tokens {
+    out.push(tok)
+    if stop != "" && tk.decode([tok]).contains(stop) {
+      break
+    }
+    let (next, _gus) = gemma_step(g, [tok], pos, true)
+    pos += 1
+    tok = next
+  }
+  Ok((tk.decode(out), vis_us, pre_us, clock.since(td).micros(), out.len()))
+}
+
+fn gv_jstr(v: json.Value, key: Str, def: Str) -> Str {
+  match v.get(key) {
+    Some(json.Value.Str(s)) => s
+    _ => def
+  }
+}
+
+fn gv_jint(v: json.Value, key: Str, def: Int) -> Int {
+  match v.get(key) {
+    Some(json.Value.Int(n)) => n
+    Some(json.Value.Num(f)) => Int(f)
+    _ => def
+  }
+}
+
+// One vision-serve request to its reply object.
+/// The last image file vision-serve decoded.
+pub struct GvImageCache {
+  path: Str
+  rgb: Bytes
+  w: Int
+  h: Int
+}
+
+fn gv_serve_one(var vis: GemmaVision, var g: Gemma, tk: chat.Tokenizer, fs: Fs, clock: Clock, req: json.Value, var cache: GvImageCache) -> json.Value ! Str uses (fs.read, clock, ffi) {
+  let path = gv_jstr(req, "image", "")
+  let ask = gv_jstr(req, "ask", "")
+  if path == "" || ask == "" {
+    return Err("want \"image\" and \"ask\"")
+  }
+  let budget = gv_jint(req, "budget", 280)
+  let max_tokens = gv_jint(req, "max", 80)
+  var crop = (0, 0, 0, 0)
+  match req.get("crop") {
+    Some(json.Value.List(items)) => {
+      if items.len() == 4 {
+        var v: List[Int] = []
+        for it in items {
+          match it {
+            json.Value.Int(n) => v.push(n)
+            json.Value.Num(f) => v.push(Int(f))
+            _ => {}
+          }
+        }
+        if v.len() == 4 {
+          crop = (v[0], v[1], v[2], v[3])
+        }
+      }
+    }
+    _ => {}
+  }
+  let tpre = clock.now()
+  // the last file decoded is kept: a driver asks several questions of one screenshot
+  if cache.path != path {
+    let (rgb, fw0, fh0) = gv_read_rgb(fs, path)?
+    cache = GvImageCache{path: path, rgb: rgb, w: fw0, h: fh0}
+  }
+  let (px, h, w, fw, fh) = gv_rgb_pixels(cache.rgb, cache.w, cache.h, budget, crop)?
+  let (_a, _b, _c, _d, nt) = gv_dims(h, w)?
+  // prefix: the answer's start, read with the prompt instead of decoded a token at a time
+  let prefix = gv_jstr(req, "prefix", "")
+  var ids = gv_prompt_ids(tk.encode(ask), nt)
+  if prefix != "" {
+    for t in tk.encode(prefix) {
+      ids.push(t)
+    }
+  }
+  let pre_ms = clock.since(tpre).millis()
+  let (decoded, vus, pus, dus, n) = gv_answer(vis, g, tk, clock, px, h, w, ids, max_tokens, gv_jstr(req, "stop", ""))?
+  let answer = prefix + decoded
+  let (_x, _y, cw, _h2) = crop
+  let view = if cw > 0 { crop } else { (0, 0, fw, fh) }
+  var boxes: List[json.Value] = []
+  for (cx, cy) in gv_box_centers(answer, view) {
+    boxes.push(json.Value.List(items: [json.Value.Int(n: cx), json.Value.Int(n: cy)]))
+  }
+  Ok(json.Value.Object(fields: [
+    ("ok", json.Value.Bool(b: true)),
+    ("answer", json.Value.Str(s: answer)),
+    ("centers", json.Value.List(items: boxes)),
+    ("tokens", json.Value.Int(n: n)),
+    ("prep_ms", json.Value.Int(n: pre_ms)),
+    ("vision_ms", json.Value.Int(n: vus / 1000)),
+    ("prefill_ms", json.Value.Int(n: pus / 1000)),
+    ("decode_ms", json.Value.Int(n: dus / 1000)),
+  ]))
+}
+
+/// `vision-serve MODEL_DIR`: the models loaded once, then one JSON request a line on stdin,
+/// one JSON reply a line on stdout:
+///   {"image": PATH, "ask": TEXT, "budget"?: 280, "max"?: 80, "crop"?: [x, y, w, h], "stop"?: TEXT,
+///    "prefix"?: TEXT (the answer's start, prefilled; the answer includes it)}
+///   -> {"ok", "answer", "centers": [[x, y]...] (box_2d centers in the file's pixels), "tokens",
+///       "prep_ms", "vision_ms", "prefill_ms", "decode_ms"} or {"ok": false, "error"}
+pub fn cmd_vision_serve(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, fs.read, stdio) {
+  let dir = args.get(1) ?? return Err("usage: vision-serve MODEL_DIR")
+  let tk = chat.load_tokenizer(os.fs, dir)?
+  var vis = load_gemma_vision(os.fs, dir, false)?
+  var g = load_gemma_l(os.fs, dir, false, false, 0, 1, "")?
+  // a warm-up question so the first real one runs at speed (pipelines, first touch)
+  let wpx = Bytes.zeroed(3 * 48 * 48 * 4)
+  let _w = gv_answer(vis, g, tk, os.clock, wpx, 48, 48, gv_prompt_ids(tk.encode("ok"), 1), 1)?
+  var cache = GvImageCache{path: "", rgb: Bytes.zeroed(0), w: 0, h: 0}
+  os.stdio.println("{\"ready\":true}")
+  while true {
+    let line = os.stdio.read_line() ?? e => return Err("stdin: ${e}")
+    let text = line ?? break
+    if text.trim() == "" {
+      continue
+    }
+    let reply = match json.parse_value(text) {
+      Ok(req) => match gv_serve_one(vis, g, tk, os.fs, os.clock, req, cache) {
+        Ok(v) => v
+        Err(e) => json.Value.Object(fields: [("ok", json.Value.Bool(b: false)), ("error", json.Value.Str(s: e))])
+      }
+      Err(e) => json.Value.Object(fields: [("ok", json.Value.Bool(b: false)), ("error", json.Value.Str(s: "bad json: ${e}"))])
+    }
+    os.stdio.println(reply.encode())
   }
   Ok(())
 }

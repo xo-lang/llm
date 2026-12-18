@@ -79,7 +79,57 @@ aligned copy fills each alignment gap with a `U8` padding tensor because Xo's
   Windows 11 Start button on a 1440x900 desktop. For computer use, send crops of the changed
   region (Visor's `vm_watch`) or a larger budget.
 
-## 5. Reproduce
+## 5. Image input in Xo, and grounding
+
+- `gv_image_pixels`: PNG/JPEG decode (`std/png`, `std/jpeg`), the processor's size
+  (`gv_target_size`), and a port of PIL's `BICUBIC` resample (two separable passes, 22-bit
+  fixed-point weights, 8-bit rounding between passes). On the 1440x900 frame the Xo pixels
+  equal mlx-vlm's **byte for byte** at budgets 280, 560 and 1120 (`vision-bench ... --image`),
+  in 60 to 87 ms on the CPU. `bin/metal vision-ask MODEL --image F --ask Q` then gives the
+  same answer as the REF_DIR path: the prompt (`gv_prompt_ids`) matches the processor's ids.
+- Trap: `std/image`'s `to_nrgba()` can leave `stride` 0 (packed rows); reading rows at
+  `y * stride` read row 0 every time (cosine 0.888 against the reference) until the code
+  fell back to `w * 4`.
+- `mlx-vlm generate` ignores `max_soft_tokens` (its prompt was 315 tokens at both 280 and
+  1120), so mlx-vlm references exist at the default budget only; at 280 Xo and mlx-vlm give
+  the same Start-button box.
+- Grounding the Windows 11 Start button (true center 476, 876; `box_2d` answers):
+  - full frame, 280 tokens: (52, 860) or (63, 39), the model's "Start is bottom-left" prior;
+    full frame, 1120 tokens: x about 80 px left of the truth.
+  - a 720x180 crop around the taskbar center, 280 tokens: **(478, 874)**; the full-width
+    taskbar strip still gets the bottom-left prior.
+  - four 720x450 tiles ("or [] if not visible"): the true box plus one false positive (the
+    wallpaper's info icon); a yes/no question on a 64x64 crop around each candidate (budget
+    70) rejects it.
+
+## 6. A closed computer-use loop on a Visor VM, all local
+
+`bin/metal vision-serve MODEL` keeps both models loaded and answers JSON lines
+(`{"image", "ask", "budget", "max", "crop", "stop", "prefix"}` -> `{"answer", "centers"` in file
+pixels`, ...}`; the last decoded file is cached). A scratch driver (not in the repo) ran, per
+trial on a Windows 11 ARM64 VM (Visor `--headless`): `Screenshot` (JPEG) -> 4 tile detections
+-> yes/no verification -> `MouseClick` in pixels -> `WaitScreen` (`settle_ms` 150) -> "is the
+Start menu open?".
+
+| step | ms |
+| --- | ---: |
+| screenshot (JPEG) | 33-49 |
+| detect, 4 tiles | 982-1113 |
+| verify, 64x64 crop | 133-136 |
+| click | 18-21 |
+| settle (Windows' menu animation) | 788-815 |
+| check | 170-232 |
+| **total** | **2181-2302** |
+
+5/5 trials opened the Start menu, each confirmed by the model, and the check said "no" on the
+before-frame. An earlier run with a 96x96 verify crop clicked the Search icon once (the crop
+still held part of the Start logo); the final check caught that miss. Per tile: prep 15 ms
+(cached decode), vision 21 ms, prefill 109 ms, decode ~120-195 ms (a `box_2d` is ~19-32 tokens:
+digits are single tokens). `stop` ("]") ends at the first box; a full `prefix` saves 13
+decoded tokens but forces a box in every tile, and the short prefix "```json\n[" made every
+tile answer with a box.
+
+## 7. Reproduce
 
 ```
 # reference (scratch venv, not in the repo): pixels, stage dumps, prompt ids, greedy answer
@@ -89,5 +139,8 @@ uv venv --python 3.12 venv && VIRTUAL_ENV=venv uv pip install mlx-vlm
 #   embed_vision -> proj.f32; shape.txt "H W patches tokens"
 #   dump_ids.py: processor input_ids -> ids.txt; generate(temperature=0) -> answer.txt
 bin/metal vision-bench training/work/models/gemma-4-e4b-it-4bit REF 10 [--strict] [--unfused]
-bin/metal vision-ask training/work/models/gemma-4-e4b-it-4bit-aligned REF 80 [--ref-feats]
+bin/metal vision-ask training/work/models/gemma-4-e4b-it-4bit-aligned REF --max 80 [--ref-feats]
+bin/metal vision-ask training/work/models/gemma-4-e4b-it-4bit-aligned --image F.png --ask Q [--budget N] [--crop x,y,w,h]
+bin/metal vision-bench training/work/models/gemma-4-e4b-it-4bit REF 1 --image F.png --budget 280   # pixel parity
+bin/metal vision-serve training/work/models/gemma-4-e4b-it-4bit-aligned   # JSON lines on stdin
 ```
