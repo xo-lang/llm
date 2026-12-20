@@ -1,0 +1,181 @@
+// Mistral v15 chat & tool format (Mistral 5 Nano / NemoChonk):
+//   <s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]
+//   [INST]...[/INST][THINK]...[/THINK]text[TOOL_CALLS]name[CALL_ID]id[ARGS]{...}</s>
+//   [TOOL_RESULTS]{"call_id":"...","content":"..."}[/TOOL_RESULTS]
+use std/json
+
+const M5_BOS = "<s>"
+const M5_EOS = "</s>"
+const M5_INST_S = "[INST]"
+const M5_INST_E = "[/INST]"
+const M5_SYS_S = "[SYSTEM_PROMPT]"
+const M5_SYS_E = "[/SYSTEM_PROMPT]"
+const M5_TOOLS_S = "[AVAILABLE_TOOLS]"
+const M5_TOOLS_E = "[/AVAILABLE_TOOLS]"
+const M5_TCALL = "[TOOL_CALLS]"
+const M5_CID = "[CALL_ID]"
+const M5_ARGS = "[ARGS]"
+const M5_TRES_S = "[TOOL_RESULTS]"
+const M5_TRES_E = "[/TOOL_RESULTS]"
+const M5_THINK_S = "[THINK]"
+const M5_THINK_E = "[/THINK]"
+const M5_SET_S = "[MODEL_SETTINGS]"
+const M5_SET_E = "[/MODEL_SETTINGS]"
+
+pub struct MistralReply {
+  thinking: Str
+  text: Str
+  calls: List[Call]
+}
+
+fn m5_json_str(s: Str) -> Str {
+  glm_str(s)
+}
+
+// Render Mistral v15 prompt text from OpenAI-style messages, tools, and effort.
+pub fn mistral5_prompt(msgs: List[json.Value], tools: List[json.Value], effort: Str) -> Str {
+  var sb = StrBuilder.new()
+  sb.write(M5_BOS)
+  let ef = effort.trim().to_lower()
+  if ef == "low" || ef == "high" || ef == "max" {
+    sb.write("${M5_SET_S}{\"reasoning_effort\":\"${ef}\"}${M5_SET_E}")
+  }
+
+  // Emit system messages first
+  var sys_parts: List[Str] = []
+  for m in msgs {
+    if str_field(m, "role") == "system" {
+      let c = str_field(m, "content")
+      if c != "" { sys_parts.push(c) }
+    }
+  }
+  if !sys_parts.is_empty() {
+    sb.write("${M5_SYS_S}${sys_parts.join("\n\n")}${M5_SYS_E}")
+  }
+
+  // Emit available tools JSON array
+  if !tools.is_empty() {
+    sb.write("${M5_TOOLS_S}${ink_json(json.Value.List(tools), false)}${M5_TOOLS_E}")
+  }
+
+  for m in msgs {
+    let role = str_field(m, "role")
+    if role == "system" { continue }
+    if role == "user" {
+      sb.write("${M5_INST_S}${str_field(m, "content")}${M5_INST_E}")
+    } else if role == "assistant" {
+      let reasoning = str_field(m, "reasoning_content")
+      if reasoning != "" {
+        sb.write("${M5_THINK_S}${reasoning}${M5_THINK_E}")
+      }
+      let content = str_field(m, "content")
+      if content != "" {
+        sb.write(content)
+      }
+      match m.get("tool_calls") {
+        Some(json.Value.List(tcs)) => {
+          for tc in tcs {
+            let cid = str_field(tc, "id")
+            let f = tc.get("function") ?? tc
+            let name = str_field(f, "name")
+            let args = match f.get("arguments") {
+              Some(json.Value.Str(s)) => s
+              Some(v) => ink_json(v, false)
+              None => "{}"
+            }
+            sb.write("${M5_TCALL}${name}")
+            if cid != "" {
+              sb.write("${M5_CID}${cid}")
+            }
+            sb.write("${M5_ARGS}${args}")
+          }
+        }
+        _ => {}
+      }
+      sb.write(M5_EOS)
+    } else if role == "tool" {
+      let cid = str_field(m, "tool_call_id")
+      let content = str_field(m, "content")
+      if cid != "" {
+        sb.write("${M5_TRES_S}{\"call_id\":${m5_json_str(cid)},\"content\":${m5_json_str(content)}}${M5_TRES_E}")
+      } else {
+        sb.write("${M5_TRES_S}${content}${M5_TRES_E}")
+      }
+    }
+  }
+  sb.freeze()
+}
+
+// Parse Mistral v15 assistant output containing optional [THINK]...[/THINK]
+// and [TOOL_CALLS]name[CALL_ID]id[ARGS]{...} segments.
+pub fn mistral5_reply(raw: Str) -> MistralReply {
+  var s = raw
+  if s.ends_with(M5_EOS) {
+    s = s[0..s.len() - M5_EOS.len()]
+  }
+  var thinking = ""
+  if s.starts_with(M5_THINK_S) {
+    let after = s[M5_THINK_S.len()..s.len()]
+    match after.find(M5_THINK_E) {
+      Some(end_i) => {
+        thinking = after[0..end_i].trim()
+        s = after[end_i + M5_THINK_E.len()..after.len()]
+      }
+      None => {
+        thinking = after.trim()
+        s = ""
+      }
+    }
+  }
+
+  var text = ""
+  var calls: List[Call] = []
+  match s.find(M5_TCALL) {
+    None => {
+      text = s.trim()
+    }
+    Some(first_tc) => {
+      text = s[0..first_tc].trim()
+      var rest = s[first_tc + M5_TCALL.len()..s.len()]
+      while true {
+        let seg = match rest.find(M5_TCALL) {
+          Some(next_i) => {
+            let chunk = rest[0..next_i]
+            rest = rest[next_i + M5_TCALL.len()..rest.len()]
+            chunk
+          }
+          None => {
+            let chunk = rest
+            rest = ""
+            chunk
+          }
+        }
+        var name = ""
+        var args = "{}"
+        match seg.find(M5_ARGS) {
+          Some(ai) => {
+            let head = seg[0..ai]
+            args = seg[ai + M5_ARGS.len()..seg.len()].trim()
+            match head.find(M5_CID) {
+              Some(ci) => {
+                name = head[0..ci].trim()
+              }
+              None => {
+                name = head.trim()
+              }
+            }
+          }
+          None => {
+            name = seg.trim()
+          }
+        }
+        if name != "" {
+          let av = json.parse_value(args) ?? _ => json.Value.Object([])
+          calls.push(Call{name: name, args: av})
+        }
+        if rest == "" { break }
+      }
+    }
+  }
+  MistralReply{thinking: thinking, text: text, calls: calls}
+}

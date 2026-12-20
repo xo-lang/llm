@@ -424,9 +424,10 @@ static void prefault(const void *p, size_t len) {
   });
 }
 
-int64_t xg_buffer_in_place(const unsigned char *data, int64_t n) {
+int64_t xg_buffer_in_place_align(const unsigned char *data, int64_t n, int64_t align) {
   @autoreleasepool {
     if (!ready() || n <= 0) { fail(@"empty buffer"); return 0; }
+    if (align < 1) align = 1;
     // XO_METAL_COPY=1 (a probe): the bytes copied into memory Metal
     // allocates, as xg_buffer does, in place of the mapped file's pages
     {
@@ -454,10 +455,7 @@ int64_t xg_buffer_in_place(const unsigned char *data, int64_t n) {
         return h2;
       }
     }
-    // a kernel reads 4 byte words through this memory: at an odd address
-    // it reads other values, with no error (Gemma 4 E4B's file as
-    // downloaded gave plausible, wrong embeddings)
-    if ((uintptr_t)data % 4 != 0) { fail(@"the tensor is not 4 byte aligned in its file: align the file first (mlxgen align IN OUT)"); return 0; }
+    if ((uintptr_t)data % (uintptr_t)align != 0) { fail([NSString stringWithFormat:@"the tensor is not %lld byte aligned in its file: align the file first (mlxgen align IN OUT)", (long long)align]); return 0; }
     // Metal wants whole pages: the buffer starts at the page holding data
     // and the kernels are handed the offset
     uintptr_t page = (uintptr_t)getpagesize();
@@ -473,6 +471,42 @@ int64_t xg_buffer_in_place(const unsigned char *data, int64_t n) {
     offs[@(h)] = @(off);
     [lock unlock];
     return h;
+  }
+}
+
+int64_t xg_buffer_in_place(const unsigned char *data, int64_t n) {
+  return xg_buffer_in_place_align(data, n, 4);
+}
+
+static id<MTLResidencySet> res_set API_AVAILABLE(macos(15.0));
+
+int64_t xg_make_resident_all(void) {
+  @autoreleasepool {
+    if (!ready()) return -1;
+    if (@available(macOS 15.0, *)) {
+      [lock lock];
+      NSArray *vals = [objs allValues];
+      [lock unlock];
+      if (!res_set) {
+        MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
+        desc.initialCapacity = vals.count + 256;
+        NSError *e = nil;
+        res_set = [dev newResidencySetWithDescriptor:desc error:&e];
+        if (!res_set) { fail(e.localizedDescription ?: @"residency set failed"); return -1; }
+        [queue addResidencySet:res_set];
+      }
+      int64_t added = 0;
+      for (id obj in vals) {
+        if ([obj conformsToProtocol:@protocol(MTLBuffer)]) {
+          [res_set addAllocation:(id<MTLAllocation>)obj];
+          added++;
+        }
+      }
+      [res_set requestResidency];
+      [res_set commit];
+      return added;
+    }
+    return 0;
   }
 }
 

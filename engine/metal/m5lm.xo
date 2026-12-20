@@ -1,0 +1,287 @@
+// chat.serve's Engine over mistral5.xo (Mistral 5 Nano / NemoChonk-Nano-95B):
+// one conversation with full GDP conv/SSM state save/restore for multi-turn
+// prefix caching, Tekken tokenization, and Mistral v15 chat/tool format.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+const M5_BACK = 8
+
+struct M5StateCopy {
+  q_st: List[Int]
+  k_st: List[Int]
+  v_st: List[Int]
+  ssm: List[Int]
+}
+
+struct M5Run {
+  m: M5
+  held: List[Int]
+  taken: Bool
+  mark: Int
+  saved: M5StateCopy
+}
+
+struct M5Lm {
+  cell: Mutex[M5Run]
+  eos: List[Int]
+  cap: Int
+  name: Str
+}
+
+fn m5_alloc_state_copy(m: M5) -> M5StateCopy ! Str {
+  let q_dim = m.lin_h * m.lin_kd
+  let k_dim = m.lin_h * m.lin_nh * m.lin_kd
+  let v_dim = m.lin_h * m.lin_nh * m.lin_vd
+  let conv_st = m.lin_conv_k - 1
+  var qs: List[Int] = []
+  var ks: List[Int] = []
+  var vs: List[Int] = []
+  var ss: List[Int] = []
+  for ly in m.layers {
+    if ly.is_linear {
+      qs.push(m5_alloc_f(conv_st * q_dim)?)
+      ks.push(m5_alloc_f(conv_st * k_dim)?)
+      vs.push(m5_alloc_f(conv_st * v_dim)?)
+      ss.push(m5_alloc_f(m.lin_h * m.lin_vd * m.lin_kd)?)
+    } else {
+      qs.push(0); ks.push(0); vs.push(0); ss.push(0)
+    }
+  }
+  Ok(M5StateCopy{q_st: qs, k_st: ks, v_st: vs, ssm: ss})
+}
+
+fn m5_copy_states(m: M5, sc: M5StateCopy, save: Bool) {
+  let q_bytes = (m.lin_conv_k - 1) * m.lin_h * m.lin_kd * 4
+  let k_bytes = (m.lin_conv_k - 1) * m.lin_h * m.lin_nh * m.lin_kd * 4
+  let v_bytes = (m.lin_conv_k - 1) * m.lin_h * m.lin_nh * m.lin_vd * 4
+  let s_bytes = m.lin_h * m.lin_vd * m.lin_kd * 4
+  for (i, ly) in m.layers.indexed() {
+    if ly.is_linear {
+      if save {
+        mg.xg_copy(sc.q_st[i], ly.q_st, q_bytes)
+        mg.xg_copy(sc.k_st[i], ly.k_st, k_bytes)
+        mg.xg_copy(sc.v_st[i], ly.v_st, v_bytes)
+        mg.xg_copy(sc.ssm[i], ly.ssm, s_bytes)
+      } else {
+        mg.xg_copy(ly.q_st, sc.q_st[i], q_bytes)
+        mg.xg_copy(ly.k_st, sc.k_st[i], k_bytes)
+        mg.xg_copy(ly.v_st, sc.v_st[i], v_bytes)
+        mg.xg_copy(ly.ssm, sc.ssm[i], s_bytes)
+      }
+    }
+  }
+}
+
+fn load_m5lm(os: Os, dir: Str) -> M5Lm ! Str {
+  let mp = Int.parse(os.env.get("XO_M5_POS") ?? "") ?? 16384
+  var m = load_m5(os.fs, dir, if mp < 64 { 64 } else { mp })?
+  let saved = m5_alloc_state_copy(m)?
+  let _ = mg.xg_make_resident_all()
+  if m.step(1, 0) < 0 {
+    return Err("m5lm warmup: ${mg.xg_last_error()}")
+  }
+  m.reset()
+  let cap = m.max_pos
+  Ok(M5Lm{
+    cell: Mutex.new(M5Run{m: m, held: [], taken: false, mark: -1, saved: saved}),
+    eos: [2],
+    cap: cap,
+    name: "mistral5-nano",
+  })
+}
+
+fn (n: M5Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
+  let start = cache.len
+  let tok = n.cell.with(fn(var r) {
+    if cache.keys.is_empty() {
+      if r.taken { return -1 }
+      r.taken = true
+      r.held = []
+      r.mark = -1
+      r.m.reset()
+    }
+    if start != r.held.len() {
+      return -1
+    }
+    var t = -1
+    if !reply {
+      let back = if ids.len() > M5_BACK { M5_BACK } else { 0 }
+      let first = if ids.len() == 1 { 0 } else { ids.len() - back }
+      if first > 0 {
+        t = r.m.prefill(ids[0..first], start)
+      } else {
+        t = 0
+      }
+      if t >= 0 {
+        if ids.len() > 1 {
+          m5_copy_states(r.m, r.saved, true)
+          r.mark = start + first
+        }
+        for i in first..ids.len() {
+          t = r.m.step(ids[i], start + i)
+          if t < 0 { break }
+        }
+      }
+    } else {
+      for (i, id) in ids.indexed() {
+        t = r.m.step(id, start + i)
+        if t < 0 { break }
+      }
+    }
+    if t >= 0 {
+      for id in ids { r.held.push(id) }
+    }
+    t
+  })
+  if tok < 0 {
+    return (-1, cache)
+  }
+  (tok, Cache{keys: [0], values: [], len: start + ids.len()})
+}
+
+fn (n: M5Lm) read(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  n.go(ids, cache, false)
+}
+
+fn (n: M5Lm) step(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  n.go(ids, cache, true)
+}
+
+fn (n: M5Lm) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) {
+  let (t, c) = n.read(ids, cache)
+  (t >= 0, c)
+}
+
+fn (n: M5Lm) snapshot(ids: List[Int], cache: Cache, part: Int) -> Bytes { b"" }
+fn (n: M5Lm) key() -> Int { 0 }
+fn (n: M5Lm) load(fs: Fs, path: Str) -> (List[Int], Cache) { ([], Cache{keys: [], values: [], len: 0}) }
+
+fn (n: M5Lm) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cache]) {
+  var out_t: List[Int] = []
+  var out_c: List[Cache] = []
+  for i in 0..toks.len() {
+    let (t, c) = n.step([toks[i]], caches[i])
+    out_t.push(t)
+    out_c.push(c)
+  }
+  (out_t, out_c)
+}
+
+fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
+  if toks.is_empty() { return ([], cache) }
+  if toks.len() == 1 || cache.keys.is_empty() {
+    let (t, c) = n.step([toks[0]], cache)
+    return if t < 0 { ([], cache) } else { ([t], c) }
+  }
+  let start = cache.len
+  var k = toks.len()
+  if k > 8 { k = 8 }
+  if start + k > n.cap { k = n.cap - start }
+  if k <= 1 {
+    let (t, c) = n.step([toks[0]], cache)
+    return if t < 0 { ([], cache) } else { ([t], c) }
+  }
+  let batch = toks[0..k]
+  let picks = n.cell.with(fn(var r) {
+    if start != r.held.len() {
+      let empty: List[Int] = []
+      return empty
+    }
+    m5_copy_states(r.m, r.saved, true)
+    r.mark = start
+    let ps = r.m.verify(batch, start)
+    if ps.len() == k {
+      for id in batch { r.held.push(id) }
+    }
+    ps
+  })
+  if picks.len() != k {
+    return ([], cache)
+  }
+  (picks, Cache{keys: [0], values: [], len: start + k})
+}
+
+fn (n: M5Lm) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) {
+  var out_t: List[List[Int]] = []
+  var out_c: List[Cache] = []
+  for i in 0..toks.len() {
+    let (ts, c) = n.ahead(toks[i], caches[i])
+    out_t.push(ts)
+    out_c.push(c)
+  }
+  (out_t, out_c)
+}
+
+fn (n: M5Lm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[Bool], opts: List[SampleOpts]) -> (List[Int], List[Cache]) {
+  var out_t: List[Int] = []
+  var out_c: List[Cache] = []
+  for i in 0..toks.len() {
+    let (t, c) = n.step([toks[i]], caches[i])
+    if t >= 0 && i < has_opts.len() && has_opts[i] {
+      out_t.push(n.sample_last(opts[i]))
+    } else {
+      out_t.push(t)
+    }
+    out_c.push(c)
+  }
+  (out_t, out_c)
+}
+
+fn (n: M5Lm) sample_last(opts: SampleOpts) -> Int {
+  let (lg, v) = n.cell.with(fn(r) { (r.m.b_logits, r.m.vocab) })
+  sample_buf(lg, v, 0.0, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0, opts.banned, opts.allowed, opts.allow_mask)
+}
+
+fn (n: M5Lm) truncate(cache: Cache, k: Int) -> Cache {
+  let ok = n.cell.with(fn(var r) {
+    if k < 0 || k > r.held.len() { return false }
+    if k == r.held.len() { return true }
+    let keep = r.held[0..k]
+    var from = 0
+    if r.mark >= 0 && r.mark <= k {
+      m5_copy_states(r.m, r.saved, false)
+      from = r.mark
+    } else {
+      r.m.reset()
+      r.mark = -1
+    }
+    var good = true
+    if from < k {
+      good = r.m.prefill(keep[from..k], from) >= 0
+    }
+    if good {
+      r.held = keep
+    }
+    good
+  })
+  if !ok { return Cache{keys: [], values: [], len: 0} }
+  Cache{keys: [0], values: [], len: k}
+}
+
+fn (n: M5Lm) fork(cache: Cache, k: Int) -> Cache {
+  Cache{keys: [], values: [], len: 0}
+}
+
+fn (n: M5Lm) mark(cache: Cache) {}
+
+fn (n: M5Lm) resume(ids: List[Int], marks: List[Int], cache: Cache) -> (Cache, Int) {
+  (Cache{keys: [], values: [], len: 0}, 0)
+}
+
+fn (n: M5Lm) free(cache: Cache) {
+  n.cell.with(fn(var r) {
+    r.taken = false
+    r.held = []
+    r.mark = -1
+  })
+}
+
+fn (n: M5Lm) is_eos(tok: Int) -> Bool { n.eos.contains(tok) }
+fn (n: M5Lm) is_gemma() -> Bool { false }
+fn (n: M5Lm) last_error() -> Str { mg.xg_last_error() }
+fn (n: M5Lm) stats() -> Str {
+  n.cell.with(fn(r) { "mistral5: ${r.m.runs} runs, ${r.m.gpu_us / 1000} ms gpu" })
+}
+fn (n: M5Lm) id() -> Str { n.name }
+fn (n: M5Lm) room() -> Int { n.cap }
+fn (n: M5Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str { Err("mistral5: dynamic LoRA not supported") }

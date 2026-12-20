@@ -27,10 +27,12 @@ int64_t xg_buffer(const unsigned char *data, int64_t n);
 // lives: Metal is handed the whole pages around it and kernels see the
 // data at index 0. 0 when Metal refuses it. Not for xg_read.
 int64_t xg_buffer_in_place(const unsigned char *data, int64_t n);
+int64_t xg_buffer_in_place_align(const unsigned char *data, int64_t n, int64_t align);
 // Keeps mapped memory resident (mlock); 0, or errno.
 int64_t xg_wire(const unsigned char *data, int64_t n);
 // A zeroed buffer of n bytes.
 int64_t xg_alloc(int64_t n);
+int64_t xg_make_resident_all(void);
 // Runs kernel over a gx by gy grid with buffers b0 to b3 at indexes 0 to
 // 3 (0 leaves an index unset) and four uint32 parameters as a struct at
 // index 4. Waits for the GPU. The run's wall time in microseconds, or -1.
