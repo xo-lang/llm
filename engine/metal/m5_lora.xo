@@ -1,0 +1,324 @@
+// Load-time spine LoRA folding for Mistral 5 Nano (`--lora PATH` / `XO_M5_LORA`).
+//
+// Folds `scale * (lora_b @ lora_a)` directly in-place into the loaded 8-bit
+// affine F16-scale GPU buffers (`M5Q8`) of the 312 non-routed spine linears
+// using `K_FUSE_LORA`'s `fuse_affine_q` Metal kernel. Zero extra disk usage,
+// zero persistent RAM overhead, and zero runtime decode overhead.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+use std/safetensors
+
+struct M5LoraTarget {
+  q: M5Q8
+  d_out: Int
+  d_in: Int
+  gs: Int
+}
+
+fn m5_lora_to_f32(raw: Bytes, dtype: Str, rows: Int, cols: Int, transpose: Bool) -> Bytes ! Str {
+  let n = rows * cols
+  var out: NumBuf[Float32] = NumBuf.zeroed(n)
+  if dtype == "F32" {
+    let v = raw.view[Float32]()
+    if !transpose {
+      return Ok(raw)
+    }
+    for r in 0..rows {
+      for c in 0..cols {
+        out.set(c * rows + r, v[r * cols + c])
+      }
+    }
+    return Ok(out.freeze().as_bytes())
+  }
+  if dtype == "BF16" {
+    let v = raw.view[BFloat16]()
+    if !transpose {
+      for i in 0..n { out.set(i, Float32(Float(v[i]))) }
+    } else {
+      for r in 0..rows {
+        for c in 0..cols {
+          out.set(c * rows + r, Float32(Float(v[r * cols + c])))
+        }
+      }
+    }
+    return Ok(out.freeze().as_bytes())
+  }
+  if dtype == "F16" {
+    let v = raw.view[Float16]()
+    if !transpose {
+      for i in 0..n { out.set(i, Float32(Float(v[i]))) }
+    } else {
+      for r in 0..rows {
+        for c in 0..cols {
+          out.set(c * rows + r, Float32(Float(v[r * cols + c])))
+        }
+      }
+    }
+    return Ok(out.freeze().as_bytes())
+  }
+  Err("m5_lora: unsupported LoRA dtype ${dtype}")
+}
+
+fn m5_lora_norm_key(raw: Str) -> (Str, Str) {
+  var k = raw
+  if k.starts_with("base_model.model.") { k = k.trim_prefix("base_model.model.") }
+  if k.starts_with("language_model.") { k = k.trim_prefix("language_model.") }
+  if k.starts_with("model.") { k = k.trim_prefix("model.") }
+  if k.ends_with(".lora_a") {
+    return (k.trim_suffix(".lora_a"), "a")
+  }
+  if k.ends_with(".lora_b") {
+    return (k.trim_suffix(".lora_b"), "b")
+  }
+  if k.ends_with(".lora_A.weight") {
+    return (k.trim_suffix(".lora_A.weight"), "a")
+  }
+  if k.ends_with(".lora_B.weight") {
+    return (k.trim_suffix(".lora_B.weight"), "b")
+  }
+  ("", "")
+}
+
+fn m5_lora_find_q8(m: M5, base: Str) -> Option[M5LoraTarget] {
+  if !base.starts_with("layers.") { return None }
+  let rest = base.trim_prefix("layers.")
+  let parts = rest.split(".")
+  if parts.len() < 3 { return None }
+  let li = Int.parse(parts[0]) ?? return None
+  if li < 0 || li >= m.layers.len() { return None }
+  let ly = m.layers[li]
+  let sub = "${parts[1]}.${parts[2]}"
+  let gs = 64
+  if sub == "self_attn.wq" {
+    if ly.is_linear {
+      return Some(M5LoraTarget{q: ly.wq, d_out: m.lin_h * m.lin_kd, d_in: m.hidden, gs: gs})
+    }
+    return Some(M5LoraTarget{q: ly.dq, d_out: m.n_heads * m.head_dim, d_in: m.hidden, gs: gs})
+  }
+  if sub == "self_attn.wk" {
+    if ly.is_linear {
+      return Some(M5LoraTarget{q: ly.wk, d_out: m.lin_h * m.lin_nh * m.lin_kd, d_in: m.hidden, gs: gs})
+    }
+    return Some(M5LoraTarget{q: ly.dk, d_out: m.n_kv * m.head_dim, d_in: m.hidden, gs: gs})
+  }
+  if sub == "self_attn.wv" {
+    if ly.is_linear {
+      return Some(M5LoraTarget{q: ly.wv, d_out: m.lin_h * m.lin_nh * m.lin_vd, d_in: m.hidden, gs: gs})
+    }
+    return Some(M5LoraTarget{q: ly.dv, d_out: m.n_kv * m.head_dim, d_in: m.hidden, gs: gs})
+  }
+  if sub == "self_attn.wo" {
+    if ly.is_linear {
+      return Some(M5LoraTarget{q: ly.wo, d_out: m.hidden, d_in: m.lin_h * m.lin_vd, gs: gs})
+    }
+    return Some(M5LoraTarget{q: ly.do, d_out: m.hidden, d_in: m.n_heads * m.head_dim, gs: gs})
+  }
+  if sub == "self_attn.wo_gate" && ly.is_linear {
+    return Some(M5LoraTarget{q: ly.wo_gate, d_out: m.lin_h * m.lin_vd, d_in: m.hidden, gs: gs})
+  }
+  if sub == "mlp.w1" && ly.ffn_type == 1 {
+    return Some(M5LoraTarget{q: ly.dw1, d_out: m.inter, d_in: m.hidden, gs: gs})
+  }
+  if sub == "mlp.w2" && ly.ffn_type == 1 {
+    return Some(M5LoraTarget{q: ly.dw2, d_out: m.hidden, d_in: m.inter, gs: gs})
+  }
+  if sub == "mlp.down_proj" && ly.ffn_type == 2 {
+    return Some(M5LoraTarget{q: ly.down_proj, d_out: m.moe_latent, d_in: m.hidden, gs: gs})
+  }
+  if sub == "mlp.up_proj" && ly.ffn_type == 2 {
+    return Some(M5LoraTarget{q: ly.up_proj, d_out: m.hidden, d_in: m.moe_latent, gs: gs})
+  }
+  if sub == "mlp.shared_w1" && ly.ffn_type == 2 {
+    return Some(M5LoraTarget{q: ly.sh_w1, d_out: m.moe_inter, d_in: m.hidden, gs: gs})
+  }
+  if sub == "mlp.shared_w2" && ly.ffn_type == 2 {
+    return Some(M5LoraTarget{q: ly.sh_w2, d_out: m.hidden, d_in: m.moe_inter, gs: gs})
+  }
+  None
+}
+
+fn m5_json_f(v: Option[json.Value]) -> Float {
+  match v {
+    Some(json.Value.Num(x)) => x
+    _ => 0.0
+  }
+}
+
+fn m5_lora_resolve_scale(fs: Fs, lora_path: Str, f: safetensors.File, scale_override: Float) -> Float {
+  if scale_override > 0.0 {
+    return scale_override
+  }
+  match f.metadata.get("lora_scale") {
+    Some(s) => {
+      let v = Float.parse(s) ?? 0.0
+      if v > 0.0 { return v }
+    }
+    None => {}
+  }
+  match (f.metadata.get("lora_alpha"), f.metadata.get("lora_rank")) {
+    (Some(sa), Some(sr)) => {
+      let a = Float.parse(sa) ?? 0.0
+      let r = Float.parse(sr) ?? 0.0
+      if a > 0.0 && r > 0.0 { return a / r }
+    }
+    _ => {}
+  }
+  let slash = lora_path.rfind("/") ?? -1
+  let dir = if slash >= 0 { lora_path[0..slash] } else { "." }
+  let cfg_txt = fs.read_text("${dir}/adapter_config.json") ?? _ => ""
+  if cfg_txt != "" {
+    match json.parse_value(cfg_txt) {
+      Ok(j) => {
+        match j.get("lora_parameters") {
+          Some(lp) => {
+            let sc = m5_json_f(lp.get("scale"))
+            if sc > 0.0 { return sc }
+          }
+          None => {}
+        }
+        let sc = m5_json_f(j.get("scale"))
+        if sc > 0.0 { return sc }
+        let alpha = m5_json_f(j.get("lora_alpha"))
+        let r = m5_json_f(j.get("r"))
+        if alpha > 0.0 && r > 0.0 { return alpha / r }
+      }
+      Err(_) => {}
+    }
+  }
+  2.0
+}
+
+// Fold a single Q8 affine F16-scale weight buffer in place using `fuse_affine_q`.
+// `a_raw` is [D_in, R] or [R, D_in], `b_raw` is [R, D_out] or [D_out, R].
+fn m5_fold_one_q8(
+  k_fuse: Int,
+  tgt: M5LoraTarget,
+  a_raw: Bytes,
+  a_dtype: Str,
+  a_shape: List[Int],
+  b_raw: Bytes,
+  b_dtype: Str,
+  b_shape: List[Int],
+  scale: Float,
+) -> () ! Str uses ffi {
+  if a_shape.len() != 2 || b_shape.len() != 2 {
+    return Err("m5_lora: expected 2D LoRA tensors, got ${a_shape} and ${b_shape}")
+  }
+  var r = 0
+  var a_trans = false
+  if a_shape[0] == tgt.d_in {
+    r = a_shape[1]
+    a_trans = false
+  } else if a_shape[1] == tgt.d_in {
+    r = a_shape[0]
+    a_trans = true
+  } else {
+    return Err("m5_lora: lora_a shape ${a_shape} does not match D_in=${tgt.d_in}")
+  }
+  var b_trans = false
+  if b_shape[0] == r && b_shape[1] == tgt.d_out {
+    b_trans = false
+  } else if b_shape[0] == tgt.d_out && b_shape[1] == r {
+    b_trans = true
+  } else {
+    return Err("m5_lora: lora_b shape ${b_shape} does not match (R=${r}, D_out=${tgt.d_out})")
+  }
+  let a_f32 = m5_lora_to_f32(a_raw, a_dtype, a_shape[0], a_shape[1], a_trans)?
+  let b_f32 = m5_lora_to_f32(b_raw, b_dtype, b_shape[0], b_shape[1], b_trans)?
+  let ba = mg.xg_buffer(a_f32)
+  let blb = mg.xg_buffer(b_f32)
+  if ba == 0 || blb == 0 {
+    if ba != 0 { mg.xg_free(ba) }
+    if blb != 0 { mg.xg_free(blb) }
+    return Err("m5_lora: buffer alloc failed: ${mg.xg_last_error()}")
+  }
+  let n_groups = tgt.d_in / tgt.gs
+  mg.xg_begin()
+  run_simd1d(
+    k_fuse,
+    [tgt.q.w, tgt.q.s, tgt.q.b, ba, blb],
+    tgt.d_out * n_groups,
+    [u(tgt.d_out), u(tgt.d_in), u(r), u(8), u(tgt.gs), u(1), fbits(scale)],
+  )
+  let rc = mg.xg_commit()
+  mg.xg_free(ba)
+  mg.xg_free(blb)
+  if rc < 0 {
+    return Err("m5_lora: fuse_affine_q commit failed: ${mg.xg_last_error()}")
+  }
+  Ok(())
+}
+
+// Load a LoRA safetensors file (or directory containing adapters.safetensors)
+// and fold all matching spine adapters in place into `m`'s GPU Q8 buffers.
+// Returns `(folded_count, effective_scale)`.
+fn m5_apply_lora(fs: Fs, m: M5, path: Str, scale_override: Float) -> (Int, Float) ! Str {
+  var st_path = path
+  if !st_path.ends_with(".safetensors") {
+    if fs.exists("${path}/adapters.safetensors") ?? _ => false {
+      st_path = "${path}/adapters.safetensors"
+    } else if fs.exists("${path}/adapter_model.safetensors") ?? _ => false {
+      st_path = "${path}/adapter_model.safetensors"
+    }
+  }
+  let f = safetensors.load(fs, st_path) ?? e => return Err("m5_lora load ${st_path}: ${e}")
+  let scale = m5_lora_resolve_scale(fs, st_path, f, scale_override)
+
+  var a_map: Map[Str, safetensors.Tensor] = {}
+  var b_map: Map[Str, safetensors.Tensor] = {}
+  var bases: List[Str] = []
+  for t in f.tensors {
+    let (base, kind) = m5_lora_norm_key(t.name)
+    if base == "" { continue }
+    if kind == "a" {
+      a_map.put(base, t)
+      bases.push(base)
+    } else if kind == "b" {
+      b_map.put(base, t)
+    }
+  }
+
+  let k_fuse = mk_kernel(K_FUSE_LORA, "fuse_affine_q")?
+  var folded = 0
+  var skipped = 0
+  for base in bases {
+    let ta = match a_map.get(base) {
+      Some(t) => t
+      None => continue
+    }
+    let tb = match b_map.get(base) {
+      Some(t) => t
+      None => continue
+    }
+    match m5_lora_find_q8(m, base) {
+      Some(tgt) => {
+        if tgt.q.w == 0 || tgt.q.s == 0 || tgt.q.b == 0 {
+          skipped += 1
+          continue
+        }
+        let a_raw = f.mapped(fs, ta) ?? e => {
+          mg.xg_free(k_fuse)
+          return Err("m5_lora read ${ta.name}: ${e}")
+        }
+        let b_raw = f.mapped(fs, tb) ?? e => {
+          mg.xg_free(k_fuse)
+          return Err("m5_lora read ${tb.name}: ${e}")
+        }
+        match m5_fold_one_q8(k_fuse, tgt, a_raw, ta.dtype, ta.shape, b_raw, tb.dtype, tb.shape, scale) {
+          Ok(_) => { folded += 1 }
+          Err(e) => {
+            mg.xg_free(k_fuse)
+            return Err("m5_lora ${base}: ${e}")
+          }
+        }
+      }
+      None => { skipped += 1 }
+    }
+  }
+  mg.xg_free(k_fuse)
+  if folded == 0 {
+    return Err("m5_lora: 0 matching spine tensors folded from ${st_path} (skipped=${skipped})")
+  }
+  Ok((folded, scale))
+}

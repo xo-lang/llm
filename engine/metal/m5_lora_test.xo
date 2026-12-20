@@ -1,0 +1,114 @@
+use c "xometal.h" link "libxometal.dylib" as mg
+
+test "m5_lora key normalization (#2528)" {
+  let (b1, k1) = m5_lora_norm_key("layers.0.mlp.w1.lora_a")
+  expect(b1 == "layers.0.mlp.w1")
+  expect(k1 == "a")
+
+  let (b2, k2) = m5_lora_norm_key("language_model.model.layers.12.self_attn.wo_gate.lora_b")
+  expect(b2 == "layers.12.self_attn.wo_gate")
+  expect(k2 == "b")
+
+  let (b3, k3) = m5_lora_norm_key("base_model.model.layers.5.mlp.shared_w2.lora_A.weight")
+  expect(b3 == "layers.5.mlp.shared_w2")
+  expect(k3 == "a")
+
+  let (b4, k4) = m5_lora_norm_key("layers.3.mlp.down_proj.lora_B.weight")
+  expect(b4 == "layers.3.mlp.down_proj")
+  expect(k4 == "b")
+}
+
+test "m5_lora in-place Q8 F16-scale fold numerical accuracy (#2528)" {
+  let d_out = 64
+  let d_in = 128
+  let gs = 64
+  let r = 8
+  let scale = 2.0
+  let ng = d_in / gs
+
+  var w_old_f32: List[Float] = []
+  var w_bytes = BytesBuilder.with_capacity(d_out * d_in)
+  var s_buf: NumBuf[Float16] = NumBuf.zeroed(d_out * ng)
+  var b_buf: NumBuf[Float16] = NumBuf.zeroed(d_out * ng)
+
+  for o in 0..d_out {
+    for g in 0..ng {
+      let sc = Float(Float16(Float32(0.01 + Float((o + g) % 5) * 0.002)))
+      let bi = Float(Float16(Float32(-1.2 + Float(o % 7) * 0.05)))
+      s_buf.set(o * ng + g, Float16(Float32(sc)))
+      b_buf.set(o * ng + g, Float16(Float32(bi)))
+      for j in 0..gs {
+        let qv = (o * 13 + g * 31 + j * 7) % 256
+        w_bytes.write_byte(UInt8(qv))
+        w_old_f32.push(Float(qv) * sc + bi)
+      }
+    }
+  }
+
+  var a_buf: NumBuf[BFloat16] = NumBuf.zeroed(d_in * r)
+  var b_lbuf: NumBuf[BFloat16] = NumBuf.zeroed(r * d_out)
+  var a_f: List[Float] = []
+  var b_f: List[Float] = []
+  for k in 0..d_in {
+    for ri in 0..r {
+      let v = Float32(((k * 5 + ri * 11) % 19 - 9)) * 0.02
+      let bf = BFloat16(v)
+      a_buf.set(k * r + ri, bf)
+      a_f.push(Float(bf))
+    }
+  }
+  for ri in 0..r {
+    for o in 0..d_out {
+      let v = Float32(((ri * 7 + o * 3) % 17 - 8)) * 0.02
+      let bf = BFloat16(v)
+      b_lbuf.set(ri * d_out + o, bf)
+      b_f.push(Float(bf))
+    }
+  }
+
+  let bw = mg.xg_buffer(w_bytes.freeze())
+  let bs = mg.xg_buffer(s_buf.freeze().as_bytes())
+  let bb = mg.xg_buffer(b_buf.freeze().as_bytes())
+  let tgt = M5LoraTarget{q: M5Q8{w: bw, s: bs, b: bb}, d_out: d_out, d_in: d_in, gs: gs}
+  let k_fuse = mk_kernel(K_FUSE_LORA, "fuse_affine_q") ?? _ => { expect(false); return }
+
+  let res = m5_fold_one_q8(
+    k_fuse, tgt,
+    a_buf.freeze().as_bytes(), "BF16", [d_in, r],
+    b_lbuf.freeze().as_bytes(), "BF16", [r, d_out],
+    scale,
+  )
+  expect(res.is_ok())
+
+  let w_new_raw = mg.xg_read(bw)
+  let s_new_raw = mg.xg_read(bs)
+  let b_new_raw = mg.xg_read(bb)
+  let s_new = s_new_raw.view[Float16]()
+  let b_new = b_new_raw.view[Float16]()
+
+  var max_err = 0.0
+  for o in 0..d_out {
+    for g in 0..ng {
+      let sc = Float(s_new[o * ng + g])
+      let bi = Float(b_new[o * ng + g])
+      for j in 0..gs {
+        let k = g * gs + j
+        let got = Float(Int(w_new_raw[o * d_in + k])) * sc + bi
+        var dot = 0.0
+        for ri in 0..r {
+          dot += b_f[ri * d_out + o] * a_f[k * r + ri]
+        }
+        let want = w_old_f32[o * d_in + k] + scale * dot
+        let err = if got > want { got - want } else { want - got }
+        if err > max_err { max_err = err }
+      }
+    }
+  }
+
+  mg.xg_free(k_fuse)
+  mg.xg_free(bw)
+  mg.xg_free(bs)
+  mg.xg_free(bb)
+
+  expect(max_err < 0.02)
+}

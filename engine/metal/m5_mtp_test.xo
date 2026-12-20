@@ -1,0 +1,105 @@
+use c "xometal.h" link "libxometal.dylib" as mg
+
+test "m5_mtp GGUF tensor byte sizes (#2528)" {
+  let q8 = m5_gguf_nbytes(8, [3072, 4096, 1, 1]) ?? _ => -1
+  expect(q8 == 4096 * (3072 / 32) * 34)
+  let mx = m5_gguf_nbytes(39, [768, 4096, 512, 1]) ?? _ => -1
+  expect(mx == 512 * 4096 * (768 / 32) * 17)
+  let f32 = m5_gguf_nbytes(0, [3072, 512, 1, 1]) ?? _ => -1
+  expect(f32 == 3072 * 512 * 4)
+}
+
+test "m5_mtp Q8_0 matvec numerical parity (#2528)" {
+  let k_dim = 64
+  let n_dim = 8
+  let nblk = k_dim / 32
+  var wb = BytesBuilder.with_capacity(n_dim * nblk * 34)
+  var w_ref: List[Float] = []
+  for r in 0..n_dim {
+    for b in 0..nblk {
+      let sc = Float(Float16(Float32(0.025 + Float(r + b) * 0.005)))
+      var sb: NumBuf[Float16] = NumBuf.zeroed(1)
+      sb.set(0, Float16(Float32(sc)))
+      wb.write(sb.freeze().as_bytes())
+      for j in 0..32 {
+        let q = ((r * 7 + b * 13 + j * 5) % 21) - 10
+        let qb = if q < 0 { 256 + q } else { q }
+        wb.write_byte(UInt8(qb))
+        w_ref.push(Float(q) * sc)
+      }
+    }
+  }
+  var xb: NumBuf[Float32] = NumBuf.zeroed(k_dim)
+  var x_ref: List[Float] = []
+  for j in 0..k_dim {
+    let v = Float32(((j * 3) % 11) - 5) * 0.25
+    xb.set(j, v)
+    x_ref.push(Float(v))
+  }
+  let bw = mg.xg_buffer(wb.freeze())
+  let bx = mg.xg_buffer(xb.freeze().as_bytes())
+  let by = mg.xg_alloc(n_dim * 4)
+  let kern = mk_kernel(K_M5, "m5_lin_q8_0") ?? _ => { expect(false); return }
+  mg.xg_begin()
+  let _ = kadd(kern, [bw, bx, by], 128, (n_dim + 3) / 4, 128, [u(k_dim), u(n_dim), u(1)])
+  expect(mg.xg_commit() >= 0)
+  let got = mg.xg_read(by).view[Float32]()
+  var max_err = 0.0
+  for r in 0..n_dim {
+    var dot = 0.0
+    for j in 0..k_dim { dot += w_ref[r * k_dim + j] * x_ref[j] }
+    let e = if Float(got[r]) > dot { Float(got[r]) - dot } else { dot - Float(got[r]) }
+    if e > max_err { max_err = e }
+  }
+  mg.xg_free(kern); mg.xg_free(bw); mg.xg_free(bx); mg.xg_free(by)
+  expect(max_err < 0.001)
+}
+
+test "m5_mtp shortlisted lm_head + argmax map parity (#2528)" {
+  let d = 64
+  let vocab = 16
+  let sl_ids = [13, 2, 9, 5]
+  let sl_n = sl_ids.len()
+  var wb = BytesBuilder.with_capacity(vocab * d)
+  var sb: NumBuf[Float16] = NumBuf.zeroed(vocab)
+  var bb: NumBuf[Float16] = NumBuf.zeroed(vocab)
+  for r in 0..vocab {
+    // Row 9 gets the highest score among shortlist rows; row 15 gets even higher but is NOT in shortlist
+    let sc = if r == 15 { 0.5 } else if r == 9 { 0.2 } else { 0.01 }
+    sb.set(r, Float16(Float32(sc)))
+    bb.set(r, Float16(Float32(0.0)))
+    for _j in 0..d {
+      wb.write_byte(UInt8(100))
+    }
+  }
+  var xb: NumBuf[Float32] = NumBuf.zeroed(d)
+  for j in 0..d { xb.set(j, Float32(1.0)) }
+  var slb = BytesBuilder.with_capacity(sl_n * 4)
+  for id in sl_ids { slb.write_le(id, 4) }
+
+  let bw = mg.xg_buffer(wb.freeze())
+  let bs = mg.xg_buffer(sb.freeze().as_bytes())
+  let bbi = mg.xg_buffer(bb.freeze().as_bytes())
+  let bx = mg.xg_buffer(xb.freeze().as_bytes())
+  let bsl = mg.xg_buffer(slb.freeze())
+  let blog = mg.xg_alloc(sl_n * 4)
+  let bpart = mg.xg_alloc(128 * 4)
+  let bdids = mg.xg_alloc(16 * 4)
+
+  let src_qw = "${K_GEMMA}\n${K_QWEN}"
+  let k_sl = mk_kernel(K_M5, "m5_lin8_f16_shortlist") ?? _ => { expect(false); return }
+  let k_ap = mk_kernel(src_qw, "qwargp") ?? _ => { expect(false); return }
+  let k_am = mk_kernel(K_M5, "m5_argr_map_at") ?? _ => { expect(false); return }
+
+  mg.xg_begin()
+  let _ = kadd(k_sl, [bw, bs, bbi, bx, bsl, blog], 128, (sl_n + 3) / 4, 128, [u(d), u(sl_n)])
+  let _ = kadd(k_ap, [blog, bpart], 256, 64, 256, [u(sl_n), u(64)])
+  let _ = kadd(k_am, [bpart, bsl, bdids], 32, 1, 32, [u(64), u(2)])
+  expect(mg.xg_commit() >= 0)
+
+  let picked = Int(mg.xg_read_at(bdids, 2 * 4, 4).view[UInt32]()[0])
+  mg.xg_free(k_sl); mg.xg_free(k_ap); mg.xg_free(k_am)
+  mg.xg_free(bw); mg.xg_free(bs); mg.xg_free(bbi); mg.xg_free(bx)
+  mg.xg_free(bsl); mg.xg_free(blog); mg.xg_free(bpart); mg.xg_free(bdids)
+  expect(picked == 9)
+}

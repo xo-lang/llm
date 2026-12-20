@@ -1,6 +1,8 @@
 // chat.serve's Engine over mistral5.xo (Mistral 5 Nano / NemoChonk-Nano-95B):
 // one conversation with full GDP conv/SSM state save/restore for multi-turn
-// prefix caching, Tekken tokenization, and Mistral v15 chat/tool format.
+// prefix caching, Tekken tokenization, Mistral v15 chat/tool format, load-time
+// spine LoRA folding (`--lora`), and 2-tier SuffixIndex + 3-token native MTP
+// speculative decoding (`--mtp`, `--mtp-shortlist`).
 
 use c "xometal.h" link "libxometal.dylib" as mg
 
@@ -19,6 +21,9 @@ struct M5Run {
   taken: Bool
   mark: Int
   saved: M5StateCopy
+  pend_pos: Int
+  pend_in: List[Int]
+  pend_out: List[Int]
 }
 
 struct M5Lm {
@@ -26,6 +31,13 @@ struct M5Lm {
   eos: List[Int]
   cap: Int
   name: Str
+  mtp_k: Int
+}
+
+fn (var r: M5Run) clear_pend() {
+  r.pend_pos = -1
+  r.pend_in = []
+  r.pend_out = []
 }
 
 fn m5_alloc_state_copy(m: M5) -> M5StateCopy ! Str {
@@ -73,9 +85,51 @@ fn m5_copy_states(m: M5, sc: M5StateCopy, save: Bool) {
 }
 
 fn load_m5lm(os: Os, dir: Str) -> M5Lm ! Str {
+  load_m5lm_opts(os, dir, "", -1, "", 0.0)
+}
+
+fn load_m5lm_opts(
+  os: Os,
+  dir: Str,
+  mtp_flag: Str,
+  mtp_shortlist_flag: Int,
+  lora_flag: Str,
+  lora_scale_flag: Float,
+) -> M5Lm ! Str {
   let mp = Int.parse(os.env.get("XO_M5_POS") ?? "") ?? 16384
   var m = load_m5(os.fs, dir, if mp < 64 { 64 } else { mp })?
   let saved = m5_alloc_state_copy(m)?
+
+  let lora_path = if lora_flag != "" { lora_flag } else { os.env.get("XO_M5_LORA") ?? "" }
+  let lora_scale = if lora_scale_flag > 0.0 {
+    lora_scale_flag
+  } else {
+    Float.parse(os.env.get("XO_M5_LORA_SCALE") ?? "") ?? 0.0
+  }
+  if lora_path != "" {
+    let tl0 = os.clock.now()
+    let (folded, sc) = m5_apply_lora(os.fs, m, lora_path, lora_scale)?
+    os.stdio.println("mistral5: folded ${folded} spine LoRA tensors (scale=${sc}) in ${os.clock.since(tl0).millis()}ms")
+  }
+
+  let mtp_path = if mtp_flag != "" { mtp_flag } else { os.env.get("XO_M5_MTP") ?? "" }
+  var mtp_k = 0
+  if mtp_path != "" {
+    let sl_n = if mtp_shortlist_flag >= 0 {
+      mtp_shortlist_flag
+    } else {
+      Int.parse(os.env.get("XO_M5_MTP_SHORTLIST") ?? "") ?? 65536
+    }
+    let tm0 = os.clock.now()
+    let mtp = load_m5_mtp(os.fs, m, mtp_path, sl_n)?
+    m.mtp = [mtp]
+    let _ = m.ensure_vsnap()
+    mtp_k = Int.parse(os.env.get("XO_M5_MTP_K") ?? "") ?? 3
+    if mtp_k < 0 { mtp_k = 0 }
+    if mtp_k > 3 { mtp_k = 3 }
+    os.stdio.println("mistral5: loaded MTP (${mtp_path}, shortlist=${sl_n}, k=${mtp_k}) in ${os.clock.since(tm0).millis()}ms")
+  }
+
   let _ = mg.xg_make_resident_all()
   if m.step(1, 0) < 0 {
     return Err("m5lm warmup: ${mg.xg_last_error()}")
@@ -83,11 +137,42 @@ fn load_m5lm(os: Os, dir: Str) -> M5Lm ! Str {
   m.reset()
   let cap = m.max_pos
   Ok(M5Lm{
-    cell: Mutex.new(M5Run{m: m, held: [], taken: false, mark: -1, saved: saved}),
+    cell: Mutex.new(M5Run{
+      m: m, held: [], taken: false, mark: -1, saved: saved,
+      pend_pos: -1, pend_in: [], pend_out: [],
+    }),
     eos: [2],
     cap: cap,
     name: "mistral5-nano",
+    mtp_k: mtp_k,
   })
+}
+
+fn (var r: M5Run) reconcile(want_len: Int) -> Bool {
+  if want_len < 0 || want_len > r.held.len() { return false }
+  r.clear_pend()
+  if want_len == r.held.len() { return true }
+  let keep = r.held[0..want_len]
+  var from = 0
+  if r.mark >= 0 && r.mark <= want_len {
+    m5_copy_states(r.m, r.saved, false)
+    from = r.mark
+  } else {
+    r.m.reset()
+    r.mark = -1
+  }
+  var good = true
+  if from < want_len {
+    if !r.m.mtp.is_empty() {
+      good = r.m.prefill_with_mtp(keep[from..want_len], from) >= 0
+    } else {
+      good = r.m.prefill(keep[from..want_len], from) >= 0
+    }
+  }
+  if good {
+    r.held = keep
+  }
+  good
 }
 
 fn (n: M5Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
@@ -98,17 +183,39 @@ fn (n: M5Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
       r.taken = true
       r.held = []
       r.mark = -1
+      r.clear_pend()
       r.m.reset()
+      if !r.m.mtp.is_empty() {
+        var mtp = r.m.mtp[0]
+        mtp.reset_shortlist()
+        r.m.mtp[0] = mtp
+      }
+    }
+    if reply && ids.len() == 1 {
+      let idx = start - r.pend_pos
+      if r.pend_pos >= 0 && idx >= 0 && idx < r.pend_out.len() && r.pend_in[idx] == ids[0] {
+        let out_t = r.pend_out[idx]
+        if idx + 1 >= r.pend_out.len() {
+          r.clear_pend()
+        }
+        return out_t
+      }
     }
     if start != r.held.len() {
-      return -1
+      if !r.reconcile(start) { return -1 }
+    } else {
+      r.clear_pend()
     }
     var t = -1
     if !reply {
       let back = if ids.len() > M5_BACK { M5_BACK } else { 0 }
       let first = if ids.len() == 1 { 0 } else { ids.len() - back }
       if first > 0 {
-        t = r.m.prefill(ids[0..first], start)
+        t = if !r.m.mtp.is_empty() {
+          r.m.prefill_with_mtp(ids[0..first], start)
+        } else {
+          r.m.prefill(ids[0..first], start)
+        }
       } else {
         t = 0
       }
@@ -117,15 +224,27 @@ fn (n: M5Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
           m5_copy_states(r.m, r.saved, true)
           r.mark = start + first
         }
-        for i in first..ids.len() {
-          t = r.m.step(ids[i], start + i)
-          if t < 0 { break }
+        if !r.m.mtp.is_empty() && first < ids.len() {
+          t = r.m.prefill_with_mtp(ids[first..ids.len()], start + first)
+        } else {
+          for i in first..ids.len() {
+            t = r.m.step(ids[i], start + i)
+            if t < 0 { break }
+          }
         }
       }
     } else {
       for (i, id) in ids.indexed() {
+        if !r.m.mtp.is_empty() && start + i > 0 {
+          let _f = r.m.mtp[0].feed_true(r.m, [id], r.m.b_hlast, start + i - 1)
+        }
         t = r.m.step(id, start + i)
         if t < 0 { break }
+        if !r.m.mtp.is_empty() {
+          var mtp = r.m.mtp[0]
+          mtp.note_tok(t)
+          r.m.mtp[0] = mtp
+        }
       }
     }
     if t >= 0 {
@@ -167,38 +286,142 @@ fn (n: M5Lm) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cac
   (out_t, out_c)
 }
 
+// 2-tier speculative decode:
+//   0. Buffered MTP hit (`pend_in`/`pend_out`): 0 ms!
+//   1. Tier 1 (SuffixIndex n-gram match with >= 2 guesses, i.e. toks.len() >= 3):
+//      verify up to M5_VSPEC=8 tokens in one command buffer with zero-replay rollback.
+//   2. Tier 2 (Native 3-token MTP when attached and < 2 n-gram guesses):
+//      draft 1..3 tokens on GPU in 1 command buffer, verify with zero-replay rollback,
+//      and buffer accepted tokens in `pend_in`/`pend_out`.
 fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
   if toks.is_empty() { return ([], cache) }
-  if toks.len() == 1 || cache.keys.is_empty() {
+  if cache.keys.is_empty() {
     let (t, c) = n.step([toks[0]], cache)
     return if t < 0 { ([], cache) } else { ([t], c) }
   }
   let start = cache.len
-  var k = toks.len()
-  if k > 8 { k = 8 }
-  if start + k > n.cap { k = n.cap - start }
-  if k <= 1 {
-    let (t, c) = n.step([toks[0]], cache)
-    return if t < 0 { ([], cache) } else { ([t], c) }
-  }
-  let batch = toks[0..k]
-  let picks = n.cell.with(fn(var r) {
-    if start != r.held.len() {
-      let empty: List[Int] = []
-      return empty
+  let out = n.cell.with(fn(var r) {
+    // 0. Fast path: consume previously verified MTP buffer
+    let idx = start - r.pend_pos
+    if r.pend_pos >= 0 && idx >= 0 && idx < r.pend_out.len() && r.pend_in[idx] == toks[0] {
+      var res: List[Int] = [r.pend_out[idx]]
+      var j = 1
+      while j < toks.len() && idx + j < r.pend_out.len() && res[j - 1] == toks[j] && r.pend_in[idx + j] == toks[j] {
+        res.push(r.pend_out[idx + j])
+        j += 1
+      }
+      if idx + res.len() >= r.pend_out.len() {
+        r.clear_pend()
+      }
+      return res
     }
-    m5_copy_states(r.m, r.saved, true)
-    r.mark = start
-    let ps = r.m.verify(batch, start)
-    if ps.len() == k {
-      for id in batch { r.held.push(id) }
+
+    let mtp_on = !r.m.mtp.is_empty() && n.mtp_k > 0
+    let rem = r.m.max_pos - start
+
+    // 1. Tier 1: SuffixIndex n-gram match (>= 2 guesses -> toks.len() >= 3)
+    if toks.len() >= 3 && rem >= 2 && start > 0 {
+      if start != r.held.len() {
+        if !r.reconcile(start) {
+          let empty: List[Int] = []
+          return empty
+        }
+      } else {
+        r.clear_pend()
+      }
+      if mtp_on {
+        let _f0 = r.m.mtp[0].feed_true(r.m, [toks[0]], r.m.b_hlast, start - 1)
+      }
+      var nb = toks.len()
+      if nb > M5_VSPEC { nb = M5_VSPEC }
+      if nb > rem { nb = rem }
+      let batch = toks[0..nb]
+      let acc = r.m.verify_accept(batch, start)
+      if acc.is_empty() {
+        let empty: List[Int] = []
+        return empty
+      }
+      let kept = acc.len()
+      if mtp_on {
+        if kept > 1 {
+          let _f1 = r.m.mtp[0].feed_true(r.m, acc[0..(kept - 1)], r.m.b_hraw, start)
+        }
+        var mtp = r.m.mtp[0]
+        mtp.note_all(acc)
+        r.m.mtp[0] = mtp
+      }
+      for j in 0..kept { r.held.push(batch[j]) }
+      return acc
     }
-    ps
+
+    // 2. Tier 2: Native 3-token MTP when attached
+    if mtp_on && rem >= 2 && start > 0 {
+      if start != r.held.len() {
+        if !r.reconcile(start) {
+          let empty: List[Int] = []
+          return empty
+        }
+      } else {
+        r.clear_pend()
+      }
+      var dk = n.mtp_k
+      if dk > rem - 1 { dk = rem - 1 }
+      var mtp = r.m.mtp[0]
+      let drafts = mtp.draft_k(r.m, toks[0], r.m.b_hlast, start - 1, dk)
+      r.m.mtp[0] = mtp
+      if !drafts.is_empty() {
+        var batch: List[Int] = [toks[0]]
+        for dtok in drafts { batch.push(dtok) }
+        let acc = r.m.verify_accept(batch, start)
+        if acc.is_empty() {
+          let empty: List[Int] = []
+          return empty
+        }
+        let kept = acc.len()
+        var mtp2 = r.m.mtp[0]
+        mtp2.draft_proposed += drafts.len()
+        mtp2.draft_accepted += (kept - 1)
+        mtp2.note_all(acc)
+        r.m.mtp[0] = mtp2
+        if kept > 1 {
+          let _f1 = r.m.mtp[0].feed_true(r.m, acc[0..(kept - 1)], r.m.b_hraw, start)
+          r.pend_pos = start
+          r.pend_in = batch[0..kept]
+          r.pend_out = acc
+        }
+        for j in 0..kept { r.held.push(batch[j]) }
+        return [acc[0]]
+      }
+    }
+
+    // 3. Fallback: single-token step (or 2-token verify when no MTP)
+    if toks.len() == 2 && rem >= 2 && start > 0 {
+      if start != r.held.len() {
+        if !r.reconcile(start) {
+          let empty: List[Int] = []
+          return empty
+        }
+      } else {
+        r.clear_pend()
+      }
+      let batch = toks[0..2]
+      let acc = r.m.verify_accept(batch, start)
+      if acc.is_empty() {
+        let empty: List[Int] = []
+        return empty
+      }
+      for j in 0..acc.len() { r.held.push(batch[j]) }
+      return acc
+    }
+
+    let empty: List[Int] = []
+    empty
   })
-  if picks.len() != k {
-    return ([], cache)
+  if !out.is_empty() {
+    return (out, Cache{keys: [0], values: [], len: start + out.len()})
   }
-  (picks, Cache{keys: [0], values: [], len: start + k})
+  let (t, c) = n.step([toks[0]], cache)
+  if t < 0 { ([], cache) } else { ([t], c) }
 }
 
 fn (n: M5Lm) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) {
@@ -234,25 +457,7 @@ fn (n: M5Lm) sample_last(opts: SampleOpts) -> Int {
 
 fn (n: M5Lm) truncate(cache: Cache, k: Int) -> Cache {
   let ok = n.cell.with(fn(var r) {
-    if k < 0 || k > r.held.len() { return false }
-    if k == r.held.len() { return true }
-    let keep = r.held[0..k]
-    var from = 0
-    if r.mark >= 0 && r.mark <= k {
-      m5_copy_states(r.m, r.saved, false)
-      from = r.mark
-    } else {
-      r.m.reset()
-      r.mark = -1
-    }
-    var good = true
-    if from < k {
-      good = r.m.prefill(keep[from..k], from) >= 0
-    }
-    if good {
-      r.held = keep
-    }
-    good
+    r.reconcile(k)
   })
   if !ok { return Cache{keys: [], values: [], len: 0} }
   Cache{keys: [0], values: [], len: k}
@@ -273,6 +478,7 @@ fn (n: M5Lm) free(cache: Cache) {
     r.taken = false
     r.held = []
     r.mark = -1
+    r.clear_pend()
   })
 }
 
@@ -280,8 +486,15 @@ fn (n: M5Lm) is_eos(tok: Int) -> Bool { n.eos.contains(tok) }
 fn (n: M5Lm) is_gemma() -> Bool { false }
 fn (n: M5Lm) last_error() -> Str { mg.xg_last_error() }
 fn (n: M5Lm) stats() -> Str {
-  n.cell.with(fn(r) { "mistral5: ${r.m.runs} runs, ${r.m.gpu_us / 1000} ms gpu" })
+  n.cell.with(fn(r) {
+    if !r.m.mtp.is_empty() {
+      let mtp = r.m.mtp[0]
+      "mistral5: ${r.m.runs} runs, ${r.m.gpu_us / 1000} ms gpu, mtp ${mtp.draft_accepted}/${mtp.draft_proposed} (${mtp.draft_steps} rounds)"
+    } else {
+      "mistral5: ${r.m.runs} runs, ${r.m.gpu_us / 1000} ms gpu"
+    }
+  })
 }
 fn (n: M5Lm) id() -> Str { n.name }
 fn (n: M5Lm) room() -> Int { n.cap }
-fn (n: M5Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str { Err("mistral5: dynamic LoRA not supported") }
+fn (n: M5Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str { Err("mistral5: use --lora / XO_M5_LORA at startup for load-time spine fold") }

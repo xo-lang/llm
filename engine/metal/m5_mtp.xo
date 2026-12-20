@@ -1,0 +1,523 @@
+// Native 3-token MTP (Multi-Token Prediction) + Draft-Vocabulary Shortlist
+// for Mistral 5 Nano (`--mtp PATH` / `XO_M5_MTP`, `--mtp-shortlist N`).
+//
+// Loads `blk.40.*` directly from `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`
+// (~1.8 GB loaded; skips `token_embd.weight` and `output.weight` since the main
+// model already holds them in GPU memory). Runs K=1..3 recursive draft steps
+// inside a single Metal command buffer with GPU-indirect embedding lookup and
+// shortlisted `lm_head` projection.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+struct M5GgufTensor {
+  name: Str
+  ttype: Int
+  dims: List[Int]
+  offset: Int
+  nbytes: Int
+}
+
+struct M5GgufIndex {
+  data_start: Int
+  tensors: Map[Str, M5GgufTensor]
+}
+
+fn m5_u32_le(b: Bytes, off: Int) -> Int {
+  Int(b[off]) | (Int(b[off + 1]) << 8) | (Int(b[off + 2]) << 16) | (Int(b[off + 3]) << 24)
+}
+
+fn m5_u64_le(b: Bytes, off: Int) -> Int {
+  let lo = m5_u32_le(b, off)
+  let hi = m5_u32_le(b, off + 4)
+  lo | (hi << 32)
+}
+
+fn m5_gguf_skip_val(b: Bytes, off: Int, vt: Int) -> Int ! Str {
+  if vt == 0 || vt == 1 || vt == 7 { return Ok(off + 1) }
+  if vt == 2 || vt == 3 { return Ok(off + 2) }
+  if vt == 4 || vt == 5 || vt == 6 { return Ok(off + 4) }
+  if vt == 10 || vt == 11 || vt == 12 { return Ok(off + 8) }
+  if vt == 8 {
+    let slen = m5_u64_le(b, off)
+    return Ok(off + 8 + slen)
+  }
+  if vt == 9 {
+    let et = m5_u32_le(b, off)
+    let cnt = m5_u64_le(b, off + 4)
+    var p = off + 12
+    // Fast-skip fixed-width arrays (tokens/scores/merges can have 500k elements)
+    if et == 0 || et == 1 || et == 7 { return Ok(p + cnt) }
+    if et == 2 || et == 3 { return Ok(p + cnt * 2) }
+    if et == 4 || et == 5 || et == 6 { return Ok(p + cnt * 4) }
+    if et == 10 || et == 11 || et == 12 { return Ok(p + cnt * 8) }
+    for _ in 0..cnt {
+      p = m5_gguf_skip_val(b, p, et)?
+    }
+    return Ok(p)
+  }
+  Err("m5_gguf: unknown kv type ${vt}")
+}
+
+fn m5_gguf_nbytes(ttype: Int, dims: List[Int]) -> Int ! Str {
+  var ne = 1
+  for d in dims { ne *= d }
+  if ttype == 0 { return Ok(ne * 4) }           // F32
+  if ttype == 1 || ttype == 30 { return Ok(ne * 2) } // F16 / BF16
+  if ttype == 8 { return Ok((ne / 32) * 34) }   // Q8_0
+  if ttype == 39 { return Ok((ne / 32) * 17) }  // MXFP4
+  Ok(0)
+}
+
+fn m5_gguf_parse(fs: Fs, path: Str) -> M5GgufIndex ! Str {
+  // Header + tokenizer metadata in Unsloth GGUF is ~19 MB; read 32 MB prefix.
+  let f = fs.open(path) ?? e => return Err("m5_mtp open ${path}: ${e}")
+  let head_opt = f.read_at(0, 32 * 1024 * 1024) ?? e => return Err("m5_mtp read header: ${e}")
+  let b = match head_opt {
+    Some(x) => x
+    None => return Err("m5_mtp: empty file ${path}")
+  }
+  if b.len() < 24 || b[0] != UInt8(71) || b[1] != UInt8(71) || b[2] != UInt8(85) || b[3] != UInt8(70) {
+    return Err("m5_mtp: not a GGUF file: ${path}")
+  }
+  let n_tensors = m5_u64_le(b, 8)
+  let n_kv = m5_u64_le(b, 16)
+  var p = 24
+  for _ in 0..n_kv {
+    let klen = m5_u64_le(b, p)
+    p += 8 + klen
+    let vt = m5_u32_le(b, p)
+    p += 4
+    p = m5_gguf_skip_val(b, p, vt)?
+  }
+  var tmap: Map[Str, M5GgufTensor] = {}
+  for _ in 0..n_tensors {
+    let nlen = m5_u64_le(b, p)
+    p += 8
+    let name = b[p..p + nlen].to_str() ?? ""
+    p += nlen
+    let nd = m5_u32_le(b, p)
+    p += 4
+    var dims: List[Int] = []
+    for _ in 0..nd {
+      dims.push(m5_u64_le(b, p))
+      p += 8
+    }
+    let tt = m5_u32_le(b, p)
+    let off = m5_u64_le(b, p + 4)
+    p += 12
+    let nb = m5_gguf_nbytes(tt, dims)?
+    tmap.put(name, M5GgufTensor{name: name, ttype: tt, dims: dims, offset: off, nbytes: nb})
+  }
+  let data_start = ((p + 31) / 32) * 32
+  Ok(M5GgufIndex{data_start: data_start, tensors: tmap})
+}
+
+struct M5MTP {
+  // blk.40 weights on GPU
+  enorm: Int
+  hnorm: Int
+  eh_proj: Int
+  shared_head_norm: Int
+  attn_norm: Int
+  attn_q: Int
+  attn_k: Int
+  attn_v: Int
+  attn_o: Int
+  ffn_norm: Int
+  ffn_pre_exp_norm: Int
+  ffn_gate_inp: Int
+  exp_probs_b: Int
+  ffn_latent_down: Int
+  ffn_up_exps: Int
+  ffn_down_exps: Int
+  ffn_routed_norm: Int
+  ffn_latent_up: Int
+  ffn_up_shexp: Int
+  ffn_down_shexp: Int
+  // KV cache for blk.40 (NoPE MQA: n_kv=1, hd=256, F16)
+  k16: Int
+  v16: Int
+  // Dedicated scratch buffers (so MTP never clobbers main model's b_streams)
+  b_emb: Int
+  b_en: Int
+  b_hn: Int
+  b_eh: Int
+  b_x: Int
+  b_x2: Int
+  b_sc: Int
+  b_an: Int
+  b_fn: Int
+  b_draft_ids: Int
+  // MTP-specific kernels
+  k_emb_buf: Int
+  k_rms_f32: Int
+  k_concat: Int
+  k_lin_q8: Int
+  k_f32_lin: Int
+  k_moe_w1: Int
+  k_moe_w2p: Int
+  k_lin8_sl: Int
+  k_argr_at: Int
+  k_argr_map_at: Int
+  // Draft-vocabulary shortlist (0 disables; default 16384 + 1024 dynamic ring)
+  short_ids: Int
+  short_n: Int
+  short_cap: Int
+  short_static_n: Int
+  ring_cap: Int
+  ring_head: Int
+  ring_len: Int
+  ring_buf: List[Int]
+  in_short: List[Bool]
+  // Stats
+  draft_steps: Int
+  draft_accepted: Int
+  draft_proposed: Int
+}
+
+fn m5_gguf_load_buf(idx: M5GgufIndex, path: Str, name: Str) -> Int ! Str {
+  let t = match idx.tensors.get(name) {
+    Some(x) => x
+    None => return Err("m5_mtp: missing GGUF tensor ${name}")
+  }
+  if t.nbytes <= 0 {
+    return Err("m5_mtp: unsupported dtype ${t.ttype} for ${name}")
+  }
+  let h = mg.xg_alloc(t.nbytes)
+  if h == 0 {
+    return Err("m5_mtp: alloc ${name} (${t.nbytes} B) failed: ${mg.xg_last_error()}")
+  }
+  mg.xg_fread_add(h, 0, path, idx.data_start + t.offset, t.nbytes)
+  Ok(h)
+}
+
+fn load_m5_mtp(fs: Fs, m: M5, gguf_path: Str, shortlist_n: Int) -> M5MTP ! Str {
+  let idx = m5_gguf_parse(fs, gguf_path)?
+  let enorm = m5_gguf_load_buf(idx, gguf_path, "blk.40.nextn.enorm.weight")?
+  let hnorm = m5_gguf_load_buf(idx, gguf_path, "blk.40.nextn.hnorm.weight")?
+  let eh_proj = m5_gguf_load_buf(idx, gguf_path, "blk.40.nextn.eh_proj.weight")?
+  let shared_head_norm = m5_gguf_load_buf(idx, gguf_path, "blk.40.nextn.shared_head_norm.weight")?
+  let attn_norm = m5_gguf_load_buf(idx, gguf_path, "blk.40.attn_norm.weight")?
+  let attn_q = m5_gguf_load_buf(idx, gguf_path, "blk.40.attn_q.weight")?
+  let attn_k = m5_gguf_load_buf(idx, gguf_path, "blk.40.attn_k.weight")?
+  let attn_v = m5_gguf_load_buf(idx, gguf_path, "blk.40.attn_v.weight")?
+  let attn_o = m5_gguf_load_buf(idx, gguf_path, "blk.40.attn_output.weight")?
+  let ffn_norm = m5_gguf_load_buf(idx, gguf_path, "blk.40.ffn_norm.weight")?
+  let ffn_pre_exp_norm = m5_gguf_load_buf(idx, gguf_path, "blk.40.ffn_pre_exp_norm.weight")?
+  let ffn_gate_inp = m5_gguf_load_buf(idx, gguf_path, "blk.40.ffn_gate_inp.weight")?
+  let exp_probs_b = m5_gguf_load_buf(idx, gguf_path, "blk.40.exp_probs_b.bias")?
+  let ffn_latent_down = m5_gguf_load_buf(idx, gguf_path, "blk.40.ffn_latent_down.weight")?
+  let ffn_up_exps = m5_gguf_load_buf(idx, gguf_path, "blk.40.ffn_up_exps.weight")?
+  let ffn_down_exps = m5_gguf_load_buf(idx, gguf_path, "blk.40.ffn_down_exps.weight")?
+  let ffn_routed_norm = m5_gguf_load_buf(idx, gguf_path, "blk.40.ffn_routed_norm.weight")?
+  let ffn_latent_up = m5_gguf_load_buf(idx, gguf_path, "blk.40.ffn_latent_up.weight")?
+  let ffn_up_shexp = m5_gguf_load_buf(idx, gguf_path, "blk.40.ffn_up_shexp.weight")?
+  let ffn_down_shexp = m5_gguf_load_buf(idx, gguf_path, "blk.40.ffn_down_shexp.weight")?
+
+  if mg.xg_fread_run() < 0 {
+    return Err("m5_mtp: parallel read failed: ${mg.xg_last_error()}")
+  }
+  mg.xg_fread_close_all()
+
+  let kv_bytes = m.max_pos * m.n_kv * m.head_dim * 2
+  let k16 = mg.xg_alloc(kv_bytes)
+  let v16 = mg.xg_alloc(kv_bytes)
+  if k16 == 0 || v16 == 0 {
+    return Err("m5_mtp: KV alloc failed: ${mg.xg_last_error()}")
+  }
+
+  let d = m.hidden
+  let b_cap = m.b_cap
+  let b_emb = m5_alloc_f(b_cap * d)?
+  let b_en = m5_alloc_f(b_cap * d)?
+  let b_hn = m5_alloc_f(b_cap * d)?
+  let b_eh = m5_alloc_f(b_cap * 2 * d)?
+  let b_x = m5_alloc_f(b_cap * d)?
+  let b_x2 = m5_alloc_f(d)?
+  let b_sc = m5_alloc_f(b_cap * d)?
+  let b_an = m5_alloc_f(b_cap * d)?
+  let b_fn = m5_alloc_f(b_cap * d)?
+  let b_draft_ids = m5_alloc_f(16)?
+
+  // Shortlist setup: static top-N Tekken tokens + 1024 dynamic context ring
+  var short_ids = 0
+  var short_n = 0
+  var short_cap = 0
+  var short_static_n = 0
+  var ring_cap = 0
+  var ring_buf: List[Int] = []
+  var in_short: List[Bool] = []
+  if shortlist_n > 0 && shortlist_n < m.vocab {
+    ring_cap = 1024
+    short_static_n = shortlist_n
+    short_n = short_static_n
+    short_cap = short_static_n + ring_cap
+    if short_cap > m.vocab {
+      short_cap = m.vocab
+      ring_cap = short_cap - short_static_n
+    }
+    for _ in 0..m.vocab { in_short.push(false) }
+    var sbb = BytesBuilder.with_capacity(short_cap * 4)
+    for t in 0..short_static_n {
+      in_short[t] = true
+      sbb.write_le(t, 4)
+    }
+    for _ in 0..ring_cap {
+      ring_buf.push(-1)
+      sbb.write_le(0, 4)
+    }
+    short_ids = mg.xg_alloc(short_cap * 4)
+    if short_ids == 0 {
+      return Err("m5_mtp: shortlist alloc failed: ${mg.xg_last_error()}")
+    }
+    mg.xg_write_at(short_ids, 0, sbb.freeze())
+  }
+
+  Ok(M5MTP{
+    enorm: enorm, hnorm: hnorm, eh_proj: eh_proj, shared_head_norm: shared_head_norm,
+    attn_norm: attn_norm, attn_q: attn_q, attn_k: attn_k, attn_v: attn_v, attn_o: attn_o,
+    ffn_norm: ffn_norm, ffn_pre_exp_norm: ffn_pre_exp_norm,
+    ffn_gate_inp: ffn_gate_inp, exp_probs_b: exp_probs_b,
+    ffn_latent_down: ffn_latent_down, ffn_up_exps: ffn_up_exps, ffn_down_exps: ffn_down_exps,
+    ffn_routed_norm: ffn_routed_norm, ffn_latent_up: ffn_latent_up,
+    ffn_up_shexp: ffn_up_shexp, ffn_down_shexp: ffn_down_shexp,
+    k16: k16, v16: v16,
+    b_emb: b_emb, b_en: b_en, b_hn: b_hn, b_eh: b_eh,
+    b_x: b_x, b_x2: b_x2, b_sc: b_sc, b_an: b_an, b_fn: b_fn, b_draft_ids: b_draft_ids,
+    k_emb_buf: mk_kernel(K_M5, "m5_emb8_f16_buf")?,
+    k_rms_f32: mk_kernel(K_M5, "m5_rms_f32")?,
+    k_concat: mk_kernel(K_M5, "m5_concat_f32")?,
+    k_lin_q8: mk_kernel(K_M5, "m5_lin_q8_0")?,
+    k_f32_lin: mk_kernel(K_M5, "m5_f32_lin")?,
+    k_moe_w1: mk_kernel(K_M5, "m5_moe_gguf_mxfp4_w1")?,
+    k_moe_w2p: mk_kernel(K_M5, "m5_moe_gguf_mxfp4_w2_part")?,
+    k_lin8_sl: mk_kernel(K_M5, "m5_lin8_f16_shortlist")?,
+    k_argr_at: mk_kernel(K_M5, "m5_argr_at")?,
+    k_argr_map_at: mk_kernel(K_M5, "m5_argr_map_at")?,
+    short_ids: short_ids, short_n: short_n, short_cap: short_cap,
+    short_static_n: short_static_n, ring_cap: ring_cap,
+    ring_head: 0, ring_len: 0, ring_buf: ring_buf, in_short: in_short,
+    draft_steps: 0, draft_accepted: 0, draft_proposed: 0,
+  })
+}
+
+fn (var mtp: M5MTP) reset_shortlist() {
+  if mtp.short_ids == 0 || mtp.ring_len <= 0 { return }
+  for i in 0..mtp.ring_len {
+    let old = mtp.ring_buf[i]
+    if old >= 0 && old < mtp.in_short.len() {
+      mtp.in_short[old] = false
+    }
+    mtp.ring_buf[i] = -1
+  }
+  mtp.ring_head = 0
+  mtp.ring_len = 0
+  mtp.short_n = mtp.short_static_n
+}
+
+fn (var mtp: M5MTP) note_tok(tok: Int) {
+  if mtp.short_ids == 0 || mtp.ring_cap <= 0 { return }
+  if tok < 0 || tok >= mtp.in_short.len() || mtp.in_short[tok] { return }
+  let rslot = mtp.ring_head
+  let prev = mtp.ring_buf[rslot]
+  if prev >= 0 && prev < mtp.in_short.len() {
+    mtp.in_short[prev] = false
+  }
+  mtp.ring_buf[rslot] = tok
+  mtp.in_short[tok] = true
+  mtp.ring_head = (rslot + 1) % mtp.ring_cap
+  if mtp.ring_len < mtp.ring_cap {
+    mtp.ring_len += 1
+    mtp.short_n = mtp.short_static_n + mtp.ring_len
+  }
+  var one = BytesBuilder.with_capacity(4)
+  one.write_le(tok, 4)
+  mg.xg_write_at(mtp.short_ids, (mtp.short_static_n + rslot) * 4, one.freeze())
+}
+
+fn (var mtp: M5MTP) note_all(ids: List[Int]) {
+  if mtp.short_ids == 0 || mtp.ring_cap <= 0 { return }
+  for id in ids { mtp.note_tok(id) }
+}
+
+// Encode one MTP layer pass (for `n` tokens starting at KV position `p0`) into
+// the currently open Metal command buffer.
+// `emb_buf` has `[n, D]` embeddings, `h_in_buf` has `[n, D]` hidden states.
+// Output hidden state is written to `out_h_buf` (`[n, D]`).
+// When `want_pick` is true (`n == 1`), runs shared_head_norm -> lm_head (or shortlist)
+// -> argmax into `mtp.b_draft_ids[out_id_idx]`.
+fn (mtp: M5MTP) encode_layer(
+  m: M5,
+  emb_buf: Int,
+  h_in_buf: Int,
+  out_h_buf: Int,
+  n: Int,
+  p0: Int,
+  want_pick: Bool,
+  out_id_idx: Int,
+) {
+  let d = m.hidden
+  let eps = fbits(m.eps)
+  let cs = fbits(m.clamp_scale)
+  let dsa_q = m.n_heads * m.head_dim
+  let dsa_kv = m.n_kv * m.head_dim
+
+  // 1. Pre-FC norms + concat([enorm(e), hnorm(h)]) -> eh_proj -> out_h_buf
+  let _en = kadd(mtp.k_rms_f32, [emb_buf, mtp.enorm, mtp.b_en], 128, n, 128, [u(d), eps])
+  let _hn = kadd(mtp.k_rms_f32, [h_in_buf, mtp.hnorm, mtp.b_hn], 128, n, 128, [u(d), eps])
+  run_plain(mtp.k_concat, [mtp.b_en, mtp.b_hn, mtp.b_eh], n * d, [u(d), u(n)])
+  let _eh = kadd(mtp.k_lin_q8, [mtp.eh_proj, mtp.b_eh, out_h_buf], 128, n * ((d + 3) / 4), 128, [u(2 * d), u(d), u(n)])
+
+  // 2. Pre-attention shortcut norm (for MoE router & latent down) + attn_norm
+  let _sc = kadd(mtp.k_rms_f32, [out_h_buf, mtp.ffn_pre_exp_norm, mtp.b_sc], 128, n, 128, [u(d), eps])
+  let _an = kadd(mtp.k_rms_f32, [out_h_buf, mtp.attn_norm, mtp.b_an], 128, n, 128, [u(d), eps])
+
+  // 3. NoPE MQA DSA attention + residual
+  let _aq = kadd(mtp.k_lin_q8, [mtp.attn_q, mtp.b_an, m.b_q], 128, n * ((dsa_q + 3) / 4), 128, [u(d), u(dsa_q), u(n)])
+  let _ak = kadd(mtp.k_lin_q8, [mtp.attn_k, mtp.b_an, m.b_k], 128, n * ((dsa_kv + 3) / 4), 128, [u(d), u(dsa_kv), u(n)])
+  let _av = kadd(mtp.k_lin_q8, [mtp.attn_v, mtp.b_an, m.b_v], 128, n * ((dsa_kv + 3) / 4), 128, [u(d), u(dsa_kv), u(n)])
+  run_plain(m.k_kv_write, [m.b_k, m.b_v, mtp.k16, mtp.v16], n * dsa_kv, [u(m.head_dim), u(p0), u(n)])
+  if n <= 8 && p0 >= 256 {
+    let splits = 8
+    let _as = kadd(m.k_dsa_split, [m.b_q, mtp.k16, mtp.v16, m.b_dsa_po, m.b_dsa_ml], 32, n * m.n_heads * splits, 32, [u(m.n_heads), u(m.head_dim), u(p0), u(splits), fbits(1.0 / Float(m.head_dim).sqrt())])
+    run_plain(m.k_dsa_comb, [m.b_dsa_po, m.b_dsa_ml, m.b_o], n * m.n_heads * m.head_dim, [u(m.n_heads), u(m.head_dim), u(splits), u(n)])
+  } else {
+    let _att = kadd(m.k_dsa_att, [m.b_q, mtp.k16, mtp.v16, m.b_o], 32, n * m.n_heads, 32, [u(m.n_heads), u(m.head_dim), u(p0), fbits(1.0 / Float(m.head_dim).sqrt())])
+  }
+  let _ao = kadd(mtp.k_lin_q8, [mtp.attn_o, m.b_o, m.b_upd], 128, n * ((d + 3) / 4), 128, [u(dsa_q), u(d), u(n)])
+  run_plain(m.k_add, [out_h_buf, m.b_upd], n * d, [u(n * d)])
+
+  // 4. Post-attention norm -> shared expert
+  let _fn = kadd(mtp.k_rms_f32, [out_h_buf, mtp.ffn_norm, mtp.b_fn], 128, n, 128, [u(d), eps])
+  let _s1 = kadd(mtp.k_lin_q8, [mtp.ffn_up_shexp, mtp.b_fn, m.b_shh], 128, n * ((m.moe_inter + 3) / 4), 128, [u(d), u(m.moe_inter), u(n)])
+  run_plain(m.k_crelu2, [m.b_shh], n * m.moe_inter, [u(n * m.moe_inter), cs])
+  let _s2 = kadd(mtp.k_lin_q8, [mtp.ffn_down_shexp, m.b_shh, m.b_sho], 128, n * ((d + 3) / 4), 128, [u(m.moe_inter), u(d), u(n)])
+
+  // 5. Routed Latent MoE on b_sc (GGUF F32 router + Q8_0 latent + MXFP4 experts)
+  let _rg = kadd(mtp.k_f32_lin, [mtp.ffn_gate_inp, mtp.b_sc, m.b_rlog], 128, n * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(n)])
+  let _rk = kadd(m.k_router, [m.b_rlog, mtp.exp_probs_b, m.b_eids, m.b_ew], 32, n, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale)])
+  let _ld = kadd(mtp.k_lin_q8, [mtp.ffn_latent_down, mtp.b_sc, m.b_lat], 128, n * ((m.moe_latent + 3) / 4), 128, [u(d), u(m.moe_latent), u(n)])
+  let _mw1 = kadd(mtp.k_moe_w1, [mtp.ffn_up_exps, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 3) / 4), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+  let _mw2 = kadd(mtp.k_moe_w2p, [mtp.ffn_down_exps, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+  run_plain(m.k_moe_w2_sum, [m.b_w2part, m.b_ew, m.b_ylat], n * m.moe_latent, [u(m.moe_latent), u(m.top_k), u(n)])
+  let _rn = kadd(mtp.k_rms_f32, [m.b_ylat, mtp.ffn_routed_norm, m.b_ylatn], 128, n, 128, [u(m.moe_latent), eps])
+  let _lu = kadd(mtp.k_lin_q8, [mtp.ffn_latent_up, m.b_ylatn, m.b_upd], 128, n * ((d + 3) / 4), 128, [u(m.moe_latent), u(d), u(n)])
+  run_plain(m.k_add, [m.b_upd, m.b_sho], n * d, [u(n * d)])
+  run_plain(m.k_add, [out_h_buf, m.b_upd], n * d, [u(n * d)])
+
+  // 6. Optional head projection -> argmax into mtp.b_draft_ids[out_id_idx]
+  if want_pick {
+    let _hn2 = kadd(mtp.k_rms_f32, [out_h_buf, mtp.shared_head_norm, mtp.b_fn], 128, 1, 128, [u(d), eps])
+    if mtp.short_ids != 0 && mtp.short_n > 0 {
+      let sl_n = mtp.short_n
+      let _hd = kadd(mtp.k_lin8_sl, [m.lm_head.w, m.lm_head.s, m.lm_head.b, mtp.b_fn, mtp.short_ids, m.b_logits], 128, (sl_n + 3) / 4, 128, [u(d), u(sl_n)])
+      let _ap = kadd(m.k_argp, [m.b_logits, m.arg_part], 256, 64, 256, [u(sl_n), u(64)])
+      let _ar = kadd(mtp.k_argr_map_at, [m.arg_part, mtp.short_ids, mtp.b_draft_ids], 32, 1, 32, [u(64), u(out_id_idx)])
+    } else {
+      m.lin8(m.lm_head, mtp.b_fn, m.b_logits, 1, m.vocab, d)
+      let _ap = kadd(m.k_argp, [m.b_logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(64)])
+      let _ar = kadd(mtp.k_argr_at, [m.arg_part, mtp.b_draft_ids], 32, 1, 32, [u(64), u(out_id_idx)])
+    }
+  }
+}
+
+// Feed `n` true (next_tok, h_main) pairs into MTP's KV cache starting at `p0`
+// without running `lm_head`. Used after prefill and after multi-token verify.
+fn (mtp: M5MTP) feed_true(m: M5, next_toks: List[Int], h_in_buf: Int, p0: Int) -> Bool {
+  let n = next_toks.len()
+  if n == 0 || n > m.b_cap { return true }
+  var idb = BytesBuilder.with_capacity(n * 4)
+  for id in next_toks { idb.write_le(id, 4) }
+  mg.xg_write_at(m.b_ids, 0, idb.freeze())
+  mg.xg_begin()
+  run_plain(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, m.b_ids, mtp.b_emb], n * m.hidden, [u(m.hidden), u(n), u(1)])
+  mtp.encode_layer(m, mtp.b_emb, h_in_buf, mtp.b_x, n, p0, false, 0)
+  mg.xg_commit() >= 0
+}
+
+// Draft `k` speculative tokens (1..3) in ONE Metal command buffer starting from
+// `(seed_tok, h_main_buf)` at MTP KV position `p0`.
+fn (var mtp: M5MTP) draft_k(m: M5, seed_tok: Int, h_main_buf: Int, p0: Int, k: Int) -> List[Int] {
+  var kk = k
+  if kk <= 0 { return [] }
+  if kk > 3 { kk = 3 }
+  if p0 + kk > m.max_pos { kk = m.max_pos - p0 }
+  if kk <= 0 { return [] }
+
+  var sb = BytesBuilder.with_capacity(4)
+  sb.write_le(seed_tok, 4)
+  mg.xg_write_at(mtp.b_draft_ids, 0, sb.freeze())
+
+  mg.xg_begin()
+  for step in 0..kk {
+    let h_in = if step == 0 { h_main_buf } else { mtp.b_fn }
+    run_plain(mtp.k_emb_buf, [m.embed.w, m.embed.s, m.embed.b, mtp.b_draft_ids, mtp.b_emb], m.hidden, [u(m.hidden), u(step)])
+    mtp.encode_layer(m, mtp.b_emb, h_in, mtp.b_x, 1, p0 + step, true, step + 1)
+  }
+  if mg.xg_commit() < 0 { return [] }
+
+  let raw = mg.xg_read_at(mtp.b_draft_ids, 4, kk * 4).view[UInt32]()
+  var out: List[Int] = []
+  for i in 0..kk {
+    let tid = Int(raw[i])
+    if tid < 0 || tid >= m.vocab { break }
+    out.push(tid)
+  }
+  mtp.draft_steps += 1
+  out
+}
+
+// Fused single-command-buffer GPU restore_vsnap + MTP feed_true + K-step draft:
+// eliminates 128 CPU memcpy calls + 1 extra Metal commit/wait per speculative round!
+fn (var mtp: M5MTP) feed_restore_and_draft_k(
+  m: M5,
+  restore_kept: Int,
+  true_toks: List[Int],
+  true_h_buf: Int,
+  true_p0: Int,
+  seed_tok: Int,
+  h_main_buf: Int,
+  draft_p0: Int,
+  k: Int,
+) -> List[Int] {
+  var kk = k
+  if kk <= 0 { return [] }
+  if kk > 3 { kk = 3 }
+  if draft_p0 + kk > m.max_pos { kk = m.max_pos - draft_p0 }
+  if kk <= 0 { return [] }
+
+  let fn_len = true_toks.len()
+  if fn_len > 0 && fn_len <= m.b_cap {
+    var idb = BytesBuilder.with_capacity(fn_len * 4)
+    for id in true_toks { idb.write_le(id, 4) }
+    mg.xg_write_at(m.b_ids, 0, idb.freeze())
+  }
+  var sb = BytesBuilder.with_capacity(4)
+  sb.write_le(seed_tok, 4)
+  mg.xg_write_at(mtp.b_draft_ids, 0, sb.freeze())
+
+  mg.xg_begin()
+  if restore_kept > 0 {
+    m.encode_restore_vsnap(restore_kept)
+  }
+  if fn_len > 0 && fn_len <= m.b_cap {
+    run_plain(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, m.b_ids, mtp.b_emb], fn_len * m.hidden, [u(m.hidden), u(fn_len), u(1)])
+    mtp.encode_layer(m, mtp.b_emb, true_h_buf, mtp.b_x, fn_len, true_p0, false, 0)
+  }
+  for step in 0..kk {
+    let h_in = if step == 0 { h_main_buf } else { mtp.b_fn }
+    run_plain(mtp.k_emb_buf, [m.embed.w, m.embed.s, m.embed.b, mtp.b_draft_ids, mtp.b_emb], m.hidden, [u(m.hidden), u(step)])
+    mtp.encode_layer(m, mtp.b_emb, h_in, mtp.b_x, 1, draft_p0 + step, true, step + 1)
+  }
+  if mg.xg_commit() < 0 { return [] }
+
+  let raw = mg.xg_read_at(mtp.b_draft_ids, 4, kk * 4).view[UInt32]()
+  var out: List[Int] = []
+  for i in 0..kk {
+    let tid = Int(raw[i])
+    if tid < 0 || tid >= m.vocab { break }
+    out.push(tid)
+  }
+  mtp.draft_steps += 1
+  out
+}
