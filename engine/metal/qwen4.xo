@@ -540,7 +540,7 @@ fn bf16_bytes_to_f32_bytes(raw: Bytes) -> Bytes {
   out.freeze().as_bytes()
 }
 
-/// Appends one Q4-quantized PLE embedding row (BF16 scales/biases) to `bb` via SIMD.
+/// Appends one Q4-quantized PLE embedding row (BF16 scales/biases) to `bb`.
 fn ple_append_row(
   pt: Q4PleTables,
   h: Int,
@@ -551,15 +551,23 @@ fn ple_append_row(
 ) {
   let wbase = row * words_per_row
   let sbase = row * grps_per_row
-  let wv = pt.w[h].view[UInt32]().slice(wbase, wbase + words_per_row)
-  let sv = pt.s[h].view[BFloat16]().slice(sbase, sbase + grps_per_row)
-  let bv = pt.b[h].view[BFloat16]().slice(sbase, sbase + grps_per_row)
-  let gs = if grps_per_row > 0 && words_per_row % grps_per_row == 0 {
-    (words_per_row / grps_per_row) * 8
-  } else {
-    64
+  let wv = pt.w[h].view[UInt32]()
+  let sv = pt.s[h].view[BFloat16]()
+  let bv = pt.b[h].view[BFloat16]()
+  let words_per_grp = if grps_per_row > 0 { words_per_row / grps_per_row } else { 8 }
+  for g in 0..grps_per_row {
+    let sc = Float32(sv[sbase + g])
+    let bi = Float32(bv[sbase + g])
+    for wi in 0..words_per_grp {
+      var word = wv[wbase + g * words_per_grp + wi]
+      for _ in 0..8 {
+        let nib = Float32(Int(word & UInt32(15)))
+        let v = nib * sc + bi
+        bb.write_le(Int(v.to_bits()), 4)
+        word = word >> UInt32(4)
+      }
+    }
   }
-  bb.write(simd.q4_dequant_groups(wv, sv, bv, gs).as_bytes())
 }
 
 fn q4_none() -> QP { QP{w: 0, s: 0, b: 0} }
@@ -2055,6 +2063,21 @@ fn (var m: Q4) swap_in_slot_path(slot: Int, path: Str) -> () ! Str uses ffi {
   Ok(())
 }
 
+fn q4_ple_hash(tok: Int, p1: Int, p0: Int, eos: Int, m0: UInt64, m1: UInt64, m2: UInt64) -> (UInt64, UInt64) {
+  let t0 = UInt64(if tok >= 0 { tok } else { eos })
+  let t1 = UInt64(if p1 >= 0 { p1 } else { eos })
+  let prev = if p1 == eos { eos } else { p0 }
+  let t2 = UInt64(if prev >= 0 { prev } else { eos })
+  let mix1 = q4_wmul(t0, m0) ^ q4_wmul(t1, m1)
+  let mix2 = mix1 ^ q4_wmul(t2, m2)
+  (mix1, mix2)
+}
+
+fn q4_decode_pick(raw: UInt32, vocab: Int) -> Int {
+  let id = Int(raw)
+  if id < 0 || id >= vocab { -1 } else { id }
+}
+
 // Compute exact Qwen4 PLE n-gram embeddings for `ids` on CPU directly from mmap'd safetensors
 // (reads only 1,152 bytes per token out of the 11.5 GB n-gram tables!) and upload to `dst_buf`.
 fn (var m: Q4) ple_fill(ids: List[Int], dst_buf: Int) {
@@ -2076,11 +2099,7 @@ fn (var m: Q4) ple_fill(ids: List[Int], dst_buf: Int) {
 
   for tok in ids {
     // Exact _shift_right_ignore_eos: t0=tok, t1=prev1, t2=(if prev1==eos { eos } else { prev0 })
-    let t0 = UInt64(tok)
-    let t1 = UInt64(p1)
-    let t2 = UInt64(if p1 == eos { eos } else { p0 })
-    let mix1 = (t0 * m0) ^ (t1 * m1)
-    let mix2 = mix1 ^ (t2 * m2)
+    let (mix1, mix2) = q4_ple_hash(tok, p1, p0, eos, m0, m1, m2)
     p0 = p1
     p1 = tok
 
@@ -2128,11 +2147,7 @@ fn (var m: Q4) ple_fill_many(ids: List[Int], slots: List[Int], dst_buf: Int) {
     var sl = m.slots[si]
     let p0 = sl.prev0
     let p1 = sl.prev1
-    let t0 = UInt64(tok)
-    let t1 = UInt64(p1)
-    let t2 = UInt64(if p1 == eos { eos } else { p0 })
-    let mix1 = (t0 * m0) ^ (t1 * m1)
-    let mix2 = mix1 ^ (t2 * m2)
+    let (mix1, mix2) = q4_ple_hash(tok, p1, p0, eos, m0, m1, m2)
     sl.prev0 = p1
     sl.prev1 = tok
     m.slots[si] = sl
@@ -2337,7 +2352,7 @@ fn (var m: Q4) step(id: Int, pos: Int) -> Int {
   }
   m.gpu_us += mg.xg_last_gpu_us()
   m.runs += 1
-  let tok = Int(mg.xg_read_at(m.arg_pick, 0, 4).view[UInt32]()[0])
+  let tok = q4_decode_pick(mg.xg_read_at(m.arg_pick, 0, 4).view[UInt32]()[0], m.vocab)
   if !m.df2.is_empty() {
     var df = m.df2[0]
     let _ = df.commit_taps(m.active_slot, 1, pos)
@@ -2566,7 +2581,7 @@ fn (var m: Q4) prefill_chunk(ids: List[Int], p0: Int) -> Int {
   let _ar = kadd(m.k_argr, [m.arg_part, m.arg_pick], 32, 1, 32, [u(64)])
   if mg.xg_commit() < 0 { return -1 }
   m.b_gpu_us += mg.xg_last_gpu_us()
-  let tok = Int(mg.xg_read_at(m.arg_pick, 0, 4).view[UInt32]()[0])
+  let tok = q4_decode_pick(mg.xg_read_at(m.arg_pick, 0, 4).view[UInt32]()[0], m.vocab)
   if !m.df2.is_empty() {
     var df = m.df2[0]
     let _ = df.commit_taps(m.active_slot, n, p0)
@@ -2860,7 +2875,7 @@ fn (var m: Q4) step_many(ids: List[Int], slots: List[Int], poss: List[Int]) -> L
   let pv = mg.xg_read_at(m.b_picks, 0, n * 4).view[UInt32]()
   var picks: List[Int] = []
   for i in 0..n {
-    picks.push(Int(pv[i]))
+    picks.push(q4_decode_pick(pv[i], m.vocab))
   }
   m.mtp_observe(picks)
   if !m.df2.is_empty() {
