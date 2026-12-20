@@ -5,9 +5,9 @@ The end-to-end pure-[Xo](https://github.com/xo-lang/xo) LLM stack (**zero Python
 ## What’s in this repository
 
 1. **Inference, Training & Fusion Engines (`engine/`)**
-   - **macOS (Apple Silicon) via Metal (`engine/metal/`):** Metal Shading Language kernels built in Xo and compiled on startup; reads 4-bit/8-bit MLX safetensors in place with continuous batched decode (`Q4Slot` + `Q4.step_many`, `418.5 agg tok/s` at `B=8`), native MTP speculative decoding (`1.76×`), opt-in NVFP4 4-bit KV cache (`3.56×` less KV RAM), dynamic LoRA hot-loading, **native LoRA/GRPO/SAPO training (beating Apple's M5 NAX `mlx==0.32.5` by `1.38×` at `T=2048` and `1.04×–1.12×` at `T=512` with `6×–10.5×` smaller dirty RAM footprint)**, and pipelined single-pass 64-byte-aligned GPU LoRA fusion (`bin/metal fuse-lora`: **`19.7s` vs. `58.0s`** for `mlx_lm.fuse`).
+   - **macOS (Apple Silicon) via Metal (`engine/metal/`):** Metal Shading Language kernels built in Xo and compiled on startup; reads 4-bit/8-bit/MXFP4 MLX safetensors in place with continuous batched decode (`Q4Slot` + `Q4.step_many`, `418.5 agg tok/s` at `B=8`), **Mistral 5 Nano (`95B-A7B`) native 3-token MTP (`89.35 tok/s` code / `89.01 tok/s` at 4K — `2.00×` MLX 0.33.0, bit-exact) + `0.5s` load-time spine LoRA folding**, **Qwen 4 (`35B-A3B`) RadixArk DFlash 2 & native MTP (`170–181 tok/s`)**, opt-in NVFP4 4-bit KV cache (`3.56×` less KV RAM), **Gemma 4 vision tower** (`vision-bench`, `vision-ask`, `vision-serve`) + Visor `vm-drive` computer-use loop, dynamic LoRA hot-loading, **native LoRA/GRPO/SAPO training (beating Apple's M5 NAX `mlx==0.32.5` by `1.38×` at `T=2048` and `1.04×–1.12×` at `T=512` with `6×–10.5×` smaller dirty RAM footprint)**, and pipelined single-pass 64-byte-aligned GPU LoRA fusion (`bin/metal fuse-lora`: **`19.7s` vs. `58.0s`** for `mlx_lm.fuse`).
    - **Windows & Linux via Vulkan (`engine/vulkan/`):** zero-SDK Vulkan 1.1+ compute backend (loads `vulkan-1.dll` / `libvulkan.so.1` dynamically) with embedded SPIR-V shaders, DP4A `Q8_1` quantized kernels, FP16 KV cache / Flash Attention 2, GGUF (`Q4_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`) and safetensors loading, and dynamic LoRA hot-loading.
-   - **Shared API Server, Tokenizers & Constrained Decoding (`engine/chat/`, `serve/`):** OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) HTTP server, chat templates, tool-call parsers, sampler plugins, optional LLGuidance grammar constraining, and `serve/proxy/` for `llama.cpp`.
+   - **Shared API Server, Tokenizers & Constrained Decoding (`engine/chat/`, `serve/`):** OpenAI (`/v1/chat/completions`, stateful `/v1/responses`) and Anthropic (`/v1/messages`) HTTP server, pure-Xo BPE & Tekken v15 tokenizers, chat templates, tool-call parsers, sampler plugins, optional LLGuidance grammar constraining, and `serve/proxy/` for `llama.cpp`.
 2. **Evaluation, Rollout Collection & SWE Mining (`train/`)**
    - Pure-Xo benchmark runners (`eval`, `eval-agent`), parallel `G=4` GRPO rollout collector (`collect-grpo`), FAIL-TO-PASS SWE commit miner (`mine-swe`), and verified Xo drill/eval suites (`train/testdata/`).
 3. **Benchmarks & Playbook (`bench/`, `docs/`)**
@@ -26,19 +26,20 @@ The end-to-end pure-[Xo](https://github.com/xo-lang/xo) LLM stack (**zero Python
 
 ## Models
 
-### Metal (`engine/metal/`) — 4-bit MLX safetensors
+### Metal (`engine/metal/`) — 4-bit / MXFP4 MLX safetensors
 
 | Family | Source file |
 |---|---|
-| SmolLM2 | `engine/metal/llama.xo` |
-| Gemma 4 E2B, E4B | `engine/metal/gemma.xo` |
+| Mistral 5 Nano (`95B-A7B`, GDP + NoPE DSA MQA + MXFP4 Latent MoE + 3-token MTP + spine LoRA) | `engine/metal/mistral5.xo`, `m5_mtp.xo`, `m5_lora.xo` |
+| Qwen4-35B-A3B (Gated DeltaNet + QSA + MoE + PLE + MTP + DFlash 2) | `engine/metal/qwen4.xo`, `q4_mtp.xo`, `q4_dflash2.xo` |
+| Gemma 4 E2B, E4B (text + vision tower + `vm-drive`) | `engine/metal/gemma.xo`, `gemma_vision.xo`, `vm_drive.xo` |
 | Gemma 4 26B (mixture of experts) | `engine/metal/moe.xo` |
-| Qwen3 mixture of experts | `engine/metal/qwen.xo` |
 | Qwen3.5 / Qwen3.8 (dense & MoE) | `engine/metal/qwen35.xo` |
-| Qwen4-35B-A3B (Gated DeltaNet + QSA + MoE + PLE) | `engine/metal/qwen4.xo` |
+| Qwen3 mixture of experts | `engine/metal/qwen.xo` |
 | GLM-5.3-Flash | `engine/metal/glm5.xo` |
 | DeepSeek-V4.1-Flash | `engine/metal/ds41.xo` |
 | Inkling 2 Mini | `engine/metal/ink.xo` |
+| SmolLM2 | `engine/metal/llama.xo` |
 
 [engine/README.md](engine/README.md) has each family's checkpoint,
 settings and measured speed.
@@ -64,16 +65,32 @@ sh engine/metal/build.sh
 ./bin/metal kcheck
 ```
 
-Generate from a prompt, or serve a model:
+Generate from a prompt, or serve a model (including Mistral 5 Nano with native 3-token MTP and load-time spine LoRA):
 
 ```sh
 ./bin/metal gen MODEL_DIR "Write a haiku about Metal." 64
 ./bin/metal serve MODEL_DIR 127.0.0.1:8089
+
+# Mistral 5 Nano (95B-A7B) with native 3-token MTP + optional load-time LoRA fold:
+XO_M5_POS=65536 ./bin/metal serve MODEL_DIR 127.0.0.1:8089 fast 1 \
+  --mtp mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  --lora adapter.safetensors
 ```
+
+#### Mistral 5 Nano (`95B-A7B`) Pure-Xo Metal vs. MLX 0.33.0 (Apple M5 Ultra, 100% bit-exact greedy parity)
+
+| Benchmark | MLX 0.33.0 | Pure-Xo `bin/metal` | Speedup |
+|---|---:|---:|---:|
+| **Short-37 prefill** | `2.14 s` | **`0.176 s`** | **`12.2×`** |
+| **4K prefill (`4,096` tok)** | `21.02 s` (`194.9 tok/s`) | **`15.82 s` (`259 tok/s`)** | **`1.33×`** |
+| **Plain B=1 decode (short / 4K)** | `45.4` / `44.6 tok/s` | **`54.5` / `50.6 tok/s`** | **`1.19×` / `1.14×`** |
+| **Native 3-token MTP decode (code / 4K)** | — | **`89.35` / `89.01 tok/s`** | **`1.97×` / `2.00×` vs MLX** |
+| **Load-time spine LoRA (`312` Q8 tensors) + MTP** | — | **`83.1 tok/s`** (`0.47–0.72 s` fold, `0` extra disk) | **`1.83×` vs MLX** |
+| **Peak memory (4K)** | `51.92 GB` | **`50.29 GiB`** | Lower RAM |
 
 ### Windows (PowerShell, Vulkan)
 
-Build the zero-SDK C shims, Vulkan engine, and coding agent:
+Build the zero-SDK C shims and Vulkan engine:
 
 ```powershell
 clang -O2 -Wall -Wextra -Wno-unused-parameter -c engine\chat\xollg.c -o engine\chat\xollg.o
@@ -86,7 +103,6 @@ del engine\vulkan\xovulkan.o
 
 mkdir -Force bin | Out-Null
 Push-Location engine\vulkan; xo build -o ..\..\bin\xo-vulkan.exe .; Pop-Location
-Push-Location agent;         xo build -o ..\bin\xo-agent.exe .;     Pop-Location
 ```
 
 Verify the GPU, run a quick generation or benchmark, and start the server:
@@ -109,7 +125,7 @@ Set `XO_VULKAN_DEVICE` to pick a specific GPU index on multi-GPU systems (discre
 
 Both `metal serve` and `vulkan serve` expose the same HTTP server (`engine/chat/`):
 
-- **OpenAI:** `POST /v1/chat/completions` (streaming, tool calling, `reasoning_content`), `GET /v1/models`
+- **OpenAI:** `POST /v1/chat/completions` and stateful `POST /v1/responses` (streaming, tool calling, `reasoning_content`), `GET /v1/models`
 - **Anthropic:** `POST /v1/messages` and `POST /v1/messages/count_tokens` (streaming, tool use, thinking blocks, prompt KV-cache reuse)
 - **Dynamic LoRA hot-loading:** `POST /v1/lora` with `{"dir": "/path/to/adapter"}` (or `{"dir": ""}` to unload)
 - **Diagnostics:** `GET /stats`
@@ -148,11 +164,10 @@ engages automatically on the first post-thinking token (pass
 `"grammar_in_thinking": true` to constrain inside thinking as well).
 
 When `libllguidance` is loaded, requests with `tools` also automatically get
-zero-overhead scoped tool-call schema constraining on Qwen 3/3.5/3.8 (JSON),
+zero-overhead scoped tool-call schema constraining on Qwen 3/3.5/3.8/4 (JSON),
 Qwen3-Coder (XML), and Gemma 4 (`call:NAME{...}`), activating only inside
 `<tool_call>` / `<|tool_call>` spans (disable with `XO_LLG_TOOLS=0` or
-`"strict_tools": false`, or require strictly with `"strict_tools": true` /
-`xo-agent --strict-tools`).
+`"strict_tools": false`, or require strictly with `"strict_tools": true`).
 
 ## Using with Claude Code and other harnesses
 
@@ -246,7 +261,7 @@ and zero `mlx_lm` required.
 
 1. **Fused custom Metal kernels + single shared scratchpad:** Encodes an entire 40-layer forward, loss, and reverse activation-checkpointed backward pass into one Metal command buffer with SIMD-register Gated DeltaNet, `32×32×32` `simdgroup_float8x8` Q8/LoRA GEMMs, and expert-grouped Q4/Q5 MoE (reading each active expert **1×** per batch instead of `8×–16×`), reusing one layer scratchpad across all 40 layers.
 2. **Chunked masked `lm_head`:** Gathers only supervised tokens (`mask > 0`) before the `[T, 248,320]` output projection and softmax, skipping `70–85%` of wasted prompt-token `lm_head` compute and saving `>3 GB` of GPU RAM at `max_len=2048` (`24.2 GB` peak tree RAM for 35B `T=2048` GRPO).
-3. **Zero-copy single-binary workflow:** Serving (`metal serve`), rollout collection (`train collect-grpo` + `agent bench-swe`), training (`metal train-q4-lora` / `train-q4-grpo`), and GPU LoRA fusion (`metal fuse-lora` supporting Q8/Q5/Q4 affine and BF16/F16/F32 dense weights) share the exact same in-place mmap safetensors layout with no Python glue or venvs.
+3. **Zero-copy single-binary workflow:** Serving (`metal serve`), rollout collection (`train collect-grpo` + [hxo](https://github.com/xo-lang/hxo)), training (`metal train-q4-lora` / `train-q4-grpo`), and GPU LoRA fusion (`metal fuse-lora` supporting Q8/Q5/Q4 affine and BF16/F16/F32 dense weights) share the exact same in-place mmap safetensors layout with no Python glue or venvs.
 
 ### Training & Fusion Commands
 
@@ -265,7 +280,7 @@ and zero `mlx_lm` required.
 # Pure-Xo eval, rollout collection, and SWE mining (`train/`):
 (cd train && xo build -o ../bin/train .)
 ./bin/train eval --base-url http://127.0.0.1:8089/v1 --model qwen4 --xo xo --suite train/testdata/eval_xo_28.jsonl
-./bin/train collect-grpo --base-url http://127.0.0.1:8089/v1 --model qwen4 --agent ./bin/agent --xo xo --out rollouts.jsonl
+./bin/train collect-grpo --base-url http://127.0.0.1:8089/v1 --model qwen4 --xo xo --out rollouts.jsonl
 ```
 
 ## Layout
