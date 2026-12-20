@@ -182,3 +182,95 @@ pub fn mistral5_reply(raw: Str) -> MistralReply {
   }
   MistralReply{thinking: thinking, text: text, calls: calls}
 }
+
+// Render Mistral v15 training spans as `(text, supervised)` pairs for SFT/GRPO
+// assistant-masked cross-entropy with Tekken v15 tokenization.
+// Supports both `effort=none`/`off` (`[THINK][/THINK]` empty-think prefix) and
+// `[THINK]...[/THINK]` reasoning rows, plus tool calls and multi-turn histories.
+pub fn mistral5_train_spans(
+  msgs: List[json.Value],
+  tools: List[json.Value],
+  effort: Str,
+  last_turn_only: Bool,
+) -> List[(Str, Bool)] {
+  var spans: List[(Str, Bool)] = []
+  var hdr = StrBuilder.new()
+  hdr.write(M5_BOS)
+  let ef = effort.trim().to_lower()
+  if ef == "low" || ef == "high" || ef == "max" {
+    hdr.write("${M5_SET_S}{\"reasoning_effort\":\"${ef}\"}${M5_SET_E}")
+  }
+
+  var sys_parts: List[Str] = []
+  var last_asst = -1
+  for (i, m) in msgs.indexed() {
+    let role = str_field(m, "role")
+    if role == "system" {
+      let c = str_field(m, "content")
+      if c != "" { sys_parts.push(c) }
+    } else if role == "assistant" {
+      last_asst = i
+    }
+  }
+  if !sys_parts.is_empty() {
+    hdr.write("${M5_SYS_S}${sys_parts.join("\n\n")}${M5_SYS_E}")
+  }
+  if !tools.is_empty() {
+    hdr.write("${M5_TOOLS_S}${ink_json(json.Value.List(tools), false)}${M5_TOOLS_E}")
+  }
+  spans.push((hdr.freeze(), false))
+
+  let no_think = ef == "none" || ef == "off"
+  for (i, m) in msgs.indexed() {
+    let role = str_field(m, "role")
+    if role == "system" { continue }
+    if role == "user" {
+      spans.push(("${M5_INST_S}${str_field(m, "content")}${M5_INST_E}", false))
+    } else if role == "assistant" {
+      let sup = !last_turn_only || i == last_asst
+      let reasoning = str_field(m, "reasoning_content")
+      let content = str_field(m, "content")
+      var body = StrBuilder.new()
+      if reasoning != "" {
+        body.write("${M5_THINK_S}${reasoning}${M5_THINK_E}")
+      } else if no_think && !content.starts_with(M5_THINK_S) {
+        // Match mistral5_prompt's empty-think prefix for effort=none/off
+        spans.push(("${M5_THINK_S}${M5_THINK_E}", false))
+      }
+      if content != "" {
+        body.write(content)
+      }
+      match m.get("tool_calls") {
+        Some(json.Value.List(tcs)) => {
+          for tc in tcs {
+            let cid = str_field(tc, "id")
+            let f = tc.get("function") ?? tc
+            let name = str_field(f, "name")
+            let args = match f.get("arguments") {
+              Some(json.Value.Str(s)) => s
+              Some(v) => ink_json(v, false)
+              None => "{}"
+            }
+            body.write("${M5_TCALL}${name}")
+            if cid != "" {
+              body.write("${M5_CID}${cid}")
+            }
+            body.write("${M5_ARGS}${args}")
+          }
+        }
+        _ => {}
+      }
+      body.write(M5_EOS)
+      spans.push((body.freeze(), sup))
+    } else if role == "tool" {
+      let cid = str_field(m, "tool_call_id")
+      let content = str_field(m, "content")
+      if cid != "" {
+        spans.push(("${M5_TRES_S}{\"call_id\":${m5_json_str(cid)},\"content\":${m5_json_str(content)}}${M5_TRES_E}", false))
+      } else {
+        spans.push(("${M5_TRES_S}${content}${M5_TRES_E}", false))
+      }
+    }
+  }
+  spans
+}

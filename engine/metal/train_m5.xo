@@ -1,0 +1,1050 @@
+// Native pure-Xo Metal LoRA Trainer for Mistral 5 Nano (NemoChonk-Nano-95B-A7B).
+// Targets the 312 non-routed 8-bit affine text spine linears:
+//   - 32 GDP linear-attention layers: wq, wk, wv, wo_gate, wo (160)
+//   - 8 NoPE DSA MQA attention layers: wq, wk, wv, wo (32)
+//   - 4 dense clamped-relu2 FFN layers: mlp.w1, mlp.w2 (8)
+//   - 28 shortcut Latent MoE layers: mlp.down_proj, mlp.up_proj, mlp.shared_w1, mlp.shared_w2 (112)
+// Keeps the 512 MXFP4 routed experts frozen (with stop_gradient through top-k routing,
+// backpropping through the 10 active frozen MXFP4 experts into down_proj LoRA).
+// Reuses `load_m5`'s in-memory quantized weights with zero duplicate weight copies,
+// BF16 per-layer activation checkpointing, single shared scratchpad, and chunked/masked lm_head.
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+use std/safetensors
+use github.com/xo-lang/llm/engine/chat
+
+const M5_SSM_CHUNK = 32
+
+pub struct M5TrainLayer {
+  pub is_linear: Bool
+  pub ffn_type: Int // 0=none, 1=dense, 2=moe
+  // Mixer LoRAs
+  pub l_wq: LoraParam?
+  pub l_wk: LoraParam?
+  pub l_wv: LoraParam?
+  pub l_wo_gate: LoraParam?
+  pub l_wo: LoraParam?
+  // Dense FFN LoRAs (ffn_type == 1)
+  pub l_dw1: LoraParam?
+  pub l_dw2: LoraParam?
+  // Shortcut Latent MoE spine LoRAs (ffn_type == 2)
+  pub l_down: LoraParam?
+  pub l_up: LoraParam?
+  pub l_sh_w1: LoraParam?
+  pub l_sh_w2: LoraParam?
+}
+
+pub struct M5TrainModel {
+  pub base: M5
+  pub layers: List[M5TrainLayer]
+  pub fks: TrainFwdKernels
+  pub bks: TrainBwdKernels
+  pub qks: TrainQ4Kernels
+  pub mks: TrainM5Kernels
+  pub max_t: Int
+  pub lm_chunk: Int
+  pub wh_cap: Int
+  pub rank: Int
+  pub alpha: Float
+  pub ckpts: List[Int] // BF16 [max_t, S, D] per layer
+  // Single shared scratchpad (reused across all 40 layers)
+  pub s_ids: Int
+  pub s_streams: Int
+  pub s_streams_in: Int
+  pub s_streams_mid: Int
+  pub s_dstreams: Int
+  pub s_dstreams_sc: Int
+  pub s_x: Int
+  pub s_sc: Int
+  pub s_upd: Int
+  pub s_dupd: Int
+  pub s_dx: Int
+  pub s_dsc: Int
+  pub s_dx_tmp: Int
+  // Mixer scratch
+  pub s_q: Int
+  pub s_k: Int
+  pub s_v: Int
+  pub s_qc: Int
+  pub s_kc: Int
+  pub s_vc: Int
+  pub s_gate: Int
+  pub s_decay: Int
+  pub s_beta: Int
+  pub s_o: Int
+  pub s_on: Int
+  pub s_dq: Int
+  pub s_dk: Int
+  pub s_dv: Int
+  pub s_dqc: Int
+  pub s_dkc: Int
+  pub s_dvc: Int
+  pub s_dqn: Int
+  pub s_dkn: Int
+  pub s_dgate: Int
+  pub s_ddecay: Int
+  pub s_dbeta: Int
+  pub s_do: Int
+  pub s_don: Int
+  pub s_ssm_chk: Int
+  pub s_ssm_hist: Int
+  pub s_dsa_lse: Int
+  pub s_conv_st: Int
+  // FFN / MoE scratch
+  pub s_ffn_pre: Int
+  pub s_ffn_act: Int
+  pub s_dffn: Int
+  pub s_sh_pre: Int
+  pub s_sh_act: Int
+  pub s_sho: Int
+  pub s_dsh: Int
+  pub s_rlog: Int
+  pub s_eids: Int
+  pub s_ew: Int
+  pub s_lat: Int
+  pub s_dlat: Int
+  pub s_mh_pre: Int
+  pub s_mh_act: Int
+  pub s_dmh: Int
+  pub s_w2part: Int
+  pub s_ylat: Int
+  pub s_ylatn: Int
+  pub s_dylat: Int
+  pub s_dylatn: Int
+  // LoRA + FP16 NAX TensorOps scratch
+  pub s_lora_h: Int
+  pub s_lora_dh: Int
+  pub s_xh: Int
+  pub s_wh: Int
+  // Chunked/masked lm_head scratch
+  pub s_sup_idx: Int
+  pub s_targets: Int
+  pub s_mask: Int
+  pub s_x_sup: Int
+  pub s_dx_sup: Int
+  pub s_logits: Int
+  pub s_dlogits: Int
+  pub s_losses: Int
+  pub s_gnorm: Int
+  pub owned: List[Int]
+}
+
+fn m5_max2(a: Int, b: Int) -> Int { if a > b { a } else { b } }
+
+/// Returns the canonical list of `(name, d_in, d_out)` for all 312 Mistral 5 Nano
+/// non-routed spine LoRA targets, matching `engine/metal/m5_lora.xo` key names.
+pub fn m5_spine_lora_specs(
+  layers: List[M5Layer],
+  hidden: Int,
+  inter: Int,
+  n_heads: Int,
+  n_kv: Int,
+  head_dim: Int,
+  lin_h: Int,
+  lin_kd: Int,
+  lin_vd: Int,
+  lin_nh: Int,
+  moe_latent: Int,
+  moe_inter: Int,
+) -> List[(Str, Int, Int)] {
+  var specs: List[(Str, Int, Int)] = []
+  let q_dim = lin_h * lin_kd
+  let k_dim = lin_h * lin_nh * lin_kd
+  let v_dim = lin_h * lin_nh * lin_vd
+  let o_dim = lin_h * lin_vd
+  let dsa_q = n_heads * head_dim
+  let dsa_kv = n_kv * head_dim
+  for (li, ly) in layers.indexed() {
+    let p = "layers.${li}"
+    if ly.is_linear {
+      specs.push(("${p}.self_attn.wq", hidden, q_dim))
+      specs.push(("${p}.self_attn.wk", hidden, k_dim))
+      specs.push(("${p}.self_attn.wv", hidden, v_dim))
+      specs.push(("${p}.self_attn.wo_gate", hidden, o_dim))
+      specs.push(("${p}.self_attn.wo", o_dim, hidden))
+    } else {
+      specs.push(("${p}.self_attn.wq", hidden, dsa_q))
+      specs.push(("${p}.self_attn.wk", hidden, dsa_kv))
+      specs.push(("${p}.self_attn.wv", hidden, dsa_kv))
+      specs.push(("${p}.self_attn.wo", dsa_q, hidden))
+    }
+    if ly.ffn_type == 1 {
+      specs.push(("${p}.mlp.w1", hidden, inter))
+      specs.push(("${p}.mlp.w2", inter, hidden))
+    } else if ly.ffn_type == 2 {
+      specs.push(("${p}.mlp.down_proj", hidden, moe_latent))
+      specs.push(("${p}.mlp.up_proj", moe_latent, hidden))
+      specs.push(("${p}.mlp.shared_w1", hidden, moe_inter))
+      specs.push(("${p}.mlp.shared_w2", moe_inter, hidden))
+    }
+  }
+  specs
+}
+
+pub fn wrap_m5_for_training(
+  m: M5,
+  max_t: Int,
+  rank: Int,
+  alpha: Float,
+  lm_chunk_in: Int,
+) -> M5TrainModel ! Str uses ffi {
+  let fks = load_train_fwd_kernels()?
+  let bks = load_train_bwd_kernels()?
+  let qks = load_train_q4_kernels()?
+  let mks = load_train_m5_kernels()?
+
+  let d = m.hidden
+  let s = m.n_streams
+  let q_dim = m5_max2(m.lin_h * m.lin_kd, m.n_heads * m.head_dim)
+  let k_dim = m5_max2(m.lin_h * m.lin_nh * m.lin_kd, m.n_kv * m.head_dim)
+  let v_dim = m5_max2(m.lin_h * m.lin_nh * m.lin_vd, m.n_kv * m.head_dim)
+  let o_dim = m5_max2(m.lin_h * m.lin_vd, m.n_heads * m.head_dim)
+  let lm_chunk = if lm_chunk_in > 0 && lm_chunk_in < max_t { lm_chunk_in } else { max_t }
+
+  // Allocate 312 spine LoRAs
+  var layers: List[M5TrainLayer] = []
+  var all_lps: List[LoraParam] = []
+  var seed = 1001
+  for (li, ly) in m.layers.indexed() {
+    let p = "layers.${li}"
+    var l_wq: LoraParam? = None
+    var l_wk: LoraParam? = None
+    var l_wv: LoraParam? = None
+    var l_wo_gate: LoraParam? = None
+    var l_wo: LoraParam? = None
+    var l_dw1: LoraParam? = None
+    var l_dw2: LoraParam? = None
+    var l_down: LoraParam? = None
+    var l_up: LoraParam? = None
+    var l_sh_w1: LoraParam? = None
+    var l_sh_w2: LoraParam? = None
+
+    if ly.is_linear {
+      l_wq = Some(tr_new_lora(all_lps, "${p}.self_attn.wq", d, m.lin_h * m.lin_kd, rank, alpha, seed)?); seed += 7
+      l_wk = Some(tr_new_lora(all_lps, "${p}.self_attn.wk", d, m.lin_h * m.lin_nh * m.lin_kd, rank, alpha, seed)?); seed += 7
+      l_wv = Some(tr_new_lora(all_lps, "${p}.self_attn.wv", d, m.lin_h * m.lin_nh * m.lin_vd, rank, alpha, seed)?); seed += 7
+      l_wo_gate = Some(tr_new_lora(all_lps, "${p}.self_attn.wo_gate", d, m.lin_h * m.lin_vd, rank, alpha, seed)?); seed += 7
+      l_wo = Some(tr_new_lora(all_lps, "${p}.self_attn.wo", m.lin_h * m.lin_vd, d, rank, alpha, seed)?); seed += 7
+    } else {
+      l_wq = Some(tr_new_lora(all_lps, "${p}.self_attn.wq", d, m.n_heads * m.head_dim, rank, alpha, seed)?); seed += 7
+      l_wk = Some(tr_new_lora(all_lps, "${p}.self_attn.wk", d, m.n_kv * m.head_dim, rank, alpha, seed)?); seed += 7
+      l_wv = Some(tr_new_lora(all_lps, "${p}.self_attn.wv", d, m.n_kv * m.head_dim, rank, alpha, seed)?); seed += 7
+      l_wo = Some(tr_new_lora(all_lps, "${p}.self_attn.wo", m.n_heads * m.head_dim, d, rank, alpha, seed)?); seed += 7
+    }
+    if ly.ffn_type == 1 {
+      l_dw1 = Some(tr_new_lora(all_lps, "${p}.mlp.w1", d, m.inter, rank, alpha, seed)?); seed += 7
+      l_dw2 = Some(tr_new_lora(all_lps, "${p}.mlp.w2", m.inter, d, rank, alpha, seed)?); seed += 7
+    } else if ly.ffn_type == 2 {
+      l_down = Some(tr_new_lora(all_lps, "${p}.mlp.down_proj", d, m.moe_latent, rank, alpha, seed)?); seed += 7
+      l_up = Some(tr_new_lora(all_lps, "${p}.mlp.up_proj", m.moe_latent, d, rank, alpha, seed)?); seed += 7
+      l_sh_w1 = Some(tr_new_lora(all_lps, "${p}.mlp.shared_w1", d, m.moe_inter, rank, alpha, seed)?); seed += 7
+      l_sh_w2 = Some(tr_new_lora(all_lps, "${p}.mlp.shared_w2", m.moe_inter, d, rank, alpha, seed)?); seed += 7
+    }
+    layers.push(M5TrainLayer{
+      is_linear: ly.is_linear,
+      ffn_type: ly.ffn_type,
+      l_wq: l_wq, l_wk: l_wk, l_wv: l_wv, l_wo_gate: l_wo_gate, l_wo: l_wo,
+      l_dw1: l_dw1, l_dw2: l_dw2,
+      l_down: l_down, l_up: l_up, l_sh_w1: l_sh_w1, l_sh_w2: l_sh_w2,
+    })
+  }
+
+  var owned: List[Int] = []
+  var ckpts: List[Int] = []
+  for _ in 0..m.layers.len() {
+    ckpts.push(tr_alloc_bf16(owned, max_t * s * d)?)
+  }
+
+  let s_ids = tr_alloc_f32(owned, max_t)?
+  let s_streams = tr_alloc_f32(owned, max_t * s * d)?
+  let s_streams_in = tr_alloc_f32(owned, max_t * s * d)?
+  let s_streams_mid = tr_alloc_f32(owned, max_t * s * d)?
+  let s_dstreams = tr_alloc_f32(owned, max_t * s * d)?
+  let s_dstreams_sc = tr_alloc_f32(owned, max_t * s * d)?
+  let s_x = tr_alloc_f32(owned, max_t * d)?
+  let s_sc = tr_alloc_f32(owned, max_t * d)?
+  let s_upd = tr_alloc_f32(owned, max_t * d)?
+  let s_dupd = tr_alloc_f32(owned, max_t * d)?
+  let s_dx = tr_alloc_f32(owned, max_t * d)?
+  let s_dsc = tr_alloc_f32(owned, max_t * d)?
+  let max_d_tmp = m5_max2(d, m5_max2(m.inter, m5_max2(o_dim, m5_max2(k_dim, m.moe_inter))))
+  let s_dx_tmp = tr_alloc_f32(owned, max_t * max_d_tmp)?
+
+  let s_q = tr_alloc_f32(owned, max_t * q_dim)?
+  let s_k = tr_alloc_f32(owned, max_t * k_dim)?
+  let s_v = tr_alloc_f32(owned, max_t * v_dim)?
+  let s_qc = tr_alloc_f32(owned, max_t * q_dim)?
+  let s_kc = tr_alloc_f32(owned, max_t * k_dim)?
+  let s_vc = tr_alloc_f32(owned, max_t * v_dim)?
+  let s_gate = tr_alloc_f32(owned, max_t * o_dim)?
+  let s_decay = tr_alloc_f32(owned, max_t * m.lin_h)?
+  let s_beta = tr_alloc_f32(owned, max_t * m.lin_h * m.lin_nh)?
+  let s_o = tr_alloc_f32(owned, max_t * o_dim)?
+  let s_on = tr_alloc_f32(owned, max_t * o_dim)?
+  let s_dq = tr_alloc_f32(owned, max_t * q_dim)?
+  let s_dk = tr_alloc_f32(owned, max_t * k_dim)?
+  let s_dv = tr_alloc_f32(owned, max_t * v_dim)?
+  let s_dqc = tr_alloc_f32(owned, max_t * q_dim)?
+  let s_dkc = tr_alloc_f32(owned, max_t * k_dim)?
+  let s_dvc = tr_alloc_f32(owned, max_t * v_dim)?
+  let s_dqn = tr_alloc_f32(owned, max_t * q_dim)?
+  let s_dkn = tr_alloc_f32(owned, max_t * k_dim)?
+  let s_dgate = tr_alloc_f32(owned, max_t * o_dim)?
+  let s_ddecay = tr_alloc_f32(owned, max_t * m.lin_h)?
+  let s_dbeta = tr_alloc_f32(owned, max_t * m.lin_h * m.lin_nh)?
+  let s_do = tr_alloc_f32(owned, max_t * o_dim)?
+  let s_don = tr_alloc_f32(owned, max_t * o_dim)?
+
+  let n_ssm_chunks = (max_t + M5_SSM_CHUNK - 1) / M5_SSM_CHUNK
+  let ssm_state_n = m.lin_h * m.lin_vd * m.lin_kd
+  let s_ssm_chk = tr_alloc_f32(owned, n_ssm_chunks * ssm_state_n)?
+  let s_ssm_hist = tr_alloc_f32(owned, M5_SSM_CHUNK * ssm_state_n)?
+  let s_dsa_lse = tr_alloc_f32(owned, max_t * m.n_heads)?
+  let max_conv_c = m5_max2(q_dim, m5_max2(k_dim, v_dim))
+  let s_conv_st = tr_alloc_f32(owned, (m.lin_conv_k - 1) * max_conv_c)?
+
+  let s_ffn_pre = tr_alloc_f32(owned, max_t * m.inter)?
+  let s_ffn_act = tr_alloc_f32(owned, max_t * m.inter)?
+  let s_dffn = tr_alloc_f32(owned, max_t * m.inter)?
+  let s_sh_pre = tr_alloc_f32(owned, max_t * m.moe_inter)?
+  let s_sh_act = tr_alloc_f32(owned, max_t * m.moe_inter)?
+  let s_sho = tr_alloc_f32(owned, max_t * d)?
+  let s_dsh = tr_alloc_f32(owned, max_t * m.moe_inter)?
+  let s_rlog = tr_alloc_f32(owned, max_t * m.n_experts)?
+  let s_eids = tr_alloc_f32(owned, max_t * m.top_k)?
+  let s_ew = tr_alloc_f32(owned, max_t * m.top_k)?
+  let s_lat = tr_alloc_f32(owned, max_t * m.moe_latent)?
+  let s_dlat = tr_alloc_f32(owned, max_t * m.moe_latent)?
+  let s_mh_pre = tr_alloc_f32(owned, max_t * m.top_k * m.moe_inter)?
+  let s_mh_act = tr_alloc_f32(owned, max_t * m.top_k * m.moe_inter)?
+  let s_dmh = tr_alloc_f32(owned, max_t * m.top_k * m.moe_inter)?
+  let s_w2part = tr_alloc_f32(owned, max_t * m.top_k * m.moe_latent)?
+  let s_ylat = tr_alloc_f32(owned, max_t * m.moe_latent)?
+  let s_ylatn = tr_alloc_f32(owned, max_t * m.moe_latent)?
+  let s_dylat = tr_alloc_f32(owned, max_t * m.moe_latent)?
+  let s_dylatn = tr_alloc_f32(owned, max_t * m.moe_latent)?
+
+  let s_lora_h = tr_alloc_f32(owned, max_t * rank)?
+  let s_lora_dh = tr_alloc_f32(owned, max_t * rank)?
+  let max_xh_dim = m5_max2(d, m5_max2(m.inter, m5_max2(k_dim, m5_max2(o_dim, m.moe_inter))))
+  let s_xh = tr_alloc_bf16(owned, max_t * max_xh_dim)?
+  let wh_cap = m5_max2(m.inter * d, m5_max2(k_dim * d, m5_max2(v_dim * d, m.moe_inter * d)))
+  let s_wh = tr_alloc_bf16(owned, wh_cap)?
+
+  let s_sup_idx = tr_alloc_f32(owned, lm_chunk)?
+  let s_targets = tr_alloc_f32(owned, lm_chunk)?
+  let s_mask = tr_alloc_f32(owned, lm_chunk)?
+  let s_x_sup = tr_alloc_f32(owned, lm_chunk * d)?
+  let s_dx_sup = tr_alloc_f32(owned, lm_chunk * d)?
+  let s_logits = tr_alloc_f32(owned, lm_chunk * m.vocab)?
+  let s_dlogits = tr_alloc_f32(owned, lm_chunk * m.vocab)?
+  let s_losses = tr_alloc_f32(owned, lm_chunk)?
+  let s_gnorm = tr_alloc_f32(owned, 1)?
+
+  Ok(M5TrainModel{
+    base: m, layers: layers, fks: fks, bks: bks, qks: qks, mks: mks,
+    max_t: max_t, lm_chunk: lm_chunk, wh_cap: wh_cap, rank: rank, alpha: alpha,
+    ckpts: ckpts,
+    s_ids: s_ids, s_streams: s_streams, s_streams_in: s_streams_in, s_streams_mid: s_streams_mid,
+    s_dstreams: s_dstreams, s_dstreams_sc: s_dstreams_sc,
+    s_x: s_x, s_sc: s_sc, s_upd: s_upd, s_dupd: s_dupd, s_dx: s_dx, s_dsc: s_dsc, s_dx_tmp: s_dx_tmp,
+    s_q: s_q, s_k: s_k, s_v: s_v, s_qc: s_qc, s_kc: s_kc, s_vc: s_vc,
+    s_gate: s_gate, s_decay: s_decay, s_beta: s_beta, s_o: s_o, s_on: s_on,
+    s_dq: s_dq, s_dk: s_dk, s_dv: s_dv, s_dqc: s_dqc, s_dkc: s_dkc, s_dvc: s_dvc,
+    s_dqn: s_dqn, s_dkn: s_dkn, s_dgate: s_dgate, s_ddecay: s_ddecay, s_dbeta: s_dbeta,
+    s_do: s_do, s_don: s_don, s_ssm_chk: s_ssm_chk, s_ssm_hist: s_ssm_hist,
+    s_dsa_lse: s_dsa_lse, s_conv_st: s_conv_st,
+    s_ffn_pre: s_ffn_pre, s_ffn_act: s_ffn_act, s_dffn: s_dffn,
+    s_sh_pre: s_sh_pre, s_sh_act: s_sh_act, s_sho: s_sho, s_dsh: s_dsh,
+    s_rlog: s_rlog, s_eids: s_eids, s_ew: s_ew, s_lat: s_lat, s_dlat: s_dlat,
+    s_mh_pre: s_mh_pre, s_mh_act: s_mh_act, s_dmh: s_dmh, s_w2part: s_w2part,
+    s_ylat: s_ylat, s_ylatn: s_ylatn, s_dylat: s_dylat, s_dylatn: s_dylatn,
+    s_lora_h: s_lora_h, s_lora_dh: s_lora_dh, s_xh: s_xh, s_wh: s_wh,
+    s_sup_idx: s_sup_idx, s_targets: s_targets, s_mask: s_mask,
+    s_x_sup: s_x_sup, s_dx_sup: s_dx_sup, s_logits: s_logits, s_dlogits: s_dlogits,
+    s_losses: s_losses, s_gnorm: s_gnorm, owned: owned,
+  })
+}
+
+pub fn (tm: M5TrainModel) all_loras() -> List[LoraParam] {
+  var out: List[LoraParam] = []
+  for ly in tm.layers {
+    push_opt_lora(out, ly.l_wq)
+    push_opt_lora(out, ly.l_wk)
+    push_opt_lora(out, ly.l_wv)
+    push_opt_lora(out, ly.l_wo_gate)
+    push_opt_lora(out, ly.l_wo)
+    push_opt_lora(out, ly.l_dw1)
+    push_opt_lora(out, ly.l_dw2)
+    push_opt_lora(out, ly.l_down)
+    push_opt_lora(out, ly.l_up)
+    push_opt_lora(out, ly.l_sh_w1)
+    push_opt_lora(out, ly.l_sh_w2)
+  }
+  out
+}
+
+pub fn (tm: M5TrainModel) free() uses ffi {
+  for lp in tm.all_loras() { tr_free_lora_param(lp) }
+  tr_free_handles(tm.owned)
+}
+
+pub fn (tm: M5TrainModel) zero_grads() uses ffi {
+  mg.xg_begin()
+  for lp in tm.all_loras() {
+    dispatch_vec_zero(tm.qks, lp.da, lp.rank * lp.d_in)
+    dispatch_vec_zero(tm.qks, lp.db, lp.d_out * lp.rank)
+  }
+  let _ = mg.xg_commit()
+}
+
+fn (tm: M5TrainModel) lin8_lora_fwd(q: M5Q8, lp: LoraParam?, x: Int, out: Int, t_len: Int, d_out: Int, d_in: Int) uses ffi {
+  m5_train_lin8_fwd(tm.base, q, x, out, tm.s_xh, tm.s_wh, tm.wh_cap, t_len, d_out, d_in)
+  q4_opt_lora_fwd(tm.fks, tm.bks, x, lp, tm.s_lora_h, out, t_len)
+}
+
+fn (tm: M5TrainModel) lin8_lora_bwd(q: M5Q8, lp: LoraParam?, x: Int, dy: Int, dx: Int, t_len: Int, d_out: Int, d_in: Int, accum: Bool) uses ffi {
+  m5_train_lin8_bwd_dx(tm.base, tm.mks, q, dy, dx, tm.s_dx_tmp, tm.s_xh, tm.s_wh, tm.wh_cap, t_len, d_out, d_in, accum)
+  q4_opt_lora_bwd(tm.bks, x, dy, lp, tm.s_lora_h, tm.s_lora_dh, dx, t_len)
+}
+
+/// Forward pass of a single Mistral 5 Nano layer `li` from `streams_in` -> `streams_out` (in-place allowed when `save_mid == false`).
+/// When `save_mid == true`, preserves `streams_in` and writes post-mixer streams into `tm.s_streams_mid` for backward.
+fn (tm: M5TrainModel) encode_layer_fwd(li: Int, streams_in: Int, streams_out: Int, t_len: Int, save_mid: Bool) uses ffi {
+  let m = tm.base
+  let ly = m.layers[li]
+  let tly = tm.layers[li]
+  let d = m.hidden
+  let s = m.n_streams
+  let eps = fbits(m.eps)
+  let mf = fbits(m.max_forget)
+  let q_dim = m.lin_h * m.lin_kd
+  let k_dim = m.lin_h * m.lin_nh * m.lin_kd
+  let v_dim = m.lin_h * m.lin_nh * m.lin_vd
+  let o_dim = m.lin_h * m.lin_vd
+  let dsa_q = m.n_heads * m.head_dim
+  let dsa_kv = m.n_kv * m.head_dim
+
+  // 1. WideResidual read + input layernorm
+  let _rn = kadd(m.k_wread, [streams_in, ly.attn_read_logit, ly.input_ln_w, tm.s_x], 128, t_len, 128, [u(d), u(s), eps])
+  if ly.ffn_type == 2 {
+    let _sc = kadd(m.k_wread, [streams_in, ly.sc_read_logit, ly.sc_norm_w, tm.s_sc], 128, t_len, 128, [u(d), u(s), eps])
+  }
+
+  // 2. Mixer (GDP linear attention or NoPE DSA MQA)
+  if ly.is_linear {
+    tm.lin8_lora_fwd(ly.wq, tly.l_wq, tm.s_x, tm.s_q, t_len, q_dim, d)
+    tm.lin8_lora_fwd(ly.wk, tly.l_wk, tm.s_x, tm.s_k, t_len, k_dim, d)
+    tm.lin8_lora_fwd(ly.wv, tly.l_wv, tm.s_x, tm.s_v, t_len, v_dim, d)
+    tm.lin8_lora_fwd(ly.wo_gate, tly.l_wo_gate, tm.s_x, tm.s_gate, t_len, o_dim, d)
+    let _wd = kadd(m.k_bflin, [ly.w_decay, tm.s_x, tm.s_decay], 128, t_len * ((m.lin_h + 3) / 4), 128, [u(d), u(m.lin_h), u(t_len)])
+    let _wb = kadd(m.k_bflin, [ly.w_beta, tm.s_x, tm.s_beta], 128, t_len * ((m.lin_h * m.lin_nh + 3) / 4), 128, [u(d), u(m.lin_h * m.lin_nh), u(t_len)])
+    // Zero conv state before each causal conv1d
+    dispatch_vec_zero(tm.qks, tm.s_conv_st, (m.lin_conv_k - 1) * q_dim)
+    run_plain(m.k_gdp_conv, [tm.s_q, tm.s_conv_st, ly.q_conv_w, tm.s_qc], q_dim, [u(q_dim), u(t_len)])
+    dispatch_vec_zero(tm.qks, tm.s_conv_st, (m.lin_conv_k - 1) * k_dim)
+    run_plain(m.k_gdp_conv, [tm.s_k, tm.s_conv_st, ly.k_conv_w, tm.s_kc], k_dim, [u(k_dim), u(t_len)])
+    dispatch_vec_zero(tm.qks, tm.s_conv_st, (m.lin_conv_k - 1) * v_dim)
+    run_plain(m.k_gdp_conv, [tm.s_v, tm.s_conv_st, ly.v_conv_w, tm.s_vc], v_dim, [u(v_dim), u(t_len)])
+    dispatch_m5_gdp_ssm_fwd(tm.mks, tm.s_qc, tm.s_kc, tm.s_vc, tm.s_decay, tm.s_beta, ly.a_log, ly.dt_bias, tm.s_ssm_chk, tm.s_o, m.lin_h, m.lin_kd, m.lin_vd, m.lin_nh, t_len, m.has_decay_lb, m.decay_lb, M5_SSM_CHUNK)
+    let _gn = kadd(m.k_gnorm, [tm.s_o, tm.s_gate, ly.o_norm_w, tm.s_on], 32, t_len * m.lin_h, 32, [u(m.lin_h), u(m.lin_vd), eps])
+    tm.lin8_lora_fwd(ly.wo, tly.l_wo, tm.s_on, tm.s_upd, t_len, d, o_dim)
+  } else {
+    tm.lin8_lora_fwd(ly.dq, tly.l_wq, tm.s_x, tm.s_q, t_len, dsa_q, d)
+    tm.lin8_lora_fwd(ly.dk, tly.l_wk, tm.s_x, tm.s_k, t_len, dsa_kv, d)
+    tm.lin8_lora_fwd(ly.dv, tly.l_wv, tm.s_x, tm.s_v, t_len, dsa_kv, d)
+    dispatch_m5_dsa_fwd(tm.mks, tm.s_q, tm.s_k, tm.s_v, tm.s_o, tm.s_dsa_lse, t_len, m.n_heads, m.head_dim)
+    tm.lin8_lora_fwd(ly.do, tly.l_wo, tm.s_o, tm.s_upd, t_len, d, dsa_q)
+  }
+
+  let mid_buf = if save_mid { tm.s_streams_mid } else { streams_out }
+  if mid_buf != streams_in {
+    let n4 = (t_len * s * d) / 4
+    run_plain(m.k_copy_f4, [mid_buf, streams_in], n4, [u(n4), u(0)])
+  }
+  run_plain(m.k_wwrite, [mid_buf, tm.s_upd, ly.attn_write_logit, ly.attn_ret_logit], t_len * d, [u(d), u(s), u(t_len), mf])
+
+  // 3. FFN (none, dense, or shortcut Latent MoE)
+  if ly.ffn_type == 1 {
+    let _fn = kadd(m.k_wread, [mid_buf, ly.ffn_read_logit, ly.post_ln_w, tm.s_x], 128, t_len, 128, [u(d), u(s), eps])
+    tm.lin8_lora_fwd(ly.dw1, tly.l_dw1, tm.s_x, tm.s_ffn_pre, t_len, m.inter, d)
+    let fn4 = (t_len * m.inter) / 4
+    run_plain(m.k_copy_f4, [tm.s_ffn_act, tm.s_ffn_pre], fn4, [u(fn4), u(0)])
+    run_plain(m.k_crelu2, [tm.s_ffn_act], t_len * m.inter, [u(t_len * m.inter), fbits(m.clamp_scale)])
+    tm.lin8_lora_fwd(ly.dw2, tly.l_dw2, tm.s_ffn_act, tm.s_upd, t_len, d, m.inter)
+    if streams_out != mid_buf {
+      let n4 = (t_len * s * d) / 4
+      run_plain(m.k_copy_f4, [streams_out, mid_buf], n4, [u(n4), u(0)])
+    }
+    run_plain(m.k_wwrite, [streams_out, tm.s_upd, ly.ffn_write_logit, ly.ffn_ret_logit], t_len * d, [u(d), u(s), u(t_len), mf])
+  } else if ly.ffn_type == 2 {
+    let _fn = kadd(m.k_wread, [mid_buf, ly.ffn_read_logit, ly.post_ln_w, tm.s_x], 128, t_len, 128, [u(d), u(s), eps])
+    // Shared expert
+    tm.lin8_lora_fwd(ly.sh_w1, tly.l_sh_w1, tm.s_x, tm.s_sh_pre, t_len, m.moe_inter, d)
+    let sn4 = (t_len * m.moe_inter) / 4
+    run_plain(m.k_copy_f4, [tm.s_sh_act, tm.s_sh_pre], sn4, [u(sn4), u(0)])
+    run_plain(m.k_crelu2, [tm.s_sh_act], t_len * m.moe_inter, [u(t_len * m.moe_inter), fbits(m.clamp_scale)])
+    tm.lin8_lora_fwd(ly.sh_w2, tly.l_sh_w2, tm.s_sh_act, tm.s_sho, t_len, d, m.moe_inter)
+    // Frozen router on pre-mixer x_sc (stop_gradient on eids/ew)
+    let _rg = kadd(m.k_bflin, [ly.gate_w, tm.s_sc, tm.s_rlog], 128, t_len * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(t_len)])
+    let _rk = kadd(m.k_router, [tm.s_rlog, ly.router_bias, tm.s_eids, tm.s_ew], 32, t_len, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale)])
+    // Latent down -> frozen MXFP4 experts -> weighted sum -> RMSNorm -> up_proj -> + shared
+    tm.lin8_lora_fwd(ly.down_proj, tly.l_down, tm.s_sc, tm.s_lat, t_len, m.moe_latent, d)
+    dispatch_m5_moe_w1_pre(tm.mks, ly.exp_w1.w, ly.exp_w1.s, tm.s_lat, tm.s_eids, tm.s_mh_pre, tm.s_mh_act, t_len, m.moe_latent, m.moe_inter, m.top_k, m.clamp_scale)
+    let _mw2p = kadd(m.k_moe_w2_part, [ly.exp_w2.w, ly.exp_w2.s, tm.s_mh_act, tm.s_eids, tm.s_w2part], 128, (t_len * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+    run_plain(m.k_moe_w2_sum, [tm.s_w2part, tm.s_ew, tm.s_ylat], t_len * m.moe_latent, [u(m.moe_latent), u(m.top_k), u(t_len)])
+    let _rn2 = kadd(m.k_rms, [tm.s_ylat, ly.routed_norm_w, tm.s_ylatn], 128, t_len, 128, [u(m.moe_latent), eps])
+    tm.lin8_lora_fwd(ly.up_proj, tly.l_up, tm.s_ylatn, tm.s_upd, t_len, d, m.moe_latent)
+    run_plain(m.k_add, [tm.s_upd, tm.s_sho], t_len * d, [u(t_len * d)])
+    if streams_out != mid_buf {
+      let n4 = (t_len * s * d) / 4
+      run_plain(m.k_copy_f4, [streams_out, mid_buf], n4, [u(n4), u(0)])
+    }
+    run_plain(m.k_wwrite, [streams_out, tm.s_upd, ly.ffn_write_logit, ly.ffn_ret_logit], t_len * d, [u(d), u(s), u(t_len), mf])
+  } else if streams_out != mid_buf {
+    let n4 = (t_len * s * d) / 4
+    run_plain(m.k_copy_f4, [streams_out, mid_buf], n4, [u(n4), u(0)])
+  }
+}
+
+fn (tm: M5TrainModel) encode_body_fwd(t_len: Int, save_ckpts: Bool) uses ffi {
+  let m = tm.base
+  let d = m.hidden
+  let s = m.n_streams
+  run_plain(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, tm.s_ids, tm.s_streams], t_len * d, [u(d), u(t_len), u(s)])
+  for li in 0..m.layers.len() {
+    if save_ckpts {
+      dispatch_f32_to_bf16(tm.qks, tm.s_streams, tm.ckpts[li], t_len * s * d)
+    }
+    tm.encode_layer_fwd(li, tm.s_streams, tm.s_streams, t_len, false)
+  }
+  // Final WideResidual readout + norm_w -> tm.s_x
+  let _ro = kadd(m.k_wread, [tm.s_streams, m.wide_readout_logit, m.norm_w, tm.s_x], 128, t_len, 128, [u(d), u(s), fbits(m.eps)])
+}
+
+fn (tm: M5TrainModel) encode_body_bwd(t_len: Int) uses ffi {
+  let m = tm.base
+  let d = m.hidden
+  let s = m.n_streams
+  let q_dim = m.lin_h * m.lin_kd
+  let k_dim = m.lin_h * m.lin_nh * m.lin_kd
+  let v_dim = m.lin_h * m.lin_nh * m.lin_vd
+  let o_dim = m.lin_h * m.lin_vd
+  let dsa_q = m.n_heads * m.head_dim
+  let dsa_kv = m.n_kv * m.head_dim
+
+  // Final readout backward: tm.s_dx -> tm.s_dstreams (accum=false)
+  dispatch_m5_wide_read_bwd(tm.mks, tm.s_streams, m.wide_readout_logit, m.norm_w, tm.s_dx, tm.s_dstreams, t_len, d, s, m.eps, false)
+
+  var li = m.layers.len() - 1
+  while li >= 0 {
+    let ly = m.layers[li]
+    let tly = tm.layers[li]
+    // 1. Restore layer input streams from BF16 checkpoint & recompute layer forward (saving s_streams_mid)
+    dispatch_bf16_to_f32(tm.qks, tm.ckpts[li], tm.s_streams_in, t_len * s * d)
+    tm.encode_layer_fwd(li, tm.s_streams_in, tm.s_streams, t_len, true)
+
+    // 2. FFN backward (updates tm.s_dstreams to dstreams_mid; for MoE also writes shortcut dstreams_in -> tm.s_dstreams_sc)
+    var has_sc_grad = false
+    if ly.ffn_type == 1 {
+      dispatch_m5_wide_write_bwd(tm.mks, tm.s_dstreams, tm.s_dupd, ly.ffn_write_logit, ly.ffn_ret_logit, t_len, d, s, m.max_forget)
+      tm.lin8_lora_bwd(ly.dw2, tly.l_dw2, tm.s_ffn_act, tm.s_dupd, tm.s_dffn, t_len, d, m.inter, false)
+      dispatch_m5_crelu2_bwd(tm.mks, tm.s_ffn_pre, tm.s_dffn, tm.s_dffn, t_len * m.inter, m.clamp_scale)
+      tm.lin8_lora_bwd(ly.dw1, tly.l_dw1, tm.s_x, tm.s_dffn, tm.s_dx, t_len, m.inter, d, false)
+      dispatch_m5_wide_read_bwd(tm.mks, tm.s_streams_mid, ly.ffn_read_logit, ly.post_ln_w, tm.s_dx, tm.s_dstreams, t_len, d, s, m.eps, true)
+    } else if ly.ffn_type == 2 {
+      dispatch_m5_wide_write_bwd(tm.mks, tm.s_dstreams, tm.s_dupd, ly.ffn_write_logit, ly.ffn_ret_logit, t_len, d, s, m.max_forget)
+      // 2a. Shared expert backward -> tm.s_dx -> accum into tm.s_dstreams (post-mixer)
+      tm.lin8_lora_bwd(ly.sh_w2, tly.l_sh_w2, tm.s_sh_act, tm.s_dupd, tm.s_dsh, t_len, d, m.moe_inter, false)
+      dispatch_m5_crelu2_bwd(tm.mks, tm.s_sh_pre, tm.s_dsh, tm.s_dsh, t_len * m.moe_inter, m.clamp_scale)
+      tm.lin8_lora_bwd(ly.sh_w1, tly.l_sh_w1, tm.s_x, tm.s_dsh, tm.s_dx, t_len, m.moe_inter, d, false)
+      dispatch_m5_wide_read_bwd(tm.mks, tm.s_streams_mid, ly.ffn_read_logit, ly.post_ln_w, tm.s_dx, tm.s_dstreams, t_len, d, s, m.eps, true)
+      // 2b. Routed Latent MoE backward (stop_gradient on router eids/ew) -> tm.s_dsc -> tm.s_dstreams_sc (pre-mixer!)
+      tm.lin8_lora_bwd(ly.up_proj, tly.l_up, tm.s_ylatn, tm.s_dupd, tm.s_dylatn, t_len, d, m.moe_latent, false)
+      dispatch_m5_rms_bf16_bwd(tm.mks, tm.s_ylat, ly.routed_norm_w, tm.s_dylatn, tm.s_dylat, t_len, m.moe_latent, m.eps)
+      dispatch_m5_moe_w2_bwd(tm.mks, ly.exp_w2.w, ly.exp_w2.s, tm.s_dylat, tm.s_eids, tm.s_ew, tm.s_mh_pre, tm.s_dmh, t_len, m.moe_inter, m.moe_latent, m.top_k, m.clamp_scale)
+      dispatch_m5_moe_w1_bwd(tm.mks, ly.exp_w1.w, ly.exp_w1.s, tm.s_dmh, tm.s_eids, tm.s_dlat, t_len, m.moe_latent, m.moe_inter, m.top_k)
+      tm.lin8_lora_bwd(ly.down_proj, tly.l_down, tm.s_sc, tm.s_dlat, tm.s_dsc, t_len, m.moe_latent, d, false)
+      dispatch_m5_wide_read_bwd(tm.mks, tm.s_streams_in, ly.sc_read_logit, ly.sc_norm_w, tm.s_dsc, tm.s_dstreams_sc, t_len, d, s, m.eps, false)
+      has_sc_grad = true
+    }
+
+    // 3. Recompute pre-mixer input `tm.s_x` if FFN overwrote it
+    if ly.ffn_type != 0 {
+      let _rn = kadd(m.k_wread, [tm.s_streams_in, ly.attn_read_logit, ly.input_ln_w, tm.s_x], 128, t_len, 128, [u(d), u(s), fbits(m.eps)])
+    }
+
+    // 4. Mixer backward (updates tm.s_dstreams to dstreams_in)
+    dispatch_m5_wide_write_bwd(tm.mks, tm.s_dstreams, tm.s_dupd, ly.attn_write_logit, ly.attn_ret_logit, t_len, d, s, m.max_forget)
+    if ly.is_linear {
+      tm.lin8_lora_bwd(ly.wo, tly.l_wo, tm.s_on, tm.s_dupd, tm.s_don, t_len, d, o_dim, false)
+      dispatch_m5_gnorm_bwd(tm.mks, tm.s_o, tm.s_gate, ly.o_norm_w, tm.s_don, tm.s_do, tm.s_dgate, t_len, m.lin_h, m.lin_vd, m.eps)
+      dispatch_vec_zero_4(tm.qks, tm.s_dqn, t_len * q_dim, tm.s_dkn, t_len * k_dim, tm.s_ddecay, t_len * m.lin_h, tm.s_dbeta, t_len * m.lin_h * m.lin_nh)
+      dispatch_m5_gdp_ssm_bwd(tm.mks, tm.s_qc, tm.s_kc, tm.s_vc, tm.s_decay, tm.s_beta, ly.a_log, ly.dt_bias, tm.s_ssm_chk, tm.s_ssm_hist, tm.s_do, tm.s_dqn, tm.s_dkn, tm.s_dvc, tm.s_ddecay, tm.s_dbeta, m.lin_h, m.lin_kd, m.lin_vd, m.lin_nh, t_len, m.has_decay_lb, m.decay_lb, M5_SSM_CHUNK)
+      dispatch_m5_l2norm_bwd(tm.mks, tm.s_qc, tm.s_dqn, tm.s_dqc, t_len * m.lin_h, m.lin_kd)
+      dispatch_m5_l2norm_bwd(tm.mks, tm.s_kc, tm.s_dkn, tm.s_dkc, t_len * m.lin_h * m.lin_nh, m.lin_kd)
+      dispatch_m5_gdp_conv_bwd(tm.mks, tm.s_q, ly.q_conv_w, tm.s_dqc, tm.s_dq, q_dim, t_len)
+      dispatch_m5_gdp_conv_bwd(tm.mks, tm.s_k, ly.k_conv_w, tm.s_dkc, tm.s_dk, k_dim, t_len)
+      dispatch_m5_gdp_conv_bwd(tm.mks, tm.s_v, ly.v_conv_w, tm.s_dvc, tm.s_dv, v_dim, t_len)
+      tm.lin8_lora_bwd(ly.wq, tly.l_wq, tm.s_x, tm.s_dq, tm.s_dx, t_len, q_dim, d, false)
+      tm.lin8_lora_bwd(ly.wk, tly.l_wk, tm.s_x, tm.s_dk, tm.s_dx, t_len, k_dim, d, true)
+      tm.lin8_lora_bwd(ly.wv, tly.l_wv, tm.s_x, tm.s_dv, tm.s_dx, t_len, v_dim, d, true)
+      tm.lin8_lora_bwd(ly.wo_gate, tly.l_wo_gate, tm.s_x, tm.s_dgate, tm.s_dx, t_len, o_dim, d, true)
+      dispatch_m5_bflin_bwd_dx(tm.mks, ly.w_decay, tm.s_ddecay, tm.s_dx, t_len, m.lin_h, d, true)
+      dispatch_m5_bflin_bwd_dx(tm.mks, ly.w_beta, tm.s_dbeta, tm.s_dx, t_len, m.lin_h * m.lin_nh, d, true)
+    } else {
+      tm.lin8_lora_bwd(ly.do, tly.l_wo, tm.s_o, tm.s_dupd, tm.s_do, t_len, d, dsa_q, false)
+      dispatch_m5_dsa_bwd(tm.mks, tm.s_q, tm.s_k, tm.s_v, tm.s_o, tm.s_dsa_lse, tm.s_do, tm.s_dq, tm.s_dk, tm.s_dv, t_len, m.n_heads, m.head_dim)
+      tm.lin8_lora_bwd(ly.dq, tly.l_wq, tm.s_x, tm.s_dq, tm.s_dx, t_len, dsa_q, d, false)
+      tm.lin8_lora_bwd(ly.dk, tly.l_wk, tm.s_x, tm.s_dk, tm.s_dx, t_len, dsa_kv, d, true)
+      tm.lin8_lora_bwd(ly.dv, tly.l_wv, tm.s_x, tm.s_dv, tm.s_dx, t_len, dsa_kv, d, true)
+    }
+    dispatch_m5_wide_read_bwd(tm.mks, tm.s_streams_in, ly.attn_read_logit, ly.input_ln_w, tm.s_dx, tm.s_dstreams, t_len, d, s, m.eps, true)
+    if has_sc_grad {
+      run_plain(m.k_add, [tm.s_dstreams, tm.s_dstreams_sc], t_len * s * d, [u(t_len * s * d)])
+    }
+    li -= 1
+  }
+}
+
+fn (tm: M5TrainModel) prep_inputs(ids: List[Int]) uses ffi {
+  mg.xg_write_at(tm.s_ids, 0, u32_to_bytes(ids))
+}
+
+pub fn (tm: M5TrainModel) eval_loss(ids: List[Int], targets: List[Int], mask: List[Float]) -> Float ! Str uses ffi {
+  let t_len = ids.len()
+  let d = tm.base.hidden
+  var sup_idx: List[Int] = []
+  var sup_tgt: List[Int] = []
+  var sup_msk: List[Float] = []
+  var sup = 0.0
+  for t in 0..t_len {
+    if mask[t] > 0.0 {
+      sup_idx.push(t)
+      sup_tgt.push(targets[t])
+      sup_msk.push(mask[t])
+      sup += mask[t]
+    }
+  }
+  if sup <= 0.0 { return Ok(0.0) }
+  let inv_sup = 1.0 / sup
+  let m_cnt = sup_idx.len()
+  tm.prep_inputs(ids)
+
+  mg.xg_begin()
+  tm.encode_body_fwd(t_len, false)
+  if mg.xg_commit() < 0 { return Err("m5 eval_loss body: ${mg.xg_last_error()}") }
+
+  var tot = 0.0
+  var c0 = 0
+  while c0 < m_cnt {
+    let c1 = if c0 + tm.lm_chunk < m_cnt { c0 + tm.lm_chunk } else { m_cnt }
+    let cl = c1 - c0
+    mg.xg_write_at(tm.s_sup_idx, 0, u32_to_bytes(sup_idx[c0..c1]))
+    mg.xg_write_at(tm.s_targets, 0, u32_to_bytes(sup_tgt[c0..c1]))
+    mg.xg_write_at(tm.s_mask, 0, f32_to_bytes(sup_msk[c0..c1]))
+    mg.xg_begin()
+    run_plain(tm.qks.gather_rows, [tm.s_x, tm.s_sup_idx, tm.s_x_sup], cl * d, [u(cl), u(d)])
+    m5_train_lin8_fwd(tm.base, tm.base.lm_head, tm.s_x_sup, tm.s_logits, tm.s_xh, tm.s_wh, tm.wh_cap, cl, tm.base.vocab, d)
+    dispatch_bwd_ce(tm.bks, tm.s_logits, tm.s_targets, tm.s_mask, tm.s_dlogits, tm.s_losses, cl, tm.base.vocab, inv_sup)
+    if mg.xg_commit() < 0 { return Err("m5 eval_loss chunk: ${mg.xg_last_error()}") }
+    let ls = gpu_read_f32(tm.s_losses, cl)
+    for lv in ls { tot += lv }
+    c0 = c1
+  }
+  Ok(tot * inv_sup)
+}
+
+pub fn (tm: M5TrainModel) backward_sft(ids: List[Int], targets: List[Int], mask: List[Float], loss_scale: Float) -> Float ! Str uses ffi {
+  let t_len = ids.len()
+  let d = tm.base.hidden
+  var sup_idx: List[Int] = []
+  var sup_tgt: List[Int] = []
+  var sup_msk: List[Float] = []
+  var sup = 0.0
+  for t in 0..t_len {
+    if mask[t] > 0.0 {
+      sup_idx.push(t)
+      sup_tgt.push(targets[t])
+      sup_msk.push(mask[t])
+      sup += mask[t]
+    }
+  }
+  if sup <= 0.0 { return Ok(0.0) }
+  let inv_sup = loss_scale / sup
+  let m_cnt = sup_idx.len()
+  tm.prep_inputs(ids)
+
+  mg.xg_begin()
+  tm.encode_body_fwd(t_len, true)
+  dispatch_vec_zero(tm.qks, tm.s_dx, t_len * d)
+  if mg.xg_commit() < 0 { return Err("m5 backward_sft body fwd: ${mg.xg_last_error()}") }
+
+  var tot = 0.0
+  var c0 = 0
+  while c0 < m_cnt {
+    let c1 = if c0 + tm.lm_chunk < m_cnt { c0 + tm.lm_chunk } else { m_cnt }
+    let cl = c1 - c0
+    mg.xg_write_at(tm.s_sup_idx, 0, u32_to_bytes(sup_idx[c0..c1]))
+    mg.xg_write_at(tm.s_targets, 0, u32_to_bytes(sup_tgt[c0..c1]))
+    mg.xg_write_at(tm.s_mask, 0, f32_to_bytes(sup_msk[c0..c1]))
+    mg.xg_begin()
+    run_plain(tm.qks.gather_rows, [tm.s_x, tm.s_sup_idx, tm.s_x_sup], cl * d, [u(cl), u(d)])
+    m5_train_lin8_fwd(tm.base, tm.base.lm_head, tm.s_x_sup, tm.s_logits, tm.s_xh, tm.s_wh, tm.wh_cap, cl, tm.base.vocab, d)
+    dispatch_bwd_ce(tm.bks, tm.s_logits, tm.s_targets, tm.s_mask, tm.s_dlogits, tm.s_losses, cl, tm.base.vocab, inv_sup)
+    m5_train_lin8_bwd_dx(tm.base, tm.mks, tm.base.lm_head, tm.s_dlogits, tm.s_dx_sup, tm.s_dx_tmp, tm.s_xh, tm.s_wh, tm.wh_cap, cl, tm.base.vocab, d, false)
+    run_plain(tm.qks.scatter_rows, [tm.s_dx_sup, tm.s_sup_idx, tm.s_dx], cl * d, [u(cl), u(d)])
+    if mg.xg_commit() < 0 { return Err("m5 backward_sft lm chunk: ${mg.xg_last_error()}") }
+    let ls = gpu_read_f32(tm.s_losses, cl)
+    for lv in ls { tot += lv }
+    c0 = c1
+  }
+
+  mg.xg_begin()
+  tm.encode_body_bwd(t_len)
+  if mg.xg_commit() < 0 { return Err("m5 backward_sft body bwd: ${mg.xg_last_error()}") }
+  Ok(tot / sup)
+}
+
+pub fn (tm: M5TrainModel) optimizer_step(lr: Float, wd: Float, max_grad_norm: Float, step: Int, lora_plus: Float) -> Float ! Str uses ffi {
+  let lps = tm.all_loras()
+  mg.xg_begin()
+  dispatch_vec_zero(tm.qks, tm.s_gnorm, 1)
+  for lp in lps {
+    dispatch_vec_sq_sum_accum(tm.bks, lp.da, tm.s_gnorm, lp.rank * lp.d_in)
+    dispatch_vec_sq_sum_accum(tm.bks, lp.db, tm.s_gnorm, lp.d_out * lp.rank)
+  }
+  if mg.xg_commit() < 0 { return Err("m5 gnorm: ${mg.xg_last_error()}") }
+  let gsq = gpu_read_f32(tm.s_gnorm, 1)[0]
+  let gnorm = gsq.sqrt()
+  if gnorm.is_nan() || gnorm.is_inf() {
+    tm.zero_grads()
+    return Ok(gnorm)
+  }
+  let clip = if max_grad_norm > 0.0 && gnorm > max_grad_norm { max_grad_norm / (gnorm + 1e-12) } else { 1.0 }
+  let lr_b = lr * lora_plus
+  mg.xg_begin()
+  for lp in lps {
+    dispatch_adamw_zero(tm.bks, lp.a, lp.da, lp.ma, lp.va, lp.rank * lp.d_in, lr, 0.9, 0.999, 1e-8, wd, step, clip)
+    dispatch_adamw_zero(tm.bks, lp.b, lp.db, lp.mb, lp.vb, lp.d_out * lp.rank, lr_b, 0.9, 0.999, 1e-8, wd, step, clip)
+  }
+  if mg.xg_commit() < 0 { return Err("m5 adamw: ${mg.xg_last_error()}") }
+  Ok(gnorm)
+}
+
+/// Save Mistral 5 Nano spine LoRA adapters to `{out_dir}/adapters.safetensors`
+/// + `{out_dir}/adapter_config.json`, 100% compatible with `bin/metal serve --lora` (`m5_lora.xo`).
+pub fn save_m5_lora_safetensors(
+  fs: Fs,
+  out_dir: Str,
+  lps: List[LoraParam],
+  rank: Int,
+  alpha: Float,
+) -> Int ! Str uses (fs.write, ffi) {
+  save_lora_safetensors(fs, out_dir, lps, rank, alpha)
+}
+
+/// Load Mistral 5 Nano spine LoRA adapters from a file or directory into `lps`.
+pub fn load_m5_lora_safetensors(fs: Fs, path: Str, lps: List[LoraParam]) -> Int ! Str uses (fs.read, ffi) {
+  let sf_path = if path.ends_with(".safetensors") { path } else { "${path}/adapters.safetensors" }
+  let f = match safetensors.load(fs, sf_path) {
+    Ok(v) => v
+    Err(e) => return Err("load ${sf_path}: ${e.display()}")
+  }
+  var by_name: Map[Str, LoraParam] = {}
+  for lp in lps { by_name.put(lp.name, lp) }
+  var loaded = 0
+  for t in f.tensors {
+    let (base, kind) = m5_lora_norm_key(t.name)
+    if base == "" { continue }
+    let lp = match by_name.get(base) {
+      Some(v) => v
+      None => continue
+    }
+    let raw = match f.mapped(fs, t) {
+      Ok(b) => b
+      Err(e) => return Err("map ${t.name}: ${e.display()}")
+    }
+    if t.shape.len() != 2 { continue }
+    let r0 = t.shape[0]
+    let r1 = t.shape[1]
+    if kind == "a" {
+      let trans = (r0 == lp.d_in && r1 == lp.rank)
+      if !(r0 == lp.rank && r1 == lp.d_in) && !trans { continue }
+      let f32b = m5_lora_to_f32(raw, t.dtype, r0, r1, trans)?
+      mg.xg_write_at(lp.a, 0, f32b)
+      loaded += 1
+    } else if kind == "b" {
+      let trans = (r0 == lp.rank && r1 == lp.d_out)
+      if !(r0 == lp.d_out && r1 == lp.rank) && !trans { continue }
+      let f32b = m5_lora_to_f32(raw, t.dtype, r0, r1, trans)?
+      mg.xg_write_at(lp.b, 0, f32b)
+      loaded += 1
+    }
+  }
+  Ok(loaded)
+}
+
+/// Load Mistral 5 Nano CPT / SFT JSONL:
+///   - Pre-tokenized rows (`tokens`/`input_ids` + optional `mask`/`loss_mask`)
+///   - SFT chat rows (`messages` + optional `tools` + `effort`) using Tekken v15 + `mistral5_train_spans`
+///   - CPT text rows (`text`) supervising every next token
+pub fn load_m5_training_jsonl(
+  fs: Fs,
+  model_dir: Str,
+  path: Str,
+  max_len: Int,
+  last_turn_only: Bool,
+) -> List[TokenSample] ! Str uses fs.read {
+  let raw = match fs.read_text(path) {
+    Ok(s) => s
+    Err(e) => return Err("read ${path}: ${e}")
+  }
+  var tok_opt: chat.Tokenizer? = None
+  var out: List[TokenSample] = []
+  for line in raw.split("\n") {
+    let ln = line.trim()
+    if ln.len() == 0 { continue }
+    let obj = match json.parse_value(ln) {
+      Ok(v) => v
+      Err(_) => continue
+    }
+    let adv = j_float(obj, "advantage", 0.0)
+    var toks: List[Int] = []
+    var raw_mask: List[Float] = []
+
+    let tok_field = match obj.get("tokens") {
+      Some(v) => Some(v)
+      None => obj.get("input_ids")
+    }
+    match tok_field {
+      Some(json.Value.List(xs)) => {
+        for x in xs {
+          match x {
+            json.Value.Int(n) => toks.push(n)
+            json.Value.Num(f) => toks.push(Int(f))
+            _ => {}
+          }
+        }
+        let mask_field = match obj.get("mask") {
+          Some(v) => Some(v)
+          None => obj.get("loss_mask")
+        }
+        match mask_field {
+          Some(json.Value.List(ms)) => {
+            for x in ms {
+              match x {
+                json.Value.Num(f) => raw_mask.push(f)
+                json.Value.Int(n) => raw_mask.push(Float(n))
+                _ => raw_mask.push(0.0)
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+      _ => {
+        match obj.get("messages") {
+          Some(json.Value.List(msgs)) => {
+            let tok = match tok_opt {
+              Some(t) => t
+              None => {
+                let loaded = match chat.load_tokenizer(fs, model_dir) {
+                  Ok(t) => t
+                  Err(e) => return Err("load_tokenizer(${model_dir}): ${e}")
+                }
+                tok_opt = Some(loaded)
+                loaded
+              }
+            }
+            let tools = match obj.get("tools") {
+              Some(json.Value.List(ts)) => ts
+              _ => []
+            }
+            let effort = j_str(obj, "effort", "none")
+            let spans = chat.mistral5_train_spans(msgs, tools, effort, last_turn_only)
+            for sp in spans {
+              let piece_ids = tok.encode(sp.0)
+              let mval = if sp.1 { 1.0 } else { 0.0 }
+              for id in piece_ids {
+                toks.push(id)
+                raw_mask.push(mval)
+                if !last_turn_only && toks.len() >= max_len + 1 { break }
+              }
+              if !last_turn_only && toks.len() >= max_len + 1 { break }
+            }
+          }
+          _ => {
+            match obj.get("text") {
+              Some(json.Value.Str(raw_txt)) => {
+                if raw_txt.len() > 0 {
+                  let tok = match tok_opt {
+                    Some(t) => t
+                    None => {
+                      let loaded = match chat.load_tokenizer(fs, model_dir) {
+                        Ok(t) => t
+                        Err(e) => return Err("load_tokenizer(${model_dir}): ${e}")
+                      }
+                      tok_opt = Some(loaded)
+                      loaded
+                    }
+                  }
+                  let piece_ids = tok.encode(raw_txt)
+                  for id in piece_ids {
+                    toks.push(id)
+                    raw_mask.push(1.0)
+                    if toks.len() >= max_len + 1 { break }
+                  }
+                }
+              }
+              _ => {}
+            }
+          }
+        }
+      }
+    }
+
+    if toks.len() < 2 { continue }
+    let n = if toks.len() - 1 > max_len { max_len } else { toks.len() - 1 }
+    var ids: List[Int] = []
+    var tgts: List[Int] = []
+    var msk: List[Float] = []
+    var sup = 0.0
+    for i in 0..n {
+      ids.push(toks[i])
+      tgts.push(toks[i + 1])
+      let mv = if raw_mask.len() == toks.len() {
+        raw_mask[i + 1]
+      } else if raw_mask.len() == n {
+        raw_mask[i]
+      } else {
+        1.0
+      }
+      msk.push(mv)
+      if mv > 0.0 { sup += mv }
+    }
+    if sup > 0.0 {
+      out.push(TokenSample{ids: ids, targets: tgts, mask: msk, advantage: adv})
+    }
+  }
+  Ok(out)
+}
+
+/// CLI entrypoint: `bin/metal train-m5-lora --model DIR --data JSONL --out DIR [...]`
+pub fn cmd_train_m5_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
+  let model_dir      = parse_flag(args, "--model", "")
+  let data_path      = parse_flag(args, "--data", "")
+  let val_path       = parse_flag(args, "--val-data", "")
+  let out_dir        = parse_flag(args, "--out", "m5-lora-out")
+  let init_ad        = parse_flag(args, "--init-adapter", "")
+  let rank           = Int.parse(parse_flag(args, "--rank", "16")) ?? 16
+  let alpha          = Float.parse(parse_flag(args, "--alpha", "32.0")) ?? 32.0
+  let lr_max         = Float.parse(parse_flag(args, "--lr", "0.00003")) ?? 0.00003
+  let lr_min         = Float.parse(parse_flag(args, "--min-lr", "0.000004")) ?? 0.000004
+  let steps          = Int.parse(parse_flag(args, "--steps", "50")) ?? 50
+  let accum          = Int.parse(parse_flag(args, "--grad-accum", "4")) ?? 4
+  let max_len        = Int.parse(parse_flag(args, "--max-len", "512")) ?? 512
+  let lm_chunk       = Int.parse(parse_flag(args, "--lm-chunk", "256")) ?? 256
+  let max_gnorm      = Float.parse(parse_flag(args, "--max-grad-norm", "1.0")) ?? 1.0
+  let wd             = Float.parse(parse_flag(args, "--wd", "0.01")) ?? 0.01
+  let warmup         = Int.parse(parse_flag(args, "--warmup", "5")) ?? 5
+  let seed           = Int.parse(parse_flag(args, "--seed", "42")) ?? 42
+  let eval_every     = Int.parse(parse_flag(args, "--eval-every", "0")) ?? 0
+  let save_every     = Int.parse(parse_flag(args, "--save-every", "0")) ?? 0
+  let lora_plus      = Float.parse(parse_flag(args, "--lora-plus", "1.0")) ?? 1.0
+  let use_rslora     = parse_flag(args, "--rslora", "0") == "1"
+  let last_turn_only = parse_flag(args, "--last-turn-only", "0") == "1"
+  let do_prof        = parse_flag(args, "--prof", "0") == "1"
+
+  if model_dir.len() == 0 || data_path.len() == 0 {
+    return Err("usage: metal train-m5-lora --model DIR --data JSONL --out DIR [--val-data JSONL --rank 16 --alpha 32 --lr 3e-5 --min-lr 4e-6 --steps 50 --grad-accum 4 --warmup 5 --max-len 512 --lm-chunk 256 --init-adapter PATH --eval-every 0 --save-every 0]")
+  }
+
+  let eff_alpha = if use_rslora { alpha * Float(rank).sqrt() } else { alpha }
+  stdio.eprintln("[metal train-m5-lora] loading Mistral 5 Nano ${model_dir} (rank=${rank}, alpha=${alpha}, scale=${(eff_alpha / Float(rank)).to_fixed(3)}, lm_chunk=${lm_chunk}, max_len=${max_len})...")
+  let m5 = load_m5(fs, model_dir, 64)?
+  var tm = wrap_m5_for_training(m5, max_len, rank, eff_alpha, lm_chunk)?
+  if init_ad.len() > 0 {
+    let n = load_m5_lora_safetensors(fs, init_ad, tm.all_loras())?
+    stdio.eprintln("[metal train-m5-lora] loaded ${n} adapter tensors from ${init_ad}")
+  }
+  let raw_samples = load_m5_training_jsonl(fs, model_dir, data_path, max_len, last_turn_only)?
+  if raw_samples.len() == 0 { return Err("no valid token rows in ${data_path}") }
+  var samples = shuffle_token_samples(raw_samples, seed)
+  var val_samples: List[TokenSample] = []
+  if val_path.len() > 0 {
+    val_samples = load_m5_training_jsonl(fs, model_dir, val_path, max_len, last_turn_only)?
+  }
+  stdio.eprintln("[metal train-m5-lora] ${samples.len()} train | ${val_samples.len()} val | ${tm.base.layers.len()} layers | ${tm.all_loras().len()} spine LoRAs | ${steps} steps (accum=${accum})")
+
+  var cursor = 0
+  var epoch_idx = 0
+  var opt_step = 0
+  var skipped = 0
+  var best_val = 999999.0
+  let t0 = clock.now()
+  tm.zero_grads()
+  for step in 1..(steps + 1) {
+    let st0 = clock.now()
+    if do_prof && step == steps { let _ = mg.xg_prof(1) }
+    var loss_sum = 0.0
+    var valid_micro = 0
+    for _ in 0..accum {
+      if cursor >= samples.len() {
+        epoch_idx += 1
+        samples = shuffle_token_samples(raw_samples, seed + epoch_idx * 997)
+        cursor = 0
+      }
+      let sp = samples[cursor]
+      cursor += 1
+      let lv = tm.backward_sft(sp.ids, sp.targets, sp.mask, 1.0 / Float(accum))?
+      if !lv.is_nan() && !lv.is_inf() {
+        loss_sum += lv
+        valid_micro += 1
+      }
+    }
+    let lr = cosine_lr(step - 1, steps, warmup, lr_max, lr_min)
+    let loss_avg = if valid_micro > 0 { loss_sum / Float(valid_micro) } else { 0.0 / 0.0 }
+    if valid_micro < accum || loss_avg.is_nan() || loss_avg.is_inf() {
+      tm.zero_grads()
+      skipped += 1
+      stdio.eprintln("[M5-LORA ${step}/${steps}] WARN non-finite loss — skipped update (skipped=${skipped})")
+    } else {
+      let gnorm = tm.optimizer_step(lr, wd, max_gnorm, opt_step + 1, lora_plus)?
+      if do_prof && step == steps {
+        stdio.eprintln("=== GPU KERNEL PROFILE (step ${step}) ===\n${mg.xg_prof_report()}")
+        let _ = mg.xg_prof(0)
+      }
+      let dt_ms = clock.since(st0).millis()
+      if gnorm.is_nan() || gnorm.is_inf() {
+        skipped += 1
+        stdio.eprintln("[M5-LORA ${step}/${steps}] WARN non-finite gnorm — skipped update (skipped=${skipped})")
+      } else {
+        opt_step += 1
+        stdio.eprintln("[M5-LORA ${step}/${steps}] loss=${loss_avg.to_fixed(4)} gnorm=${gnorm.to_fixed(3)} lr=${lr.to_exp(2)} dt=${dt_ms}ms")
+      }
+    }
+
+    if eval_every > 0 && val_samples.len() > 0 && (step % eval_every == 0 || step == steps) {
+      var vs = 0.0
+      for vsp in val_samples {
+        vs += tm.eval_loss(vsp.ids, vsp.targets, vsp.mask)?
+      }
+      let vmean = vs / Float(val_samples.len())
+      stdio.eprintln("[M5-VAL step=${step}] val_loss=${vmean.to_fixed(4)} (best=${best_val.to_fixed(4)})")
+      if vmean < best_val {
+        best_val = vmean
+        let _ = save_m5_lora_safetensors(fs, "${out_dir}/best", tm.all_loras(), rank, eff_alpha)?
+      }
+    }
+    if save_every > 0 && step % save_every == 0 && step < steps {
+      let _ = save_m5_lora_safetensors(fs, "${out_dir}/step_${step}", tm.all_loras(), rank, eff_alpha)?
+    }
+  }
+  let saved = save_m5_lora_safetensors(fs, out_dir, tm.all_loras(), rank, eff_alpha)?
+  let _ = save_m5_lora_safetensors(fs, "${out_dir}/final", tm.all_loras(), rank, eff_alpha)?
+  let tot_s = Float(clock.since(t0).millis()) / 1000.0
+  stdio.eprintln("[metal train-m5-lora] saved ${saved} tensors to ${out_dir}/adapters.safetensors (and final/) in ${tot_s.to_fixed(1)}s (skipped=${skipped})")
+  tm.free()
+  Ok(())
+}

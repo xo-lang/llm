@@ -1,0 +1,375 @@
+// Metal kernel loader & dispatch wrappers for Mistral 5 Nano LoRA training (`train_m5.metal`).
+
+const K_TRAIN_M5: Str = embed("kernels/train_m5.metal")
+
+/// @kernel_source: K_TRAIN_M5
+pub struct TrainM5Kernels {
+  pub deq8_h_t: Int
+  pub deq8_h_t_slice: Int
+  pub f2h_slice: Int
+  pub bwd_q8_dx: Int
+  pub wide_read_bwd: Int
+  pub wide_write_bwd: Int
+  pub bflin_bwd_dx: Int
+  pub gdp_conv_bwd: Int
+  pub gdp_ssm_fwd: Int
+  pub gdp_ssm_bwd: Int
+  pub l2norm_bwd: Int
+  pub gnorm_bwd: Int
+  pub dsa_fwd: Int
+  pub dsa_bwd_dq: Int
+  pub dsa_bwd_dkv: Int
+  pub crelu2_bwd: Int
+  pub rms_bf16_bwd: Int
+  pub moe_w1_pre: Int
+  pub moe_w2_bwd: Int
+  pub moe_w1_bwd: Int
+}
+
+pub fn load_train_m5_kernels() -> TrainM5Kernels ! Str uses ffi {
+  let src = metal_src(K_TRAIN_M5, "train_m5.metal", [])
+  Ok(TrainM5Kernels{
+    deq8_h_t: mk_kernel(src, "m5_deq8_f16_h_t")?,
+    deq8_h_t_slice: mk_kernel(src, "m5_deq8_f16_h_t_slice")?,
+    f2h_slice: mk_kernel(src, "m5_f2h_slice")?,
+    bwd_q8_dx: mk_kernel(src, "m5_bwd_q8_f16_dx")?,
+    wide_read_bwd: mk_kernel(src, "m5_wide_read_norm_bwd")?,
+    wide_write_bwd: mk_kernel(src, "m5_wide_write_bwd")?,
+    bflin_bwd_dx: mk_kernel(src, "m5_bflin_bwd_dx")?,
+    gdp_conv_bwd: mk_kernel(src, "m5_gdp_conv_silu_bwd")?,
+    gdp_ssm_fwd: mk_kernel(src, "m5_gdp_ssm_train_fwd")?,
+    gdp_ssm_bwd: mk_kernel(src, "m5_gdp_ssm_train_bwd")?,
+    l2norm_bwd: mk_kernel(src, "m5_l2norm_bwd")?,
+    gnorm_bwd: mk_kernel(src, "m5_gnorm_silu_bwd")?,
+    dsa_fwd: mk_kernel(src, "m5_dsa_train_fwd")?,
+    dsa_bwd_dq: mk_kernel(src, "m5_dsa_train_bwd_dq")?,
+    dsa_bwd_dkv: mk_kernel(src, "m5_dsa_train_bwd_dkv")?,
+    crelu2_bwd: mk_kernel(src, "m5_clamped_relu2_bwd")?,
+    rms_bf16_bwd: mk_kernel(src, "m5_rms_bf16_bwd")?,
+    moe_w1_pre: mk_kernel(src, "m5_moe_mxfp4_w1_pre")?,
+    moe_w2_bwd: mk_kernel(src, "m5_moe_mxfp4_w2_bwd")?,
+    moe_w1_bwd: mk_kernel(src, "m5_moe_mxfp4_w1_bwd")?,
+  })
+}
+
+/// Forward 8-bit affine (F16 scales/biases, gs=64) linear for training:
+/// uses Metal 4 NAX FP16 TensorOps (`m.k_mmhh`) when `n_tok >= 16` and `out_dim * in_dim <= wh_cap`,
+/// otherwise falls back to `m.k_lin8_b` / `m.k_lin8`.
+pub fn m5_train_lin8_fwd(
+  m: M5,
+  q: M5Q8,
+  x: Int,
+  out: Int,
+  xh_buf: Int,
+  wh_buf: Int,
+  wh_cap: Int,
+  n_tok: Int,
+  out_dim: Int,
+  in_dim: Int,
+) uses ffi {
+  if n_tok >= 16 && out_dim * in_dim <= wh_cap {
+    let none: List[UInt32] = []
+    run_plain(m.k_f2h4, [x, xh_buf], (n_tok * in_dim) / 4, none)
+    run_plain(m.k_deq8h, [q.w, q.s, q.b, wh_buf], (out_dim * in_dim) / 4, [u(in_dim), u(out_dim)])
+    let _mm = kadd(m.k_mmhh, [xh_buf, wh_buf, out], 128 * ((out_dim + 63) / 64), (n_tok + 31) / 32, 128, [u(n_tok), u(out_dim), u(in_dim), u(0), u(0), u(0)])
+  } else if n_tok == 1 {
+    let _r = kadd(m.k_lin8, [q.w, q.s, q.b, x, out], 128, (out_dim + 3) / 4, 128, [u(in_dim), u(out_dim)])
+  } else {
+    let _r = kadd(m.k_lin8_b, [q.w, q.s, q.b, x, out], 128, (out_dim + 3) / 4, 128, [u(in_dim), u(out_dim), u(n_tok)])
+  }
+}
+
+/// Backward 8-bit affine (F16 scales/biases, gs=64) linear:
+/// `dx = (accum ? dx : 0) + dy @ W`.
+/// Uses transposed FP16 dequant + Metal 4 NAX TensorOps (`m.k_mmhh`) when
+/// `n_tok >= 16` and `out_dim * in_dim <= wh_cap`; falls back to direct
+/// coalesced streaming `m5_bwd_q8_f16_dx` (ideal for `lm_head` N=262144 and small T).
+pub fn m5_train_lin8_bwd_dx(
+  m: M5,
+  mks: TrainM5Kernels,
+  q: M5Q8,
+  dy: Int,
+  dx: Int,
+  dx_tmp: Int,
+  xh_buf: Int,
+  wh_buf: Int,
+  wh_cap: Int,
+  n_tok: Int,
+  out_dim: Int,
+  in_dim: Int,
+  accum: Bool,
+) uses ffi {
+  if n_tok >= 16 && out_dim * in_dim <= wh_cap {
+    let none: List[UInt32] = []
+    run_plain(m.k_f2h4, [dy, xh_buf], (n_tok * out_dim) / 4, none)
+    run_plain(mks.deq8_h_t, [q.w, q.s, q.b, wh_buf], out_dim * in_dim, [u(in_dim), u(out_dim)])
+    let dst = if accum { dx_tmp } else { dx }
+    let _mm = kadd(m.k_mmhh, [xh_buf, wh_buf, dst], 128 * ((in_dim + 63) / 64), (n_tok + 31) / 32, 128, [u(n_tok), u(in_dim), u(out_dim), u(0), u(0), u(0)])
+    if accum {
+      run_plain(m.k_add, [dx, dx_tmp], n_tok * in_dim, [u(n_tok * in_dim)])
+    }
+  } else if n_tok >= 16 && (in_dim % 64 == 0) && wh_cap >= 8192 * in_dim {
+    // Slabbed Metal 4 NAX TensorOps dX for large N (e.g. lm_head N=262144):
+    // 35x faster than streaming m5_bwd_q8_f16_dx with zero extra GPU RAM!
+    let slab = 8192
+    var r0 = 0
+    while r0 < out_dim {
+      let nr = if r0 + slab <= out_dim { slab } else { out_dim - r0 }
+      run_plain(mks.f2h_slice, [dy, xh_buf], n_tok * nr, [u(n_tok), u(out_dim), u(nr), u(r0)])
+      run_plain(mks.deq8_h_t_slice, [q.w, q.s, q.b, wh_buf], nr * in_dim, [u(in_dim), u(nr), u(r0)])
+      let first = (r0 == 0 && !accum)
+      let dst = if first { dx } else { dx_tmp }
+      let _mm = kadd(m.k_mmhh, [xh_buf, wh_buf, dst], 128 * ((in_dim + 63) / 64), (n_tok + 31) / 32, 128, [u(n_tok), u(in_dim), u(nr), u(0), u(0), u(0)])
+      if !first {
+        run_plain(m.k_add, [dx, dx_tmp], n_tok * in_dim, [u(n_tok * in_dim)])
+      }
+      r0 += nr
+    }
+  } else {
+    let cgrps = (in_dim + 31) / 32
+    let _r = kadd(mks.bwd_q8_dx, [q.w, q.s, q.b, dy, dx], 32, n_tok * cgrps, 32, [u(in_dim), u(out_dim), u(n_tok), u(if accum { 1 } else { 0 })])
+  }
+}
+
+pub fn dispatch_m5_wide_read_bwd(
+  mks: TrainM5Kernels,
+  streams: Int,
+  read_logit: Int,
+  norm_w: Int,
+  dx: Int,
+  dstreams: Int,
+  t_len: Int,
+  d: Int,
+  s: Int,
+  eps: Float,
+  accum: Bool,
+) uses ffi {
+  let _r = kadd(mks.wide_read_bwd, [streams, read_logit, norm_w, dx, dstreams], 128, t_len, 128, [u(d), u(s), fbits(eps), u(if accum { 1 } else { 0 })])
+}
+
+pub fn dispatch_m5_wide_write_bwd(
+  mks: TrainM5Kernels,
+  dstreams: Int,
+  dupd: Int,
+  write_logit: Int,
+  ret_logit: Int,
+  t_len: Int,
+  d: Int,
+  s: Int,
+  max_forget: Float,
+) uses ffi {
+  run_plain(mks.wide_write_bwd, [dstreams, dupd, write_logit, ret_logit], t_len * d, [u(d), u(s), u(t_len), fbits(max_forget)])
+}
+
+pub fn dispatch_m5_bflin_bwd_dx(
+  mks: TrainM5Kernels,
+  w: Int,
+  dy: Int,
+  dx: Int,
+  t_len: Int,
+  out_dim: Int,
+  in_dim: Int,
+  accum: Bool,
+) uses ffi {
+  run_plain(mks.bflin_bwd_dx, [w, dy, dx], t_len * in_dim, [u(in_dim), u(out_dim), u(t_len), u(if accum { 1 } else { 0 })])
+}
+
+pub fn dispatch_m5_gdp_conv_bwd(
+  mks: TrainM5Kernels,
+  x: Int,
+  w: Int,
+  dout: Int,
+  dx: Int,
+  c: Int,
+  t_len: Int,
+) uses ffi {
+  run_plain(mks.gdp_conv_bwd, [x, w, dout, dx], c, [u(c), u(t_len)])
+}
+
+pub fn dispatch_m5_gdp_ssm_fwd(
+  mks: TrainM5Kernels,
+  q_c: Int,
+  k_c: Int,
+  v_c: Int,
+  decay: Int,
+  beta_raw: Int,
+  a_log: Int,
+  dt_bias: Int,
+  s_chk: Int,
+  out: Int,
+  h: Int,
+  kd: Int,
+  vd: Int,
+  nh: Int,
+  t_len: Int,
+  has_lb: Bool,
+  lb: Float,
+  chunk_sz: Int,
+) uses ffi {
+  let _r = kadd(mks.gdp_ssm_fwd, [q_c, k_c, v_c, decay, beta_raw, a_log, dt_bias, s_chk, out], 32, h * vd, 32, [u(h), u(kd), u(vd), u(nh), u(t_len), u(if has_lb { 1 } else { 0 }), fbits(lb), u(chunk_sz)])
+}
+
+pub fn dispatch_m5_gdp_ssm_bwd(
+  mks: TrainM5Kernels,
+  q_c: Int,
+  k_c: Int,
+  v_c: Int,
+  decay: Int,
+  beta_raw: Int,
+  a_log: Int,
+  dt_bias: Int,
+  s_chk: Int,
+  s_hist: Int,
+  dout: Int,
+  dq_n: Int,
+  dk_n: Int,
+  dv_c: Int,
+  ddecay: Int,
+  dbeta: Int,
+  h: Int,
+  kd: Int,
+  vd: Int,
+  nh: Int,
+  t_len: Int,
+  has_lb: Bool,
+  lb: Float,
+  chunk_sz: Int,
+) uses ffi {
+  let _r = kadd(mks.gdp_ssm_bwd, [q_c, k_c, v_c, decay, beta_raw, a_log, dt_bias, s_chk, s_hist, dout, dq_n, dk_n, dv_c, ddecay, dbeta], 32, h * vd, 32, [u(h), u(kd), u(vd), u(nh), u(t_len), u(if has_lb { 1 } else { 0 }), fbits(lb), u(chunk_sz)])
+}
+
+pub fn dispatch_m5_l2norm_bwd(
+  mks: TrainM5Kernels,
+  x: Int,
+  dy: Int,
+  dx: Int,
+  n_rows: Int,
+  kd: Int,
+) uses ffi {
+  let _r = kadd(mks.l2norm_bwd, [x, dy, dx], 32, n_rows, 32, [u(n_rows), u(kd), fbits(1e-12)])
+}
+
+pub fn dispatch_m5_gnorm_bwd(
+  mks: TrainM5Kernels,
+  o: Int,
+  gate: Int,
+  w: Int,
+  dout: Int,
+  do_buf: Int,
+  dgate: Int,
+  t_len: Int,
+  h: Int,
+  vd: Int,
+  eps: Float,
+) uses ffi {
+  let _r = kadd(mks.gnorm_bwd, [o, gate, w, dout, do_buf, dgate], 32, t_len * h, 32, [u(h), u(vd), fbits(eps)])
+}
+
+pub fn dispatch_m5_dsa_fwd(
+  mks: TrainM5Kernels,
+  q: Int,
+  k: Int,
+  v: Int,
+  out: Int,
+  lse: Int,
+  t_len: Int,
+  nh: Int,
+  hd: Int,
+) uses ffi {
+  let scale = 1.0 / Float(hd).sqrt()
+  let _r = kadd(mks.dsa_fwd, [q, k, v, out, lse], 32, t_len * nh, 32, [u(nh), u(hd), u(t_len), fbits(scale)])
+}
+
+pub fn dispatch_m5_dsa_bwd(
+  mks: TrainM5Kernels,
+  q: Int,
+  k: Int,
+  v: Int,
+  o: Int,
+  lse: Int,
+  do_buf: Int,
+  dq: Int,
+  dk: Int,
+  dv: Int,
+  t_len: Int,
+  nh: Int,
+  hd: Int,
+) uses ffi {
+  let scale = 1.0 / Float(hd).sqrt()
+  let _rq = kadd(mks.dsa_bwd_dq, [q, k, v, o, lse, do_buf, dq], 32, t_len * nh, 32, [u(nh), u(hd), u(t_len), fbits(scale)])
+  let _rkv = kadd(mks.dsa_bwd_dkv, [q, k, v, o, lse, do_buf, dk, dv], 32, t_len, 32, [u(nh), u(hd), u(t_len), fbits(scale)])
+}
+
+pub fn dispatch_m5_crelu2_bwd(
+  mks: TrainM5Kernels,
+  x_pre: Int,
+  dy: Int,
+  dx: Int,
+  n: Int,
+  clamp_scale: Float,
+) uses ffi {
+  run_plain(mks.crelu2_bwd, [x_pre, dy, dx], n, [u(n), fbits(clamp_scale)])
+}
+
+pub fn dispatch_m5_rms_bf16_bwd(
+  mks: TrainM5Kernels,
+  x: Int,
+  w: Int,
+  dy: Int,
+  dx: Int,
+  t_len: Int,
+  d: Int,
+  eps: Float,
+) uses ffi {
+  let _r = kadd(mks.rms_bf16_bwd, [x, w, dy, dx], 128, t_len, 128, [u(d), fbits(eps)])
+}
+
+pub fn dispatch_m5_moe_w1_pre(
+  mks: TrainM5Kernels,
+  w: Int,
+  s: Int,
+  z: Int,
+  eids: Int,
+  pre_out: Int,
+  act_out: Int,
+  t_len: Int,
+  l_dim: Int,
+  eh: Int,
+  topk: Int,
+  clamp_scale: Float,
+) uses ffi {
+  let _r = kadd(mks.moe_w1_pre, [w, s, z, eids, pre_out, act_out], 128, (t_len * topk) * ((eh + 3) / 4), 128, [u(l_dim), u(eh), u(topk), fbits(clamp_scale)])
+}
+
+pub fn dispatch_m5_moe_w2_bwd(
+  mks: TrainM5Kernels,
+  w: Int,
+  s: Int,
+  dylat: Int,
+  eids: Int,
+  ew: Int,
+  pre: Int,
+  dmh: Int,
+  t_len: Int,
+  eh: Int,
+  l_dim: Int,
+  topk: Int,
+  clamp_scale: Float,
+) uses ffi {
+  let _r = kadd(mks.moe_w2_bwd, [w, s, dylat, eids, ew, pre, dmh], 32, (t_len * topk) * (eh / 32), 32, [u(eh), u(l_dim), u(topk), fbits(clamp_scale)])
+}
+
+pub fn dispatch_m5_moe_w1_bwd(
+  mks: TrainM5Kernels,
+  w: Int,
+  s: Int,
+  dmh: Int,
+  eids: Int,
+  dlat: Int,
+  t_len: Int,
+  l_dim: Int,
+  eh: Int,
+  topk: Int,
+) uses ffi {
+  let _r = kadd(mks.moe_w1_bwd, [w, s, dmh, eids, dlat], 32, t_len * (l_dim / 32), 32, [u(l_dim), u(eh), u(topk), u(t_len)])
+}
