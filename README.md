@@ -5,7 +5,7 @@ The end-to-end pure-[Xo](https://github.com/xo-lang/xo) LLM stack (**zero Python
 ## What’s in this repository
 
 1. **Inference, Training & Fusion Engines (`engine/`)**
-   - **macOS (Apple Silicon) via Metal (`engine/metal/`):** Metal Shading Language kernels built in Xo and compiled on startup; reads 4-bit/8-bit/MXFP4 MLX safetensors in place with continuous batched decode (`Q4Slot` + `Q4.step_many`, `418.5 agg tok/s` at `B=8`), **Mistral 5 Nano (`95B-A7B`) native 3-token MTP (`89.35 tok/s` code / `89.01 tok/s` at 4K — `2.00×` MLX 0.33.0, bit-exact) + `0.5s` load-time spine LoRA folding**, **Qwen 4 (`35B-A3B`) RadixArk DFlash 2 & native MTP (`170–181 tok/s`)**, opt-in NVFP4 4-bit KV cache (`3.56×` less KV RAM), **Gemma 4 vision tower** (`vision-bench`, `vision-ask`, `vision-serve`) + Visor `vm-drive` computer-use loop, dynamic LoRA hot-loading, **native LoRA/GRPO/SAPO training (beating Apple's M5 NAX `mlx==0.32.5` by `1.38×` at `T=2048` and `1.04×–1.12×` at `T=512` with `6×–10.5×` smaller dirty RAM footprint)**, and pipelined single-pass 64-byte-aligned GPU LoRA fusion (`bin/metal fuse-lora`: **`19.7s` vs. `58.0s`** for `mlx_lm.fuse`).
+   - **macOS (Apple Silicon) via Metal (`engine/metal/`):** Metal Shading Language kernels built in Xo and compiled on startup; reads 4-bit/8-bit/MXFP4 MLX safetensors in place with continuous batched decode (`Q4Slot` + `Q4.step_many`, `418.5 agg tok/s` at `B=8`), **Mistral 5 Nano (`95B-A7B`) native DSA sparse attention (`index_topk=2048`, flat `268–277 tok/s` prefill from 4K to 512K in `55.3 GiB`) + native 3-token MTP (`89.35 tok/s` code / `89.01 tok/s` at 4K — `2.00×` MLX 0.33.0, bit-exact) + M5 DFlash 2 drafter/trainer + `0.5s` load-time spine LoRA folding + pure-Xo `train-m5-lora`**, **Qwen 4 (`35B-A3B`) RadixArk DFlash 2 & native MTP (`170–181 tok/s`)**, opt-in NVFP4 4-bit KV cache (`3.56×` less KV RAM), **Gemma 4 vision tower** (`vision-bench`, `vision-ask`, `vision-serve`) + Visor `vm-drive` computer-use loop, dynamic LoRA hot-loading, **native LoRA/GRPO/SAPO training (beating Apple's M5 NAX `mlx==0.32.5` by `1.38×` at `T=2048` and `1.04×–1.12×` at `T=512` with `6×–10.5×` smaller dirty RAM footprint)**, and pipelined single-pass 64-byte-aligned GPU LoRA fusion (`bin/metal fuse-lora`: **`19.7s` vs. `58.0s`** for `mlx_lm.fuse`).
    - **Windows & Linux via Vulkan (`engine/vulkan/`):** zero-SDK Vulkan 1.1+ compute backend (loads `vulkan-1.dll` / `libvulkan.so.1` dynamically) with embedded SPIR-V shaders, DP4A `Q8_1` quantized kernels, FP16 KV cache / Flash Attention 2, GGUF (`Q4_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`) and safetensors loading, and dynamic LoRA hot-loading.
    - **Shared API Server, Tokenizers & Constrained Decoding (`engine/chat/`, `serve/`):** OpenAI (`/v1/chat/completions`, stateful `/v1/responses`) and Anthropic (`/v1/messages`) HTTP server, pure-Xo BPE & Tekken v15 tokenizers, chat templates, tool-call parsers, sampler plugins, optional LLGuidance grammar constraining, and `serve/proxy/` for `llama.cpp`.
 2. **Evaluation, Rollout Collection & SWE Mining (`train/`)**
@@ -30,7 +30,7 @@ The end-to-end pure-[Xo](https://github.com/xo-lang/xo) LLM stack (**zero Python
 
 | Family | Source file |
 |---|---|
-| Mistral 5 Nano (`95B-A7B`, GDP + NoPE DSA MQA + MXFP4 Latent MoE + 3-token MTP + spine LoRA) | `engine/metal/mistral5.xo`, `m5_mtp.xo`, `m5_lora.xo` |
+| Mistral 5 Nano (`95B-A7B`, GDP + NoPE DSA `index_topk=2048` + MXFP4 Latent MoE + 3-token MTP + DFlash 2 + spine LoRA + pure-Xo trainer) | `engine/metal/mistral5.xo`, `m5_mtp.xo`, `m5_dflash2.xo`, `m5_lora.xo`, `train_m5.xo`, `train_m5_dflash2.xo` |
 | Qwen4-35B-A3B (Gated DeltaNet + QSA + MoE + PLE + MTP + DFlash 2) | `engine/metal/qwen4.xo`, `q4_mtp.xo`, `q4_dflash2.xo` |
 | Gemma 4 E2B, E4B (text + vision tower + `vm-drive`) | `engine/metal/gemma.xo`, `gemma_vision.xo`, `vm_drive.xo` |
 | Gemma 4 26B (mixture of experts) | `engine/metal/moe.xo` |
@@ -82,11 +82,13 @@ XO_M5_POS=65536 ./bin/metal serve MODEL_DIR 127.0.0.1:8089 fast 1 \
 | Benchmark | MLX 0.33.0 | Pure-Xo `bin/metal` | Speedup |
 |---|---:|---:|---:|
 | **Short-37 prefill** | `2.14 s` | **`0.176 s`** | **`12.2×`** |
-| **4K prefill (`4,096` tok)** | `21.02 s` (`194.9 tok/s`) | **`15.82 s` (`259 tok/s`)** | **`1.33×`** |
-| **Plain B=1 decode (short / 4K)** | `45.4` / `44.6 tok/s` | **`54.5` / `50.6 tok/s`** | **`1.19×` / `1.14×`** |
+| **4K / 39K / 65K / 512K prefill (native DSA `topk=2048`)** | `194.9 tok/s` *(4K)* | **`277.4` / `271.9` / `268.4` / `276.0 tok/s`** | **`1.42×` (flat to 512K!)** |
+| **Plain B=1 decode (short / 4K / 512K)** | `45.4` / `44.6` / — `tok/s` | **`54.5` / `51.5` / `49.3 tok/s`** | **`1.19×` / `1.15×`** |
 | **Native 3-token MTP decode (code / 4K)** | — | **`89.35` / `89.01 tok/s`** | **`1.97×` / `2.00×` vs MLX** |
-| **Load-time spine LoRA (`312` Q8 tensors) + MTP** | — | **`83.1 tok/s`** (`0.47–0.72 s` fold, `0` extra disk) | **`1.83×` vs MLX** |
-| **Peak memory (4K)** | `51.92 GB` | **`50.29 GiB`** | Lower RAM |
+| **Load-time spine LoRA (`312` Q8 tensors) + MTP** | — | **`83.1 tok/s`** (`0.37–0.72 s` fold, `0` extra disk) | **`1.83×` vs MLX** |
+| **Peak memory (4K / 65K / 512K)** | `51.92 GB` *(4K)* | **`50.29` / `50.9` / `55.3 GiB`** | Fits 512K in `<60 GiB` |
+| **Pure-Xo LoRA training (`train-m5-lora`, 312 spine)** | `30–285 s/step` *(MLX)* | **`2.3–26.8 s/step`** (`53.4 GiB` peak RSS) | **`~3×–10.5×` faster** |
+| **Pure-Xo DFlash 2 drafter (`train-m5-dflash2`)** | — | **`1.69–1.92 s/step`** (`120 MB` Q8 load in `167 ms`, bit-exact) | 3-tier lossless serve |
 
 ### Windows (PowerShell, Vulkan)
 
@@ -269,6 +271,10 @@ and zero `mlx_lm` required.
 # Universal dense Transformer LoRA / GRPO (Llama, Gemma, Qwen, BF16/F32/Q4):
 ./bin/metal train-lora --model MODEL_DIR --data train.jsonl --out out-lora --rank 16 --alpha 32 --steps 50
 ./bin/metal train-grpo --model MODEL_DIR --data rollouts.jsonl --out out-grpo --kl-beta 0.08
+
+# Mistral 5 Nano (95B-A7B) pure-Xo Metal spine LoRA & DFlash 2 drafter training:
+./bin/metal train-m5-lora --model MODEL_DIR --data train.jsonl --out out-m5-lora --rank 16 --alpha 32 --max-len 512 --steps 60
+./bin/metal train-m5-dflash2 --model MODEL_DIR --data train.jsonl --out out-m5-dflash2 --steps 100
 
 # Qwen4-35B-A3B zero-copy hybrid LoRA / raw-chat GRPO (with NaN guards, val-data, kl-stop):
 ./bin/metal train-q4-lora --model MODEL_DIR --data train.jsonl --out out-lora --rank 32 --alpha 64 --max-len 1536 --steps 40
