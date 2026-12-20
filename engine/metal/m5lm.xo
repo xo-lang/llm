@@ -85,7 +85,7 @@ fn m5_copy_states(m: M5, sc: M5StateCopy, save: Bool) {
 }
 
 fn load_m5lm(os: Os, dir: Str) -> M5Lm ! Str {
-  load_m5lm_opts(os, dir, "", -1, "", 0.0)
+  load_m5lm_opts(os, dir, "", -1, "", 0.0, "")
 }
 
 fn load_m5lm_opts(
@@ -95,9 +95,19 @@ fn load_m5lm_opts(
   mtp_shortlist_flag: Int,
   lora_flag: Str,
   lora_scale_flag: Float,
+  dflash2_flag: Str = "",
 ) -> M5Lm ! Str {
   let mp = Int.parse(os.env.get("XO_M5_POS") ?? "") ?? 16384
   var m = load_m5(os.fs, dir, if mp < 64 { 64 } else { mp })?
+  match os.env.get("XO_M5_DSA_TOPK") {
+    Some(sv) => {
+      match Int.parse(sv) {
+        Some(tk) => { m.idx_topk = tk }
+        None => {}
+      }
+    }
+    None => {}
+  }
   let saved = m5_alloc_state_copy(m)?
 
   let lora_path = if lora_flag != "" { lora_flag } else { os.env.get("XO_M5_LORA") ?? "" }
@@ -110,6 +120,20 @@ fn load_m5lm_opts(
     let tl0 = os.clock.now()
     let (folded, sc) = m5_apply_lora(os.fs, m, lora_path, lora_scale)?
     os.stdio.println("mistral5: folded ${folded} spine LoRA tensors (scale=${sc}) in ${os.clock.since(tl0).millis()}ms")
+  }
+
+  let df2_path = if dflash2_flag != "" { dflash2_flag } else { os.env.get("XO_M5_DFLASH2") ?? "" }
+  if df2_path != "" {
+    let sl_n = if mtp_shortlist_flag >= 0 {
+      mtp_shortlist_flag
+    } else {
+      Int.parse(os.env.get("XO_M5_MTP_SHORTLIST") ?? "") ?? 65536
+    }
+    let td0 = os.clock.now()
+    let df2 = load_m5_dflash2(os.fs, m, df2_path, sl_n)?
+    m.dflash2 = [df2]
+    let _ = m.ensure_vsnap()
+    os.stdio.println("mistral5: loaded DFlash2 (${df2_path}, ${df2.bytes / 1048576} MB Q8, block=${df2.block_size}, shortlist=${df2.shortlist_base}) in ${os.clock.since(td0).millis()}ms")
   }
 
   let mtp_path = if mtp_flag != "" { mtp_flag } else { os.env.get("XO_M5_MTP") ?? "" }
@@ -190,6 +214,11 @@ fn (n: M5Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
         mtp.reset_shortlist()
         r.m.mtp[0] = mtp
       }
+      if !r.m.dflash2.is_empty() {
+        var df2 = r.m.dflash2[0]
+        df2.reset()
+        r.m.dflash2[0] = df2
+      }
     }
     if reply && ids.len() == 1 {
       let idx = start - r.pend_pos
@@ -208,6 +237,11 @@ fn (n: M5Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
     }
     var t = -1
     if !reply {
+      if !r.m.dflash2.is_empty() {
+        var df2 = r.m.dflash2[0]
+        df2.note_tokens(ids)
+        r.m.dflash2[0] = df2
+      }
       let back = if ids.len() > M5_BACK { M5_BACK } else { 0 }
       let first = if ids.len() == 1 { 0 } else { ids.len() - back }
       if first > 0 {
@@ -317,6 +351,7 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
     }
 
     let mtp_on = !r.m.mtp.is_empty() && n.mtp_k > 0
+    let df2_on = !r.m.dflash2.is_empty()
     let rem = r.m.max_pos - start
 
     // 1. Tier 1: SuffixIndex n-gram match (>= 2 guesses -> toks.len() >= 3)
@@ -342,6 +377,11 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
         return empty
       }
       let kept = acc.len()
+      if df2_on {
+        var df2 = r.m.dflash2[0]
+        df2.note_tokens(acc)
+        r.m.dflash2[0] = df2
+      }
       if mtp_on {
         if kept > 1 {
           let _f1 = r.m.mtp[0].feed_true(r.m, acc[0..(kept - 1)], r.m.b_hraw, start)
@@ -354,7 +394,59 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
       return acc
     }
 
-    // 2. Tier 2: Native 3-token MTP when attached
+    // 2. Tier 2: DFlash 2 parallel block-diffusion drafter when attached
+    if df2_on && rem >= 2 && start > 0 {
+      if start != r.held.len() {
+        if !r.reconcile(start) {
+          let empty: List[Int] = []
+          return empty
+        }
+      } else {
+        r.clear_pend()
+      }
+      var dk = r.m.dflash2[0].block_size - 1
+      if dk > M5_VSPEC - 1 { dk = M5_VSPEC - 1 }
+      if dk > rem - 1 { dk = rem - 1 }
+      var df2 = r.m.dflash2[0]
+      let drafts = df2.draft_block(r.m, toks[0], start, dk)
+      r.m.dflash2[0] = df2
+      if !drafts.is_empty() {
+        if mtp_on {
+          let _f0 = r.m.mtp[0].feed_true(r.m, [toks[0]], r.m.b_hlast, start - 1)
+        }
+        var batch: List[Int] = [toks[0]]
+        for dtok in drafts { batch.push(dtok) }
+        let acc = r.m.verify_accept(batch, start)
+        if acc.is_empty() {
+          let empty: List[Int] = []
+          return empty
+        }
+        let kept = acc.len()
+        var df2_2 = r.m.dflash2[0]
+        df2_2.draft_rounds += 1
+        df2_2.draft_proposed += drafts.len()
+        df2_2.draft_accepted += (kept - 1)
+        df2_2.note_tokens(acc)
+        r.m.dflash2[0] = df2_2
+        if mtp_on {
+          if kept > 1 {
+            let _f1 = r.m.mtp[0].feed_true(r.m, acc[0..(kept - 1)], r.m.b_hraw, start)
+          }
+          var mtp2 = r.m.mtp[0]
+          mtp2.note_all(acc)
+          r.m.mtp[0] = mtp2
+        }
+        if kept > 1 {
+          r.pend_pos = start
+          r.pend_in = batch[0..kept]
+          r.pend_out = acc
+        }
+        for j in 0..kept { r.held.push(batch[j]) }
+        return [acc[0]]
+      }
+    }
+
+    // 3. Tier 3: Native 3-token MTP fallback when attached
     if mtp_on && rem >= 2 && start > 0 {
       if start != r.held.len() {
         if !r.reconcile(start) {
@@ -487,12 +579,16 @@ fn (n: M5Lm) is_gemma() -> Bool { false }
 fn (n: M5Lm) last_error() -> Str { mg.xg_last_error() }
 fn (n: M5Lm) stats() -> Str {
   n.cell.with(fn(r) {
+    var s = "mistral5: ${r.m.runs} runs, ${r.m.gpu_us / 1000} ms gpu"
+    if !r.m.dflash2.is_empty() {
+      let df2 = r.m.dflash2[0]
+      s += ", dflash2 ${df2.draft_accepted}/${df2.draft_proposed} (${df2.draft_rounds} rounds)"
+    }
     if !r.m.mtp.is_empty() {
       let mtp = r.m.mtp[0]
-      "mistral5: ${r.m.runs} runs, ${r.m.gpu_us / 1000} ms gpu, mtp ${mtp.draft_accepted}/${mtp.draft_proposed} (${mtp.draft_steps} rounds)"
-    } else {
-      "mistral5: ${r.m.runs} runs, ${r.m.gpu_us / 1000} ms gpu"
+      s += ", mtp ${mtp.draft_accepted}/${mtp.draft_proposed} (${mtp.draft_steps} rounds)"
     }
+    s
   })
 }
 fn (n: M5Lm) id() -> Str { n.name }

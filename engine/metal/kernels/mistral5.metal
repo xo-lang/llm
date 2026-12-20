@@ -1148,6 +1148,16 @@ kernel void m5_copy_f4(device float4 *dst [[buffer(0)]], device const float4 *sr
   dst[t] = src[ulong(src_off4) + t];
 }
 
+// Copy [n_rows, H] hidden state into taps[p0 + row, tap_idx * H ..] for DFlash 2 training.
+// p: n_rows, H, n_taps, tap_idx, p0
+kernel void m5_copy_tap_at(device const float *src [[buffer(0)]], device float *taps [[buffer(1)]],
+                           constant uint *p [[buffer(30)]], uint t [[thread_position_in_grid]]) {
+  uint n_rows = p[0], H = p[1], n_taps = p[2], tap_idx = p[3], p0 = p[4];
+  if (t >= n_rows * H) return;
+  uint row = t / H, col = t % H;
+  taps[ulong(p0 + row) * (n_taps * H) + ulong(tap_idx) * H + col] = src[t];
+}
+
 // Elementwise add: dst[i] += src[i]. p: total
 kernel void m5_add_inplace(device float *dst [[buffer(0)]], device const float *src [[buffer(1)]],
                            constant uint *p [[buffer(30)]], uint t [[thread_position_in_grid]]) {
@@ -1159,4 +1169,313 @@ kernel void m5_add_inplace(device float *dst [[buffer(0)]], device const float *
 kernel void m5_f2h4(device const float4 *src [[buffer(0)]], device half4 *dst [[buffer(1)]],
                     uint t [[thread_position_in_grid]]) {
   dst[t] = half4(src[t]);
+}
+
+// ---------------------------------------------------------------------------
+// Native DSA Sparse Attention Indexer + Top-K Selection + Sparse MQA Attend
+// ---------------------------------------------------------------------------
+
+static inline ushort m5_float_to_ord16(float x) {
+  if (isnan(x)) return ushort(1);
+  uint bits = as_type<uint>(x);
+  uint ord = ((bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u)) >> 16;
+  return ord == 0u ? ushort(1) : ushort(ord);
+}
+
+// Standard LayerNorm with BF16 weight + bias: out[t, d] = (x - mean) * rsqrt(var + eps) * w + b.
+// 128 threads (4 simdgroups) per token (gt.y = tok). p: D, eps_bits
+kernel void m5_layernorm_bf16(device const float *x [[buffer(0)]], device const ushort *w [[buffer(1)]],
+                              device const ushort *b [[buffer(2)]], device float *out [[buffer(3)]],
+                              constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint li [[thread_index_in_simdgroup]]) {
+  threadgroup float sh_s[4];
+  threadgroup float sh_v[4];
+  uint D = p[0];
+  float eps = as_type<float>(p[1]);
+  uint tok = gt.y;
+  const device float *xr = x + ulong(tok) * D;
+  device float *yr = out + ulong(tok) * D;
+
+  float s = 0.0f;
+  for (uint i = tid; i < D; i += 128u) s += xr[i];
+  s = simd_sum(s);
+  if (li == 0u) sh_s[sg] = s;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float mean = (sh_s[0] + sh_s[1] + sh_s[2] + sh_s[3]) / float(D);
+
+  float v = 0.0f;
+  for (uint i = tid; i < D; i += 128u) {
+    float df = xr[i] - mean;
+    v += df * df;
+  }
+  v = simd_sum(v);
+  if (li == 0u) sh_v[sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv = rsqrt((sh_v[0] + sh_v[1] + sh_v[2] + sh_v[3]) / float(D) + eps);
+
+  for (uint i = tid; i < D; i += 128u) {
+    yr[i] = (xr[i] - mean) * inv * m5_bf(w[i]) + m5_bf(b[i]);
+  }
+}
+
+// Fused DSA indexer k_norm (LayerNorm on di=128) + FP16 write to ik16[p0 + tok, 0..di-1].
+// 1 simdgroup (32 threads) per token (gt.y = tok); supports di multiple of 32 (up to 256).
+// p: di, p0, eps_bits
+kernel void m5_dsa_idx_k_write(device const float *k [[buffer(0)]], device const ushort *w [[buffer(1)]],
+                               device const ushort *b [[buffer(2)]], device half *ik16 [[buffer(3)]],
+                               constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                               uint li [[thread_index_in_simdgroup]]) {
+  uint di = p[0], p0 = p[1];
+  float eps = as_type<float>(p[2]);
+  uint tok = gt.y;
+  const device float *kr = k + ulong(tok) * di;
+  device half *dst = ik16 + ulong(p0 + tok) * di;
+
+  float s = 0.0f;
+  for (uint i = li; i < di; i += 32u) s += kr[i];
+  float mean = simd_sum(s) / float(di);
+
+  float v = 0.0f;
+  for (uint i = li; i < di; i += 32u) {
+    float df = kr[i] - mean;
+    v += df * df;
+  }
+  float inv = rsqrt(simd_sum(v) / float(di) + eps);
+
+  for (uint i = li; i < di; i += 32u) {
+    dst[i] = half((kr[i] - mean) * inv * m5_bf(w[i]) + m5_bf(b[i]));
+  }
+}
+
+// DSA indexer scoring for a batch of Q queries (q0..q0+Q-1) against keys j in 0..lim_max-1.
+// 4 simdgroups (128 threads) per TG = 4 keys per TG; each simdgroup holds ik16[j] in float4
+// registers (di=128 -> 4 floats/thread) and scores all Q queries in one DRAM pass over ik16!
+// iq: [n_tok, Hi, di], iw: [n_tok, Hi], ik16: [max_pos, di], scores: [Q, stride] ushort (ord16).
+// p: Hi, di, p0, q0, Q, lim_max, stride
+kernel void m5_dsa_idx_score(device const float *iq [[buffer(0)]], device const float *iw [[buffer(1)]],
+                             device const half *ik16 [[buffer(2)]], device ushort *scores [[buffer(3)]],
+                             constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint li [[thread_index_in_simdgroup]]) {
+  uint Hi = p[0], di = p[1], p0 = p[2], q0 = p[3], Q = p[4], lim_max = p[5], stride = p[6];
+  uint j = gt.y * 4u + sg;
+  if (j >= lim_max) return;
+
+  // Hold key row ik16[j, 0..127] in registers (4 floats per lane for di=128)
+  const device half *kp = ik16 + ulong(j) * di + li * 4u;
+  float4 kreg = float4(float(kp[0]), float(kp[1]), float(kp[2]), float(kp[3]));
+
+  for (uint q = 0; q < Q; q++) {
+    uint tok = q0 + q;
+    uint lim = p0 + tok + 1u;
+    if (j >= lim) {
+      if (li == 0u) scores[ulong(q) * stride + j] = ushort(0);
+      continue;
+    }
+    const device float *qbase = iq + ulong(tok) * (Hi * di);
+    const device float *wbase = iw + ulong(tok) * Hi;
+    float acc = 0.0f;
+    for (uint h = 0; h < Hi; h++) {
+      const device float *qp = qbase + ulong(h) * di + li * 4u;
+      float4 qv = float4(qp[0], qp[1], qp[2], qp[3]);
+      float d = simd_sum(dot(qv, kreg));
+      acc += (d > 0.0f ? d : 0.0f) * wbase[h];
+    }
+    if (li == 0u) {
+      scores[ulong(q) * stride + j] = m5_float_to_ord16(acc);
+    }
+  }
+}
+
+// 2-pass 8-bit Radix Histogram Top-K selection: 1 TG of 256 threads per query q (gt.y = q).
+// Linear O(lim) time, 1 KB threadgroup memory, exact top-K over ord16 scores up to 1M context!
+// scores: [Q, stride] ushort, sel: [n_tok, topk] uint.
+// p: p0, q0, topk, stride
+kernel void m5_dsa_idx_topk(device const ushort *scores [[buffer(0)]], device uint *sel [[buffer(1)]],
+                            constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup atomic_uint hist[256];
+  threadgroup uint tg_thresh16;
+  threadgroup uint tg_above_hi;
+  threadgroup uint tg_thresh_hi;
+  threadgroup atomic_uint tg_strict;
+  threadgroup atomic_uint tg_eq;
+
+  uint p0 = p[0], q0 = p[1], topk = p[2], stride = p[3];
+  uint q = gt.y;
+  uint tok = q0 + q;
+  uint lim = p0 + tok + 1u;
+  device uint *out = sel + ulong(tok) * topk;
+
+  if (lim <= topk) {
+    for (uint j = tid; j < lim; j += 256u) out[j] = j;
+    return;
+  }
+
+  const device ushort *sc = scores + ulong(q) * stride;
+
+  // Pass 1: high byte histogram (256 buckets)
+  atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint j = tid; j < lim; j += 256u) {
+    uint hi = uint(sc[j]) >> 8;
+    atomic_fetch_add_explicit(&hist[hi], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    uint cum = 0u;
+    uint thi = 0u;
+    for (int b = 255; b >= 0; b--) {
+      uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+      if (cum + c >= topk) {
+        thi = uint(b);
+        break;
+      }
+      cum += c;
+    }
+    tg_thresh_hi = thi;
+    tg_above_hi = cum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Pass 2: low byte histogram for entries matching thresh_hi
+  uint thi = tg_thresh_hi;
+  atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint j = tid; j < lim; j += 256u) {
+    uint v = uint(sc[j]);
+    if ((v >> 8) == thi) {
+      atomic_fetch_add_explicit(&hist[v & 0xFFu], 1u, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    uint cum = tg_above_hi;
+    uint tlo = 0u;
+    for (int b = 255; b >= 0; b--) {
+      uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+      if (cum + c >= topk) {
+        tlo = uint(b);
+        break;
+      }
+      cum += c;
+    }
+    tg_thresh16 = (thi << 8) | tlo;
+    atomic_store_explicit(&tg_strict, 0u, memory_order_relaxed);
+    atomic_store_explicit(&tg_eq, cum, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Pass 3: scatter top-K indices into out[0..topk-1]
+  uint th16 = tg_thresh16;
+  for (uint j = tid; j < lim; j += 256u) {
+    uint v = uint(sc[j]);
+    if (v > th16) {
+      uint pos = atomic_fetch_add_explicit(&tg_strict, 1u, memory_order_relaxed);
+      if (pos < topk) out[pos] = j;
+    } else if (v == th16) {
+      uint pos = atomic_fetch_add_explicit(&tg_eq, 1u, memory_order_relaxed);
+      if (pos < topk) out[pos] = j;
+    }
+  }
+}
+
+// Sparse Causal NoPE MQA attention (n_kv=1, n_heads=16, hd=256) using top-K indices `sel`.
+// Automatically falls back to exact dense `0..lim-1` for any token with `lim <= topk`.
+// p: n_heads, hd, p0, topk, scale_bits
+kernel void m5_dsa_attend_sparse(device const float *q [[buffer(0)]], device const half *k16 [[buffer(1)]],
+                                 device const half *v16 [[buffer(2)]], device const uint *sel [[buffer(3)]],
+                                 device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
+                                 uint2 gt [[thread_position_in_grid]], uint li [[thread_index_in_simdgroup]]) {
+  uint nh = p[0], hd = p[1], p0 = p[2], topk = p[3];
+  float scale = as_type<float>(p[4]);
+  uint th = gt.y;
+  uint tok = th / nh, head = th % nh;
+  uint lim = p0 + tok + 1u;
+  bool sparse = lim > topk;
+  uint cnt = sparse ? topk : lim;
+  const device uint *srow = sel + ulong(tok) * topk;
+  const device float *qp = q + (ulong(tok) * nh + head) * hd + li * 8u;
+  float4 q0 = float4(qp[0], qp[1], qp[2], qp[3]);
+  float4 q1 = float4(qp[4], qp[5], qp[6], qp[7]);
+  float4 a0 = float4(0.0f), a1 = float4(0.0f);
+  float m = -INFINITY;
+  float l = 0.0f;
+  for (uint si = 0; si < cnt; si++) {
+    uint j = sparse ? srow[si] : si;
+    const device half *kp = k16 + ulong(j) * hd + li * 8u;
+    float4 k0 = float4(float(kp[0]), float(kp[1]), float(kp[2]), float(kp[3]));
+    float4 k1 = float4(float(kp[4]), float(kp[5]), float(kp[6]), float(kp[7]));
+    float sc = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+    float mn = sc > m ? sc : m;
+    float alpha = exp(m - mn);
+    float w = exp(sc - mn);
+    const device half *vp = v16 + ulong(j) * hd + li * 8u;
+    float4 v0 = float4(float(vp[0]), float(vp[1]), float(vp[2]), float(vp[3]));
+    float4 v1 = float4(float(vp[4]), float(vp[5]), float(vp[6]), float(vp[7]));
+    a0 = a0 * alpha + v0 * w;
+    a1 = a1 * alpha + v1 * w;
+    l = l * alpha + w;
+    m = mn;
+  }
+  float inv_l = 1.0f / l;
+  device float *op = out + (ulong(tok) * nh + head) * hd + li * 8u;
+  a0 *= inv_l; a1 *= inv_l;
+  op[0] = a0.x; op[1] = a0.y; op[2] = a0.z; op[3] = a0.w;
+  op[4] = a1.x; op[5] = a1.y; op[6] = a1.z; op[7] = a1.w;
+}
+
+// Split-K FlashDecoding for Sparse NoPE MQA (T=1..8) across S=8 splits over top-K indices `sel`.
+// p: nh, hd, p0, topk, splits, scale_bits
+kernel void m5_dsa_attend_sparse_split(device const float *q [[buffer(0)]], device const half *k16 [[buffer(1)]],
+                                       device const half *v16 [[buffer(2)]], device const uint *sel [[buffer(3)]],
+                                       device float *part_o [[buffer(4)]], device float *part_ml [[buffer(5)]],
+                                       constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                                       uint li [[thread_index_in_simdgroup]]) {
+  uint nh = p[0], hd = p[1], p0 = p[2], topk = p[3], splits = p[4];
+  float scale = as_type<float>(p[5]);
+  uint ths = gt.y;
+  uint th = ths / splits, sp = ths % splits;
+  uint tok = th / nh;
+  uint lim = p0 + tok + 1u;
+  bool sparse = lim > topk;
+  uint cnt = sparse ? topk : lim;
+  uint chunk = (cnt + splits - 1u) / splits;
+  uint s0 = sp * chunk;
+  uint s1 = min(cnt, s0 + chunk);
+  const device uint *srow = sel + ulong(tok) * topk;
+  const device float *qp = q + ulong(th) * hd + li * 8u;
+  float4 q0 = float4(qp[0], qp[1], qp[2], qp[3]);
+  float4 q1 = float4(qp[4], qp[5], qp[6], qp[7]);
+  float4 a0 = float4(0.0f), a1 = float4(0.0f);
+  float m = -INFINITY;
+  float l = 0.0f;
+  for (uint si = s0; si < s1; si++) {
+    uint j = sparse ? srow[si] : si;
+    const device half *kp = k16 + ulong(j) * hd + li * 8u;
+    float4 k0 = float4(float(kp[0]), float(kp[1]), float(kp[2]), float(kp[3]));
+    float4 k1 = float4(float(kp[4]), float(kp[5]), float(kp[6]), float(kp[7]));
+    float sc = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+    float mn = sc > m ? sc : m;
+    float alpha = exp(m - mn);
+    float w = exp(sc - mn);
+    const device half *vp = v16 + ulong(j) * hd + li * 8u;
+    float4 v0 = float4(float(vp[0]), float(vp[1]), float(vp[2]), float(vp[3]));
+    float4 v1 = float4(float(vp[4]), float(vp[5]), float(vp[6]), float(vp[7]));
+    a0 = a0 * alpha + v0 * w;
+    a1 = a1 * alpha + v1 * w;
+    l = l * alpha + w;
+    m = mn;
+  }
+  device float *op = part_o + ulong(ths) * hd + li * 8u;
+  op[0] = a0.x; op[1] = a0.y; op[2] = a0.z; op[3] = a0.w;
+  op[4] = a1.x; op[5] = a1.y; op[6] = a1.z; op[7] = a1.w;
+  if (li == 0u) {
+    part_ml[ths * 2u] = m;
+    part_ml[ths * 2u + 1u] = l;
+  }
 }

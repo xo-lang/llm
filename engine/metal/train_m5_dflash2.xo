@@ -1,0 +1,739 @@
+// Pure-Xo Metal DFlash 2 Block-Diffusion Drafter Trainer for Mistral 5 Nano
+// (`bin/metal train-m5-dflash2`).
+//
+// Trains a compact 2-layer causal GQA block-diffusion drafter (~125.7M params,
+// ~130 MB Q8 at inference) directly on Mistral 5 Nano's own hidden-state taps
+// (`target_layers = [19, 25, 31, 37]`) while reusing Mistral 5 Nano's frozen
+// `embed_tokens` and `lm_head`. Saves `config.json` + BF16 `model.safetensors`
+// directly loadable by `bin/metal serve --dflash2 DIR` and `XO_M5_DFLASH2=DIR`.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+const K_TRAIN_M5_DFLASH2: Str = embed("kernels/train_m5_dflash2.metal")
+
+struct M5DF2Param {
+  name: Str
+  shape: List[Int]
+  n: Int
+  w: Int
+  g: Int
+  m: Int
+  v: Int
+}
+
+struct M5DF2TrainLayer {
+  in_norm: M5DF2Param
+  q: M5DF2Param
+  k: M5DF2Param
+  v: M5DF2Param
+  o: M5DF2Param
+  q_norm: M5DF2Param
+  k_norm: M5DF2Param
+  post_norm: M5DF2Param
+  gate: M5DF2Param
+  up: M5DF2Param
+  down: M5DF2Param
+  // Per-layer saved activations for backward
+  x_in: Int
+  xn1: Int
+  q_pre: Int
+  q_post: Int
+  k_blk_pre: Int
+  k_blk_post: Int
+  v_blk: Int
+  k_ctx_pre: Int
+  k_ctx_post: Int
+  v_ctx: Int
+  att_out: Int
+  lse: Int
+  x_mid: Int
+  xn2: Int
+  g_pre: Int
+  u_pre: Int
+  sw_out: Int
+}
+
+/// @kernel_source: K_TRAIN_M5_DFLASH2
+struct M5DF2TrainKernels {
+  k_copy_tap_at: Int
+  k_f32_t_f16: Int
+  k_embed_blk: Int
+  k_embed_blk_bwd: Int
+  k_rms_fwd: Int
+  k_rms_bwd_dx: Int
+  k_rms_bwd_dw: Int
+  k_hn_rope_fwd: Int
+  k_hn_rope_bwd: Int
+  k_reduce_rows: Int
+  k_gqa_fwd: Int
+  k_gqa_bwd_dq: Int
+  k_gqa_bwd_dkv_blk: Int
+  k_gqa_bwd_dkv_ctx: Int
+  k_swiglu_fwd: Int
+  k_swiglu_bwd: Int
+  k_gather_sup: Int
+  k_scatter_sup: Int
+  k_wce_bwd: Int
+}
+
+struct M5DF2Trainer {
+  m: M5
+  mks: TrainM5Kernels
+  bks: TrainBwdKernels
+  qks: TrainQ4Kernels
+  tks: M5DF2TrainKernels
+  // Architecture
+  hidden: Int
+  inter: Int
+  n_layers: Int
+  n_head: Int
+  n_kv: Int
+  head_dim: Int
+  window: Int
+  block_size: Int
+  n_blocks: Int
+  max_len: Int
+  target_layers: List[Int]
+  theta: Float
+  eps: Float
+  gamma: Float
+  // Trainable params
+  fc: M5DF2Param
+  hidden_norm: M5DF2Param
+  final_norm: M5DF2Param
+  mask_emb: M5DF2Param
+  pos_emb: M5DF2Param
+  layers: List[M5DF2TrainLayer]
+  // Scratch & activations
+  taps: Int
+  ctx_pre: Int
+  ctx_act: Int
+  d_ctx_act: Int
+  d_ctx_pre: Int
+  x_cur: Int
+  x_sup: Int
+  norm_sup: Int
+  dx_cur: Int
+  dx_tmp: Int
+  dx_sup: Int
+  d_norm_sup: Int
+  dq_blk: Int
+  dk_blk: Int
+  dv_blk: Int
+  dk_ctx: Int
+  dv_ctx: Int
+  d_tmp_q: Int
+  d_tmp_kv: Int
+  d_att: Int
+  d_vec: Int
+  d_sw: Int
+  d_g: Int
+  d_u: Int
+  dw_tmp: Int
+  inv_rms: Int
+  xh_buf: Int
+  wh_buf: Int
+  wh_cap: Int
+  dw_scratch: Int
+  logits: Int
+  dlogits: Int
+  loss_buf: Int
+  anchor_ids_buf: Int
+  anchor_pos_buf: Int
+  tgt_ids_buf: Int
+  tgt_w_buf: Int
+  s_gnorm: Int
+}
+
+fn tdf2_init_param(name: Str, shape: List[Int], fill_one: Bool, seed: Int) -> M5DF2Param ! Str uses ffi {
+  var n = 1
+  for d in shape { n *= d }
+  let w = m5_alloc_f(n)?
+  let g = m5_alloc_f(n)?
+  let m = m5_alloc_f(n)?
+  let v = m5_alloc_f(n)?
+  mg.xg_zero(g)
+  mg.xg_zero(m)
+  mg.xg_zero(v)
+  var vals: List[Float] = []
+  if fill_one {
+    for _ in 0..n { vals.push(1.0) }
+  } else if shape.len() == 1 {
+    for _ in 0..n { vals.push(0.0) }
+  } else {
+    let fan_in = shape[shape.len() - 1]
+    let scale = 0.5 / Float(fan_in).sqrt()
+    var st = (seed * 2654435761 + 1013904223) & 0x7FFFFFFF
+    for _ in 0..n {
+      st = (st * 1103515245 + 12345) & 0x7FFFFFFF
+      let u0 = Float(st & 65535) / 65536.0 - 0.5
+      vals.push(u0 * 2.0 * scale)
+    }
+  }
+  var bb = BytesBuilder.with_capacity(n * 4)
+  for fv in vals { bb.write_le(Int(fbits(fv)), 4) }
+  mg.xg_write_at(w, 0, bb.freeze())
+  Ok(M5DF2Param{name: name, shape: shape, n: n, w: w, g: g, m: m, v: v})
+}
+
+fn (tr: M5DF2Trainer) all_params() -> List[M5DF2Param] {
+  var ps: List[M5DF2Param] = [tr.fc, tr.hidden_norm, tr.final_norm, tr.mask_emb, tr.pos_emb]
+  for ly in tr.layers {
+    ps.push(ly.in_norm)
+    ps.push(ly.q)
+    ps.push(ly.k)
+    ps.push(ly.v)
+    ps.push(ly.o)
+    ps.push(ly.q_norm)
+    ps.push(ly.k_norm)
+    ps.push(ly.post_norm)
+    ps.push(ly.gate)
+    ps.push(ly.up)
+    ps.push(ly.down)
+  }
+  ps
+}
+
+fn (tr: M5DF2Trainer) zero_grads() uses ffi {
+  mg.xg_begin()
+  for p in tr.all_params() {
+    dispatch_vec_zero(tr.qks, p.g, p.n)
+  }
+  let _ = mg.xg_commit()
+}
+
+// Forward Y[R, M] = X[R, K] @ W[M, K]^T via Metal 4 NAX TensorOps qwmmhh.
+fn (tr: M5DF2Trainer) mm_fwd(x: Int, w: Int, y: Int, r: Int, m_dim: Int, k_dim: Int) uses ffi {
+  let none: List[UInt32] = []
+  run_plain(tr.m.k_f2h4, [x, tr.xh_buf], (r * k_dim) / 4, none)
+  run_plain(tr.m.k_f2h4, [w, tr.wh_buf], (m_dim * k_dim) / 4, none)
+  let _mm = kadd(tr.m.k_mmhh, [tr.xh_buf, tr.wh_buf, y], 128 * ((m_dim + 63) / 64), (r + 31) / 32, 128, [u(r), u(m_dim), u(k_dim), u(0), u(0), u(0)])
+}
+
+// Backward dX[R, K] (+)= dY[R, M] @ W[M, K] and dW[M, K] += dY^T[M, R] @ X[R, K].
+fn (tr: M5DF2Trainer) mm_bwd(x: Int, w: Int, dy: Int, dx: Int, dw: Int, r: Int, m_dim: Int, k_dim: Int, accum_dx: Bool) uses ffi {
+  let none: List[UInt32] = []
+  // 1. dX = dY @ W  (W transposed to [K, M] FP16 in wh_buf)
+  run_plain(tr.m.k_f2h4, [dy, tr.xh_buf], (r * m_dim) / 4, none)
+  run_plain(tr.tks.k_f32_t_f16, [w, tr.wh_buf], m_dim * k_dim, [u(m_dim), u(k_dim)])
+  let dx_dst = if accum_dx { tr.dx_tmp } else { dx }
+  let _m1 = kadd(tr.m.k_mmhh, [tr.xh_buf, tr.wh_buf, dx_dst], 128 * ((k_dim + 63) / 64), (r + 31) / 32, 128, [u(r), u(k_dim), u(m_dim), u(0), u(0), u(0)])
+  if accum_dx {
+    run_plain(tr.m.k_add, [dx, tr.dx_tmp], r * k_dim, [u(r * k_dim)])
+  }
+  // 2. dW += dY^T[M, R] @ X[R, K]  (dY^T in xh_buf [M, R], X^T in wh_buf [K, R] -> qwmmhh([M,R], [K,R]) = [M, K]!)
+  run_plain(tr.tks.k_f32_t_f16, [dy, tr.xh_buf], r * m_dim, [u(r), u(m_dim)])
+  run_plain(tr.tks.k_f32_t_f16, [x, tr.wh_buf], r * k_dim, [u(r), u(k_dim)])
+  let _m2 = kadd(tr.m.k_mmhh, [tr.xh_buf, tr.wh_buf, tr.dw_scratch], 128 * ((k_dim + 63) / 64), (m_dim + 31) / 32, 128, [u(m_dim), u(k_dim), u(r), u(0), u(0), u(0)])
+  run_plain(tr.m.k_add, [dw, tr.dw_scratch], m_dim * k_dim, [u(m_dim * k_dim)])
+}
+
+fn init_m5_dflash2_trainer(
+  fs: Fs,
+  m_in: M5,
+  n_layers: Int,
+  inter: Int,
+  n_head: Int,
+  n_kv: Int,
+  head_dim: Int,
+  block_size: Int,
+  n_blocks: Int,
+  max_len: Int,
+  target_layers: List[Int],
+) -> M5DF2Trainer ! Str uses ffi {
+  let src = K_TRAIN_M5_DFLASH2
+  let tks = M5DF2TrainKernels{
+    k_copy_tap_at: mk_kernel(src, "tdf2_copy_tap_at")?,
+    k_f32_t_f16: mk_kernel(src, "tdf2_f32_t_f16")?,
+    k_embed_blk: mk_kernel(src, "tdf2_embed_blocks")?,
+    k_embed_blk_bwd: mk_kernel(src, "tdf2_embed_blocks_bwd")?,
+    k_rms_fwd: mk_kernel(src, "tdf2_rms_fwd")?,
+    k_rms_bwd_dx: mk_kernel(src, "tdf2_rms_bwd_dx")?,
+    k_rms_bwd_dw: mk_kernel(src, "tdf2_rms_bwd_dw")?,
+    k_hn_rope_fwd: mk_kernel(src, "tdf2_head_norm_rope_fwd")?,
+    k_hn_rope_bwd: mk_kernel(src, "tdf2_head_norm_rope_bwd")?,
+    k_reduce_rows: mk_kernel(src, "tdf2_reduce_rows")?,
+    k_gqa_fwd: mk_kernel(src, "tdf2_gqa_fwd")?,
+    k_gqa_bwd_dq: mk_kernel(src, "tdf2_gqa_bwd_dq")?,
+    k_gqa_bwd_dkv_blk: mk_kernel(src, "tdf2_gqa_bwd_dkv_blk")?,
+    k_gqa_bwd_dkv_ctx: mk_kernel(src, "tdf2_gqa_bwd_dkv_ctx")?,
+    k_swiglu_fwd: mk_kernel(src, "tdf2_swiglu_fwd")?,
+    k_swiglu_bwd: mk_kernel(src, "tdf2_swiglu_bwd")?,
+    k_gather_sup: mk_kernel(src, "tdf2_gather_sup")?,
+    k_scatter_sup: mk_kernel(src, "tdf2_scatter_sup")?,
+    k_wce_bwd: mk_kernel(src, "tdf2_weighted_ce_bwd")?,
+  }
+  let mks = load_train_m5_kernels()?
+  let bks = load_train_bwd_kernels()?
+  let qks = load_train_q4_kernels()?
+
+  let h = m_in.hidden
+  let n_taps = target_layers.len()
+  let tap_k = n_taps * h
+  let aq = n_head * head_dim
+  let kv = n_kv * head_dim
+  let n_blk_rows = n_blocks * block_size
+  let n_sup = n_blocks * (block_size - 1)
+
+  let fc = tdf2_init_param("fc.weight", [h, tap_k], false, 11)?
+  let hidden_norm = tdf2_init_param("hidden_norm.weight", [h], true, 12)?
+  let final_norm = tdf2_init_param("norm.weight", [h], true, 13)?
+  let mask_emb = tdf2_init_param("mask_emb", [h], false, 14)?
+  let pos_emb = tdf2_init_param("pos_emb", [block_size - 1, h], false, 15)?
+
+  var layers: List[M5DF2TrainLayer] = []
+  for l in 0..n_layers {
+    let p = "layers.${l}"
+    let s0 = 100 + l * 20
+    layers.push(M5DF2TrainLayer{
+      in_norm: tdf2_init_param("${p}.input_layernorm.weight", [h], true, s0 + 1)?,
+      q: tdf2_init_param("${p}.self_attn.q_proj.weight", [aq, h], false, s0 + 2)?,
+      k: tdf2_init_param("${p}.self_attn.k_proj.weight", [kv, h], false, s0 + 3)?,
+      v: tdf2_init_param("${p}.self_attn.v_proj.weight", [kv, h], false, s0 + 4)?,
+      o: tdf2_init_param("${p}.self_attn.o_proj.weight", [h, aq], false, s0 + 5)?,
+      q_norm: tdf2_init_param("${p}.self_attn.q_norm.weight", [head_dim], true, s0 + 6)?,
+      k_norm: tdf2_init_param("${p}.self_attn.k_norm.weight", [head_dim], true, s0 + 7)?,
+      post_norm: tdf2_init_param("${p}.post_attention_layernorm.weight", [h], true, s0 + 8)?,
+      gate: tdf2_init_param("${p}.mlp.gate_proj.weight", [inter, h], false, s0 + 9)?,
+      up: tdf2_init_param("${p}.mlp.up_proj.weight", [inter, h], false, s0 + 10)?,
+      down: tdf2_init_param("${p}.mlp.down_proj.weight", [h, inter], false, s0 + 11)?,
+      x_in: m5_alloc_f(n_blk_rows * h)?,
+      xn1: m5_alloc_f(n_blk_rows * h)?,
+      q_pre: m5_alloc_f(n_blk_rows * aq)?,
+      q_post: m5_alloc_f(n_blk_rows * aq)?,
+      k_blk_pre: m5_alloc_f(n_blk_rows * kv)?,
+      k_blk_post: m5_alloc_f(n_blk_rows * kv)?,
+      v_blk: m5_alloc_f(n_blk_rows * kv)?,
+      k_ctx_pre: m5_alloc_f(max_len * kv)?,
+      k_ctx_post: m5_alloc_f(max_len * kv)?,
+      v_ctx: m5_alloc_f(max_len * kv)?,
+      att_out: m5_alloc_f(n_blk_rows * aq)?,
+      lse: m5_alloc_f(n_blk_rows * n_head)?,
+      x_mid: m5_alloc_f(n_blk_rows * h)?,
+      xn2: m5_alloc_f(n_blk_rows * h)?,
+      g_pre: m5_alloc_f(n_blk_rows * inter)?,
+      u_pre: m5_alloc_f(n_blk_rows * inter)?,
+      sw_out: m5_alloc_f(n_blk_rows * inter)?,
+    })
+  }
+
+  let taps = m5_alloc_f(max_len * tap_k)?
+  var m = m_in
+  m.train_tap_layers = target_layers
+  m.train_taps_buf = taps
+
+  let max_mat = h * tap_k
+  let xh_elems = if max_len * tap_k > max_mat { max_len * tap_k } else { max_mat }
+  let wh_cap = if max_mat > 8192 * h { max_mat } else { 8192 * h }
+  let max_rh = if n_blk_rows * n_head > max_len * n_kv { n_blk_rows * n_head } else { max_len * n_kv }
+
+  Ok(M5DF2Trainer{
+    m: m, mks: mks, bks: bks, qks: qks, tks: tks,
+    hidden: h, inter: inter, n_layers: n_layers, n_head: n_head, n_kv: n_kv,
+    head_dim: head_dim, window: 2048, block_size: block_size, n_blocks: n_blocks,
+    max_len: max_len, target_layers: target_layers, theta: 1000000.0, eps: 0.00001, gamma: 0.85,
+    fc: fc, hidden_norm: hidden_norm, final_norm: final_norm, mask_emb: mask_emb, pos_emb: pos_emb,
+    layers: layers,
+    taps: taps,
+    ctx_pre: m5_alloc_f(max_len * h)?,
+    ctx_act: m5_alloc_f(max_len * h)?,
+    d_ctx_act: m5_alloc_f(max_len * h)?,
+    d_ctx_pre: m5_alloc_f(max_len * h)?,
+    x_cur: m5_alloc_f(n_blk_rows * h)?,
+    x_sup: m5_alloc_f(n_sup * h)?,
+    norm_sup: m5_alloc_f(n_sup * h)?,
+    dx_cur: m5_alloc_f(n_blk_rows * h)?,
+    dx_tmp: m5_alloc_f(max_len * tap_k)?,
+    dx_sup: m5_alloc_f(n_sup * h)?,
+    d_norm_sup: m5_alloc_f(n_sup * h)?,
+    dq_blk: m5_alloc_f(n_blk_rows * aq)?,
+    dk_blk: m5_alloc_f(n_blk_rows * kv)?,
+    dv_blk: m5_alloc_f(n_blk_rows * kv)?,
+    dk_ctx: m5_alloc_f(max_len * kv)?,
+    dv_ctx: m5_alloc_f(max_len * kv)?,
+    d_tmp_q: m5_alloc_f(n_blk_rows * aq)?,
+    d_tmp_kv: m5_alloc_f(max_len * kv)?,
+    d_att: m5_alloc_f(n_blk_rows * aq)?,
+    d_vec: m5_alloc_f(n_blk_rows * n_head)?,
+    d_sw: m5_alloc_f(n_blk_rows * inter)?,
+    d_g: m5_alloc_f(n_blk_rows * inter)?,
+    d_u: m5_alloc_f(n_blk_rows * inter)?,
+    dw_tmp: m5_alloc_f(max_rh * head_dim)?,
+    inv_rms: m5_alloc_f(max_len)?,
+    xh_buf: m5_alloc_b(xh_elems * 2)?,
+    wh_buf: m5_alloc_b(wh_cap * 2)?,
+    wh_cap: wh_cap,
+    dw_scratch: m5_alloc_f(max_mat)?,
+    logits: m5_alloc_f(n_sup * m.vocab)?,
+    dlogits: m5_alloc_f(n_sup * m.vocab)?,
+    loss_buf: m5_alloc_f(n_sup)?,
+    anchor_ids_buf: m5_alloc_b(n_blocks * 4)?,
+    anchor_pos_buf: m5_alloc_b(n_blocks * 4)?,
+    tgt_ids_buf: m5_alloc_b(n_sup * 4)?,
+    tgt_w_buf: m5_alloc_f(n_sup)?,
+    s_gnorm: m5_alloc_f(1)?,
+  })
+}
+
+// Run one training sequence: frozen M5 teacher forward (capturing taps) + batched block-diffusion
+// forward/backward across `n_blocks` anchor positions. Returns mean weighted CE loss.
+fn (var tr: M5DF2Trainer) forward_backward_seq(ids: List[Int], step_seed: Int) -> Float ! Str uses ffi {
+  let seq_len = ids.len()
+  let b = tr.block_size
+  if seq_len < b + 16 { return Ok(0.0) }
+  let t_len = if seq_len > tr.max_len { tr.max_len } else { seq_len }
+
+  // 1. Frozen Mistral 5 Nano teacher forward to populate `tr.taps[0..t_len-1, n_taps*H]`
+  tr.m.reset()
+  var off = 0
+  while off < t_len {
+    var end = off + tr.m.b_cap
+    if end > t_len { end = t_len }
+    if tr.m.forward(ids[off..end], off, false) < 0 {
+      return Err("train-m5-dflash2: teacher forward failed")
+    }
+    off = end
+  }
+
+  // 2. Sample `n_blocks` anchor positions evenly spaced with deterministic jitter across [8 .. t_len - b]
+  let lo = 8
+  let hi = t_len - b
+  let span = hi - lo
+  var a_pos: List[Int] = []
+  var a_ids: List[Int] = []
+  var tgt_ids: List[Int] = []
+  var tgt_ws: List[Float] = []
+  let d1 = b - 1
+  var w_sum = 0.0
+  var st = (step_seed * 1664525 + 1013904223) & 0x7FFFFFFF
+  for bi in 0..tr.n_blocks {
+    st = (st * 1103515245 + 12345) & 0x7FFFFFFF
+    let base_p = lo + (bi * span) / tr.n_blocks
+    let jit = if span > tr.n_blocks { st % (span / tr.n_blocks) } else { 0 }
+    var p = base_p + jit
+    if p > hi { p = hi }
+    a_pos.push(p)
+    a_ids.push(ids[p])
+    var gw = 1.0
+    for s in 1..b {
+      tgt_ids.push(ids[p + s])
+      tgt_ws.push(gw)
+      w_sum += gw
+      gw *= tr.gamma
+    }
+  }
+  let inv_wsum = if w_sum > 0.0 { 1.0 / w_sum } else { 1.0 }
+  var b_apos = BytesBuilder.with_capacity(tr.n_blocks * 4)
+  var b_aids = BytesBuilder.with_capacity(tr.n_blocks * 4)
+  for i in 0..tr.n_blocks {
+    b_apos.write_le(a_pos[i], 4)
+    b_aids.write_le(a_ids[i], 4)
+  }
+  mg.xg_write_at(tr.anchor_pos_buf, 0, b_apos.freeze())
+  mg.xg_write_at(tr.anchor_ids_buf, 0, b_aids.freeze())
+
+  let n_sup = tr.n_blocks * d1
+  var b_tids = BytesBuilder.with_capacity(n_sup * 4)
+  var b_tw = BytesBuilder.with_capacity(n_sup * 4)
+  for i in 0..n_sup {
+    b_tids.write_le(tgt_ids[i], 4)
+    b_tw.write_le(Int(fbits(tgt_ws[i] * inv_wsum)), 4)
+  }
+  mg.xg_write_at(tr.tgt_ids_buf, 0, b_tids.freeze())
+  mg.xg_write_at(tr.tgt_w_buf, 0, b_tw.freeze())
+
+  let h = tr.hidden
+  let tap_k = tr.target_layers.len() * h
+  let aq = tr.n_head * tr.head_dim
+  let kv = tr.n_kv * tr.head_dim
+  let n_blk = tr.n_blocks * b
+  let eps_u = fbits(tr.eps)
+  let theta_u = fbits(tr.theta)
+
+  // 3. Forward pass through DFlash 2 drafter + frozen M5 lm_head + weighted CE loss
+  mg.xg_begin()
+  // Context taps -> fc -> hidden_norm
+  tr.mm_fwd(tr.taps, tr.fc.w, tr.ctx_pre, t_len, h, tap_k)
+  let _rn_ctx = kadd(tr.tks.k_rms_fwd, [tr.ctx_pre, tr.hidden_norm.w, tr.ctx_act], 128, t_len, 128, [u(t_len), u(h), eps_u])
+
+  // Block input embeddings
+  run_plain(tr.tks.k_embed_blk, [tr.m.embed.w, tr.m.embed.s, tr.m.embed.b, tr.anchor_ids_buf, tr.mask_emb.w, tr.pos_emb.w, tr.x_cur], n_blk * h, [u(tr.n_blocks), u(b), u(h)])
+
+  for l in 0..tr.n_layers {
+    let ly = tr.layers[l]
+    run_plain(tr.m.k_copy_f4, [ly.x_in, tr.x_cur], (n_blk * h) / 4, [u((n_blk * h) / 4), u(0)])
+    // Context K/V
+    tr.mm_fwd(tr.ctx_act, ly.k.w, ly.k_ctx_pre, t_len, kv, h)
+    let _kcr = kadd(tr.tks.k_hn_rope_fwd, [ly.k_ctx_pre, ly.k_norm.w, tr.anchor_pos_buf, ly.k_ctx_post], tr.n_kv * 32, t_len, 32, [u(t_len), u(tr.n_kv), u(tr.head_dim), u(b), u(0), eps_u, theta_u])
+    tr.mm_fwd(tr.ctx_act, ly.v.w, ly.v_ctx, t_len, kv, h)
+
+    // Block attn
+    let _rn1 = kadd(tr.tks.k_rms_fwd, [ly.x_in, ly.in_norm.w, ly.xn1], 128, n_blk, 128, [u(n_blk), u(h), eps_u])
+    tr.mm_fwd(ly.xn1, ly.q.w, ly.q_pre, n_blk, aq, h)
+    tr.mm_fwd(ly.xn1, ly.k.w, ly.k_blk_pre, n_blk, kv, h)
+    tr.mm_fwd(ly.xn1, ly.v.w, ly.v_blk, n_blk, kv, h)
+    let _qr = kadd(tr.tks.k_hn_rope_fwd, [ly.q_pre, ly.q_norm.w, tr.anchor_pos_buf, ly.q_post], tr.n_head * 32, n_blk, 32, [u(n_blk), u(tr.n_head), u(tr.head_dim), u(b), u(1), eps_u, theta_u])
+    let _kr = kadd(tr.tks.k_hn_rope_fwd, [ly.k_blk_pre, ly.k_norm.w, tr.anchor_pos_buf, ly.k_blk_post], tr.n_kv * 32, n_blk, 32, [u(n_blk), u(tr.n_kv), u(tr.head_dim), u(b), u(1), eps_u, theta_u])
+    let _ga = kadd(tr.tks.k_gqa_fwd, [ly.q_post, ly.k_ctx_post, ly.v_ctx, ly.k_blk_post, ly.v_blk, tr.anchor_pos_buf, ly.att_out, ly.lse], tr.n_head * 32, n_blk, 32, [u(tr.n_blocks), u(b), u(tr.n_head), u(tr.n_kv), u(tr.head_dim)])
+    tr.mm_fwd(ly.att_out, ly.o.w, tr.dx_tmp, n_blk, h, aq)
+    run_plain(tr.m.k_add, [tr.x_cur, tr.dx_tmp], n_blk * h, [u(n_blk * h)])
+    run_plain(tr.m.k_copy_f4, [ly.x_mid, tr.x_cur], (n_blk * h) / 4, [u((n_blk * h) / 4), u(0)])
+
+    // Block SwiGLU MLP
+    let _rn2 = kadd(tr.tks.k_rms_fwd, [ly.x_mid, ly.post_norm.w, ly.xn2], 128, n_blk, 128, [u(n_blk), u(h), eps_u])
+    tr.mm_fwd(ly.xn2, ly.gate.w, ly.g_pre, n_blk, tr.inter, h)
+    tr.mm_fwd(ly.xn2, ly.up.w, ly.u_pre, n_blk, tr.inter, h)
+    run_plain(tr.tks.k_swiglu_fwd, [ly.g_pre, ly.u_pre, ly.sw_out], n_blk * tr.inter, [u(n_blk * tr.inter)])
+    tr.mm_fwd(ly.sw_out, ly.down.w, tr.dx_tmp, n_blk, h, tr.inter)
+    run_plain(tr.m.k_add, [tr.x_cur, tr.dx_tmp], n_blk * h, [u(n_blk * h)])
+  }
+
+  // Gather supervised slots (1..b-1) -> final_norm -> frozen M5 lm_head -> weighted CE
+  run_plain(tr.tks.k_gather_sup, [tr.x_cur, tr.x_sup], n_sup * h, [u(tr.n_blocks), u(b), u(h)])
+  let _rnf = kadd(tr.tks.k_rms_fwd, [tr.x_sup, tr.final_norm.w, tr.norm_sup], 128, n_sup, 128, [u(n_sup), u(h), eps_u])
+  let _lm = kadd(tr.m.k_lin8_b, [tr.m.lm_head.w, tr.m.lm_head.s, tr.m.lm_head.b, tr.norm_sup, tr.logits], 128, (tr.m.vocab + 3) / 4, 128, [u(h), u(tr.m.vocab), u(n_sup)])
+  let _ce = kadd(tr.tks.k_wce_bwd, [tr.logits, tr.tgt_ids_buf, tr.tgt_w_buf, tr.dlogits, tr.loss_buf], 256, n_sup, 256, [u(n_sup), u(tr.m.vocab)])
+
+  // 4. Backward through frozen M5 lm_head (slabbed Metal 4 NAX TensorOps!) + final_norm + scatter
+  m5_train_lin8_bwd_dx(tr.m, tr.mks, tr.m.lm_head, tr.dlogits, tr.d_norm_sup, tr.dx_tmp, tr.xh_buf, tr.wh_buf, tr.wh_cap, n_sup, tr.m.vocab, h, false)
+  let _fnd = kadd(tr.tks.k_rms_bwd_dx, [tr.x_sup, tr.final_norm.w, tr.d_norm_sup, tr.dx_sup, tr.inv_rms], 128, n_sup, 128, [u(n_sup), u(h), eps_u])
+  run_plain(tr.tks.k_rms_bwd_dw, [tr.x_sup, tr.d_norm_sup, tr.inv_rms, tr.final_norm.g], h, [u(n_sup), u(h)])
+  run_plain(tr.tks.k_scatter_sup, [tr.dx_sup, tr.dx_cur], n_blk * h, [u(tr.n_blocks), u(b), u(h)])
+
+  // Zero d_ctx_act before accumulating across layers
+  dispatch_vec_zero(tr.qks, tr.d_ctx_act, t_len * h)
+
+  // 5. Backward through drafter layers (reverse order)
+  var l = tr.n_layers - 1
+  while l >= 0 {
+    let ly = tr.layers[l]
+    // SwiGLU MLP backward: x_out = x_mid + down(swiglu(gate(xn2), up(xn2)))
+    tr.mm_bwd(ly.sw_out, ly.down.w, tr.dx_cur, tr.d_sw, ly.down.g, n_blk, h, tr.inter, false)
+    run_plain(tr.tks.k_swiglu_bwd, [ly.g_pre, ly.u_pre, tr.d_sw, tr.d_g, tr.d_u], n_blk * tr.inter, [u(n_blk * tr.inter)])
+    tr.mm_bwd(ly.xn2, ly.gate.w, tr.d_g, tr.dx_tmp, ly.gate.g, n_blk, tr.inter, h, false)
+    // Accumulate up_proj dX into d_xn2 (use x_sup? no, allocate/reuse d_tmp_q? Wait: d_xn2 needs n_blk*h; reuse x_cur as d_xn2!)
+    run_plain(tr.m.k_copy_f4, [tr.x_cur, tr.dx_tmp], (n_blk * h) / 4, [u((n_blk * h) / 4), u(0)])
+    tr.mm_bwd(ly.xn2, ly.up.w, tr.d_u, tr.x_cur, ly.up.g, n_blk, tr.inter, h, true)
+    let _rn2d = kadd(tr.tks.k_rms_bwd_dx, [ly.x_mid, ly.post_norm.w, tr.x_cur, tr.dx_tmp, tr.inv_rms], 128, n_blk, 128, [u(n_blk), u(h), eps_u])
+    run_plain(tr.tks.k_rms_bwd_dw, [ly.x_mid, tr.x_cur, tr.inv_rms, ly.post_norm.g], h, [u(n_blk), u(h)])
+    run_plain(tr.m.k_add, [tr.dx_cur, tr.dx_tmp], n_blk * h, [u(n_blk * h)])
+
+    // Attention backward: x_mid = x_in + o(gqa(q, k_ctx, v_ctx, k_blk, v_blk))
+    tr.mm_bwd(ly.att_out, ly.o.w, tr.dx_cur, tr.d_att, ly.o.g, n_blk, h, aq, false)
+    let _bdq = kadd(tr.tks.k_gqa_bwd_dq, [ly.q_post, ly.k_ctx_post, ly.v_ctx, ly.k_blk_post, ly.v_blk, ly.att_out, tr.d_att, ly.lse, tr.anchor_pos_buf, tr.dq_blk, tr.d_vec], tr.n_head * 32, n_blk, 32, [u(tr.n_blocks), u(b), u(tr.n_head), u(tr.n_kv), u(tr.head_dim)])
+    let _bdkb = kadd(tr.tks.k_gqa_bwd_dkv_blk, [ly.q_post, ly.k_blk_post, ly.v_blk, tr.d_att, ly.lse, tr.d_vec, tr.dk_blk, tr.dv_blk], tr.n_kv * 32, n_blk, 32, [u(tr.n_blocks), u(b), u(tr.n_head), u(tr.n_kv), u(tr.head_dim)])
+    let _bdkc = kadd(tr.tks.k_gqa_bwd_dkv_ctx, [ly.q_post, ly.k_ctx_post, ly.v_ctx, tr.d_att, ly.lse, tr.d_vec, tr.anchor_pos_buf, tr.dk_ctx, tr.dv_ctx], tr.n_kv * 32, t_len, 32, [u(t_len), u(tr.n_blocks), u(b), u(tr.n_head), u(tr.n_kv), u(tr.head_dim)])
+
+    // Q/K head-norm + RoPE backward (block)
+    let _qnb = kadd(tr.tks.k_hn_rope_bwd, [ly.q_pre, ly.q_norm.w, tr.dq_blk, tr.anchor_pos_buf, tr.d_tmp_q, tr.dw_tmp], tr.n_head * 32, n_blk, 32, [u(n_blk), u(tr.n_head), u(tr.head_dim), u(b), u(1), eps_u, theta_u])
+    run_plain(tr.tks.k_reduce_rows, [tr.dw_tmp, ly.q_norm.g], tr.head_dim, [u(n_blk * tr.n_head), u(tr.head_dim)])
+    let _knb = kadd(tr.tks.k_hn_rope_bwd, [ly.k_blk_pre, ly.k_norm.w, tr.dk_blk, tr.anchor_pos_buf, tr.d_tmp_kv, tr.dw_tmp], tr.n_kv * 32, n_blk, 32, [u(n_blk), u(tr.n_kv), u(tr.head_dim), u(b), u(1), eps_u, theta_u])
+    run_plain(tr.tks.k_reduce_rows, [tr.dw_tmp, ly.k_norm.g], tr.head_dim, [u(n_blk * tr.n_kv), u(tr.head_dim)])
+
+    // Block Q/K/V projection backward -> accumulate into d_xn1 (tr.x_cur)
+    tr.mm_bwd(ly.xn1, ly.q.w, tr.d_tmp_q, tr.x_cur, ly.q.g, n_blk, aq, h, false)
+    tr.mm_bwd(ly.xn1, ly.k.w, tr.d_tmp_kv, tr.x_cur, ly.k.g, n_blk, kv, h, true)
+    tr.mm_bwd(ly.xn1, ly.v.w, tr.dv_blk, tr.x_cur, ly.v.g, n_blk, kv, h, true)
+    let _rn1d = kadd(tr.tks.k_rms_bwd_dx, [ly.x_in, ly.in_norm.w, tr.x_cur, tr.dx_tmp, tr.inv_rms], 128, n_blk, 128, [u(n_blk), u(h), eps_u])
+    run_plain(tr.tks.k_rms_bwd_dw, [ly.x_in, tr.x_cur, tr.inv_rms, ly.in_norm.g], h, [u(n_blk), u(h)])
+    run_plain(tr.m.k_add, [tr.dx_cur, tr.dx_tmp], n_blk * h, [u(n_blk * h)])
+
+    // Context K/V head-norm + RoPE + projection backward -> accumulate into tr.d_ctx_act!
+    let _knc = kadd(tr.tks.k_hn_rope_bwd, [ly.k_ctx_pre, ly.k_norm.w, tr.dk_ctx, tr.anchor_pos_buf, tr.d_tmp_kv, tr.dw_tmp], tr.n_kv * 32, t_len, 32, [u(t_len), u(tr.n_kv), u(tr.head_dim), u(b), u(0), eps_u, theta_u])
+    run_plain(tr.tks.k_reduce_rows, [tr.dw_tmp, ly.k_norm.g], tr.head_dim, [u(t_len * tr.n_kv), u(tr.head_dim)])
+    tr.mm_bwd(tr.ctx_act, ly.k.w, tr.d_tmp_kv, tr.d_ctx_act, ly.k.g, t_len, kv, h, true)
+    tr.mm_bwd(tr.ctx_act, ly.v.w, tr.dv_ctx, tr.d_ctx_act, ly.v.g, t_len, kv, h, true)
+
+    l -= 1
+  }
+
+  // 6. Backward into mask_emb, pos_emb, hidden_norm, and fc!
+  run_plain(tr.tks.k_embed_blk_bwd, [tr.dx_cur, tr.mask_emb.g, tr.pos_emb.g], h, [u(tr.n_blocks), u(b), u(h)])
+  let _hnd = kadd(tr.tks.k_rms_bwd_dx, [tr.ctx_pre, tr.hidden_norm.w, tr.d_ctx_act, tr.d_ctx_pre, tr.inv_rms], 128, t_len, 128, [u(t_len), u(h), eps_u])
+  run_plain(tr.tks.k_rms_bwd_dw, [tr.ctx_pre, tr.d_ctx_act, tr.inv_rms, tr.hidden_norm.g], h, [u(t_len), u(h)])
+  // fc.g += d_ctx_pre^T[h, t_len] @ taps[t_len, tap_k]
+  run_plain(tr.tks.k_f32_t_f16, [tr.d_ctx_pre, tr.xh_buf], t_len * h, [u(t_len), u(h)])
+  run_plain(tr.tks.k_f32_t_f16, [tr.taps, tr.wh_buf], t_len * tap_k, [u(t_len), u(tap_k)])
+  let _mfc = kadd(tr.m.k_mmhh, [tr.xh_buf, tr.wh_buf, tr.dw_scratch], 128 * ((tap_k + 63) / 64), (h + 31) / 32, 128, [u(h), u(tap_k), u(t_len), u(0), u(0), u(0)])
+  run_plain(tr.m.k_add, [tr.fc.g, tr.dw_scratch], h * tap_k, [u(h * tap_k)])
+
+  if mg.xg_commit() < 0 {
+    return Err("train-m5-dflash2: fwd/bwd commit failed: ${mg.xg_last_error()}")
+  }
+  let losses = gpu_read_f32(tr.loss_buf, n_sup)
+  var total_loss = 0.0
+  for lv in losses { total_loss += lv }
+  Ok(total_loss)
+}
+
+fn (tr: M5DF2Trainer) optimizer_step(lr: Float, wd: Float, max_grad_norm: Float, step: Int) -> Float ! Str uses ffi {
+  let ps = tr.all_params()
+  mg.xg_begin()
+  dispatch_vec_zero(tr.qks, tr.s_gnorm, 1)
+  for p in ps {
+    dispatch_vec_sq_sum_accum(tr.bks, p.g, tr.s_gnorm, p.n)
+  }
+  if mg.xg_commit() < 0 { return Err("train-m5-dflash2 gnorm: ${mg.xg_last_error()}") }
+  let gnorm = gpu_read_f32(tr.s_gnorm, 1)[0].sqrt()
+  if gnorm.is_nan() || gnorm.is_inf() {
+    tr.zero_grads()
+    return Ok(gnorm)
+  }
+  let clip = if max_grad_norm > 0.0 && gnorm > max_grad_norm { max_grad_norm / (gnorm + 1e-12) } else { 1.0 }
+  mg.xg_begin()
+  for p in ps {
+    let p_wd = if p.shape.len() >= 2 { wd } else { 0.0 }
+    dispatch_adamw_zero(tr.bks, p.w, p.g, p.m, p.v, p.n, lr, 0.9, 0.999, 1e-8, p_wd, step, clip)
+  }
+  if mg.xg_commit() < 0 { return Err("train-m5-dflash2 adamw: ${mg.xg_last_error()}") }
+  Ok(gnorm)
+}
+
+fn save_m5_dflash2_checkpoint(fs: Fs, tr: M5DF2Trainer, out_dir: Str) -> () ! Str uses (fs.write, ffi) {
+  let _ = fs.create_dir_all(out_dir).ignore_err("ensure dflash2 output dir")
+  // 1. Write config.json
+  var tl_sb = StrBuilder.new()
+  tl_sb.write("[")
+  for (i, tl) in tr.target_layers.indexed() {
+    if i > 0 { tl_sb.write(", ") }
+    tl_sb.write("${tl}")
+  }
+  tl_sb.write("]")
+  var cfg_sb = StrBuilder.new()
+  cfg_sb.write("{\n")
+  cfg_sb.write("  \"model_type\": \"m5_dflash2\",\n")
+  cfg_sb.write("  \"hidden_size\": ${tr.hidden},\n")
+  cfg_sb.write("  \"intermediate_size\": ${tr.inter},\n")
+  cfg_sb.write("  \"num_hidden_layers\": ${tr.n_layers},\n")
+  cfg_sb.write("  \"num_attention_heads\": ${tr.n_head},\n")
+  cfg_sb.write("  \"num_key_value_heads\": ${tr.n_kv},\n")
+  cfg_sb.write("  \"head_dim\": ${tr.head_dim},\n")
+  cfg_sb.write("  \"window_size\": ${tr.window},\n")
+  cfg_sb.write("  \"block_size\": ${tr.block_size},\n")
+  cfg_sb.write("  \"mask_token_id\": 3,\n")
+  cfg_sb.write("  \"rope_theta\": ${tr.theta},\n")
+  cfg_sb.write("  \"rms_norm_eps\": ${tr.eps},\n")
+  cfg_sb.write("  \"target_layers\": ${tl_sb.freeze()}\n")
+  cfg_sb.write("}\n")
+  fs.write("${out_dir}/config.json", cfg_sb.freeze().bytes()) ?? e => return Err("write config.json: ${e}")
+
+  // 2. Write BF16 model.safetensors
+  let ps = tr.all_params()
+  var hdr_sb = StrBuilder.new()
+  hdr_sb.write("{")
+  var off = 0
+  var payloads: List[Bytes] = []
+  for (i, p) in ps.indexed() {
+    let fvals = gpu_read_f32(p.w, p.n)
+    var bb = BytesBuilder.with_capacity(p.n * 2)
+    for fv in fvals {
+      let bits = Int(fbits(fv))
+      // Round-to-nearest-even FP32 -> BF16
+      let rb = bits + 0x7FFF + ((bits >> 16) & 1)
+      let bf16 = (rb >> 16) & 0xFFFF
+      bb.write_le(bf16, 2)
+    }
+    let raw = bb.freeze()
+    let next_off = off + raw.len()
+    if i > 0 { hdr_sb.write(",") }
+    var sh_sb = StrBuilder.new()
+    sh_sb.write("[")
+    for (si, dim) in p.shape.indexed() {
+      if si > 0 { sh_sb.write(",") }
+      sh_sb.write("${dim}")
+    }
+    sh_sb.write("]")
+    hdr_sb.write("\"${p.name}\":{\"dtype\":\"BF16\",\"shape\":${sh_sb.freeze()},\"data_offsets\":[${off},${next_off}]}")
+    payloads.push(raw)
+    off = next_off
+  }
+  hdr_sb.write("}")
+  let hdr_bytes = hdr_sb.freeze().bytes()
+  var out_bb = BytesBuilder.with_capacity(8 + hdr_bytes.len() + off)
+  out_bb.write_le(hdr_bytes.len(), 8)
+  out_bb.write(hdr_bytes)
+  for pl in payloads { out_bb.write(pl) }
+  fs.write("${out_dir}/model.safetensors", out_bb.freeze()) ?? e => return Err("write model.safetensors: ${e}")
+  Ok(())
+}
+
+fn cmd_train_m5_dflash2(fs: Fs, io: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (ffi, fs.read, fs.write, stdio) {
+  var model_dir = ""
+  var data_path = ""
+  var out_dir = ""
+  var steps = 200
+  var lr = 0.0003
+  var wd = 0.01
+  var accum = 4
+  var max_len = 512
+  var n_blocks = 8
+  var block_size = 8
+  var n_layers = 2
+  var inter = 3072
+  var max_grad_norm = 1.0
+  var save_every = 0
+
+  var i = 1
+  while i < args.len() {
+    let a = args[i]
+    if a == "--model" && i + 1 < args.len() { model_dir = args[i + 1]; i += 2; continue }
+    if a == "--data" && i + 1 < args.len() { data_path = args[i + 1]; i += 2; continue }
+    if a == "--out" && i + 1 < args.len() { out_dir = args[i + 1]; i += 2; continue }
+    if a == "--steps" && i + 1 < args.len() { steps = Int.parse(args[i + 1]) ?? steps; i += 2; continue }
+    if a == "--lr" && i + 1 < args.len() { lr = Float.parse(args[i + 1]) ?? lr; i += 2; continue }
+    if a == "--wd" && i + 1 < args.len() { wd = Float.parse(args[i + 1]) ?? wd; i += 2; continue }
+    if a == "--accum" && i + 1 < args.len() { accum = Int.parse(args[i + 1]) ?? accum; i += 2; continue }
+    if a == "--max-len" && i + 1 < args.len() { max_len = Int.parse(args[i + 1]) ?? max_len; i += 2; continue }
+    if a == "--blocks" && i + 1 < args.len() { n_blocks = Int.parse(args[i + 1]) ?? n_blocks; i += 2; continue }
+    if a == "--block-size" && i + 1 < args.len() { block_size = Int.parse(args[i + 1]) ?? block_size; i += 2; continue }
+    if a == "--layers" && i + 1 < args.len() { n_layers = Int.parse(args[i + 1]) ?? n_layers; i += 2; continue }
+    if a == "--inter" && i + 1 < args.len() { inter = Int.parse(args[i + 1]) ?? inter; i += 2; continue }
+    if a == "--save-every" && i + 1 < args.len() { save_every = Int.parse(args[i + 1]) ?? save_every; i += 2; continue }
+    i += 1
+  }
+  if model_dir == "" || data_path == "" || out_dir == "" {
+    return Err("usage: metal train-m5-dflash2 --model DIR --data JSONL --out DIR [--steps 200] [--lr 3e-4] [--accum 4] [--max-len 512] [--blocks 8] [--block-size 8] [--layers 2] [--inter 3072]")
+  }
+
+  let t0 = clock.now()
+  io.println("[train-m5-dflash2] loading Mistral 5 Nano ${model_dir} (max_len=${max_len}, layers=${n_layers}, inter=${inter}, block=${block_size}, blocks=${n_blocks})...")
+  let m = load_m5(fs, model_dir, max_len + 64)?
+  let examples = load_m5_training_jsonl(fs, model_dir, data_path, max_len, false)?
+  if examples.is_empty() { return Err("no training examples in ${data_path}") }
+
+  var tr = init_m5_dflash2_trainer(fs, m, n_layers, inter, 16, 4, 128, block_size, n_blocks, max_len, [19, 25, 31, 37])?
+  var total_params = 0
+  for p in tr.all_params() { total_params += p.n }
+  io.println("[train-m5-dflash2] ${examples.len()} examples | ${total_params / 1000000}M params (~${total_params / 1048576} MB Q8) | ${steps} steps (accum=${accum})")
+
+  let warmup = if steps / 10 > 5 { steps / 10 } else { 5 }
+  var ex_idx = 0
+  for step in 1..(steps + 1) {
+    let ts = clock.now()
+    tr.zero_grads()
+    var loss_acc = 0.0
+    var cnt = 0
+    for _ in 0..accum {
+      let ex = examples[ex_idx % examples.len()]
+      ex_idx += 1
+      let lv = tr.forward_backward_seq(ex.ids, step * 100 + cnt)?
+      loss_acc += lv
+      cnt += 1
+    }
+    let step_lr = if step <= warmup {
+      lr * Float(step) / Float(warmup)
+    } else {
+      let prog = Float(step - warmup) / Float(if steps > warmup { steps - warmup } else { 1 })
+      lr * (0.1 + 0.9 * 0.5 * (1.0 + (prog * 3.1415926535).cos()))
+    }
+    let gnorm = tr.optimizer_step(step_lr, wd, max_grad_norm, step)?
+    let avg_loss = if cnt > 0 { loss_acc / Float(cnt) } else { 0.0 }
+    io.println("[M5-DF2 ${step}/${steps}] loss=${avg_loss} gnorm=${gnorm} lr=${step_lr} dt=${clock.since(ts).millis()}ms")
+    if save_every > 0 && step % save_every == 0 && step < steps {
+      save_m5_dflash2_checkpoint(fs, tr, "${out_dir}/step_${step}")?
+    }
+  }
+  save_m5_dflash2_checkpoint(fs, tr, out_dir)?
+  io.println("[train-m5-dflash2] saved checkpoint to ${out_dir} in ${clock.since(t0).millis()}ms")
+  Ok(())
+}

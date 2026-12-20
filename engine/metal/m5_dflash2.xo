@@ -1,0 +1,482 @@
+// Mistral 5 Nano DFlash 2 Block-Diffusion Speculative Drafter (pure Xo + Metal).
+//
+// Compact 2-layer causal GQA block-diffusion drafter (~130 MB Q8) reusing Mistral 5
+// Nano's own `embed_tokens` and `lm_head` (with 65536 + 1024 dynamic context ring
+// draft shortlist) and target hidden taps (`target_layers`, default [19, 25, 31, 37]).
+//
+// Integrates into M5Lm's 3-tier lossless speculative hierarchy:
+//   Tier 1: SuffixIndex n-gram match (>= 2 guesses)
+//   Tier 2: DFlash 2 parallel block-diffusion (up to 7 draft tokens in 1 command buffer)
+//   Tier 3: Native 3-token MTP fallback
+// Verified losslessly (100% bit-exact greedy parity) via `M5.verify_accept`.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+use std/safetensors
+
+const K_M5_DFLASH2: Str = embed("kernels/m5_dflash2.metal")
+const M5_DF2_CTX_RING: Int = 1024
+const M5_DF2_INIT_TAP_ROWS: Int = 128
+
+struct M5DF2Q8 {
+  w: Int
+  s: Int
+  b: Int
+}
+
+struct M5DF2Layer {
+  in_norm: Int
+  q: M5DF2Q8
+  k: M5DF2Q8
+  v: M5DF2Q8
+  o: M5DF2Q8
+  q_norm: Int
+  k_norm: Int
+  post_norm: Int
+  gate: M5DF2Q8
+  up: M5DF2Q8
+  down: M5DF2Q8
+  k_ring: Int
+  v_ring: Int
+}
+
+/// @kernel_source: K_M5_DFLASH2
+struct M5DFlash2 {
+  hidden: Int
+  inter: Int
+  n_layers: Int
+  n_head: Int
+  n_kv: Int
+  head_dim: Int
+  window: Int
+  cap: Int
+  block_size: Int
+  mask_id: Int
+  use_mask_emb: Bool
+  target_layers: List[Int]
+  theta: Float
+  eps: Float
+  vocab: Int
+  // Weights
+  fc: M5DF2Q8
+  hidden_norm: Int
+  final_norm: Int
+  mask_emb: Int
+  pos_emb: Int
+  layers: List[M5DF2Layer]
+  bytes: Int
+  // Kernels (compiled from K_M5_DFLASH2)
+  k_copy_tap: Int
+  k_bf16_q8: Int
+  k_q8_mm: Int
+  k_rms: Int
+  k_embed_blk: Int
+  k_qk_ring: Int
+  k_gqa: Int
+  k_swiglu: Int
+  k_head_sl: Int
+  k_argmax: Int
+  // Scratch buffers
+  max_tap_rows: Int
+  taps: Int
+  ctx: Int
+  act: Int
+  kb: Int
+  vb: Int
+  x: Int
+  xn: Int
+  q_buf: Int
+  att_out: Int
+  tmp: Int
+  g_buf: Int
+  u_buf: Int
+  sw_out: Int
+  x_d1: Int
+  norm_d1: Int
+  logits: Int
+  out_ids: Int
+  out_conf: Int
+  // State & confidence thresholds
+  min_pos: Int
+  p_min: Float
+  skip_th: Float
+  // Draft-vocabulary shortlist (65536 base + 1024 dynamic context ring)
+  use_shortlist: Bool
+  shortlist_buf: Int
+  shortlist_base: Int
+  shortlist_n: Int
+  scored_mark: List[Int]
+  ctx_ring: List[Int]
+  ctx_at: Int
+  ctx_dirty: Bool
+  // Stats
+  draft_rounds: Int
+  draft_proposed: Int
+  draft_accepted: Int
+}
+
+fn m5_df2_build_shortlist(vocab: Int, base_req: Int) -> (List[Int], List[Int]) {
+  var mark: List[Int] = []
+  for _ in 0..vocab { mark.push(0) }
+  var base: List[Int] = []
+  let lim = if base_req < vocab { base_req } else { vocab }
+  for id in 0..lim {
+    mark[id] = 1
+    base.push(id)
+  }
+  (base, mark)
+}
+
+fn m5_df2_quantize_bf16(k_bf16_q8: Int, bf_buf: Int, m_rows: Int, k_cols: Int) -> M5DF2Q8 ! Str {
+  let qw = m5_alloc_b(m_rows * k_cols)?
+  let qs = m5_alloc_b(m_rows * (k_cols / 64) * 2)?
+  let qb = m5_alloc_b(m_rows * (k_cols / 64) * 2)?
+  mg.xg_begin()
+  let _r = kadd(k_bf16_q8, [bf_buf, qw, qs, qb], 64, m_rows * (k_cols / 64), 64, [u(m_rows), u(k_cols)])
+  if mg.xg_commit() < 0 {
+    return Err("m5_dflash2 quantize: ${mg.xg_last_error()}")
+  }
+  mg.xg_free(bf_buf)
+  Ok(M5DF2Q8{w: qw, s: qs, b: qb})
+}
+
+fn m5_df2_load_bf16(sf: safetensors.File, spath: Str, data_start: Int, name: Str) -> Int ! Str {
+  let t = match sf.get(name) {
+    Some(x) => x
+    None => return Err("m5_dflash2: missing tensor ${name}")
+  }
+  if t.dtype != "BF16" {
+    return Err("m5_dflash2: ${name} dtype ${t.dtype}, want BF16")
+  }
+  let h = m5_alloc_b(t.size)?
+  mg.xg_fread_add(h, 0, spath, data_start + t.offset, t.size)
+  if mg.xg_fread_run() < 0 {
+    return Err("m5_dflash2 fread ${name}: ${mg.xg_last_error()}")
+  }
+  mg.xg_fread_close_all()
+  Ok(h)
+}
+
+fn load_m5_dflash2(fs: Fs, m: M5, dir: Str, shortlist_req: Int) -> M5DFlash2 ! Str {
+  let cfg_raw = fs.read_text("${dir}/config.json") ?? e => return Err("m5_dflash2 config.json: ${e}")
+  let root = json.parse_value(cfg_raw) ?? e => return Err("m5_dflash2 config.json: ${e}")
+
+  let hidden = m5_jint(root, "hidden_size", m.hidden)
+  if hidden != m.hidden {
+    return Err("m5_dflash2: hidden_size=${hidden} != M5 hidden=${m.hidden}")
+  }
+  let inter = m5_jint(root, "intermediate_size", 3072)
+  let n_layers = m5_jint(root, "num_hidden_layers", 2)
+  let n_head = m5_jint(root, "num_attention_heads", 16)
+  let n_kv = m5_jint(root, "num_key_value_heads", 4)
+  let head_dim = m5_jint(root, "head_dim", 128)
+  let window = m5_jint(root, "window_size", 2048)
+  let cap = window + 64
+  let block_size = m5_jint(root, "block_size", 8)
+  let mask_id = m5_jint(root, "mask_token_id", 3)
+  let theta = m5_jfloat(root, "rope_theta", 1000000.0)
+  let eps = m5_jfloat(root, "rms_norm_eps", 0.00001)
+
+  var target_layers: List[Int] = []
+  match root.get("target_layers") {
+    Some(json.Value.List(arr)) => {
+      for v in arr {
+        match v {
+          json.Value.Num(x) => target_layers.push(Int(x))
+          json.Value.Int(n) => target_layers.push(n)
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  if target_layers.is_empty() {
+    target_layers = [19, 25, 31, 37]
+  }
+  let n_taps = target_layers.len()
+
+  let spath = "${dir}/model.safetensors"
+  let sf = safetensors.load(fs, spath) ?? e => return Err("m5_dflash2 model.safetensors: ${e}")
+  let fh = fs.open(spath) ?? e => return Err("m5_dflash2 open: ${e}")
+  let hdr8 = (fh.read_at(0, 8) ?? e => return Err("m5_dflash2 hdr: ${e}")) ?? return Err("m5_dflash2 short hdr")
+  fh.close().ignore_err("read-only close")
+  let data_start = 8 + le64(hdr8, 0)
+
+  let src = K_M5_DFLASH2
+  let k_bf16_q8 = mk_kernel(src, "m5_df2_bf16_to_q8")?
+
+  let fc_bf = m5_df2_load_bf16(sf, spath, data_start, "fc.weight")?
+  let fc = m5_df2_quantize_bf16(k_bf16_q8, fc_bf, hidden, n_taps * hidden)?
+  let hidden_norm = m5_df2_load_bf16(sf, spath, data_start, "hidden_norm.weight")?
+  let final_norm = m5_df2_load_bf16(sf, spath, data_start, "norm.weight")?
+
+  var use_mask_emb = false
+  var mask_emb = 0
+  var pos_emb = 0
+  match sf.get("mask_emb") {
+    Some(_) => {
+      use_mask_emb = true
+      mask_emb = m5_df2_load_bf16(sf, spath, data_start, "mask_emb")?
+      pos_emb = m5_df2_load_bf16(sf, spath, data_start, "pos_emb")?
+    }
+    None => {
+      mask_emb = m5_alloc_b(hidden * 2)?
+      pos_emb = m5_alloc_b((block_size - 1) * hidden * 2)?
+    }
+  }
+
+  let aq = n_head * head_dim
+  let kv = n_kv * head_dim
+  var layers: List[M5DF2Layer] = []
+  var qbytes = hidden * n_taps * hidden
+  for l in 0..n_layers {
+    let p = "layers.${l}"
+    let in_norm = m5_df2_load_bf16(sf, spath, data_start, "${p}.input_layernorm.weight")?
+    let q_bf = m5_df2_load_bf16(sf, spath, data_start, "${p}.self_attn.q_proj.weight")?
+    let k_bf = m5_df2_load_bf16(sf, spath, data_start, "${p}.self_attn.k_proj.weight")?
+    let v_bf = m5_df2_load_bf16(sf, spath, data_start, "${p}.self_attn.v_proj.weight")?
+    let o_bf = m5_df2_load_bf16(sf, spath, data_start, "${p}.self_attn.o_proj.weight")?
+    let q_norm = m5_df2_load_bf16(sf, spath, data_start, "${p}.self_attn.q_norm.weight")?
+    let k_norm = m5_df2_load_bf16(sf, spath, data_start, "${p}.self_attn.k_norm.weight")?
+    let post_norm = m5_df2_load_bf16(sf, spath, data_start, "${p}.post_attention_layernorm.weight")?
+    let g_bf = m5_df2_load_bf16(sf, spath, data_start, "${p}.mlp.gate_proj.weight")?
+    let u_bf = m5_df2_load_bf16(sf, spath, data_start, "${p}.mlp.up_proj.weight")?
+    let d_bf = m5_df2_load_bf16(sf, spath, data_start, "${p}.mlp.down_proj.weight")?
+
+    let q_q8 = m5_df2_quantize_bf16(k_bf16_q8, q_bf, aq, hidden)?
+    let k_q8 = m5_df2_quantize_bf16(k_bf16_q8, k_bf, kv, hidden)?
+    let v_q8 = m5_df2_quantize_bf16(k_bf16_q8, v_bf, kv, hidden)?
+    let o_q8 = m5_df2_quantize_bf16(k_bf16_q8, o_bf, hidden, aq)?
+    let g_q8 = m5_df2_quantize_bf16(k_bf16_q8, g_bf, inter, hidden)?
+    let u_q8 = m5_df2_quantize_bf16(k_bf16_q8, u_bf, inter, hidden)?
+    let d_q8 = m5_df2_quantize_bf16(k_bf16_q8, d_bf, hidden, inter)?
+
+    let kr = m5_alloc_b(cap * kv * 2)?
+    let vr = m5_alloc_b(cap * kv * 2)?
+    qbytes += (aq + kv + kv + aq) * hidden + 3 * inter * hidden
+    layers.push(M5DF2Layer{
+      in_norm: in_norm, q: q_q8, k: k_q8, v: v_q8, o: o_q8,
+      q_norm: q_norm, k_norm: k_norm, post_norm: post_norm,
+      gate: g_q8, up: u_q8, down: d_q8, k_ring: kr, v_ring: vr,
+    })
+  }
+
+  // Shortlist setup (default 65536 base + 1024 dynamic context ring; 0 disables)
+  let sl_base_req = if shortlist_req < 0 { 65536 } else { shortlist_req }
+  let use_sl = sl_base_req > 0 && sl_base_req < m.vocab
+  var sl_buf = 0
+  var sl_base = 0
+  var sl_n = m.vocab
+  var mark: List[Int] = []
+  var ctx_ring: List[Int] = []
+  if use_sl {
+    let (base_ids, mk) = m5_df2_build_shortlist(m.vocab, sl_base_req)
+    mark = mk
+    sl_base = base_ids.len()
+    sl_n = sl_base
+    sl_buf = m5_alloc_b((sl_base + M5_DF2_CTX_RING) * 4)?
+    var bb = BytesBuilder.with_capacity(sl_base * 4)
+    for id in base_ids { bb.write_le(id, 4) }
+    mg.xg_write_at(sl_buf, 0, bb.freeze())
+    for _ in 0..M5_DF2_CTX_RING { ctx_ring.push(-1) }
+  } else {
+    sl_buf = m5_alloc_b(4)?
+  }
+
+  let d1 = block_size - 1
+  let n_logits = if use_sl { sl_base + M5_DF2_CTX_RING } else { m.vocab }
+  let x_buf = m5_alloc_f(block_size * hidden)?
+  let x_d1 = mg.xg_alias()
+  if x_d1 == 0 { return Err("m5_dflash2 x_d1 alias failed") }
+  mg.xg_point_at(x_d1, x_buf, hidden * 4)
+
+  let tap_rows = M5_DF2_INIT_TAP_ROWS
+  Ok(M5DFlash2{
+    hidden: hidden, inter: inter, n_layers: n_layers, n_head: n_head, n_kv: n_kv,
+    head_dim: head_dim, window: window, cap: cap, block_size: block_size,
+    mask_id: mask_id, use_mask_emb: use_mask_emb, target_layers: target_layers,
+    theta: theta, eps: eps, vocab: m.vocab,
+    fc: fc, hidden_norm: hidden_norm, final_norm: final_norm,
+    mask_emb: mask_emb, pos_emb: pos_emb, layers: layers, bytes: qbytes,
+    k_copy_tap: mk_kernel(src, "m5_df2_copy_tap")?,
+    k_bf16_q8: k_bf16_q8,
+    k_q8_mm: mk_kernel(src, "m5_df2_q8_mm")?,
+    k_rms: mk_kernel(src, "m5_df2_rms")?,
+    k_embed_blk: mk_kernel(src, "m5_df2_embed_block")?,
+    k_qk_ring: mk_kernel(src, "m5_df2_qk_ring")?,
+    k_gqa: mk_kernel(src, "m5_df2_gqa")?,
+    k_swiglu: mk_kernel(src, "m5_df2_swiglu")?,
+    k_head_sl: mk_kernel(src, "m5_df2_head_sl")?,
+    k_argmax: mk_kernel(src, "m5_df2_argmax_rows")?,
+    max_tap_rows: tap_rows,
+    taps: m5_alloc_f(tap_rows * n_taps * hidden)?,
+    ctx: m5_alloc_f(tap_rows * hidden)?,
+    act: m5_alloc_f(tap_rows * hidden)?,
+    kb: m5_alloc_f(tap_rows * kv)?,
+    vb: m5_alloc_f(tap_rows * kv)?,
+    x: x_buf, xn: m5_alloc_f(block_size * hidden)?,
+    q_buf: m5_alloc_f(block_size * aq)?,
+    att_out: m5_alloc_f(block_size * aq)?,
+    tmp: m5_alloc_f(block_size * hidden)?,
+    g_buf: m5_alloc_f(block_size * inter)?,
+    u_buf: m5_alloc_f(block_size * inter)?,
+    sw_out: m5_alloc_f(block_size * inter)?,
+    x_d1: x_d1, norm_d1: m5_alloc_f(d1 * hidden)?,
+    logits: m5_alloc_f(d1 * n_logits)?,
+    out_ids: m5_alloc_b(d1 * 4)?,
+    out_conf: m5_alloc_f(d1)?,
+    min_pos: 0, p_min: 0.0, skip_th: 0.0,
+    use_shortlist: use_sl, shortlist_buf: sl_buf, shortlist_base: sl_base, shortlist_n: sl_n,
+    scored_mark: mark, ctx_ring: ctx_ring, ctx_at: 0, ctx_dirty: false,
+    draft_rounds: 0, draft_proposed: 0, draft_accepted: 0,
+  })
+}
+
+fn (var df: M5DFlash2) reset() {
+  df.min_pos = 0
+  if df.use_shortlist {
+    for i in 0..M5_DF2_CTX_RING {
+      let old = df.ctx_ring[i]
+      if old >= 0 && old < df.scored_mark.len() {
+        df.scored_mark[old] = 0
+      }
+      df.ctx_ring[i] = -1
+    }
+    df.ctx_at = 0
+    df.shortlist_n = df.shortlist_base
+    df.ctx_dirty = false
+  }
+}
+
+fn (var df: M5DFlash2) note_token(tok: Int) {
+  if !df.use_shortlist || tok < 0 || tok >= df.scored_mark.len() { return }
+  if df.scored_mark[tok] != 0 { return }
+  let slot = df.ctx_at % M5_DF2_CTX_RING
+  let old = df.ctx_ring[slot]
+  if old >= 0 && old < df.scored_mark.len() {
+    df.scored_mark[old] = 0
+  }
+  df.ctx_ring[slot] = tok
+  df.scored_mark[tok] = 2
+  df.ctx_at += 1
+  let cur = df.shortlist_base + (if df.ctx_at < M5_DF2_CTX_RING { df.ctx_at } else { M5_DF2_CTX_RING })
+  if cur > df.shortlist_n { df.shortlist_n = cur }
+  df.ctx_dirty = true
+}
+
+fn (var df: M5DFlash2) note_tokens(ids: List[Int]) {
+  if !df.use_shortlist { return }
+  let start = if ids.len() > 2048 { ids.len() - 2048 } else { 0 }
+  for i in start..ids.len() { df.note_token(ids[i]) }
+}
+
+fn (var df: M5DFlash2) sync_shortlist() {
+  if !df.use_shortlist || !df.ctx_dirty { return }
+  let live = df.shortlist_n - df.shortlist_base
+  if live <= 0 { df.ctx_dirty = false; return }
+  var bb = BytesBuilder.with_capacity(live * 4)
+  for i in 0..live {
+    let tid = df.ctx_ring[i]
+    bb.write_le(if tid >= 0 { tid } else { 0 }, 4)
+  }
+  mg.xg_write_at(df.shortlist_buf, df.shortlist_base * 4, bb.freeze())
+  df.ctx_dirty = false
+}
+
+fn (df: M5DFlash2) record_tap_in_batch(src_buf: Int, n_rows: Int, tap_idx: Int) {
+  if n_rows <= 0 || n_rows > df.max_tap_rows || tap_idx < 0 || tap_idx >= df.target_layers.len() {
+    return
+  }
+  run_plain(df.k_copy_tap, [src_buf, df.taps], n_rows * df.hidden, [u(n_rows), u(df.hidden), u(df.target_layers.len()), u(tap_idx)])
+}
+
+fn (df: M5DFlash2) q8_mm(x: Int, w: M5DF2Q8, y: Int, t: Int, m: Int, k: Int) {
+  let nt_blks = (t + 7) / 8
+  let _r = kadd(df.k_q8_mm, [x, w.w, w.s, w.b, y], 128 * nt_blks, (m + 3) / 4, 128, [u(t), u(m), u(k)])
+}
+
+fn (df: M5DFlash2) commit_taps_in_batch(n_rows: Int, pos0: Int) {
+  if n_rows <= 0 || n_rows > df.max_tap_rows { return }
+  let h = df.hidden
+  let tap_k = df.target_layers.len() * h
+  let kv = df.n_kv * df.head_dim
+  df.q8_mm(df.taps, df.fc, df.ctx, n_rows, h, tap_k)
+  let _rn = kadd(df.k_rms, [df.ctx, df.hidden_norm, df.act], 128, n_rows, 128, [u(n_rows), u(h), fbits(df.eps)])
+  for l in 0..df.n_layers {
+    let ly = df.layers[l]
+    df.q8_mm(df.act, ly.k, df.kb, n_rows, kv, h)
+    df.q8_mm(df.act, ly.v, df.vb, n_rows, kv, h)
+    let _kr = kadd(df.k_qk_ring, [df.q_buf, df.kb, df.vb, ly.q_norm, ly.k_norm, ly.k_ring, ly.v_ring], df.n_kv * 32, n_rows, 32, [u(n_rows), u(0), u(df.n_kv), u(df.head_dim), u(pos0), u(df.cap), fbits(df.eps), fbits(df.theta)])
+  }
+}
+
+fn (df: M5DFlash2) commit_taps(n_rows: Int, pos0: Int) -> Bool {
+  if n_rows <= 0 { return true }
+  mg.xg_begin()
+  df.commit_taps_in_batch(n_rows, pos0)
+  mg.xg_commit() >= 0
+}
+
+// Draft up to `max_k` (<= block_size - 1) tokens in ONE Metal command buffer!
+fn (var df: M5DFlash2) draft_block(m: M5, anchor_tok: Int, pos: Int, max_k: Int) -> List[Int] {
+  let d1 = df.block_size - 1
+  if max_k <= 0 || d1 <= 0 { return [] }
+  df.note_token(anchor_tok)
+  df.sync_shortlist()
+
+  let b = df.block_size
+  let h = df.hidden
+  let aq = df.n_head * df.head_dim
+  let kv = df.n_kv * df.head_dim
+  let use_me_u = if df.use_mask_emb { u(1) } else { u(0) }
+  let min_p = if df.min_pos < pos { df.min_pos } else { pos }
+  let n_rows = if df.use_shortlist { df.shortlist_n } else { df.vocab }
+  let use_sl_u = if df.use_shortlist { u(1) } else { u(0) }
+
+  mg.xg_begin()
+  // 1. Embed [anchor_tok, mask+pos_0, ..., mask+pos_{d1-1}]
+  run_plain(df.k_embed_blk, [m.embed.w, m.embed.s, m.embed.b, df.mask_emb, df.pos_emb, df.x], b * h, [u(b), u(h), u(anchor_tok), u(df.mask_id), use_me_u])
+
+  // 2. N causal GQA + SwiGLU layers attending to ring KV cache + block positions
+  for l in 0..df.n_layers {
+    let ly = df.layers[l]
+    let _rn1 = kadd(df.k_rms, [df.x, ly.in_norm, df.xn], 128, b, 128, [u(b), u(h), fbits(df.eps)])
+    df.q8_mm(df.xn, ly.q, df.q_buf, b, aq, h)
+    df.q8_mm(df.xn, ly.k, df.kb, b, kv, h)
+    df.q8_mm(df.xn, ly.v, df.vb, b, kv, h)
+    let _qr = kadd(df.k_qk_ring, [df.q_buf, df.kb, df.vb, ly.q_norm, ly.k_norm, ly.k_ring, ly.v_ring], (df.n_head + df.n_kv) * 32, b, 32, [u(b), u(df.n_head), u(df.n_kv), u(df.head_dim), u(pos), u(df.cap), fbits(df.eps), fbits(df.theta)])
+    let _ga = kadd(df.k_gqa, [df.q_buf, ly.k_ring, ly.v_ring, df.att_out], df.n_head * 32, b, 32, [u(b), u(df.n_head), u(df.n_kv), u(df.head_dim), u(pos), u(min_p), u(df.window), u(df.cap)])
+    df.q8_mm(df.att_out, ly.o, df.tmp, b, h, aq)
+    run_plain(m.k_add, [df.x, df.tmp], b * h, [u(b * h)])
+
+    let _rn2 = kadd(df.k_rms, [df.x, ly.post_norm, df.xn], 128, b, 128, [u(b), u(h), fbits(df.eps)])
+    df.q8_mm(df.xn, ly.gate, df.g_buf, b, df.inter, h)
+    df.q8_mm(df.xn, ly.up, df.u_buf, b, df.inter, h)
+    run_plain(df.k_swiglu, [df.g_buf, df.u_buf, df.sw_out], b * df.inter, [u(b * df.inter)])
+    df.q8_mm(df.sw_out, ly.down, df.tmp, b, h, df.inter)
+    run_plain(m.k_add, [df.x, df.tmp], b * h, [u(b * h)])
+  }
+
+  // 3. Final RMSNorm on rows 1..d1 + shortlisted M5 lm_head + per-row argmax & confidence
+  let _fn = kadd(df.k_rms, [df.x_d1, df.final_norm, df.norm_d1], 128, d1, 128, [u(d1), u(h), fbits(df.eps)])
+  let _hm = kadd(df.k_head_sl, [df.norm_d1, m.lm_head.w, m.lm_head.s, m.lm_head.b, df.shortlist_buf, df.logits], 128, (n_rows + 3) / 4, 128, [u(d1), u(h), u(n_rows), use_sl_u])
+  let _am = kadd(df.k_argmax, [df.logits, df.shortlist_buf, df.out_ids, df.out_conf], 256, d1, 256, [u(d1), u(n_rows), use_sl_u])
+  if mg.xg_commit() < 0 { return [] }
+
+  let ids_v = mg.xg_read_at(df.out_ids, 0, d1 * 4).view[UInt32]()
+  let conf_v = mg.xg_read_at(df.out_conf, 0, d1 * 4).view[Float32]()
+  if df.skip_th > 0.0 && Float(conf_v[0]) < df.skip_th {
+    return []
+  }
+  let lim = if max_k < d1 { max_k } else { d1 }
+  var out: List[Int] = []
+  for i in 0..lim {
+    if i > 0 && df.p_min > 0.0 && Float(conf_v[i]) < df.p_min {
+      break
+    }
+    let tid = Int(ids_v[i])
+    if tid < 0 || tid >= df.vocab { break }
+    out.push(tid)
+  }
+  out
+}

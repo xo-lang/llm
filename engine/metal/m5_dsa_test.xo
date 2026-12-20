@@ -1,0 +1,196 @@
+// Pure-CPU unit tests for Mistral 5 Nano native DSA sparse indexer math,
+// ord16 float encoding, and 2-pass 8-bit radix histogram top-K selection.
+
+fn test_m5_ord16(x: Float) -> Int {
+  let b = Int(fbits(x))
+  let ord = if (b & 0x80000000) != 0 {
+    ((b ^ 0xFFFFFFFF) >> 16) & 0xFFFF
+  } else {
+    ((b ^ 0x80000000) >> 16) & 0xFFFF
+  }
+  if ord == 0 { 1 } else { ord }
+}
+
+// Exact CPU mirror of Metal kernel `m5_dsa_idx_topk` (2-pass 8-bit radix histogram).
+fn cpu_dsa_radix_topk(ords: List[Int], lim: Int, topk: Int) -> List[Int] {
+  if lim <= topk {
+    var out: List[Int] = []
+    for j in 0..lim { out.push(j) }
+    return out
+  }
+  var hist: List[Int] = []
+  for _ in 0..256 { hist.push(0) }
+  for j in 0..lim {
+    let hi = (ords[j] >> 8) & 255
+    hist[hi] = hist[hi] + 1
+  }
+  var cum = 0
+  var thi = 0
+  var b = 255
+  while b >= 0 {
+    if cum + hist[b] >= topk {
+      thi = b
+      break
+    }
+    cum += hist[b]
+    b -= 1
+  }
+  let above_hi = cum
+
+  for i in 0..256 { hist[i] = 0 }
+  for j in 0..lim {
+    let v = ords[j]
+    if ((v >> 8) & 255) == thi {
+      let lo = v & 255
+      hist[lo] = hist[lo] + 1
+    }
+  }
+  cum = above_hi
+  var tlo = 0
+  b = 255
+  while b >= 0 {
+    if cum + hist[b] >= topk {
+      tlo = b
+      break
+    }
+    cum += hist[b]
+    b -= 1
+  }
+  let th16 = (thi << 8) | tlo
+
+  var out: List[Int] = []
+  for _ in 0..topk { out.push(-1) }
+  var strict_p = 0
+  var eq_p = cum
+  for j in 0..lim {
+    let v = ords[j]
+    if v > th16 {
+      if strict_p < topk {
+        out[strict_p] = j
+        strict_p += 1
+      }
+    } else if v == th16 {
+      if eq_p < topk {
+        out[eq_p] = j
+        eq_p += 1
+      }
+    }
+  }
+  out
+}
+
+test "m5_dsa_ord16_monotonic" {
+  let vals = [-1000.0, -10.5, -1.0, -0.001, 0.0, 0.001, 1.0, 10.5, 1000.0]
+  var prev = 0
+  for v in vals {
+    let o = test_m5_ord16(v)
+    expect(o >= 1 && o <= 65535)
+    expect(o >= prev)
+    prev = o
+  }
+  expect(test_m5_ord16(1.0) > test_m5_ord16(0.0))
+  expect(test_m5_ord16(0.0) > test_m5_ord16(-1.0))
+}
+
+test "m5_dsa_radix_topk_exact_and_ties" {
+  // Case 1: lim <= topk -> identity 0..lim-1
+  let small_ords = [100, 200, 300, 400]
+  let small_sel = cpu_dsa_radix_topk(small_ords, 4, 8)
+  expect(small_sel.len() == 4)
+  for j in 0..4 { expect(small_sel[j] == j) }
+
+  // Case 2: pseudo-random scores with lim=4096, topk=2048
+  var ords: List[Int] = []
+  var state = 1234567
+  for _ in 0..4096 {
+    state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+    let f = Float((state % 20000) - 10000) * 0.01
+    ords.push(test_m5_ord16(f))
+  }
+  let sel = cpu_dsa_radix_topk(ords, 4096, 2048)
+  expect(sel.len() == 2048)
+  // Verify all selected indices are unique and in 0..4095
+  var seen: List[Bool] = []
+  for _ in 0..4096 { seen.push(false) }
+  var min_sel = 65536
+  for idx in sel {
+    expect(idx >= 0 && idx < 4096)
+    expect(!seen[idx])
+    seen[idx] = true
+    if ords[idx] < min_sel { min_sel = ords[idx] }
+  }
+  // Every unselected index must have ord <= min_sel
+  for j in 0..4096 {
+    if !seen[j] {
+      expect(ords[j] <= min_sel)
+    }
+  }
+
+  // Case 3: all-equal ties (lim=3000, topk=2048)
+  var tie_ords: List[Int] = []
+  for _ in 0..3000 { tie_ords.push(test_m5_ord16(0.0)) }
+  let tie_sel = cpu_dsa_radix_topk(tie_ords, 3000, 2048)
+  expect(tie_sel.len() == 2048)
+  for idx in tie_sel {
+    expect(idx >= 0 && idx < 3000)
+  }
+}
+
+test "m5_dsa_indexer_score_formula" {
+  // Verify ReLU(dot(q[h], k)) * w[h] summed over Hi=4 heads and positive scale invariance.
+  let hi = 4
+  let di = 8
+  var iq: List[Float] = []
+  for h in 0..hi {
+    for d in 0..di {
+      iq.push(Float((h + 1) * (d - 3)) * 0.25)
+    }
+  }
+  let iw = [0.5, -0.25, 1.0, 0.75]
+  let k0 = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  let k1 = [-1.0, -1.0, -1.0, -1.0, 2.0, 2.0, 2.0, 2.0]
+
+  var s0 = 0.0
+  var s1 = 0.0
+  for h in 0..hi {
+    var d0 = 0.0
+    var d1 = 0.0
+    for d in 0..di {
+      let qv = iq[h * di + d]
+      d0 += qv * k0[d]
+      d1 += qv * k1[d]
+    }
+    if d0 > 0.0 { s0 += d0 * iw[h] }
+    if d1 > 0.0 { s1 += d1 * iw[h] }
+  }
+  expect(s1 > s0)
+  // Positive scaling preserves ordering
+  let sc = 0.5
+  expect(s1 * sc > s0 * sc)
+}
+
+test "m5_dflash2_shortlist_and_swiglu_bwd" {
+  // 1. Shortlist construction (65536 base out of 262144 vocab)
+  let (base, mark) = m5_df2_build_shortlist(262144, 65536)
+  expect(base.len() == 65536)
+  expect(mark.len() == 262144)
+  expect(mark[0] == 1)
+  expect(mark[65535] == 1)
+  expect(mark[65536] == 0)
+
+  // 2. SwiGLU forward + backward finite-difference parity
+  let g = 0.73
+  let u = -1.15
+  let dy = 0.42
+  let eps = 0.0001
+  let silu_fn = fn(x: Float) -> Float { x / (1.0 + (-x).exp()) }
+  let dg_num = (silu_fn(g + eps) * u - silu_fn(g - eps) * u) / (2.0 * eps) * dy
+  let du_num = (silu_fn(g) * (u + eps) - silu_fn(g) * (u - eps)) / (2.0 * eps) * dy
+  let sig = 1.0 / (1.0 + (-g).exp())
+  let s = g * sig
+  let ds = sig * (1.0 + g * (1.0 - sig))
+  let dg_an = dy * u * ds
+  let du_an = dy * s
+  expect((dg_an - dg_num).abs() < 0.0001)
+  expect((du_an - du_num).abs() < 0.0001)
+}

@@ -65,6 +65,16 @@ struct M5Layer {
   do: M5Q8
   k16: Int
   v16: Int
+  // Native DSA sparse indexer (is_linear == false, activated when pos > index_topk)
+  has_indexer: Bool = false
+  idx_q_norm_w: Int = 0
+  idx_q_norm_b: Int = 0
+  idx_wq_b: M5Q8 = M5Q8{w: 0, s: 0, b: 0}
+  idx_wk: M5Q8 = M5Q8{w: 0, s: 0, b: 0}
+  idx_k_norm_w: Int = 0
+  idx_k_norm_b: Int = 0
+  idx_weights_proj: Int = 0
+  ik16: Int = 0
   // Dense FFN (ffn_type == 1)
   dw1: M5Q8
   dw2: M5Q8
@@ -106,6 +116,11 @@ struct M5 {
   moe_inter: Int
   moe_latent: Int
   bias_in_score: Bool
+  idx_topk: Int = 2048
+  idx_n_heads: Int = 4
+  idx_head_dim: Int = 128
+  idx_eps: Float = 0.000001
+  idx_q_batch: Int = 64
   max_pos: Int
   embed: M5Q8
   layers: List[M5Layer]
@@ -133,6 +148,12 @@ struct M5 {
   k_dsa_att: Int
   k_dsa_split: Int
   k_dsa_comb: Int
+  k_ln_bf16: Int = 0
+  k_dsa_idx_kw: Int = 0
+  k_dsa_idx_score: Int = 0
+  k_dsa_idx_topk: Int = 0
+  k_dsa_att_sp: Int = 0
+  k_dsa_split_sp: Int = 0
   k_crelu2: Int
   k_router: Int
   k_moe_w1: Int
@@ -146,6 +167,7 @@ struct M5 {
   k_argp_row: Int
   k_argr_at: Int
   k_copy_f4: Int
+  k_copy_tap_at: Int = 0
   // Scratch buffers (allocated for batch up to b_cap)
   b_cap: Int
   b_ids: Int
@@ -177,6 +199,12 @@ struct M5 {
   b_sho: Int
   b_dsa_po: Int
   b_dsa_ml: Int
+  b_idx_qn: Int = 0
+  b_idx_q: Int = 0
+  b_idx_k: Int = 0
+  b_idx_w: Int = 0
+  b_idx_scores: Int = 0
+  b_idx_sel: Int = 0
   b_xh: Int
   b_wh: Int
   b_logits: Int
@@ -187,6 +215,9 @@ struct M5 {
   arg_pick: Int
   arg_vpicks: Int
   mtp: List[M5MTP]
+  dflash2: List[M5DFlash2] = []
+  train_tap_layers: List[Int] = []
+  train_taps_buf: Int = 0
   vsnap_ready: Bool
   gpu_us: Int
   runs: Int
@@ -220,6 +251,16 @@ struct M5Loader {
   starts: List[Int]
   keep: List[Bytes]
   bytes: Int
+}
+
+fn (l: M5Loader) has(name: Str) -> Bool {
+  for f in l.files {
+    match f.get(name) {
+      Some(_) => return true
+      None => {}
+    }
+  }
+  false
 }
 
 fn (var l: M5Loader) buf(name: Str, dtype: Str) -> Int ! Str {
@@ -303,6 +344,10 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int) -> M5 ! Str {
   let moe_inter = m5_jint(tc, "moe_intermediate_size", 4096)
   let moe_latent = m5_jint(tc, "moe_latent_size", 768)
   let bias_in_score = m5_jstr(tc, "router_bias_space", "logit") == "score"
+  let idx_topk = m5_jint(tc, "index_topk", 2048)
+  let idx_n_heads = m5_jint(tc, "index_n_heads", 4)
+  let idx_head_dim = m5_jint(tc, "index_head_dim", 128)
+  let idx_eps = m5_jfloat(tc, "indexer_norm_eps", 0.000001)
   let pat = m5_jstr(tc, "hybrid_layer_pattern", "")
 
   var layer_is_lin: List[Bool] = []
@@ -419,6 +464,15 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int) -> M5 ! Str {
     var do_p = m5_none_q8()
     var k16 = 0
     var v16 = 0
+    var has_idx = false
+    var idx_qn_w = 0
+    var idx_qn_b = 0
+    var idx_wq_b = m5_none_q8()
+    var idx_wk = m5_none_q8()
+    var idx_kn_w = 0
+    var idx_kn_b = 0
+    var idx_wp = 0
+    var ik16 = 0
 
     if is_lin {
       wq = loader.q8("${p}.self_attn.wq")?
@@ -445,6 +499,17 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int) -> M5 ! Str {
       do_p = loader.q8("${p}.self_attn.wo")?
       k16 = m5_alloc_b(max_pos * n_kv * head_dim * 2)?
       v16 = m5_alloc_b(max_pos * n_kv * head_dim * 2)?
+      if loader.has("${p}.self_attn.idx_wq_b.weight") {
+        has_idx = true
+        idx_qn_w = loader.buf("${p}.self_attn.idx_q_norm_w", "BF16")?
+        idx_qn_b = loader.buf("${p}.self_attn.idx_q_norm_b", "BF16")?
+        idx_wq_b = loader.q8("${p}.self_attn.idx_wq_b")?
+        idx_wk = loader.q8("${p}.self_attn.idx_wk")?
+        idx_kn_w = loader.buf("${p}.self_attn.idx_k_norm_w", "BF16")?
+        idx_kn_b = loader.buf("${p}.self_attn.idx_k_norm_b", "BF16")?
+        idx_wp = loader.buf("${p}.self_attn.idx_weights_proj.weight", "BF16")?
+        ik16 = m5_alloc_b(max_pos * idx_head_dim * 2)?
+      }
     }
 
     var dw1 = m5_none_q8()
@@ -487,6 +552,9 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int) -> M5 ! Str {
       a_log: a_log, dt_bias: dt_bias, o_norm_w: o_norm_w,
       q_st: q_st, k_st: k_st, v_st: v_st, ssm: ssm,
       dq: dq, dk: dk, dv: dv, do: do_p, k16: k16, v16: v16,
+      has_indexer: has_idx, idx_q_norm_w: idx_qn_w, idx_q_norm_b: idx_qn_b,
+      idx_wq_b: idx_wq_b, idx_wk: idx_wk, idx_k_norm_w: idx_kn_w, idx_k_norm_b: idx_kn_b,
+      idx_weights_proj: idx_wp, ik16: ik16,
       dw1: dw1, dw2: dw2,
       sc_read_logit: sc_rl, sc_norm_w: sc_nw, gate_w: gate_w, router_bias: rbias,
       down_proj: down_p, routed_norm_w: rn_w, up_proj: up_p,
@@ -509,6 +577,17 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int) -> M5 ! Str {
   let o_dim = lin_h * lin_vd
   let max_o = if dsa_qdim > o_dim { dsa_qdim } else { o_dim }
   let max_xh = if inter > k_dim { inter } else { k_dim }
+  let idx_q_batch = if max_pos > 262144 { 32 } else { b_cap }
+  let idx_scores_buf = if idx_topk > 0 && max_pos > idx_topk {
+    m5_alloc_b(idx_q_batch * max_pos * 2)?
+  } else {
+    m5_alloc_b(4)?
+  }
+  let idx_sel_buf = if idx_topk > 0 {
+    m5_alloc_b(b_cap * idx_topk * 4)?
+  } else {
+    m5_alloc_b(4)?
+  }
 
   var m = M5{
     hidden: hidden, inter: inter, head_dim: head_dim, n_heads: n_heads, n_kv: n_kv,
@@ -517,6 +596,8 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int) -> M5 ! Str {
     has_decay_lb: has_decay_lb, decay_lb: decay_lb,
     n_experts: n_experts, top_k: top_k, routed_scale: routed_scale,
     moe_inter: moe_inter, moe_latent: moe_latent, bias_in_score: bias_in_score,
+    idx_topk: idx_topk, idx_n_heads: idx_n_heads, idx_head_dim: idx_head_dim,
+    idx_eps: idx_eps, idx_q_batch: idx_q_batch,
     max_pos: max_pos, embed: embed, layers: layers,
     wide_readout_logit: wide_readout_logit, norm_w: norm_w, lm_head: lm_head,
     keep: loader.keep,
@@ -539,6 +620,12 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int) -> M5 ! Str {
     k_dsa_att: mk_kernel(src_m5, "m5_dsa_attend")?,
     k_dsa_split: mk_kernel(src_m5, "m5_dsa_attend_split")?,
     k_dsa_comb: mk_kernel(src_m5, "m5_dsa_combine")?,
+    k_ln_bf16: mk_kernel(src_m5, "m5_layernorm_bf16")?,
+    k_dsa_idx_kw: mk_kernel(src_m5, "m5_dsa_idx_k_write")?,
+    k_dsa_idx_score: mk_kernel(src_m5, "m5_dsa_idx_score")?,
+    k_dsa_idx_topk: mk_kernel(src_m5, "m5_dsa_idx_topk")?,
+    k_dsa_att_sp: mk_kernel(src_m5, "m5_dsa_attend_sparse")?,
+    k_dsa_split_sp: mk_kernel(src_m5, "m5_dsa_attend_sparse_split")?,
     k_crelu2: mk_kernel(src_m5, "m5_clamped_relu2")?,
     k_router: mk_kernel(src_m5, "m5_router_topk")?,
     k_moe_w1: mk_kernel(src_m5, "m5_moe_mxfp4_w1")?,
@@ -552,6 +639,7 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int) -> M5 ! Str {
     k_argp_row: mk_kernel(src_m5, "m5_argp_row")?,
     k_argr_at: mk_kernel(src_m5, "m5_argr_at")?,
     k_copy_f4: mk_kernel(src_m5, "m5_copy_f4")?,
+    k_copy_tap_at: mk_kernel(src_m5, "m5_copy_tap_at")?,
     b_cap: b_cap,
     b_ids: m5_alloc_f(b_cap)?,
     b_streams: m5_alloc_f(b_cap * n_streams * hidden)?,
@@ -582,6 +670,12 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int) -> M5 ! Str {
     b_sho: m5_alloc_f(b_cap * hidden)?,
     b_dsa_po: m5_alloc_f(8 * n_heads * 8 * head_dim)?,
     b_dsa_ml: m5_alloc_f(8 * n_heads * 8 * 2)?,
+    b_idx_qn: m5_alloc_f(b_cap * hidden)?,
+    b_idx_q: m5_alloc_f(b_cap * idx_n_heads * idx_head_dim)?,
+    b_idx_k: m5_alloc_f(b_cap * idx_head_dim)?,
+    b_idx_w: m5_alloc_f(b_cap * idx_n_heads)?,
+    b_idx_scores: idx_scores_buf,
+    b_idx_sel: idx_sel_buf,
     b_xh: m5_alloc_b(b_cap * max_xh * 2)?,
     b_wh: m5_alloc_b(inter * hidden * 2)?,
     b_logits: m5_alloc_f(vocab)?,
@@ -702,6 +796,22 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) {
     let ly = m.layers[li]
     // 1. WideResidual read + input layernorm
     let _rn = kadd(m.k_wread, [m.b_streams, ly.attn_read_logit, ly.input_ln_w, m.b_x], 128, n, 128, [u(d), u(s), eps])
+    // Capture target hidden tap for DFlash 2 (layer li-1's post-layer readout is already in b_x!)
+    if !m.dflash2.is_empty() && li > 0 {
+      let df = m.dflash2[0]
+      for (ti, tl) in df.target_layers.indexed() {
+        if tl == li - 1 {
+          df.record_tap_in_batch(m.b_x, n, ti)
+        }
+      }
+    }
+    if m.train_taps_buf != 0 && li > 0 {
+      for (ti, tl) in m.train_tap_layers.indexed() {
+        if tl == li - 1 {
+          run_plain(m.k_copy_tap_at, [m.b_x, m.train_taps_buf], n * d, [u(n), u(d), u(m.train_tap_layers.len()), u(ti), u(p0)])
+        }
+      }
+    }
     // Shortcut MoE reads pre-mixer streams!
     if ly.ffn_type == 2 {
       let _sc = kadd(m.k_wread, [m.b_streams, ly.sc_read_logit, ly.sc_norm_w, m.b_sc], 128, n, 128, [u(d), u(s), eps])
@@ -733,7 +843,33 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) {
       m.lin8(ly.dk, m.b_x, m.b_k, n, dsa_kv, d)
       m.lin8(ly.dv, m.b_x, m.b_v, n, dsa_kv, d)
       run_plain(m.k_kv_write, [m.b_k, m.b_v, ly.k16, ly.v16], n * dsa_kv, [u(m.head_dim), u(p0), u(n)])
-      if n <= 8 && p0 >= 256 {
+      // Always populate DSA indexer K cache when max_pos > idx_topk so sparse selection is ready once pos > idx_topk.
+      if ly.has_indexer && m.idx_topk > 0 && m.max_pos > m.idx_topk {
+        m.lin8(ly.idx_wk, m.b_x, m.b_idx_k, n, m.idx_head_dim, d)
+        let _ik = kadd(m.k_dsa_idx_kw, [m.b_idx_k, ly.idx_k_norm_w, ly.idx_k_norm_b, ly.ik16], 32, n, 32, [u(m.idx_head_dim), u(p0), fbits(m.idx_eps)])
+      }
+      let use_sparse = ly.has_indexer && m.idx_topk > 0 && p0 + n > m.idx_topk
+      if use_sparse {
+        let _qn = kadd(m.k_ln_bf16, [m.b_x, ly.idx_q_norm_w, ly.idx_q_norm_b, m.b_idx_qn], 128, n, 128, [u(d), fbits(m.idx_eps)])
+        m.lin8(ly.idx_wq_b, m.b_idx_qn, m.b_idx_q, n, m.idx_n_heads * m.idx_head_dim, d)
+        let _iw = kadd(m.k_bflin, [ly.idx_weights_proj, m.b_x, m.b_idx_w], 128, n * ((m.idx_n_heads + 3) / 4), 128, [u(d), u(m.idx_n_heads), u(n)])
+        var q0 = 0
+        while q0 < n {
+          var q_cnt = m.idx_q_batch
+          if q0 + q_cnt > n { q_cnt = n - q0 }
+          let lim_max = p0 + q0 + q_cnt
+          let _sc = kadd(m.k_dsa_idx_score, [m.b_idx_q, m.b_idx_w, ly.ik16, m.b_idx_scores], 128, (lim_max + 3) / 4, 128, [u(m.idx_n_heads), u(m.idx_head_dim), u(p0), u(q0), u(q_cnt), u(lim_max), u(lim_max)])
+          let _tk = kadd(m.k_dsa_idx_topk, [m.b_idx_scores, m.b_idx_sel], 256, q_cnt, 256, [u(p0), u(q0), u(m.idx_topk), u(lim_max)])
+          q0 += q_cnt
+        }
+        if n <= 8 {
+          let splits = 8
+          let _as = kadd(m.k_dsa_split_sp, [m.b_q, ly.k16, ly.v16, m.b_idx_sel, m.b_dsa_po, m.b_dsa_ml], 32, n * m.n_heads * splits, 32, [u(m.n_heads), u(m.head_dim), u(p0), u(m.idx_topk), u(splits), fbits(1.0 / Float(m.head_dim).sqrt())])
+          run_plain(m.k_dsa_comb, [m.b_dsa_po, m.b_dsa_ml, m.b_o], n * m.n_heads * m.head_dim, [u(m.n_heads), u(m.head_dim), u(splits), u(n)])
+        } else {
+          let _att = kadd(m.k_dsa_att_sp, [m.b_q, ly.k16, ly.v16, m.b_idx_sel, m.b_o], 32, n * m.n_heads, 32, [u(m.n_heads), u(m.head_dim), u(p0), u(m.idx_topk), fbits(1.0 / Float(m.head_dim).sqrt())])
+        }
+      } else if n <= 8 && p0 >= 256 {
         let splits = 8
         let _as = kadd(m.k_dsa_split, [m.b_q, ly.k16, ly.v16, m.b_dsa_po, m.b_dsa_ml], 32, n * m.n_heads * splits, 32, [u(m.n_heads), u(m.head_dim), u(p0), u(splits), fbits(1.0 / Float(m.head_dim).sqrt())])
         run_plain(m.k_dsa_comb, [m.b_dsa_po, m.b_dsa_ml, m.b_o], n * m.n_heads * m.head_dim, [u(m.n_heads), u(m.head_dim), u(splits), u(n)])
@@ -789,6 +925,9 @@ fn (var m: M5) forward(ids: List[Int], p0: Int, want_tok: Bool) -> Int {
 
   mg.xg_begin()
   m.encode_body(ids, p0, false)
+  if !m.dflash2.is_empty() {
+    m.dflash2[0].commit_taps_in_batch(n, p0)
+  }
 
   if !want_tok {
     if mg.xg_commit() < 0 { return -1 }
@@ -933,6 +1072,9 @@ fn (var m: M5) verify_accept(batch: List[Int], p0: Int) -> List[Int] {
     }
   }
   let kept = acc.len()
+  if !m.dflash2.is_empty() {
+    let _ct = m.dflash2[0].commit_taps(kept, p0)
+  }
   if !m.mtp.is_empty() {
     mg.xg_copy_at(m.b_hlast, 0, m.b_hraw, (kept - 1) * d * 4, d * 4)
   }
@@ -979,6 +1121,9 @@ fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int) -> (List[Int], 
     }
   }
   let kept = acc.len()
+  if !m.dflash2.is_empty() {
+    let _ct = m.dflash2[0].commit_taps(kept, p0)
+  }
   if !m.mtp.is_empty() {
     mg.xg_copy_at(m.b_hlast, 0, m.b_hraw, (kept - 1) * d * 4, d * 4)
   }
@@ -991,8 +1136,13 @@ fn (var m: M5) verify(ids: List[Int], p0: Int) -> List[Int] {
 }
 
 fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
+  let raw_list = if list.starts_with("@") {
+    os.fs.read_text(list.trim_prefix("@")) ?? e => return Err("m5ids read ${list}: ${e}")
+  } else {
+    list
+  }
   var ids: List[Int] = []
-  for part in list.split(",") {
+  for part in raw_list.split(",") {
     let s = part.trim()
     if s != "" {
       ids.push(Int.parse(s) ?? return Err("bad token id: ${s}"))
@@ -1005,13 +1155,30 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
   let mtp_path = os.env.get("XO_M5_MTP") ?? ""
   let mtp_sl = Int.parse(os.env.get("XO_M5_MTP_SHORTLIST") ?? "") ?? 65536
   let mtp_k = Int.parse(os.env.get("XO_M5_MTP_K") ?? "") ?? 3
+  let df2_dir = os.env.get("XO_M5_DFLASH2") ?? ""
 
   let t0 = os.clock.now()
   var m = load_m5(os.fs, dir, max_pos)?
+  match os.env.get("XO_M5_DSA_TOPK") {
+    Some(sv) => {
+      match Int.parse(sv) {
+        Some(tk) => { m.idx_topk = tk }
+        None => {}
+      }
+    }
+    None => {}
+  }
   if lora_path != "" {
     let tl0 = os.clock.now()
     let (folded, sc) = m5_apply_lora(os.fs, m, lora_path, lora_scale)?
     os.stdio.println("m5ids: folded ${folded} LoRA spine tensors (scale=${sc}) in ${os.clock.since(tl0).millis()}ms")
+  }
+  if df2_dir != "" {
+    let td0 = os.clock.now()
+    let df2 = load_m5_dflash2(os.fs, m, df2_dir, mtp_sl)?
+    m.dflash2 = [df2]
+    let _ = m.ensure_vsnap()
+    os.stdio.println("m5ids: loaded DFlash2 from ${df2_dir} (${df2.bytes / 1048576} MB Q8, block=${df2.block_size}, shortlist=${df2.shortlist_base}) in ${os.clock.since(td0).millis()}ms")
   }
   if mtp_path != "" {
     let tm0 = os.clock.now()
@@ -1024,6 +1191,11 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
   let load_ms = os.clock.since(t0).millis()
   os.stdio.println("m5ids: loaded ${m.layers.len()} layers in ${load_ms}ms (resident=${nres}, max_pos=${max_pos}, prompt_len=${ids.len()})")
 
+  if !m.dflash2.is_empty() {
+    var df2 = m.dflash2[0]
+    df2.note_tokens(ids)
+    m.dflash2[0] = df2
+  }
   let tp0 = os.clock.now()
   var tok = if !m.mtp.is_empty() { m.prefill_with_mtp(ids, 0) } else { m.prefill(ids, 0) }
   let pp_ms = os.clock.since(tp0).millis()
@@ -1037,7 +1209,39 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
   var total_drafted = 0
   var total_accepted = 0
 
-  if m.mtp.is_empty() || mtp_k <= 0 {
+  if !m.dflash2.is_empty() {
+    while out.len() < gen {
+      let rem = gen - out.len()
+      var dk = m.dflash2[0].block_size - 1
+      if dk > rem - 1 { dk = rem - 1 }
+      if dk <= 0 {
+        tok = m.step(tok, pos)
+        if tok < 0 { return Err("m5ids: step failed at pos=${pos}") }
+        out.push(tok)
+        pos += 1
+        break
+      }
+      var df2 = m.dflash2[0]
+      let drafts = df2.draft_block(m, tok, pos, dk)
+      m.dflash2[0] = df2
+      var batch: List[Int] = [tok]
+      for dtok in drafts { batch.push(dtok) }
+      total_drafted += drafts.len()
+      rounds += 1
+      let acc = m.verify_accept(batch, pos)
+      if acc.is_empty() { return Err("m5ids: verify_accept failed at pos=${pos}") }
+      let kept = acc.len()
+      total_accepted += (kept - 1)
+      var df2_2 = m.dflash2[0]
+      df2_2.note_tokens(acc)
+      m.dflash2[0] = df2_2
+      for t in acc {
+        if out.len() < gen { out.push(t) }
+      }
+      tok = acc[kept - 1]
+      pos += kept
+    }
+  } else if m.mtp.is_empty() || mtp_k <= 0 {
     for _ in 1..gen {
       tok = m.step(tok, pos)
       if tok < 0 { return Err("m5ids: step failed at pos=${pos}") }
