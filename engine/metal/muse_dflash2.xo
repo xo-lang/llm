@@ -1,0 +1,637 @@
+// Muse Glimmer 1.5 30B DFlash-2 Block-Diffusion Speculative Drafter (pure Xo + Metal).
+//
+// Architecture (`kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-8bit`, Apache-2.0):
+//   - 5-layer bidirectional (is_causal=false) GQA (32 Q / 8 KV, hd=128) block-diffusion
+//     drafter with dynamic 2-tap group-16 pre/post convolutions (`attention_conv`, `mlp_conv`),
+//     prequantized 8-bit affine (BF16 scales/biases, gs=64), reusing K_Q4_DFLASH2 kernels.
+//   - Context taps from target Muse layers [1, 13, 25, 37, 49] -> `fc` -> `hidden_norm` ->
+//     per-layer K/V + k_norm + NeoX RoPE (theta=500000) -> 5-layer FP16 sliding ring KV cache
+//     (window=2048, cap=2112).
+//   - Embeds `[anchor_tok, mask_id, ..., mask_id]` using target's raw (un-normed) `embed_tokens`
+//     via `mu_emb8_f16` (apply_norm=0), projects through target's `lm_head` via shortlist
+//     `mu_head_sl_f16`, and runs `candidate_selector` rank-256 Markov path walk.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+
+struct MuseDF2Q8 {
+  w: Int
+  s: Int
+  b: Int
+}
+
+struct MuseDF2Layer {
+  in_norm: Int
+  attn_base: Int
+  attn_proj: MuseDF2Q8
+  q: MuseDF2Q8
+  k: MuseDF2Q8
+  v: MuseDF2Q8
+  o: MuseDF2Q8
+  q_norm: Int
+  k_norm: Int
+  post_norm: Int
+  mlp_base: Int
+  mlp_proj: MuseDF2Q8
+  gate: MuseDF2Q8
+  up: MuseDF2Q8
+  down: MuseDF2Q8
+  k_ring: Int
+  v_ring: Int
+}
+
+struct MuseDFlash2 {
+  hidden: Int
+  inter: Int
+  n_layers: Int
+  n_head: Int
+  n_kv: Int
+  head_dim: Int
+  window: Int
+  cap: Int
+  block_size: Int
+  mask_id: Int
+  is_causal: Bool
+  conv_group: Int
+  rank: Int
+  top_k: Int
+  target_layers: List[Int]
+  theta: Float
+  eps: Float
+  vocab: Int
+  q_bits: Int
+  // Weights
+  fc: MuseDF2Q8
+  hidden_norm: Int
+  final_norm: Int
+  sel_h_proj: Int // BF16 [rank, hidden]
+  sel_pred: Int   // BF16 [vocab, rank]
+  sel_succ: Int   // BF16 [vocab, rank]
+  layers: List[MuseDF2Layer]
+  bytes: Int
+  // Kernels (reusing K_Q4_DFLASH2 + K_MUSE)
+  k_bf16_mm: Int
+  k_q_mm: Int
+  k_q8_qkv: Int
+  k_q8_swiglu: Int
+  k_swiglu: Int
+  k_rms: Int
+  k_conv_pre: Int
+  k_conv_post: Int
+  k_qk_ring: Int
+  k_gqa: Int
+  k_gqa_split: Int
+  k_gqa_merge: Int
+  k_head_sl: Int
+  k_topk_chunk: Int
+  k_topk_merge: Int
+  k_cand_path: Int
+  // Scratch buffers
+  max_tap_rows: Int
+  taps: Int
+  ctx: Int
+  act: Int
+  kb: Int
+  vb: Int
+  ids_buf: Int
+  x: Int
+  x_d1: Int
+  xn: Int
+  dyn: Int
+  conv_out: Int
+  q_buf: Int
+  att_out: Int
+  att_part: Int
+  tmp: Int
+  g_buf: Int
+  u_buf: Int
+  sw_out: Int
+  norm_d1: Int
+  sel_h: Int
+  logits: Int
+  chunk_out: Int
+  top_ids: Int
+  top_lps: Int
+  out_ids: Int
+  out_conf: Int
+  // State
+  min_pos: Int
+  cum_th: Float
+  pend_ingest_n: Int = 0
+  pend_ingest_pos: Int = 0
+  // Shortlist (65536 base + 1024 dynamic context ring)
+  use_shortlist: Bool
+  shortlist_buf: Int
+  shortlist_base: Int
+  shortlist_n: Int
+  scored_mark: List[Int]
+  ctx_ring: List[Int]
+  ctx_at: Int
+  ctx_dirty: Bool
+  // Telemetry
+  draft_rounds: Int
+  draft_proposed: Int
+  draft_accepted: Int
+}
+
+fn (var l: MuseLoader) df2_q8_bf16(name: Str) -> MuseDF2Q8 ! Str {
+  let w = l.buf("${name}.weight", "U32")?
+  let s = l.buf("${name}.scales", "BF16")?
+  let b = l.buf("${name}.biases", "BF16")?
+  Ok(MuseDF2Q8{w: w, s: s, b: b})
+}
+
+fn load_muse_dflash2(os: Os, dir: Str, vocab: Int) -> MuseDFlash2 ! Str {
+  let fs = os.fs
+  let raw_cfg = fs.read_text("${dir}/config.json") ?? e => return Err("dflash2 config.json: ${e}")
+  let root = json.parse_value(raw_cfg) ?? e => return Err("dflash2 config.json: ${e}")
+  let dfc = match root.get("dflash_config") {
+    Some(v) => v
+    None => root
+  }
+  let q_bits = match root.get("quantization") {
+    Some(q) => muse_jint(q, "bits", 8)
+    None => 8
+  }
+
+  let hidden = muse_jint(root, "hidden_size", 6656)
+  let inter = muse_jint(root, "intermediate_size", 19968)
+  let n_layers = muse_jint(root, "num_hidden_layers", 5)
+  let n_head = muse_jint(root, "num_attention_heads", 32)
+  let n_kv = muse_jint(root, "num_key_value_heads", 8)
+  let head_dim = muse_jint(root, "head_dim", 128)
+  let window = muse_jint(root, "sliding_window", 2048)
+  let cap = window + 64
+  let eps = muse_jfloat(root, "rms_norm_eps", 0.00001)
+  let theta = match root.get("rope_parameters") {
+    Some(rp) => muse_jfloat(rp, "rope_theta", 500000.0)
+    None => muse_jfloat(root, "rope_theta", 500000.0)
+  }
+  let is_causal = match root.get("is_causal") {
+    Some(json.Value.Bool(b)) => b
+    _ => false
+  }
+
+  let cfg_block = muse_jint(dfc, "block_size", 16)
+  let env_block = Int.parse(os.env.get("XO_MUSE_DF2_BLOCK") ?? "") ?? 8
+  let block_size = if env_block < 2 { 2 } else if env_block > cfg_block { cfg_block } else { env_block }
+  let cum_th = Float.parse(os.env.get("XO_MUSE_DF2_CUM_TH") ?? "") ?? 0.0
+  let sl_req = Int.parse(os.env.get("XO_MUSE_DF2_SHORTLIST") ?? "") ?? 65536
+  let mask_id = muse_jint(dfc, "mask_token_id", 201818)
+  let conv_group = muse_jint(dfc, "conv_group_size", 16)
+  let rank = muse_jint(dfc, "selector_rank", 256)
+  let top_k = muse_jint(dfc, "selector_top_k", 16)
+
+  var target_layers: List[Int] = []
+  match dfc.get("target_layer_ids") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Num(x) => target_layers.push(Int(x))
+          json.Value.Int(x) => target_layers.push(x)
+          _ => {}
+        }
+      }
+    }
+    _ => {
+      target_layers = [1, 13, 25, 37, 49]
+    }
+  }
+
+  let st_path = "${dir}/model.safetensors"
+  let (sf, data_start) = muse_open_st(fs, st_path)?
+  var loader = MuseLoader{files: [sf], paths: [st_path], starts: [data_start], bytes: 0}
+
+  let fc = loader.df2_q8_bf16("fc")?
+  let hidden_norm = loader.buf("hidden_norm.weight", "BF16")?
+  let final_norm = loader.buf("norm.weight", "BF16")?
+  let sel_h_proj = loader.buf("candidate_selector.hidden_projection.weight", "BF16")?
+  let sel_pred = loader.buf("candidate_selector.predecessor_codebook", "BF16")?
+  let sel_succ = loader.buf("candidate_selector.successor_codebook", "BF16")?
+
+  let kv_bytes = cap * n_kv * head_dim * 2
+  var layers: List[MuseDF2Layer] = []
+  for i in 0..n_layers {
+    let p = "layers.${i}"
+    layers.push(MuseDF2Layer{
+      in_norm: loader.buf("${p}.input_layernorm.weight", "BF16")?,
+      attn_base: loader.buf("${p}.attention_conv.base_kernel", "BF16")?,
+      attn_proj: loader.df2_q8_bf16("${p}.attention_conv.kernel_projection")?,
+      q: loader.df2_q8_bf16("${p}.self_attn.q_proj")?,
+      k: loader.df2_q8_bf16("${p}.self_attn.k_proj")?,
+      v: loader.df2_q8_bf16("${p}.self_attn.v_proj")?,
+      o: loader.df2_q8_bf16("${p}.self_attn.o_proj")?,
+      q_norm: loader.buf("${p}.self_attn.q_norm.weight", "BF16")?,
+      k_norm: loader.buf("${p}.self_attn.k_norm.weight", "BF16")?,
+      post_norm: loader.buf("${p}.post_attention_layernorm.weight", "BF16")?,
+      mlp_base: loader.buf("${p}.mlp_conv.base_kernel", "BF16")?,
+      mlp_proj: loader.df2_q8_bf16("${p}.mlp_conv.kernel_projection")?,
+      gate: loader.df2_q8_bf16("${p}.mlp.gate_proj")?,
+      up: loader.df2_q8_bf16("${p}.mlp.up_proj")?,
+      down: loader.df2_q8_bf16("${p}.mlp.down_proj")?,
+      k_ring: muse_alloc_b(kv_bytes)?,
+      v_ring: muse_alloc_b(kv_bytes)?,
+    })
+  }
+
+  if mg.xg_fread_run() < 0 {
+    return Err("muse dflash2 fread: ${mg.xg_last_error()}")
+  }
+  mg.xg_fread_close_all()
+  let _ = mg.xg_make_resident_all()
+
+  // Shortlist: sl_req base IDs + 1,024 dynamic context ring (0 or >= vocab = full vocab)
+  let use_shortlist = sl_req > 0 && sl_req < vocab
+  let sl_base = if use_shortlist { sl_req } else { vocab }
+  var scored_mark: List[Int] = []
+  var ctx_ring: List[Int] = []
+  let max_sl = if use_shortlist { sl_base + DF2_CTX_RING } else { vocab }
+  let shortlist_buf = muse_alloc_b(max_sl * 4)?
+  if use_shortlist {
+    for _ in 0..vocab { scored_mark.push(0) }
+    var init_u32: NumBuf[UInt32] = NumBuf.zeroed(sl_base)
+    for i in 0..sl_base {
+      init_u32.set(i, UInt32(i))
+      scored_mark[i] = 1
+    }
+    mg.xg_write_at(shortlist_buf, 0, init_u32.freeze().as_bytes())
+    for _ in 0..DF2_CTX_RING { ctx_ring.push(-1) }
+  }
+
+  let d1 = block_size - 1
+  let groups = hidden / conv_group
+  let aq = n_head * head_dim
+  let kv = n_kv * head_dim
+  let n_taps = target_layers.len()
+  let max_tap_rows = 512
+  let chunk_stride = 2 + 2 * top_k
+
+  let x = muse_alloc_f(block_size * hidden)?
+  let x_d1 = mg.xg_alias()
+  if x_d1 == 0 { return Err("muse dflash2 x_d1 alias failed") }
+  mg.xg_point_at(x_d1, x, hidden * 4)
+
+  Ok(MuseDFlash2{
+    hidden: hidden,
+    inter: inter,
+    n_layers: n_layers,
+    n_head: n_head,
+    n_kv: n_kv,
+    head_dim: head_dim,
+    window: window,
+    cap: cap,
+    block_size: block_size,
+    mask_id: mask_id,
+    is_causal: is_causal,
+    conv_group: conv_group,
+    rank: rank,
+    top_k: top_k,
+    target_layers: target_layers,
+    theta: theta,
+    eps: eps,
+    vocab: vocab,
+    q_bits: q_bits,
+    fc: fc,
+    hidden_norm: hidden_norm,
+    final_norm: final_norm,
+    sel_h_proj: sel_h_proj,
+    sel_pred: sel_pred,
+    sel_succ: sel_succ,
+    layers: layers,
+    bytes: loader.bytes,
+    k_bf16_mm: mk_kernel(K_Q4_DFLASH2, "df2_bf16_mm_f32")?,
+    k_q_mm: mk_kernel(K_Q4_DFLASH2, if q_bits == 4 { "df2_q4_mm_f32" } else { "df2_q8_mm_f32" })?,
+    k_q8_qkv: mk_kernel(K_Q4_DFLASH2, "df2_q8_qkv_f32")?,
+    k_q8_swiglu: mk_kernel(K_Q4_DFLASH2, "df2_q8_swiglu_f32")?,
+    k_swiglu: mk_kernel(K_Q4_DFLASH2, "df2_swiglu")?,
+    k_rms: mk_kernel(K_Q4_DFLASH2, "df2_rms_norm")?,
+    k_conv_pre: mk_kernel(K_Q4_DFLASH2, "df2_dyn_conv2_pre")?,
+    k_conv_post: mk_kernel(K_Q4_DFLASH2, "df2_dyn_conv2_post_add")?,
+    k_qk_ring: mk_kernel(K_Q4_DFLASH2, "df2_qk_norm_rope_ring")?,
+    k_gqa: mk_kernel(K_Q4_DFLASH2, "df2_gqa_ring_attn")?,
+    k_gqa_split: mk_kernel(K_Q4_DFLASH2, "df2_gqa_ring_split")?,
+    k_gqa_merge: mk_kernel(K_Q4_DFLASH2, "df2_gqa_ring_merge")?,
+    k_head_sl: mk_kernel(K_MUSE, "mu_head_sl_f16")?,
+    k_topk_chunk: mk_kernel(K_Q4_DFLASH2, "df2_topk_chunk")?,
+    k_topk_merge: mk_kernel(K_Q4_DFLASH2, "df2_topk_merge")?,
+    k_cand_path: mk_kernel(K_Q4_DFLASH2, "df2_candidate_path")?,
+    max_tap_rows: max_tap_rows,
+    taps: muse_alloc_f(max_tap_rows * n_taps * hidden)?,
+    ctx: muse_alloc_f(max_tap_rows * hidden)?,
+    act: muse_alloc_f(max_tap_rows * hidden)?,
+    kb: muse_alloc_f(max_tap_rows * kv)?,
+    vb: muse_alloc_f(max_tap_rows * kv)?,
+    ids_buf: muse_alloc_b(block_size * 4)?,
+    x: x,
+    x_d1: x_d1,
+    xn: muse_alloc_f(block_size * hidden)?,
+    dyn: muse_alloc_f(block_size * 4 * groups)?,
+    conv_out: muse_alloc_f(block_size * hidden)?,
+    q_buf: muse_alloc_f(block_size * aq)?,
+    att_out: muse_alloc_f(block_size * aq)?,
+    att_part: muse_alloc_f(block_size * n_head * DF2_ATTN_SPLITS * (head_dim + 2))?,
+    tmp: muse_alloc_f(block_size * hidden)?,
+    g_buf: muse_alloc_f(block_size * inter)?,
+    u_buf: muse_alloc_f(block_size * inter)?,
+    sw_out: muse_alloc_f(block_size * inter)?,
+    norm_d1: muse_alloc_f(d1 * hidden)?,
+    sel_h: muse_alloc_f(d1 * rank)?,
+    logits: muse_alloc_f(d1 * max_sl)?,
+    chunk_out: muse_alloc_f(d1 * DF2_TOPK_CHUNKS * chunk_stride)?,
+    top_ids: muse_alloc_b(d1 * top_k * 4)?,
+    top_lps: muse_alloc_f(d1 * top_k)?,
+    out_ids: muse_alloc_b(d1 * 4)?,
+    out_conf: muse_alloc_f(d1)?,
+    min_pos: 0,
+    cum_th: cum_th,
+    use_shortlist: use_shortlist,
+    shortlist_buf: shortlist_buf,
+    shortlist_base: sl_base,
+    shortlist_n: sl_base,
+    scored_mark: scored_mark,
+    ctx_ring: ctx_ring,
+    ctx_at: 0,
+    ctx_dirty: false,
+    draft_rounds: 0,
+    draft_proposed: 0,
+    draft_accepted: 0,
+  })
+}
+
+fn (var df: MuseDFlash2) reset() {
+  df.min_pos = 0
+  df.pend_ingest_n = 0
+  df.pend_ingest_pos = 0
+  if !df.use_shortlist { return }
+  let live = df.shortlist_n - df.shortlist_base
+  for i in 0..live {
+    let tid = df.ctx_ring[i]
+    if tid >= 0 && tid < df.scored_mark.len() {
+      df.scored_mark[tid] = 0
+    }
+    df.ctx_ring[i] = -1
+  }
+  df.shortlist_n = df.shortlist_base
+  df.ctx_at = 0
+  df.ctx_dirty = false
+}
+
+fn (var df: MuseDFlash2) note_token(tok: Int) {
+  if !df.use_shortlist || tok < 0 || tok >= df.scored_mark.len() { return }
+  if df.scored_mark[tok] != 0 { return }
+  let slot = df.ctx_at
+  let old = df.ctx_ring[slot]
+  if old >= 0 && old < df.scored_mark.len() {
+    df.scored_mark[old] = 0
+  }
+  df.ctx_ring[slot] = tok
+  df.scored_mark[tok] = 2
+  df.ctx_at = (slot + 1) % DF2_CTX_RING
+  if df.shortlist_n < df.shortlist_base + DF2_CTX_RING {
+    df.shortlist_n += 1
+  }
+  df.ctx_dirty = true
+}
+
+fn (var df: MuseDFlash2) note_tokens(ids: List[Int]) {
+  let start = if ids.len() > DF2_CTX_RING { ids.len() - DF2_CTX_RING } else { 0 }
+  for i in start..ids.len() {
+    df.note_token(ids[i])
+  }
+}
+
+fn (var df: MuseDFlash2) sync_shortlist() {
+  if !df.use_shortlist || !df.ctx_dirty { return }
+  let live_ctx = df.shortlist_n - df.shortlist_base
+  if live_ctx <= 0 {
+    df.ctx_dirty = false
+    return
+  }
+  var buf: NumBuf[UInt32] = NumBuf.zeroed(live_ctx)
+  for i in 0..live_ctx {
+    let tid = df.ctx_ring[i]
+    buf.set(i, UInt32(if tid >= 0 { tid } else { 0 }))
+  }
+  mg.xg_write_at(df.shortlist_buf, df.shortlist_base * 4, buf.freeze().as_bytes())
+  df.ctx_dirty = false
+}
+
+fn mdf2_q8_mm(k_q8_mm: Int, x: Int, w: MuseDF2Q8, y: Int, t: Int, m: Int, k: Int) {
+  let nt_blks = (t + 7) / 8
+  let _r = mg.xg_add(k_q8_mm, view_of([x, w.w, w.s, w.b, y]), 128 * nt_blks, (m + 3) / 4, 128, view_of([u(t), u(m), u(k)]))
+}
+
+fn mdf2_rms(k_rms: Int, x: Int, w: Int, y: Int, t: Int, h: Int, eps: Float) {
+  let _r = mg.xg_add(k_rms, view_of([x, w, y]), 256, t, 256, view_of([u(t), u(h), fbits(eps)]))
+}
+
+// Ingest `n_rows` captured target taps (`df.taps[0..n_rows-1]`) for positions `[pos0 .. pos0+n_rows-1]`
+// into the 5-layer DFlash-2 sliding ring KV cache inside an open Metal command batch.
+fn (df: MuseDFlash2) encode_ingest(_m: Muse, n_rows: Int, pos0: Int) {
+  if n_rows <= 0 || n_rows > df.max_tap_rows { return }
+  let h = df.hidden
+  let tap_k = df.target_layers.len() * h
+  let kv = df.n_kv * df.head_dim
+
+  mdf2_q8_mm(df.k_q_mm, df.taps, df.fc, df.ctx, n_rows, h, tap_k)
+  mdf2_rms(df.k_rms, df.ctx, df.hidden_norm, df.act, n_rows, h, df.eps)
+
+  let nt_blks = (n_rows + 7) / 8
+  for l in 0..df.n_layers {
+    let ly = df.layers[l]
+    if df.q_bits == 8 {
+      let _kv = mg.xg_add(
+        df.k_q8_qkv,
+        view_of([df.act, ly.k.w, ly.k.s, ly.k.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb]),
+        128 * nt_blks,
+        (2 * kv + 3) / 4,
+        128,
+        view_of([u(n_rows), u(0), u(kv), u(h)]),
+      )
+    } else {
+      mdf2_q8_mm(df.k_q_mm, df.act, ly.k, df.kb, n_rows, kv, h)
+      mdf2_q8_mm(df.k_q_mm, df.act, ly.v, df.vb, n_rows, kv, h)
+    }
+    let _r = mg.xg_add(
+      df.k_qk_ring,
+      view_of([df.q_buf, df.kb, df.vb, ly.q_norm, ly.k_norm, ly.k_ring, ly.v_ring]),
+      df.n_kv * 32,
+      n_rows,
+      32,
+      view_of([u(n_rows), u(0), u(df.n_kv), u(df.head_dim), u(pos0), u(df.cap), fbits(df.eps), fbits(df.theta)]),
+    )
+  }
+}
+
+// Draft `block_size - 1` tokens in ONE Metal command buffer using DFlash-2 block diffusion.
+fn (var df: MuseDFlash2) draft_block(m: Muse, anchor_tok: Int, pos: Int) -> List[Int] {
+  df.note_token(anchor_tok)
+  df.sync_shortlist()
+
+  let b = df.block_size
+  let d1 = b - 1
+  let h = df.hidden
+  let aq = df.n_head * df.head_dim
+  let kv = df.n_kv * df.head_dim
+  let dyn_cols = 4 * (h / df.conv_group)
+  let causal_u = if df.is_causal { u(1) } else { u(0) }
+
+  // Write [anchor_tok, mask_id, ..., mask_id] into df.ids_buf
+  var id_list: List[Int] = [anchor_tok]
+  for _ in 1..b { id_list.push(df.mask_id) }
+  muse_write_ids(df.ids_buf, id_list)
+
+  mg.xg_begin()
+  // Flush any deferred tap ingest from the previous verify_accept inside this same command buffer
+  if df.pend_ingest_n > 0 {
+    df.encode_ingest(m, df.pend_ingest_n, df.pend_ingest_pos)
+    df.pend_ingest_n = 0
+  }
+  // 1. Raw (un-normed!) embedding using target's embed_tokens
+  let _e = kadd(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, df.ids_buf, df.x], 128, b, 128, [u(h), u(b), fbits(m.rms_eps), u(0)])
+
+  // 2. 5 GQA layers wrapped in dynamic 2-tap group-16 pre/post convs
+  let nt_b = (b + 7) / 8
+  let min_p = if df.min_pos < pos { df.min_pos } else { pos }
+  for l in 0..df.n_layers {
+    let ly = df.layers[l]
+    mdf2_rms(df.k_rms, df.x, ly.in_norm, df.xn, b, h, df.eps)
+    mdf2_q8_mm(df.k_q_mm, df.xn, ly.attn_proj, df.dyn, b, dyn_cols, h)
+    let _c1 = mg.xg_add(df.k_conv_pre, view_of([df.xn, df.dyn, ly.attn_base, df.conv_out]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
+    if df.q_bits == 8 {
+      let _qkv = mg.xg_add(
+        df.k_q8_qkv,
+        view_of([df.conv_out, ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb]),
+        128 * nt_b,
+        (aq + 2 * kv + 3) / 4,
+        128,
+        view_of([u(b), u(aq), u(kv), u(h)]),
+      )
+    } else {
+      mdf2_q8_mm(df.k_q_mm, df.conv_out, ly.q, df.q_buf, b, aq, h)
+      mdf2_q8_mm(df.k_q_mm, df.conv_out, ly.k, df.kb, b, kv, h)
+      mdf2_q8_mm(df.k_q_mm, df.conv_out, ly.v, df.vb, b, kv, h)
+    }
+    let _qr = mg.xg_add(
+      df.k_qk_ring,
+      view_of([df.q_buf, df.kb, df.vb, ly.q_norm, ly.k_norm, ly.k_ring, ly.v_ring]),
+      (df.n_head + df.n_kv) * 32,
+      b,
+      32,
+      view_of([u(b), u(df.n_head), u(df.n_kv), u(df.head_dim), u(pos), u(df.cap), fbits(df.eps), fbits(df.theta)]),
+    )
+    if pos - min_p >= 64 {
+      let _gs = mg.xg_add(
+        df.k_gqa_split,
+        view_of([df.q_buf, ly.k_ring, ly.v_ring, df.att_part]),
+        df.n_head * 32,
+        b * DF2_ATTN_SPLITS,
+        32,
+        view_of([u(b), u(df.n_head), u(df.n_kv), u(df.head_dim), u(pos), u(min_p), u(df.window), u(df.cap), causal_u, u(DF2_ATTN_SPLITS)]),
+      )
+      let _gm = mg.xg_add(
+        df.k_gqa_merge,
+        view_of([df.att_part, df.att_out]),
+        df.n_head * 32,
+        b,
+        32,
+        view_of([u(b), u(df.n_head), u(df.head_dim), u(DF2_ATTN_SPLITS)]),
+      )
+    } else {
+      let _ga = mg.xg_add(
+        df.k_gqa,
+        view_of([df.q_buf, ly.k_ring, ly.v_ring, df.att_out]),
+        df.n_head * 32,
+        b,
+        32,
+        view_of([u(b), u(df.n_head), u(df.n_kv), u(df.head_dim), u(pos), u(min_p), u(df.window), u(df.cap), causal_u]),
+      )
+    }
+    mdf2_q8_mm(df.k_q_mm, df.att_out, ly.o, df.tmp, b, h, aq)
+    let _c2 = mg.xg_add(df.k_conv_post, view_of([df.tmp, df.dyn, ly.attn_base, df.x]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
+
+    mdf2_rms(df.k_rms, df.x, ly.post_norm, df.xn, b, h, df.eps)
+    mdf2_q8_mm(df.k_q_mm, df.xn, ly.mlp_proj, df.dyn, b, dyn_cols, h)
+    let _c3 = mg.xg_add(df.k_conv_pre, view_of([df.xn, df.dyn, ly.mlp_base, df.conv_out]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
+    if df.q_bits == 8 {
+      let _sw = mg.xg_add(
+        df.k_q8_swiglu,
+        view_of([df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out]),
+        128 * nt_b,
+        (df.inter + 3) / 4,
+        128,
+        view_of([u(b), u(df.inter), u(h)]),
+      )
+    } else {
+      mdf2_q8_mm(df.k_q_mm, df.conv_out, ly.gate, df.g_buf, b, df.inter, h)
+      mdf2_q8_mm(df.k_q_mm, df.conv_out, ly.up, df.u_buf, b, df.inter, h)
+      let _sw = mg.xg_add(df.k_swiglu, view_of([df.g_buf, df.u_buf, df.sw_out]), b * df.inter, 1, 0, view_of([u(b * df.inter)]))
+    }
+    mdf2_q8_mm(df.k_q_mm, df.sw_out, ly.down, df.tmp, b, h, df.inter)
+    let _c4 = mg.xg_add(df.k_conv_post, view_of([df.tmp, df.dyn, ly.mlp_base, df.x]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
+  }
+
+  // 3. Final RMSNorm on positions 1..B-1 + shortlist F16-scale lm_head + top-16
+  mdf2_rms(df.k_rms, df.x_d1, df.final_norm, df.norm_d1, d1, h, df.eps)
+  let n_rows = if df.use_shortlist { df.shortlist_n } else { df.vocab }
+  let use_list_u = if df.use_shortlist { u(1) } else { u(0) }
+  let _hm = mg.xg_add(
+    df.k_head_sl,
+    view_of([df.norm_d1, m.lm_head.w, m.lm_head.s, m.lm_head.b, df.shortlist_buf, df.logits]),
+    ((n_rows + 63) / 64) * 128,
+    (d1 + 7) / 8,
+    128,
+    view_of([u(d1), u(n_rows), u(h), use_list_u, fbits(m.out_mult), fbits(m.softcap)]),
+  )
+  let _tc = mg.xg_add(
+    df.k_topk_chunk,
+    view_of([df.logits, df.shortlist_buf, df.chunk_out]),
+    DF2_TOPK_CHUNKS * 256,
+    d1,
+    256,
+    view_of([u(d1), u(n_rows), u(DF2_TOPK_CHUNKS), u(df.top_k), use_list_u]),
+  )
+  let _tm = mg.xg_add(
+    df.k_topk_merge,
+    view_of([df.chunk_out, df.top_ids, df.top_lps]),
+    256,
+    d1,
+    256,
+    view_of([u(d1), u(DF2_TOPK_CHUNKS), u(df.top_k)]),
+  )
+
+  // 4. Candidate selector BF16 hidden projection + Markov path walk
+  let gy_sel = (d1 + 7) / 8
+  let _sh = mg.xg_add(df.k_bf16_mm, view_of([df.norm_d1, df.sel_h_proj, df.sel_h]), df.rank * 32, gy_sel, 32, view_of([u(d1), u(df.rank), u(h)]))
+  let _cp = mg.xg_add(
+    df.k_cand_path,
+    view_of([df.top_ids, df.top_lps, df.sel_h, df.sel_pred, df.sel_succ, df.out_ids, df.out_conf]),
+    256,
+    1,
+    256,
+    view_of([u(d1), u(df.top_k), u(df.rank), u(anchor_tok)]),
+  )
+
+  if mg.xg_commit() < 0 {
+    return []
+  }
+  df.draft_rounds += 1
+
+  let raw = mg.xg_read_at(df.out_ids, 0, d1 * 4)
+  let ids_v = raw.view[Int32]()
+  let raw_c = mg.xg_read_at(df.out_conf, 0, d1 * 4)
+  let conf_v = raw_c.view[Float32]()
+
+  var out: List[Int] = []
+  var cum = 1.0
+  for i in 0..d1 {
+    let tid = Int(ids_v[i])
+    let c = Float(conf_v[i])
+    cum = cum * c
+    if i > 0 && df.cum_th > 0.0 && cum < df.cum_th {
+      break
+    }
+    out.push(tid)
+  }
+  out
+}

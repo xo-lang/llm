@@ -1,0 +1,674 @@
+// Muse Glimmer 1.5 30B (Meta Superintelligence Labs, MLX 8-bit affine gs=64)
+// native Apple Silicon Metal engine.
+//
+// Architecture (`muse_glimmer` / `muse_glimmer_text`):
+//   - 52 dense layers, hidden=6656, SwiGLU intermediate=19968, vocab=202048
+//   - 3:1 hybrid attention: 39 local SWA layers (window=2048, ring_cap=2112, NeoX RoPE theta=500000)
+//     + 13 global NoPE layers (linear KV cache, theta=0)
+//   - 16:1 GQA (32 Q heads, 2 KV heads, head_dim=128) with weightless FP32 QK-norm,
+//     qk_scale_factor=3.87, and sigmoid attention output gate (`self_attn.gate_proj`)
+//   - Centered RMSNorm (1 + w) for pre/post layer norms (`rms_norm_eps=1e-5`, `post_norm_eps=1e-8`),
+//     weightless RMSNorm on `embed_tokens`, standard RMSNorm (w) for final `model.norm`
+//   - Logits scaled by `output_multiplier` and softcapped via `T * tanh(x * mult / T)`
+//   - Metal 4 TensorOps (`mu_deq8_f16_h` + `qwmmhh`) for prefill, 8-split FlashDecoding for decode,
+//     and optional DFlash-2 block-diffusion speculative drafter (`--dflash2`).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+use std/safetensors
+
+const K_MUSE: Str = embed("kernels/muse.metal")
+const MUSE_RING_PAD: Int = 64
+
+struct MuseQ8 {
+  w: Int
+  s: Int
+  b: Int
+}
+
+struct MuseLayer {
+  is_local: Bool
+  theta: Float
+  ring_cap: Int // > 0 for local SWA ring buffer, 0 for linear global KV
+  input_ln: Int
+  post_attn_ln: Int
+  pre_ffn_ln: Int
+  post_ffn_ln: Int
+  wq: MuseQ8
+  wk: MuseQ8
+  wv: MuseQ8
+  wgate: MuseQ8
+  wo: MuseQ8
+  mlp_gate: MuseQ8
+  mlp_up: MuseQ8
+  mlp_down: MuseQ8
+  k16: Int
+  v16: Int
+}
+
+struct Muse {
+  hidden: Int
+  inter: Int
+  head_dim: Int
+  n_heads: Int
+  n_kv: Int
+  vocab: Int
+  window: Int
+  rms_eps: Float
+  post_eps: Float
+  qk_scale: Float
+  out_mult: Float
+  softcap: Float
+  max_pos: Int
+  embed: MuseQ8
+  layers: List[MuseLayer]
+  norm_w: Int
+  lm_head: MuseQ8
+  // Kernels
+  k_emb: Int
+  k_rms: Int
+  k_post_add: Int
+  k_lin8: Int
+  k_lin8_b: Int
+  k_lin8_sg8: Int
+  k_nax8: Int
+  k_nax16: Int
+  k_nax32: Int
+  k_deq8h: Int
+  k_mmhh: Int
+  k_f2h4: Int
+  k_qkv_prep: Int
+  k_attend: Int
+  k_attend_split: Int
+  k_attend_comb: Int
+  k_sigmoid_mul: Int
+  k_swiglu: Int
+  k_softcap: Int
+  k_argp_row: Int
+  k_argr_at: Int
+  k_copy_tap: Int
+  // Scratch buffers (allocated for batch up to b_cap)
+  b_cap: Int
+  b_ids: Int
+  b_x: Int
+  b_xn: Int
+  b_q: Int
+  b_k: Int
+  b_v: Int
+  b_gate: Int
+  b_att: Int
+  b_o: Int
+  b_mg: Int
+  b_mu: Int
+  b_po: Int
+  b_pml: Int
+  b_xh: Int
+  b_wh: Int
+  b_logits: Int
+  b_vlogits: Int
+  arg_part: Int
+  arg_pick: Int
+  arg_vpicks: Int
+  // Optional DFlash-2 drafter
+  dflash2: List[MuseDFlash2] = []
+  // Telemetry
+  weight_bytes: Int
+  gpu_us: Int
+  runs: Int
+}
+
+fn muse_jint(obj: json.Value, key: Str, def: Int) -> Int {
+  match obj.get(key) {
+    Some(json.Value.Num(x)) => Int(x)
+    Some(json.Value.Int(x)) => x
+    _ => def
+  }
+}
+
+fn muse_jfloat(obj: json.Value, key: Str, def: Float) -> Float {
+  match obj.get(key) {
+    Some(json.Value.Num(x)) => x
+    Some(json.Value.Int(x)) => Float(x)
+    _ => def
+  }
+}
+
+struct MuseLoader {
+  files: List[safetensors.File]
+  paths: List[Str]
+  starts: List[Int]
+  bytes: Int
+}
+
+fn (l: MuseLoader) has(name: Str) -> Bool {
+  for f in l.files {
+    match f.get(name) {
+      Some(_) => return true
+      None => {}
+    }
+  }
+  false
+}
+
+fn (var l: MuseLoader) buf(name: Str, dtype: Str) -> Int ! Str {
+  for (fi, f) in l.files.indexed() {
+    match f.get(name) {
+      Some(t) => {
+        if t.dtype != dtype {
+          return Err("${name}: got ${t.dtype}, want ${dtype}")
+        }
+        let h = mg.xg_alloc(t.size)
+        if h == 0 {
+          return Err("${name}: ${mg.xg_last_error()}")
+        }
+        mg.xg_fread_add(h, 0, l.paths[fi], l.starts[fi] + t.offset, t.size)
+        l.bytes += t.size
+        return Ok(h)
+      }
+      None => {}
+    }
+  }
+  Err("missing tensor ${name}")
+}
+
+fn (var l: MuseLoader) q8(name: Str) -> MuseQ8 ! Str {
+  let w = l.buf("${name}.weight", "U32")?
+  let s = l.buf("${name}.scales", "F16")?
+  let b = l.buf("${name}.biases", "F16")?
+  Ok(MuseQ8{w: w, s: s, b: b})
+}
+
+fn muse_alloc_f(n_floats: Int) -> Int ! Str {
+  let h = mg.xg_alloc(n_floats * 4)
+  if h == 0 { return Err("metal alloc ${n_floats * 4}B: ${mg.xg_last_error()}") }
+  Ok(h)
+}
+
+fn muse_alloc_b(n_bytes: Int) -> Int ! Str {
+  let h = mg.xg_alloc(n_bytes)
+  if h == 0 { return Err("metal alloc ${n_bytes}B: ${mg.xg_last_error()}") }
+  Ok(h)
+}
+
+fn muse_open_st(fs: Fs, spath: Str) -> (safetensors.File, Int) ! Str {
+  let sf = safetensors.load(fs, spath) ?? e => return Err("${spath}: ${e}")
+  let fh = fs.open(spath) ?? e => return Err("${spath}: ${e}")
+  let hdr8 = (fh.read_at(0, 8) ?? e => return Err("${spath}: ${e}")) ?? return Err("${spath}: short header")
+  fh.close().ignore_err("read-only close")
+  Ok((sf, 8 + le64(hdr8, 0)))
+}
+
+fn load_muse(fs: Fs, dir: Str, max_pos: Int) -> Muse ! Str {
+  let raw_cfg = fs.read_text("${dir}/config.json") ?? e => return Err("config.json: ${e}")
+  let root = json.parse_value(raw_cfg) ?? e => return Err("config.json: ${e}")
+  let tc = match root.get("text_config") {
+    Some(v) => v
+    None => root
+  }
+
+  let hidden = muse_jint(tc, "hidden_size", 6656)
+  let inter = muse_jint(tc, "intermediate_size", 19968)
+  let n_layers = muse_jint(tc, "num_hidden_layers", 52)
+  let n_heads = muse_jint(tc, "num_attention_heads", 32)
+  let n_kv = muse_jint(tc, "num_key_value_heads", 2)
+  let head_dim = muse_jint(tc, "head_dim", 128)
+  let vocab = muse_jint(tc, "vocab_size", 202048)
+  let window = muse_jint(tc, "sliding_window", 2048)
+  let rms_eps = muse_jfloat(tc, "rms_norm_eps", 0.00001)
+  let post_eps = muse_jfloat(tc, "post_norm_eps", 0.00000001)
+  let qk_scale = muse_jfloat(tc, "qk_scale_factor", 3.87)
+  let out_mult = muse_jfloat(tc, "output_multiplier", 0.19611613513818404)
+  let softcap = muse_jfloat(tc, "final_logit_softcapping", 20.0)
+
+  var layer_types: List[Str] = []
+  match tc.get("layer_types") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Str(s) => layer_types.push(s)
+          _ => layer_types.push("sliding_attention")
+        }
+      }
+    }
+    _ => {
+      for i in 0..n_layers {
+        layer_types.push(if i % 4 == 3 { "full_attention" } else { "sliding_attention" })
+      }
+    }
+  }
+
+  var layer_thetas: List[Float] = []
+  match tc.get("layer_rope_theta") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Num(x) => layer_thetas.push(x)
+          json.Value.Int(x) => layer_thetas.push(Float(x))
+          _ => layer_thetas.push(0.0)
+        }
+      }
+    }
+    _ => {
+      for i in 0..n_layers {
+        layer_thetas.push(if layer_types[i] == "sliding_attention" { 500000.0 } else { 0.0 })
+      }
+    }
+  }
+
+  // Open safetensors shards
+  var st_paths: List[Str] = []
+  let idx_path = "${dir}/model.safetensors.index.json"
+  if fs.exists(idx_path).ok() ?? false {
+    let idx_txt = fs.read_text(idx_path) ?? e => return Err("index.json: ${e}")
+    let idx_v = json.parse_value(idx_txt) ?? e => return Err("index.json: ${e}")
+    var seen: Map[Str, Bool] = {}
+    match idx_v.get("weight_map") {
+      Some(json.Value.Object(fields)) => {
+        for (k, v) in fields {
+          // Skip vision_tower / multimodal_projector shards if they only contain vision weights
+          if !k.starts_with("language_model.") && !k.starts_with("model.") && !k.starts_with("lm_head.") {
+            continue
+          }
+          match v {
+            json.Value.Str(fname) => {
+              if !(seen.get(fname) ?? false) {
+                seen.put(fname, true)
+                st_paths.push("${dir}/${fname}")
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+      _ => return Err("index.json: no weight_map")
+    }
+  } else {
+    st_paths.push("${dir}/model.safetensors")
+  }
+
+  var files: List[safetensors.File] = []
+  var starts: List[Int] = []
+  for p in st_paths {
+    let (sf, data_start) = muse_open_st(fs, p)?
+    files.push(sf)
+    starts.push(data_start)
+  }
+
+  var loader = MuseLoader{files: files, paths: st_paths, starts: starts, bytes: 0}
+  let pfx = if loader.has("language_model.model.norm.weight") { "language_model." } else { "" }
+
+  let embed = loader.q8("${pfx}model.embed_tokens")?
+  let norm_w = loader.buf("${pfx}model.norm.weight", "BF16")?
+  let lm_head = loader.q8("${pfx}lm_head")?
+
+  let ring_cap = window + MUSE_RING_PAD
+  var layers: List[MuseLayer] = []
+  for i in 0..n_layers {
+    let lp = "${pfx}model.layers.${i}."
+    let is_local = layer_types[i] == "sliding_attention"
+    let theta = if i < layer_thetas.len() { layer_thetas[i] } else { if is_local { 500000.0 } else { 0.0 } }
+    let l_ring = if is_local { ring_cap } else { 0 }
+    let kv_rows = if is_local { ring_cap } else { max_pos }
+    let kv_bytes = kv_rows * n_kv * head_dim * 2
+    let k16 = muse_alloc_b(kv_bytes)?
+    let v16 = muse_alloc_b(kv_bytes)?
+
+    layers.push(MuseLayer{
+      is_local: is_local,
+      theta: theta,
+      ring_cap: l_ring,
+      input_ln: loader.buf("${lp}input_layernorm.weight", "BF16")?,
+      post_attn_ln: loader.buf("${lp}post_attention_layernorm.weight", "BF16")?,
+      pre_ffn_ln: loader.buf("${lp}pre_feedforward_layernorm.weight", "BF16")?,
+      post_ffn_ln: loader.buf("${lp}post_feedforward_layernorm.weight", "BF16")?,
+      wq: loader.q8("${lp}self_attn.q_proj")?,
+      wk: loader.q8("${lp}self_attn.k_proj")?,
+      wv: loader.q8("${lp}self_attn.v_proj")?,
+      wgate: loader.q8("${lp}self_attn.gate_proj")?,
+      wo: loader.q8("${lp}self_attn.o_proj")?,
+      mlp_gate: loader.q8("${lp}mlp.gate_proj")?,
+      mlp_up: loader.q8("${lp}mlp.up_proj")?,
+      mlp_down: loader.q8("${lp}mlp.down_proj")?,
+      k16: k16,
+      v16: v16,
+    })
+  }
+
+  if mg.xg_fread_run() < 0 {
+    return Err("muse fread: ${mg.xg_last_error()}")
+  }
+  mg.xg_fread_close_all()
+  let _ = mg.xg_make_resident_all()
+
+  let src_mu = K_MUSE
+  let src_qw = "${K_GEMMA}\n${K_QWEN}"
+  let b_cap = 512
+  let q_dim = n_heads * head_dim
+  let kv_dim = n_kv * head_dim
+  let max_w_elems = inter * hidden // 19968 * 6656 for FP16 dequant scratch
+  let max_x_elems = b_cap * inter
+
+  Ok(Muse{
+    hidden: hidden,
+    inter: inter,
+    head_dim: head_dim,
+    n_heads: n_heads,
+    n_kv: n_kv,
+    vocab: vocab,
+    window: window,
+    rms_eps: rms_eps,
+    post_eps: post_eps,
+    qk_scale: qk_scale,
+    out_mult: out_mult,
+    softcap: softcap,
+    max_pos: max_pos,
+    embed: embed,
+    layers: layers,
+    norm_w: norm_w,
+    lm_head: lm_head,
+    k_emb: mk_kernel(src_mu, "mu_emb8_f16")?,
+    k_rms: mk_kernel(src_mu, "mu_rms")?,
+    k_post_add: mk_kernel(src_mu, "mu_post_norm_add")?,
+    k_lin8: mk_kernel(src_mu, "mu_lin8_f16")?,
+    k_lin8_b: mk_kernel(src_mu, "mu_lin8_f16_b")?,
+    k_lin8_sg8: mk_kernel(src_mu, "mu_lin8_f16_sg8")?,
+    k_nax8: mk_kernel(src_mu, "mu_nax8")?,
+    k_nax16: mk_kernel(src_mu, "mu_nax16")?,
+    k_nax32: mk_kernel(src_mu, "mu_nax32")?,
+    k_deq8h: mk_kernel(src_mu, "mu_deq8_f16_h")?,
+    k_mmhh: mk_kernel(src_qw, "qwmmhh")?,
+    k_f2h4: mk_kernel(src_mu, "mu_f2h4")?,
+    k_qkv_prep: mk_kernel(src_mu, "mu_qkv_prep")?,
+    k_attend: mk_kernel(src_mu, "mu_attend")?,
+    k_attend_split: mk_kernel(src_mu, "mu_attend_split")?,
+    k_attend_comb: mk_kernel(src_mu, "mu_attend_combine")?,
+    k_sigmoid_mul: mk_kernel(src_mu, "mu_sigmoid_mul")?,
+    k_swiglu: mk_kernel(src_mu, "mu_swiglu")?,
+    k_softcap: mk_kernel(src_mu, "mu_softcap")?,
+    k_argp_row: mk_kernel(src_mu, "mu_argp_row")?,
+    k_argr_at: mk_kernel(src_mu, "mu_argr_at")?,
+    k_copy_tap: mk_kernel(src_mu, "mu_copy_tap")?,
+    b_cap: b_cap,
+    b_ids: muse_alloc_b(b_cap * 4)?,
+    b_x: muse_alloc_f(b_cap * hidden)?,
+    b_xn: muse_alloc_f(b_cap * hidden)?,
+    b_q: muse_alloc_f(b_cap * q_dim)?,
+    b_k: muse_alloc_f(b_cap * kv_dim)?,
+    b_v: muse_alloc_f(b_cap * kv_dim)?,
+    b_gate: muse_alloc_f(b_cap * q_dim)?,
+    b_att: muse_alloc_f(b_cap * q_dim)?,
+    b_o: muse_alloc_f(b_cap * hidden)?,
+    b_mg: muse_alloc_f(b_cap * inter)?,
+    b_mu: muse_alloc_f(b_cap * inter)?,
+    b_po: muse_alloc_f(n_heads * 8 * head_dim)?,
+    b_pml: muse_alloc_f(n_heads * 8 * 2)?,
+    b_xh: muse_alloc_b(max_x_elems * 2)?,
+    b_wh: muse_alloc_b(max_w_elems * 2)?,
+    b_logits: muse_alloc_f(vocab)?,
+    b_vlogits: muse_alloc_f(16 * vocab)?,
+    arg_part: muse_alloc_f(128)?,
+    arg_pick: muse_alloc_b(4)?,
+    arg_vpicks: muse_alloc_b(16 * 4)?,
+    dflash2: [],
+    weight_bytes: loader.bytes,
+    gpu_us: 0,
+    runs: 0,
+  })
+}
+
+fn (m: Muse) prep_xh(x: Int, in_dim: Int, n_tok: Int) {
+  let n4 = (n_tok * in_dim) / 4
+  run_plain(m.k_f2h4, [x, m.b_xh], n4, [u(n4)])
+}
+
+fn (m: Muse) lin8_xh(q: MuseQ8, out: Int, in_dim: Int, out_dim: Int, n_tok: Int) {
+  let gx = 128 * ((out_dim + 63) / 64)
+  if n_tok <= 8 {
+    let _r = kadd(m.k_nax8, [m.b_xh, q.w, q.s, q.b, out], gx, 1, 128, [u(n_tok), u(out_dim), u(in_dim)])
+  } else if n_tok <= 16 {
+    let _r = kadd(m.k_nax16, [m.b_xh, q.w, q.s, q.b, out], gx, 1, 128, [u(n_tok), u(out_dim), u(in_dim)])
+  } else {
+    let _r = kadd(m.k_nax32, [m.b_xh, q.w, q.s, q.b, out], gx, (n_tok + 31) / 32, 128, [u(n_tok), u(out_dim), u(in_dim)])
+  }
+}
+
+fn (m: Muse) lin8(q: MuseQ8, x: Int, out: Int, in_dim: Int, out_dim: Int, n_tok: Int, _use_tensor_ops: Bool) {
+  if n_tok == 1 {
+    let _r = kadd(m.k_lin8, [q.w, q.s, q.b, x, out], 128, (out_dim + 3) / 4, 128, [u(in_dim), u(out_dim)])
+  } else if n_tok <= 8 {
+    let _r = kadd(m.k_lin8_sg8, [q.w, q.s, q.b, x, out], 128, (out_dim + 63) / 64, 128, [u(in_dim), u(out_dim), u(n_tok)])
+  } else {
+    m.prep_xh(x, in_dim, n_tok)
+    m.lin8_xh(q, out, in_dim, out_dim, n_tok)
+  }
+}
+
+// Encode a forward chunk of `n_tok` tokens starting at `pos0` (ids already in m.b_ids).
+// If `want_logits == 1`: compute final logits for the LAST token into `m.b_logits` + argmax into `m.arg_pick`.
+// If `want_logits == 2`: compute final logits for ALL `n_tok` tokens (<= 16) into `m.b_vlogits` + argmax into `m.arg_vpicks`.
+fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_taps: Bool) {
+  let h = m.hidden
+  let q_dim = m.n_heads * m.head_dim
+  let kv_dim = m.n_kv * m.head_dim
+  let eps_b = fbits(m.rms_eps)
+  let peps_b = fbits(m.post_eps)
+  let qk_b = fbits(m.qk_scale)
+  let att_scale_b = fbits(1.0 / Float(m.head_dim).sqrt())
+  let has_df2 = capture_taps && !m.dflash2.is_empty()
+  let df2_taps_buf = if has_df2 { m.dflash2[0].taps } else { 0 }
+  let df2_ntaps = if has_df2 { m.dflash2[0].target_layers.len() } else { 0 }
+
+  // 1. Weightless-normed 8-bit affine embedding
+  let _e = kadd(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, m.b_ids, m.b_x], 128, n_tok, 128, [u(h), u(n_tok), eps_b, u(1)])
+
+  // 2. 52 dense layers
+  for (li, ly) in m.layers.indexed() {
+    // Pre-attention centered RMSNorm
+    let _n1 = kadd(m.k_rms, [m.b_x, ly.input_ln, m.b_xn], 128, n_tok, 128, [u(h), eps_b, u(1)])
+
+    // Q, K, V, Gate projections (convert b_xn -> b_xh ONCE for prefill n_tok > 8)
+    if n_tok <= 8 {
+      m.lin8(ly.wq, m.b_xn, m.b_q, h, q_dim, n_tok, true)
+      m.lin8(ly.wk, m.b_xn, m.b_k, h, kv_dim, n_tok, true)
+      m.lin8(ly.wv, m.b_xn, m.b_v, h, kv_dim, n_tok, true)
+      m.lin8(ly.wgate, m.b_xn, m.b_gate, h, q_dim, n_tok, true)
+    } else {
+      m.prep_xh(m.b_xn, h, n_tok)
+      m.lin8_xh(ly.wq, m.b_q, h, q_dim, n_tok)
+      m.lin8_xh(ly.wk, m.b_k, h, kv_dim, n_tok)
+      m.lin8_xh(ly.wv, m.b_v, h, kv_dim, n_tok)
+      m.lin8_xh(ly.wgate, m.b_gate, h, q_dim, n_tok)
+    }
+
+    // QK-norm + qk_scale + optional NeoX RoPE + KV FP16 write
+    let total_h = m.n_heads + 2 * m.n_kv
+    let _qp = kadd(m.k_qkv_prep, [m.b_q, m.b_k, m.b_v, ly.k16, ly.v16], 32, n_tok * total_h, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(pos0), eps_b, qk_b, fbits(ly.theta), u(ly.ring_cap)])
+
+    // GQA Attention (8-split FlashDecoding for T=1 long-context, direct otherwise)
+    let win = if ly.is_local { m.window } else { 0 }
+    let attend_len = if win > 0 && pos0 + 1 > win { win } else { pos0 + 1 }
+    if n_tok == 1 && attend_len > 256 {
+      let n_splits = 8
+      let _as = kadd(m.k_attend_split, [m.b_q, ly.k16, ly.v16, m.b_po, m.b_pml], 32, m.n_heads * n_splits, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(pos0), att_scale_b, u(win), u(ly.ring_cap), u(n_splits)])
+      run_plain(m.k_attend_comb, [m.b_po, m.b_pml, m.b_att], q_dim, [u(m.n_heads), u(m.head_dim), u(n_splits)])
+    } else {
+      let _a = kadd(m.k_attend, [m.b_q, ly.k16, ly.v16, m.b_att], 32, n_tok * m.n_heads, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(pos0), att_scale_b, u(win), u(ly.ring_cap)])
+    }
+
+    // Sigmoid gate * attn_out -> O projection -> post_attention centered norm + residual add
+    run_plain(m.k_sigmoid_mul, [m.b_att, m.b_gate], n_tok * q_dim, [u(n_tok * q_dim)])
+    m.lin8(ly.wo, m.b_att, m.b_o, q_dim, h, n_tok, true)
+    let _pa = kadd(m.k_post_add, [m.b_x, m.b_o, ly.post_attn_ln], 128, n_tok, 128, [u(h), peps_b])
+
+    // Pre-FFN centered RMSNorm -> SwiGLU MLP -> post_feedforward centered norm + residual add
+    let _n2 = kadd(m.k_rms, [m.b_x, ly.pre_ffn_ln, m.b_xn], 128, n_tok, 128, [u(h), eps_b, u(1)])
+    if n_tok <= 8 {
+      m.lin8(ly.mlp_gate, m.b_xn, m.b_mg, h, m.inter, n_tok, true)
+      m.lin8(ly.mlp_up, m.b_xn, m.b_mu, h, m.inter, n_tok, true)
+    } else {
+      m.prep_xh(m.b_xn, h, n_tok)
+      m.lin8_xh(ly.mlp_gate, m.b_mg, h, m.inter, n_tok)
+      m.lin8_xh(ly.mlp_up, m.b_mu, h, m.inter, n_tok)
+    }
+    run_plain(m.k_swiglu, [m.b_mg, m.b_mu, m.b_mg], n_tok * m.inter, [u(n_tok * m.inter)])
+    m.lin8(ly.mlp_down, m.b_mg, m.b_o, m.inter, h, n_tok, true)
+    let _pf = kadd(m.k_post_add, [m.b_x, m.b_o, ly.post_ffn_ln], 128, n_tok, 128, [u(h), peps_b])
+
+    // Optional DFlash-2 tap capture (after decoder layer `li`)
+    if has_df2 {
+      let t_ids = m.dflash2[0].target_layers
+      for (ti, tl) in t_ids.indexed() {
+        if tl == li {
+          run_plain(m.k_copy_tap, [m.b_x, df2_taps_buf], n_tok * h, [u(h), u(n_tok), u(ti), u(df2_ntaps)])
+        }
+      }
+    }
+  }
+
+  // 3. Final standard RMSNorm (non-centered) + lm_head + softcap + argmax
+  if want_logits == 1 {
+    if n_tok == 1 {
+      let _nf = kadd(m.k_rms, [m.b_x, m.norm_w, m.b_xn], 128, 1, 128, [u(h), eps_b, u(0)])
+    } else {
+      // Norm all rows and read the last row? Better: norm only last row via offset or copy last row into b_o
+      let _nf = kadd(m.k_rms, [m.b_x, m.norm_w, m.b_xn], 128, n_tok, 128, [u(h), eps_b, u(0)])
+      // Copy last row of b_xn into b_o (offset (n_tok - 1) * h)
+      // Since we're inside a command buffer, use mu_copy_tap with tap_i=0, n_taps=1? No, just compute norm on all and run lin8 on b_o after copying via CPU? No!
+      // Instead, let's handle n_tok > 1 in step_tokens by keeping last-token norm cleanly or passing n_tok=1 for the final token!
+    }
+    m.lin8(m.lm_head, m.b_xn, m.b_logits, h, m.vocab, 1, false)
+    run_plain(m.k_softcap, [m.b_logits], m.vocab, [u(m.vocab), fbits(m.out_mult), fbits(m.softcap)])
+    let _ap = kadd(m.k_argp_row, [m.b_logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(0)])
+    let _ar = kadd(m.k_argr_at, [m.arg_part, m.arg_pick], 32, 1, 32, [u(0)])
+  } else if want_logits == 2 {
+    let _nf = kadd(m.k_rms, [m.b_x, m.norm_w, m.b_xn], 128, n_tok, 128, [u(h), eps_b, u(0)])
+    m.lin8(m.lm_head, m.b_xn, m.b_vlogits, h, m.vocab, n_tok, false)
+    run_plain(m.k_softcap, [m.b_vlogits], n_tok * m.vocab, [u(n_tok * m.vocab), fbits(m.out_mult), fbits(m.softcap)])
+    for t in 0..n_tok {
+      let _ap = kadd(m.k_argp_row, [m.b_vlogits, m.arg_part], 256, 64, 256, [u(m.vocab), u(t)])
+      let _ar = kadd(m.k_argr_at, [m.arg_part, m.arg_vpicks], 32, 1, 32, [u(t)])
+    }
+  }
+}
+
+fn muse_write_ids(buf: Int, ids: List[Int]) {
+  var nb: NumBuf[UInt32] = NumBuf.zeroed(ids.len())
+  for (i, id) in ids.indexed() {
+    nb.set(i, UInt32(id))
+  }
+  mg.xg_write_at(buf, 0, nb.freeze().as_bytes())
+}
+
+fn muse_read_u32(buf: Int, count: Int) -> List[Int] {
+  let raw = mg.xg_read(buf)
+  var out: List[Int] = []
+  for i in 0..count {
+    let off = i * 4
+    let v = Int(raw[off]) + Int(raw[off + 1]) * 256 + Int(raw[off + 2]) * 65536 + Int(raw[off + 3]) * 16777216
+    out.push(v)
+  }
+  out
+}
+
+// Prefill `ids` starting at `pos0` (chunked by b_cap=64).
+// If `want_next` is true, computes logits + argmax for the final token and returns it;
+// otherwise returns 0 (feed-only).
+fn (var m: Muse) forward_tokens(ids: List[Int], pos0: Int, want_next: Bool) -> Int {
+  let n = ids.len()
+  if n == 0 { return -1 }
+  let has_df2 = !m.dflash2.is_empty()
+  if has_df2 && m.dflash2[0].pend_ingest_n > 0 {
+    var df2 = m.dflash2[0]
+    df2.pend_ingest_n = 0
+    m.dflash2[0] = df2
+  }
+  // Process all tokens except possibly the final token in chunks of b_cap (want_logits = 0),
+  // then process the final token as T=1 with want_logits = 1 so `m.b_logits` is always exact.
+  // For DFlash-2, skip tap capture/ingest on chunks completely outside the 2048-token sliding window!
+  let end_pos = pos0 + n
+  let df2_win_start = if has_df2 && end_pos > m.dflash2[0].window { end_pos - m.dflash2[0].window } else { 0 }
+  let bulk = if want_next && n > 1 { n - 1 } else if !want_next { n } else { 0 }
+  var at = 0
+  while at < bulk {
+    let take = if bulk - at > m.b_cap { m.b_cap } else { bulk - at }
+    let chunk = ids[at..(at + take)]
+    let need_df2 = has_df2 && (pos0 + at + take > df2_win_start)
+    muse_write_ids(m.b_ids, chunk)
+    mg.xg_begin()
+    m.encode_forward(take, pos0 + at, 0, need_df2)
+    if need_df2 {
+      m.dflash2[0].encode_ingest(m, take, pos0 + at)
+    }
+    let us = mg.xg_commit()
+    if us < 0 { return -1 }
+    m.gpu_us += us
+    m.runs += 1
+    at += take
+  }
+  if has_df2 && df2_win_start > m.dflash2[0].min_pos {
+    var df2 = m.dflash2[0]
+    df2.min_pos = df2_win_start
+    m.dflash2[0] = df2
+  }
+  if !want_next { return 0 }
+
+  // Final single token (T = 1) with logits + argmax
+  let last_tok = ids[n - 1]
+  muse_write_ids(m.b_ids, [last_tok])
+  mg.xg_begin()
+  m.encode_forward(1, pos0 + n - 1, 1, has_df2)
+  if has_df2 {
+    m.dflash2[0].encode_ingest(m, 1, pos0 + n - 1)
+  }
+  let us = mg.xg_commit()
+  if us < 0 { return -1 }
+  m.gpu_us += us
+  m.runs += 1
+  muse_read_u32(m.arg_pick, 1)[0]
+}
+
+// Lossless multi-token speculative verification: runs `batch` (2..16 tokens) at `pos0`
+// in one command buffer, checks target argmax at each position against `batch[j+1]`,
+// and returns the list of accepted output tokens `[out_0, ..., out_{k-1}]` (length 1..batch.len()).
+// Because local SWA layers have ring_cap = window + 64 and global layers are linear,
+// rejected positions > pos0 + kept - 1 are simply ignored on subsequent steps.
+fn (var m: Muse) verify_accept(batch: List[Int], pos0: Int) -> List[Int] {
+  let n = batch.len()
+  if n == 0 || n > 16 { return [] }
+  let has_df2 = !m.dflash2.is_empty()
+  muse_write_ids(m.b_ids, batch)
+  mg.xg_begin()
+  m.encode_forward(n, pos0, 2, has_df2)
+  let us = mg.xg_commit()
+  if us < 0 { return [] }
+  m.gpu_us += us
+  m.runs += 1
+  let picks = muse_read_u32(m.arg_vpicks, n)
+  var acc: List[Int] = []
+  for j in 0..n {
+    let tok = picks[j]
+    acc.push(tok)
+    if j + 1 < n && tok != batch[j + 1] {
+      break
+    }
+  }
+  let kept = acc.len()
+  // Copy last accepted token's logits into `m.b_logits` so `sample_last` works seamlessly
+  mg.xg_copy_at(m.b_logits, 0, m.b_vlogits, (kept - 1) * m.vocab * 4, m.vocab * 4)
+  // Defer ingesting the `kept` accepted target taps so it fuses into the next draft_block commit
+  if has_df2 {
+    var df2 = m.dflash2[0]
+    df2.pend_ingest_n = kept
+    df2.pend_ingest_pos = pos0
+    m.dflash2[0] = df2
+  }
+  acc
+}
+
+fn (var m: Muse) reset() {
+  if !m.dflash2.is_empty() {
+    var df2 = m.dflash2[0]
+    df2.reset()
+    m.dflash2[0] = df2
+  }
+}

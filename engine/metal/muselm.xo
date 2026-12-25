@@ -1,0 +1,525 @@
+// chat.serve's Engine over muse.xo (Muse Glimmer 1.5 30B MLX 8-bit):
+// multi-slot KV prefix snapshot pool (default 4 kept conversations; compact
+// snapshots store min(pos, 2048) for SWA layers and 0..pos for global layers),
+// O(1) prefix truncation, and lossless DFlash-2 speculative decoding (`--dflash2`).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+struct MuseSlot {
+  held: List[Int]
+  has_snap: Bool
+  snap_len: Int
+  snap_bytes: Int
+  k_snaps: List[Int]
+  v_snaps: List[Int]
+}
+
+struct MuseRun {
+  m: Muse
+  active_slot: Int
+  next_slot_id: Int
+  slots: Map[Int, MuseSlot]
+  snap_bytes: Int
+  held: List[Int]
+  pend_pos: Int
+  pend_in: List[Int]
+  pend_out: List[Int]
+}
+
+struct MuseLm {
+  cell: Mutex[MuseRun]
+  eos: List[Int]
+  cap: Int
+  name: Str
+}
+
+fn (var r: MuseRun) clear_pend() {
+  r.pend_pos = -1
+  r.pend_in = []
+  r.pend_out = []
+}
+
+fn muse_empty_slot(held: List[Int]) -> MuseSlot {
+  MuseSlot{
+    held: held,
+    has_snap: false,
+    snap_len: 0,
+    snap_bytes: 0,
+    k_snaps: [],
+    v_snaps: [],
+  }
+}
+
+fn muse_slot_free(sl: MuseSlot) {
+  if !sl.has_snap { return }
+  for h in sl.k_snaps {
+    if h != 0 { mg.xg_free(h) }
+  }
+  for h in sl.v_snaps {
+    if h != 0 { mg.xg_free(h) }
+  }
+}
+
+fn muse_capture_slot(m: Muse, held: List[Int]) -> MuseSlot ! Str {
+  let n_pos = held.len()
+  let row_bytes = m.n_kv * m.head_dim * 2
+  var ks: List[Int] = []
+  var vs: List[Int] = []
+  var total = 0
+  for ly in m.layers {
+    if n_pos == 0 {
+      ks.push(0); vs.push(0)
+      continue
+    }
+    let rows = if ly.is_local {
+      if n_pos < ly.ring_cap { n_pos } else { ly.ring_cap }
+    } else {
+      n_pos
+    }
+    let nb = rows * row_bytes
+    let kb = muse_alloc_b(nb)?
+    let vb = muse_alloc_b(nb)?
+    mg.xg_copy(kb, ly.k16, nb)
+    mg.xg_copy(vb, ly.v16, nb)
+    ks.push(kb); vs.push(vb)
+    total += nb * 2
+  }
+  Ok(MuseSlot{
+    held: held,
+    has_snap: true,
+    snap_len: n_pos,
+    snap_bytes: total,
+    k_snaps: ks,
+    v_snaps: vs,
+  })
+}
+
+fn muse_restore_slot(var m: Muse, sl: MuseSlot) {
+  if !sl.has_snap {
+    m.reset()
+    return
+  }
+  let n_pos = sl.snap_len
+  let row_bytes = m.n_kv * m.head_dim * 2
+  for (i, ly) in m.layers.indexed() {
+    if n_pos == 0 { continue }
+    let rows = if ly.is_local {
+      if n_pos < ly.ring_cap { n_pos } else { ly.ring_cap }
+    } else {
+      n_pos
+    }
+    let nb = rows * row_bytes
+    if sl.k_snaps[i] != 0 { mg.xg_copy(ly.k16, sl.k_snaps[i], nb) }
+    if sl.v_snaps[i] != 0 { mg.xg_copy(ly.v16, sl.v_snaps[i], nb) }
+  }
+  if !m.dflash2.is_empty() {
+    var df2 = m.dflash2[0]
+    df2.reset()
+    df2.note_tokens(sl.held)
+    df2.min_pos = sl.held.len()
+    m.dflash2[0] = df2
+  }
+}
+
+fn (var r: MuseRun) save_active_slot() -> Bool {
+  if r.active_slot < 0 { return true }
+  match r.slots.get(r.active_slot) {
+    Some(old) => {
+      if old.has_snap {
+        r.snap_bytes -= old.snap_bytes
+        muse_slot_free(old)
+      }
+    }
+    None => {}
+  }
+  let sl = match muse_capture_slot(r.m, r.held) {
+    Ok(s) => s
+    Err(_e) => return false
+  }
+  r.snap_bytes += sl.snap_bytes
+  r.slots.put(r.active_slot, sl)
+  true
+}
+
+fn (var r: MuseRun) activate_slot(sid: Int) -> Bool {
+  if r.active_slot == sid { return true }
+  if !r.save_active_slot() { return false }
+  match r.slots.get(sid) {
+    Some(sl) => {
+      muse_restore_slot(r.m, sl)
+      r.active_slot = sid
+      r.held = sl.held
+      r.clear_pend()
+      true
+    }
+    None => false
+  }
+}
+
+fn (var r: MuseRun) ensure_slot(cache: Cache) -> Int {
+  if !cache.keys.is_empty() {
+    let sid = cache.keys[0]
+    if r.activate_slot(sid) {
+      return sid
+    }
+  }
+  let _ = r.save_active_slot()
+  let sid = r.next_slot_id
+  r.next_slot_id += 1
+  r.active_slot = sid
+  r.held = []
+  r.clear_pend()
+  r.m.reset()
+  r.slots.put(sid, muse_empty_slot([]))
+  sid
+}
+
+// Rewind `r.held` to length `k`. For Muse Glimmer 1.5, global layers are linear
+// and local SWA layers have ring_cap = window + 64. If `r.held.len() - k <= MUSE_RING_PAD`
+// or `r.held.len() <= r.m.window`, the ring buffer still holds all positions `0..k` intact!
+// Otherwise we replay the last `window` tokens before `k` to refill the SWA rings.
+fn (var r: MuseRun) reconcile(k: Int) -> Bool {
+  r.clear_pend()
+  if k < 0 || k > r.held.len() { return false }
+  if k == r.held.len() { return true }
+  let drop = r.held.len() - k
+  let can_o1 = r.held.len() <= r.m.window || drop <= MUSE_RING_PAD
+  var nh: List[Int] = []
+  for i in 0..k { nh.push(r.held[i]) }
+  r.held = nh
+  if !r.m.dflash2.is_empty() {
+    var df2 = r.m.dflash2[0]
+    if df2.min_pos > k { df2.min_pos = k }
+    r.m.dflash2[0] = df2
+  }
+  if can_o1 {
+    return true
+  }
+  // Replay the last `window` tokens up to `k` so SWA ring buffers are exact
+  let from = if k > r.m.window { k - r.m.window } else { 0 }
+  let slice = r.held[from..k]
+  r.m.forward_tokens(slice, from, false) >= 0
+}
+
+fn load_muselm(os: Os, dir: Str, dflash2_dir: Str, ctx_len: Int) -> MuseLm ! Str {
+  let def_ctx = Int.parse(os.env.get("XO_MUSE_CTX") ?? "") ?? 65536
+  let cap = if ctx_len > 0 { ctx_len } else { def_ctx }
+  var m = load_muse(os.fs, dir, cap)?
+  let df2_path = if dflash2_dir != "" { dflash2_dir } else { os.env.get("XO_MUSE_DFLASH2") ?? "" }
+  if df2_path != "" {
+    let df2 = load_muse_dflash2(os, df2_path, m.vocab)?
+    os.stdio.println("muse: DFlash-2 drafter loaded (${df2.n_layers} layers, q${df2.q_bits}, block=${df2.block_size}, sl=${df2.shortlist_base}, taps=${df2.target_layers}, ${df2.bytes / 1048576} MB)")
+    m.dflash2 = [df2]
+  }
+  let run = MuseRun{
+    m: m,
+    active_slot: -1,
+    next_slot_id: 1,
+    slots: {},
+    snap_bytes: 0,
+    held: [],
+    pend_pos: -1,
+    pend_in: [],
+    pend_out: [],
+  }
+  // EOS = <|end_of_text|> (200001) and <|eot|> (200008). <|eom|> (200007) is NOT EOS!
+  Ok(MuseLm{
+    cell: Mutex.new(run),
+    eos: [200001, 200008],
+    cap: cap,
+    name: "muse-glimmer-1.5-30b",
+  })
+}
+
+fn (n: MuseLm) read(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  if ids.is_empty() { return (-1, cache) }
+  let (tok, sid, new_len) = n.cell.with(fn(var r) {
+    let sid = r.ensure_slot(cache)
+    let start = cache.len
+    if start != r.held.len() {
+      if !r.reconcile(start) { return (-1, sid, start) }
+    } else {
+      r.clear_pend()
+    }
+    if start + ids.len() > r.m.max_pos { return (-1, sid, start) }
+    let t = r.m.forward_tokens(ids, start, true)
+    if t < 0 { return (-1, sid, start) }
+    for id in ids { r.held.push(id) }
+    if !r.m.dflash2.is_empty() {
+      var df2 = r.m.dflash2[0]
+      df2.note_tokens(ids)
+      df2.note_token(t)
+      r.m.dflash2[0] = df2
+    }
+    (t, sid, r.held.len())
+  })
+  if tok < 0 { return (-1, cache) }
+  (tok, Cache{keys: [sid], values: [], len: new_len})
+}
+
+fn (n: MuseLm) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) {
+  if ids.is_empty() { return (true, cache) }
+  let (ok, sid, new_len) = n.cell.with(fn(var r) {
+    let sid = r.ensure_slot(cache)
+    let start = cache.len
+    if start != r.held.len() {
+      if !r.reconcile(start) { return (false, sid, start) }
+    } else {
+      r.clear_pend()
+    }
+    if start + ids.len() > r.m.max_pos { return (false, sid, start) }
+    if r.m.forward_tokens(ids, start, false) < 0 { return (false, sid, start) }
+    for id in ids { r.held.push(id) }
+    if !r.m.dflash2.is_empty() {
+      var df2 = r.m.dflash2[0]
+      df2.note_tokens(ids)
+      r.m.dflash2[0] = df2
+    }
+    (true, sid, r.held.len())
+  })
+  if !ok { return (false, cache) }
+  (true, Cache{keys: [sid], values: [], len: new_len})
+}
+
+fn (n: MuseLm) step(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  if ids.is_empty() { return (-1, cache) }
+  let (tok, sid, new_len) = n.cell.with(fn(var r) {
+    let sid = r.ensure_slot(cache)
+    let start = cache.len
+    // Fast-path: check if `ids[0]` at `start` was already speculatively verified!
+    if ids.len() == 1 && r.pend_pos >= 0 {
+      let off = start - r.pend_pos
+      if off >= 0 && off < r.pend_in.len() && r.pend_in[off] == ids[0] {
+        let out_tok = r.pend_out[off]
+        return (out_tok, sid, start + 1)
+      }
+      r.clear_pend()
+    }
+    if start != r.held.len() {
+      if !r.reconcile(start) { return (-1, sid, start) }
+    } else {
+      r.clear_pend()
+    }
+    if start + ids.len() > r.m.max_pos { return (-1, sid, start) }
+    let t = r.m.forward_tokens(ids, start, true)
+    if t < 0 { return (-1, sid, start) }
+    for id in ids { r.held.push(id) }
+    if !r.m.dflash2.is_empty() {
+      var df2 = r.m.dflash2[0]
+      df2.note_tokens(ids)
+      df2.note_token(t)
+      r.m.dflash2[0] = df2
+    }
+    (t, sid, r.held.len())
+  })
+  if tok < 0 { return (-1, cache) }
+  (tok, Cache{keys: [sid], values: [], len: new_len})
+}
+
+fn (n: MuseLm) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cache]) {
+  var out_t: List[Int] = []
+  var out_c: List[Cache] = []
+  for i in 0..toks.len() {
+    let (t, c) = n.step([toks[i]], caches[i])
+    if t < 0 { return ([], caches) }
+    out_t.push(t)
+    out_c.push(c)
+  }
+  (out_t, out_c)
+}
+
+fn (n: MuseLm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
+  if toks.is_empty() { return ([], cache) }
+  let start = cache.len
+  let (sid, out) = n.cell.with(fn(var r) {
+    let sid = r.ensure_slot(cache)
+    // 1. Serve from pending verified buffer if available
+    if r.pend_pos >= 0 {
+      let off = start - r.pend_pos
+      if off >= 0 && off < r.pend_in.len() && r.pend_in[off] == toks[0] {
+        var matched: List[Int] = [r.pend_out[off]]
+        var j = 1
+        while off + j < r.pend_in.len() && j < toks.len() && r.pend_in[off + j] == toks[j] {
+          matched.push(r.pend_out[off + j])
+          j += 1
+        }
+        return (sid, matched)
+      }
+      r.clear_pend()
+    }
+
+    let rem = r.m.max_pos - start
+    if rem <= 0 { return (sid, []) }
+
+    // 2. If caller passed >= 2 speculative tokens (e.g. SuffixIndex n-gram match), verify them!
+    if toks.len() >= 2 && rem >= 2 && start > 0 {
+      if start != r.held.len() {
+        if !r.reconcile(start) { return (sid, []) }
+      } else {
+        r.clear_pend()
+      }
+      let take = if toks.len() > 16 { 16 } else { toks.len() }
+      let cap_take = if take > rem { rem } else { take }
+      let batch = toks[0..cap_take]
+      let acc = r.m.verify_accept(batch, start)
+      if acc.is_empty() { return (sid, []) }
+      for j in 0..acc.len() { r.held.push(batch[j]) }
+      if !r.m.dflash2.is_empty() {
+        var df2 = r.m.dflash2[0]
+        df2.note_tokens(acc)
+        r.m.dflash2[0] = df2
+      }
+      return (sid, acc)
+    }
+
+    // 3. DFlash-2 parallel block-diffusion draft + lossless target verify
+    if !r.m.dflash2.is_empty() && rem >= 2 && start > 0 {
+      if start != r.held.len() {
+        if !r.reconcile(start) { return (sid, []) }
+      } else {
+        r.clear_pend()
+      }
+      var df2 = r.m.dflash2[0]
+      let drafts = df2.draft_block(r.m, toks[0], start)
+      r.m.dflash2[0] = df2
+      if !drafts.is_empty() {
+        var batch: List[Int] = [toks[0]]
+        for dtok in drafts {
+          if batch.len() < rem && batch.len() < 16 {
+            batch.push(dtok)
+          }
+        }
+        let acc = r.m.verify_accept(batch, start)
+        if acc.is_empty() { return (sid, []) }
+        let kept = acc.len()
+        var df2_2 = r.m.dflash2[0]
+        df2_2.draft_proposed += (batch.len() - 1)
+        df2_2.draft_accepted += (kept - 1)
+        df2_2.note_tokens(acc)
+        r.m.dflash2[0] = df2_2
+        for j in 0..kept { r.held.push(batch[j]) }
+        if kept > 1 {
+          r.pend_pos = start
+          r.pend_in = batch[0..kept]
+          r.pend_out = acc
+        }
+        return (sid, [acc[0]])
+      }
+    }
+
+    (sid, [])
+  })
+  if !out.is_empty() {
+    return (out, Cache{keys: [sid], values: [], len: start + out.len()})
+  }
+  let (t, c) = n.step([toks[0]], cache)
+  if t < 0 { ([], cache) } else { ([t], c) }
+}
+
+fn (n: MuseLm) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) {
+  var out_t: List[List[Int]] = []
+  var out_c: List[Cache] = []
+  for i in 0..toks.len() {
+    let (ts, c) = n.ahead(toks[i], caches[i])
+    out_t.push(ts)
+    out_c.push(c)
+  }
+  (out_t, out_c)
+}
+
+fn (n: MuseLm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[Bool], opts: List[SampleOpts]) -> (List[Int], List[Cache]) {
+  var out_t: List[Int] = []
+  var out_c: List[Cache] = []
+  for i in 0..toks.len() {
+    let (t, c) = n.step([toks[i]], caches[i])
+    if t >= 0 && i < has_opts.len() && has_opts[i] {
+      out_t.push(n.sample_last(opts[i]))
+    } else {
+      out_t.push(t)
+    }
+    out_c.push(c)
+  }
+  (out_t, out_c)
+}
+
+fn (n: MuseLm) sample_last(opts: SampleOpts) -> Int {
+  let (lg, v) = n.cell.with(fn(r) { (r.m.b_logits, r.m.vocab) })
+  sample_buf(lg, v, 0.0, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0, opts.banned, opts.allowed, opts.allow_mask)
+}
+
+fn (n: MuseLm) truncate(cache: Cache, k: Int) -> Cache {
+  if cache.keys.is_empty() { return Cache{keys: [], values: [], len: 0} }
+  let sid = cache.keys[0]
+  let ok = n.cell.with(fn(var r) {
+    if !r.activate_slot(sid) { return false }
+    r.reconcile(k)
+  })
+  if !ok { return Cache{keys: [], values: [], len: 0} }
+  Cache{keys: [sid], values: [], len: k}
+}
+
+fn (n: MuseLm) fork(cache: Cache, k: Int) -> Cache {
+  if cache.keys.is_empty() || k <= 0 { return Cache{keys: [], values: [], len: 0} }
+  let src_sid = cache.keys[0]
+  let new_sid = n.cell.with(fn(var r) {
+    if !r.activate_slot(src_sid) { return -1 }
+    if k != r.held.len() { return -1 }
+    if !r.save_active_slot() { return -1 }
+    let sid2 = r.next_slot_id
+    r.next_slot_id += 1
+    r.active_slot = sid2
+    r.slots.put(sid2, muse_empty_slot(r.held))
+    sid2
+  })
+  if new_sid < 0 { return Cache{keys: [], values: [], len: 0} }
+  Cache{keys: [new_sid], values: [], len: k}
+}
+
+fn (n: MuseLm) mark(_cache: Cache) {}
+
+fn (n: MuseLm) resume(_ids: List[Int], _marks: List[Int], _cache: Cache) -> (Cache, Int) {
+  (Cache{keys: [], values: [], len: 0}, 0)
+}
+
+fn (n: MuseLm) free(cache: Cache) {
+  if cache.keys.is_empty() { return }
+  let sid = cache.keys[0]
+  n.cell.with(fn(var r) {
+    match r.slots.get(sid) {
+      Some(sl) => {
+        if sl.has_snap {
+          r.snap_bytes -= sl.snap_bytes
+          muse_slot_free(sl)
+        }
+        r.slots.remove(sid)
+      }
+      None => {}
+    }
+    if r.active_slot == sid {
+      r.active_slot = -1
+      r.held = []
+      r.clear_pend()
+    }
+  })
+}
+
+fn (n: MuseLm) snapshot(_ids: List[Int], _cache: Cache, _part: Int) -> Bytes { Bytes.zeroed(0) }
+fn (n: MuseLm) key() -> Int { 0 }
+fn (n: MuseLm) load(_fs: Fs, _path: Str) -> (List[Int], Cache) { ([], Cache{keys: [], values: [], len: 0}) }
+
+fn (n: MuseLm) is_eos(tok: Int) -> Bool { n.eos.contains(tok) }
+fn (n: MuseLm) is_gemma() -> Bool { false }
+fn (n: MuseLm) last_error() -> Str { mg.xg_last_error() }
+fn (n: MuseLm) stats() -> Str {
+  n.cell.with(fn(r) {
+    var s = "muse: ${r.m.runs} runs, ${r.m.gpu_us / 1000} ms gpu, slots=${r.slots.len()}, snap_mb=${r.snap_bytes / 1048576}"
+    if !r.m.dflash2.is_empty() {
+      let df2 = r.m.dflash2[0]
+      s += ", dflash2 ${df2.draft_accepted}/${df2.draft_proposed} (${df2.draft_rounds} rounds)"
+    }
+    s
+  })
+}
+fn (n: MuseLm) id() -> Str { n.name }
+fn (n: MuseLm) room() -> Int { n.cap }
+fn (n: MuseLm) set_lora(_fs: Fs, _dir: Str) -> Str ! Str { Err("muse: LoRA not yet enabled") }
