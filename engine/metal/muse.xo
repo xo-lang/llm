@@ -67,7 +67,9 @@ struct Muse {
   // Kernels
   k_emb: Int
   k_rms: Int
+  k_rms_h: Int
   k_post_add: Int
+  k_post_add_rms_h: Int
   k_lin8: Int
   k_lin8_b: Int
   k_lin8_sg8: Int
@@ -77,6 +79,7 @@ struct Muse {
   k_nax8: Int
   k_nax16: Int
   k_nax32: Int
+  k_nax64: Int
   k_deq8h: Int
   k_mmhh: Int
   k_f2h4: Int
@@ -85,6 +88,7 @@ struct Muse {
   k_attend_split: Int
   k_attend_comb: Int
   k_sigmoid_mul: Int
+  k_sigmoid_mul_h: Int
   k_swiglu: Int
   k_softcap: Int
   k_argp_row: Int
@@ -371,7 +375,9 @@ fn load_muse(fs: Fs, dir: Str, max_pos: Int) -> Muse ! Str {
     lm_head: lm_head,
     k_emb: mk_kernel(src_mu, "mu_emb8_f16")?,
     k_rms: mk_kernel(src_mu, "mu_rms")?,
+    k_rms_h: mk_kernel(src_mu, "mu_rms_h")?,
     k_post_add: mk_kernel(src_mu, "mu_post_norm_add")?,
+    k_post_add_rms_h: mk_kernel(src_mu, "mu_post_add_rms_h")?,
     k_lin8: mk_kernel(src_mu, "mu_lin8_f16")?,
     k_lin8_b: mk_kernel(src_mu, "mu_lin8_f16_b")?,
     k_lin8_sg8: mk_kernel(src_mu, "mu_lin8_f16_sg8")?,
@@ -381,6 +387,7 @@ fn load_muse(fs: Fs, dir: Str, max_pos: Int) -> Muse ! Str {
     k_nax8: mk_kernel(src_mu, "mu_nax8")?,
     k_nax16: mk_kernel(src_mu, "mu_nax16")?,
     k_nax32: mk_kernel(src_mu, "mu_nax32")?,
+    k_nax64: mk_kernel(src_mu, "mu_nax64")?,
     k_deq8h: mk_kernel(src_mu, "mu_deq8_f16_h")?,
     k_mmhh: mk_kernel(src_qw, "qwmmhh")?,
     k_f2h4: mk_kernel(src_mu, "mu_f2h4")?,
@@ -389,6 +396,7 @@ fn load_muse(fs: Fs, dir: Str, max_pos: Int) -> Muse ! Str {
     k_attend_split: mk_kernel(src_mu, "mu_attend_split")?,
     k_attend_comb: mk_kernel(src_mu, "mu_attend_combine")?,
     k_sigmoid_mul: mk_kernel(src_mu, "mu_sigmoid_mul")?,
+    k_sigmoid_mul_h: mk_kernel(src_mu, "mu_sigmoid_mul_h")?,
     k_swiglu: mk_kernel(src_mu, "mu_swiglu")?,
     k_softcap: mk_kernel(src_mu, "mu_softcap")?,
     k_argp_row: mk_kernel(src_mu, "mu_argp_row")?,
@@ -433,6 +441,8 @@ fn (m: Muse) lin8_xh(q: MuseQ8, out: Int, in_dim: Int, out_dim: Int, n_tok: Int)
     let _r = kadd(m.k_nax8, [m.b_xh, q.w, q.s, q.b, out], gx, 1, 128, [u(n_tok), u(out_dim), u(in_dim)])
   } else if n_tok <= 16 {
     let _r = kadd(m.k_nax16, [m.b_xh, q.w, q.s, q.b, out], gx, 1, 128, [u(n_tok), u(out_dim), u(in_dim)])
+  } else if n_tok >= 64 {
+    let _r = kadd(m.k_nax64, [m.b_xh, q.w, q.s, q.b, out], gx, (n_tok + 63) / 64, 128, [u(n_tok), u(out_dim), u(in_dim)])
   } else {
     let _r = kadd(m.k_nax32, [m.b_xh, q.w, q.s, q.b, out], gx, (n_tok + 31) / 32, 128, [u(n_tok), u(out_dim), u(in_dim)])
   }
@@ -441,7 +451,7 @@ fn (m: Muse) lin8_xh(q: MuseQ8, out: Int, in_dim: Int, out_dim: Int, n_tok: Int)
 fn (m: Muse) lin8(q: MuseQ8, x: Int, out: Int, in_dim: Int, out_dim: Int, n_tok: Int, _use_tensor_ops: Bool) {
   if n_tok == 1 {
     let _r = kadd(m.k_lin8, [q.w, q.s, q.b, x, out], 128, (out_dim + 3) / 4, 128, [u(in_dim), u(out_dim)])
-  } else if n_tok <= 8 {
+  } else if n_tok <= 12 {
     m.prep_xh(x, in_dim, n_tok)
     let _r = kadd(m.k_lin8_r8, [q.w, q.s, q.b, m.b_xh, out], 128, (out_dim + 3) / 4, 128, [u(in_dim), u(out_dim), u(n_tok)])
   } else {
@@ -469,22 +479,24 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
   let _e = kadd(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, m.b_ids, m.b_x], 128, n_tok, 128, [u(h), u(n_tok), eps_b, u(1)])
 
   // 2. 52 dense layers
+  // For n_tok > 1, prime b_xh with layer 0's input_layernorm; subsequent layers
+  // fuse post_feedforward_layernorm + next input_layernorm (and post_attention + pre_ffn)!
+  if n_tok > 1 {
+    let _n0 = kadd(m.k_rms_h, [m.b_x, m.layers[0].input_ln, m.b_xh], 128, n_tok, 128, [u(h), eps_b, u(1)])
+  }
+  let n_layers = m.layers.len()
   for (li, ly) in m.layers.indexed() {
-    // Pre-attention centered RMSNorm
-    let _n1 = kadd(m.k_rms, [m.b_x, ly.input_ln, m.b_xn], 128, n_tok, 128, [u(h), eps_b, u(1)])
-
     // Q, K, V, Gate projections
     if n_tok == 1 {
+      let _n1 = kadd(m.k_rms, [m.b_x, ly.input_ln, m.b_xn], 128, 1, 128, [u(h), eps_b, u(1)])
       m.lin8(ly.wq, m.b_xn, m.b_q, h, q_dim, 1, true)
       m.lin8(ly.wk, m.b_xn, m.b_k, h, kv_dim, 1, true)
       m.lin8(ly.wv, m.b_xn, m.b_v, h, kv_dim, 1, true)
       m.lin8(ly.wgate, m.b_xn, m.b_gate, h, q_dim, 1, true)
-    } else if n_tok <= 8 {
-      m.prep_xh(m.b_xn, h, n_tok)
+    } else if n_tok <= 12 {
       let tot_qkvg = 2 * q_dim + 2 * kv_dim
       let _qkvg = kadd(m.k_qkvg_r8, [m.b_xh, ly.wq.w, ly.wq.s, ly.wq.b, ly.wk.w, ly.wk.s, ly.wk.b, ly.wv.w, ly.wv.s, ly.wv.b, ly.wgate.w, ly.wgate.s, ly.wgate.b, m.b_q, m.b_k, m.b_v, m.b_gate], 128, (tot_qkvg + 3) / 4, 128, [u(h), u(q_dim), u(kv_dim), u(n_tok)])
     } else {
-      m.prep_xh(m.b_xn, h, n_tok)
       m.lin8_xh(ly.wq, m.b_q, h, q_dim, n_tok)
       m.lin8_xh(ly.wk, m.b_k, h, kv_dim, n_tok)
       m.lin8_xh(ly.wv, m.b_v, h, kv_dim, n_tok)
@@ -506,28 +518,42 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
       let _a = kadd(m.k_attend, [m.b_q, ly.k16, ly.v16, m.b_att], 32, n_tok * m.n_heads, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(pos0), att_scale_b, u(win), u(ly.ring_cap)])
     }
 
-    // Sigmoid gate * attn_out -> O projection -> post_attention centered norm + residual add
-    run_plain(m.k_sigmoid_mul, [m.b_att, m.b_gate], n_tok * q_dim, [u(n_tok * q_dim)])
-    m.lin8(ly.wo, m.b_att, m.b_o, q_dim, h, n_tok, true)
-    let _pa = kadd(m.k_post_add, [m.b_x, m.b_o, ly.post_attn_ln], 128, n_tok, 128, [u(h), peps_b])
-
-    // Pre-FFN centered RMSNorm -> SwiGLU MLP -> post_feedforward centered norm + residual add
-    let _n2 = kadd(m.k_rms, [m.b_x, ly.pre_ffn_ln, m.b_xn], 128, n_tok, 128, [u(h), eps_b, u(1)])
+    // Sigmoid gate * attn_out -> O projection -> fused post_attention + pre_ffn norm
     if n_tok == 1 {
+      run_plain(m.k_sigmoid_mul, [m.b_att, m.b_gate], q_dim, [u(q_dim)])
+      m.lin8(ly.wo, m.b_att, m.b_o, q_dim, h, 1, true)
+      let _pa = kadd(m.k_post_add, [m.b_x, m.b_o, ly.post_attn_ln], 128, 1, 128, [u(h), peps_b])
+      let _n2 = kadd(m.k_rms, [m.b_x, ly.pre_ffn_ln, m.b_xn], 128, 1, 128, [u(h), eps_b, u(1)])
       m.lin8(ly.mlp_gate, m.b_xn, m.b_mg, h, m.inter, 1, true)
       m.lin8(ly.mlp_up, m.b_xn, m.b_mu, h, m.inter, 1, true)
       run_plain(m.k_swiglu, [m.b_mg, m.b_mu, m.b_mg], m.inter, [u(m.inter)])
-    } else if n_tok <= 8 {
-      m.prep_xh(m.b_xn, h, n_tok)
+      m.lin8(ly.mlp_down, m.b_mg, m.b_o, m.inter, h, 1, true)
+      let _pf = kadd(m.k_post_add, [m.b_x, m.b_o, ly.post_ffn_ln], 128, 1, 128, [u(h), peps_b])
+    } else if n_tok <= 12 {
+      run_plain(m.k_sigmoid_mul_h, [m.b_att, m.b_gate, m.b_xh], n_tok * q_dim, [u(n_tok * q_dim)])
+      let _wo = kadd(m.k_lin8_r8, [ly.wo.w, ly.wo.s, ly.wo.b, m.b_xh, m.b_o], 128, (h + 3) / 4, 128, [u(q_dim), u(h), u(n_tok)])
+      let _pa = kadd(m.k_post_add_rms_h, [m.b_x, m.b_o, ly.post_attn_ln, ly.pre_ffn_ln, m.b_xh], 128, n_tok, 128, [u(h), peps_b, eps_b, u(1)])
       let _ms = kadd(m.k_mlp_swiglu_r8, [m.b_xh, ly.mlp_gate.w, ly.mlp_gate.s, ly.mlp_gate.b, ly.mlp_up.w, ly.mlp_up.s, ly.mlp_up.b, m.b_mg], 128, (m.inter + 3) / 4, 128, [u(h), u(m.inter), u(n_tok)])
+      let _md = kadd(m.k_lin8_r8, [ly.mlp_down.w, ly.mlp_down.s, ly.mlp_down.b, m.b_mg, m.b_o], 128, (h + 3) / 4, 128, [u(m.inter), u(h), u(n_tok)])
+      if li + 1 < n_layers {
+        let _pf = kadd(m.k_post_add_rms_h, [m.b_x, m.b_o, ly.post_ffn_ln, m.layers[li + 1].input_ln, m.b_xh], 128, n_tok, 128, [u(h), peps_b, eps_b, u(1)])
+      } else {
+        let _pf = kadd(m.k_post_add_rms_h, [m.b_x, m.b_o, ly.post_ffn_ln, m.norm_w, m.b_xh], 128, n_tok, 128, [u(h), peps_b, eps_b, u(0)])
+      }
     } else {
-      m.prep_xh(m.b_xn, h, n_tok)
+      run_plain(m.k_sigmoid_mul_h, [m.b_att, m.b_gate, m.b_xh], n_tok * q_dim, [u(n_tok * q_dim)])
+      m.lin8_xh(ly.wo, m.b_o, q_dim, h, n_tok)
+      let _pa = kadd(m.k_post_add_rms_h, [m.b_x, m.b_o, ly.post_attn_ln, ly.pre_ffn_ln, m.b_xh], 128, n_tok, 128, [u(h), peps_b, eps_b, u(1)])
       m.lin8_xh(ly.mlp_gate, m.b_mg, h, m.inter, n_tok)
       m.lin8_xh(ly.mlp_up, m.b_mu, h, m.inter, n_tok)
       run_plain(m.k_swiglu, [m.b_mg, m.b_mu, m.b_mg], n_tok * m.inter, [u(n_tok * m.inter)])
+      m.lin8(ly.mlp_down, m.b_mg, m.b_o, m.inter, h, n_tok, true)
+      if li + 1 < n_layers {
+        let _pf = kadd(m.k_post_add_rms_h, [m.b_x, m.b_o, ly.post_ffn_ln, m.layers[li + 1].input_ln, m.b_xh], 128, n_tok, 128, [u(h), peps_b, eps_b, u(1)])
+      } else {
+        let _pf = kadd(m.k_post_add, [m.b_x, m.b_o, ly.post_ffn_ln], 128, n_tok, 128, [u(h), peps_b])
+      }
     }
-    m.lin8(ly.mlp_down, m.b_mg, m.b_o, m.inter, h, n_tok, true)
-    let _pf = kadd(m.k_post_add, [m.b_x, m.b_o, ly.post_ffn_ln], 128, n_tok, 128, [u(h), peps_b])
 
     // Optional DFlash-2 tap capture (after decoder layer `li`)
     if has_df2 {
@@ -556,8 +582,14 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
     let _ap = kadd(m.k_argp_row, [m.b_logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(0)])
     let _ar = kadd(m.k_argr_at, [m.arg_part, m.arg_pick], 32, 1, 32, [u(0)])
   } else if want_logits == 2 {
-    let _nf = kadd(m.k_rms, [m.b_x, m.norm_w, m.b_xn], 128, n_tok, 128, [u(h), eps_b, u(0)])
-    m.lin8(m.lm_head, m.b_xn, m.b_vlogits, h, m.vocab, n_tok, false)
+    // Note: softcap is strictly monotonic, so argmax(raw_logits) == argmax(softcap(logits)).
+    // For n_tok <= 12, layer 51 already fused final norm into `m.b_xh`!
+    if n_tok <= 12 {
+      let _lh = kadd(m.k_lin8_r8, [m.lm_head.w, m.lm_head.s, m.lm_head.b, m.b_xh, m.b_vlogits], 128, (m.vocab + 3) / 4, 128, [u(h), u(m.vocab), u(n_tok)])
+    } else {
+      let _nf = kadd(m.k_rms, [m.b_x, m.norm_w, m.b_xn], 128, n_tok, 128, [u(h), eps_b, u(0)])
+      m.lin8(m.lm_head, m.b_xn, m.b_vlogits, h, m.vocab, n_tok, false)
+    }
     run_plain(m.k_softcap, [m.b_vlogits], n_tok * m.vocab, [u(n_tok * m.vocab), fbits(m.out_mult), fbits(m.softcap)])
     for t in 0..n_tok {
       let _ap = kadd(m.k_argp_row, [m.b_vlogits, m.arg_part], 256, 64, 256, [u(m.vocab), u(t)])
