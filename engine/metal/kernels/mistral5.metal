@@ -166,20 +166,78 @@ kernel void m5_lin8_f16_b(device const uchar *w [[buffer(0)]], device const half
   uint lane16 = li & 15u;
 
   if (n_tok == 4u) {
+    const device uint4 *w16 = (const device uint4 *)(w + ulong(row) * K);
+    uint g_sub8 = li >> 2;
+    uint l4 = li & 3u;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (uint g = g_sub; g < ngrp; g += 2u) {
-      uint idx4 = (g << 4) + lane16;
-      uchar4 q = w4[idx4];
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint4 qw = w16[(g << 2) + l4];
       float sc = float(sr[g]), bi = float(br[g]);
-      float4 wf = float4(q) * sc + bi;
-      a0 += dot(wf, x4[idx4]);
-      a1 += dot(wf, x4[k4 + idx4]);
-      a2 += dot(wf, x4[2ul * k4 + idx4]);
-      a3 += dot(wf, x4[3ul * k4 + idx4]);
+      uint base4 = (g << 4) + (l4 << 2);
+      uchar4 b0 = as_type<uchar4>(qw.x), b1 = as_type<uchar4>(qw.y),
+             b2 = as_type<uchar4>(qw.z), b3 = as_type<uchar4>(qw.w);
+      float4 wf0 = float4(b0) * sc + bi, wf1 = float4(b1) * sc + bi,
+             wf2 = float4(b2) * sc + bi, wf3 = float4(b3) * sc + bi;
+      a0 += dot(wf0, x4[base4]) + dot(wf1, x4[base4 + 1u]) + dot(wf2, x4[base4 + 2u]) + dot(wf3, x4[base4 + 3u]);
+      a1 += dot(wf0, x4[k4 + base4]) + dot(wf1, x4[k4 + base4 + 1u]) + dot(wf2, x4[k4 + base4 + 2u]) + dot(wf3, x4[k4 + base4 + 3u]);
+      a2 += dot(wf0, x4[2ul * k4 + base4]) + dot(wf1, x4[2ul * k4 + base4 + 1u]) + dot(wf2, x4[2ul * k4 + base4 + 2u]) + dot(wf3, x4[2ul * k4 + base4 + 3u]);
+      a3 += dot(wf0, x4[3ul * k4 + base4]) + dot(wf1, x4[3ul * k4 + base4 + 1u]) + dot(wf2, x4[3ul * k4 + base4 + 2u]) + dot(wf3, x4[3ul * k4 + base4 + 3u]);
     }
     a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
     if (li == 0u) {
       out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3;
+    }
+    return;
+  }
+  if (n_tok == 5u) {
+    const device uint4 *w16 = (const device uint4 *)(w + ulong(row) * K);
+    uint g_sub8 = li >> 2;
+    uint l4 = li & 3u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint4 qw = w16[(g << 2) + l4];
+      float sc = float(sr[g]), bi = float(br[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      uchar4 b0 = as_type<uchar4>(qw.x), b1 = as_type<uchar4>(qw.y),
+             b2 = as_type<uchar4>(qw.z), b3 = as_type<uchar4>(qw.w);
+      float4 wf0 = float4(b0) * sc + bi, wf1 = float4(b1) * sc + bi,
+             wf2 = float4(b2) * sc + bi, wf3 = float4(b3) * sc + bi;
+      a0 += dot(wf0, x4[base4]) + dot(wf1, x4[base4 + 1u]) + dot(wf2, x4[base4 + 2u]) + dot(wf3, x4[base4 + 3u]);
+      a1 += dot(wf0, x4[k4 + base4]) + dot(wf1, x4[k4 + base4 + 1u]) + dot(wf2, x4[k4 + base4 + 2u]) + dot(wf3, x4[k4 + base4 + 3u]);
+      a2 += dot(wf0, x4[2ul * k4 + base4]) + dot(wf1, x4[2ul * k4 + base4 + 1u]) + dot(wf2, x4[2ul * k4 + base4 + 2u]) + dot(wf3, x4[2ul * k4 + base4 + 3u]);
+      a3 += dot(wf0, x4[3ul * k4 + base4]) + dot(wf1, x4[3ul * k4 + base4 + 1u]) + dot(wf2, x4[3ul * k4 + base4 + 2u]) + dot(wf3, x4[3ul * k4 + base4 + 3u]);
+      a4 += dot(wf0, x4[4ul * k4 + base4]) + dot(wf1, x4[4ul * k4 + base4 + 1u]) + dot(wf2, x4[4ul * k4 + base4 + 2u]) + dot(wf3, x4[4ul * k4 + base4 + 3u]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3); a4 = simd_sum(a4);
+    if (li == 0u) {
+      out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3; out[4ul * N + row] = a4;
+    }
+    return;
+  }
+  if (n_tok == 6u) {
+    const device uint4 *w16 = (const device uint4 *)(w + ulong(row) * K);
+    uint g_sub8 = li >> 2;
+    uint l4 = li & 3u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint4 qw = w16[(g << 2) + l4];
+      float sc = float(sr[g]), bi = float(br[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      uchar4 b0 = as_type<uchar4>(qw.x), b1 = as_type<uchar4>(qw.y),
+             b2 = as_type<uchar4>(qw.z), b3 = as_type<uchar4>(qw.w);
+      float4 wf0 = float4(b0) * sc + bi, wf1 = float4(b1) * sc + bi,
+             wf2 = float4(b2) * sc + bi, wf3 = float4(b3) * sc + bi;
+      a0 += dot(wf0, x4[base4]) + dot(wf1, x4[base4 + 1u]) + dot(wf2, x4[base4 + 2u]) + dot(wf3, x4[base4 + 3u]);
+      a1 += dot(wf0, x4[k4 + base4]) + dot(wf1, x4[k4 + base4 + 1u]) + dot(wf2, x4[k4 + base4 + 2u]) + dot(wf3, x4[k4 + base4 + 3u]);
+      a2 += dot(wf0, x4[2ul * k4 + base4]) + dot(wf1, x4[2ul * k4 + base4 + 1u]) + dot(wf2, x4[2ul * k4 + base4 + 2u]) + dot(wf3, x4[2ul * k4 + base4 + 3u]);
+      a3 += dot(wf0, x4[3ul * k4 + base4]) + dot(wf1, x4[3ul * k4 + base4 + 1u]) + dot(wf2, x4[3ul * k4 + base4 + 2u]) + dot(wf3, x4[3ul * k4 + base4 + 3u]);
+      a4 += dot(wf0, x4[4ul * k4 + base4]) + dot(wf1, x4[4ul * k4 + base4 + 1u]) + dot(wf2, x4[4ul * k4 + base4 + 2u]) + dot(wf3, x4[4ul * k4 + base4 + 3u]);
+      a5 += dot(wf0, x4[5ul * k4 + base4]) + dot(wf1, x4[5ul * k4 + base4 + 1u]) + dot(wf2, x4[5ul * k4 + base4 + 2u]) + dot(wf3, x4[5ul * k4 + base4 + 3u]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3); a4 = simd_sum(a4); a5 = simd_sum(a5);
+    if (li == 0u) {
+      out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2;
+      out[3ul * N + row] = a3; out[4ul * N + row] = a4; out[5ul * N + row] = a5;
     }
     return;
   }
@@ -525,13 +583,15 @@ kernel void m5_clamped_relu2(device float *x [[buffer(0)]], constant uint *p [[b
 
 // Top-k sigmoid router (E=512, topk=10): 1 simdgroup (32 threads) per token.
 // logits: [T, E], bias: F32 [E], eids: [T, topk], ew: [T, topk]
-// p: E, topk, bias_in_score, scale_bits
+// p: E, topk, bias_in_score, scale_bits, min_k (0=static), top_p_bits (0=static)
 kernel void m5_router_topk(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
                            device uint *eids [[buffer(2)]], device float *ew [[buffer(3)]],
                            constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
                            uint li [[thread_index_in_simdgroup]]) {
   uint E = p[0], topk = p[1], bias_score = p[2];
   float rscale = as_type<float>(p[3]);
+  uint min_k = p[4];
+  float top_p = as_type<float>(p[5]);
   uint tok = gt.y;
   const device float *lg = logits + ulong(tok) * E;
   // Each thread handles E/32 = 16 experts (up to 16 experts/thread -> E <= 512).
@@ -577,10 +637,30 @@ kernel void m5_router_topk(device const float *logits [[buffer(0)]], device cons
     }
   }
   if (li == 0u) {
-    float inv = rscale / sum_w;
+    uint keep_k = topk;
+    float keep_sum = sum_w;
+    if (top_p > 0.0f && top_p < 1.0f && sum_w > 0.0f) {
+      uint mk_eff = (min_k > 0u && min_k < topk) ? min_k : 1u;
+      float cum = 0.0f;
+      float target = top_p * sum_w;
+      for (uint k = 0; k < topk; k++) {
+        cum += picked_s[k];
+        if (k + 1u >= mk_eff && cum >= target) {
+          keep_k = k + 1u;
+          keep_sum = cum;
+          break;
+        }
+      }
+    }
+    float inv = (keep_sum > 0.0f) ? (rscale / keep_sum) : 0.0f;
     for (uint k = 0; k < topk; k++) {
-      eids[ulong(tok) * topk + k] = picked_e[k];
-      ew[ulong(tok) * topk + k] = picked_s[k] * inv;
+      if (k < keep_k) {
+        eids[ulong(tok) * topk + k] = picked_e[k];
+        ew[ulong(tok) * topk + k] = picked_s[k] * inv;
+      } else {
+        eids[ulong(tok) * topk + k] = 0xFFFFFFFFu;
+        ew[ulong(tok) * topk + k] = 0.0f;
+      }
     }
   }
 }
@@ -602,6 +682,7 @@ kernel void m5_moe_mxfp4_w1(device const uchar *w [[buffer(0)]], device const uc
   if (row >= Eh) return;
   uint tok = slot / topk;
   uint eid = eids[slot];
+  if (eid == 0xFFFFFFFFu) return;
   uint ngrp = L >> 5;
   const device uchar *wr = w + (ulong(eid) * Eh + row) * (L >> 1);
   const device uchar *sr = s + (ulong(eid) * Eh + row) * ngrp;
@@ -637,6 +718,7 @@ kernel void m5_moe_mxfp4_w2_part(device const uchar *w [[buffer(0)]], device con
   uint row = (gt.y % rgrps) * 4u + sg;
   if (row >= L) return;
   uint eid = eids[slot];
+  if (eid == 0xFFFFFFFFu) return;
   uint ngrp = Eh >> 5;
   const device uchar *wr = w + (ulong(eid) * L + row) * (Eh >> 1);
   const device uchar *sr = s + (ulong(eid) * L + row) * ngrp;
@@ -666,7 +748,8 @@ kernel void m5_moe_w2_sum(device const float *part [[buffer(0)]], device const f
   uint tok = t / L, row = t % L;
   float sum = 0.0f;
   for (uint k = 0; k < topk; k++) {
-    sum += ew[ulong(tok) * topk + k] * part[(ulong(tok) * topk + k) * L + row];
+    float w = ew[ulong(tok) * topk + k];
+    if (w != 0.0f) sum += w * part[(ulong(tok) * topk + k) * L + row];
   }
   out[t] = sum;
 }

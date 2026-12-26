@@ -492,7 +492,7 @@ fn (tm: M5TrainModel) encode_layer_fwd(li: Int, streams_in: Int, streams_out: In
     tm.lin8_lora_fwd(ly.sh_w2, tly.l_sh_w2, tm.s_sh_act, tm.s_sho, t_len, d, m.moe_inter)
     // Frozen router on pre-mixer x_sc (stop_gradient on eids/ew)
     let _rg = kadd(m.k_bflin, [ly.gate_w, tm.s_sc, tm.s_rlog], 128, t_len * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(t_len)])
-    let _rk = kadd(m.k_router, [tm.s_rlog, ly.router_bias, tm.s_eids, tm.s_ew], 32, t_len, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale)])
+    let _rk = kadd(m.k_router, [tm.s_rlog, ly.router_bias, tm.s_eids, tm.s_ew], 32, t_len, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale), u(m.min_k), fbits(m.router_top_p)])
     // Latent down -> frozen MXFP4 experts -> weighted sum -> RMSNorm -> up_proj -> + shared
     tm.lin8_lora_fwd(ly.down_proj, tly.l_down, tm.s_sc, tm.s_lat, t_len, m.moe_latent, d)
     dispatch_m5_moe_w1_pre(tm.mks, ly.exp_w1.w, ly.exp_w1.s, tm.s_lat, tm.s_eids, tm.s_mh_pre, tm.s_mh_act, t_len, m.moe_latent, m.moe_inter, m.top_k, m.clamp_scale)
@@ -518,8 +518,10 @@ fn (tm: M5TrainModel) encode_body_fwd(t_len: Int, save_ckpts: Bool) uses ffi {
   let s = m.n_streams
   run_plain(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, tm.s_ids, tm.s_streams], t_len * d, [u(d), u(t_len), u(s)])
   for li in 0..m.layers.len() {
-    if !tm.engram.is_empty() && li == tm.engram[0].layer_idx {
-      tm.engram[0].encode_fwd(m, tm.s_streams, t_len)
+    for ad in tm.engram {
+      if li == ad.layer_idx {
+        ad.encode_fwd(m, tm.s_streams, t_len)
+      }
     }
     if save_ckpts {
       dispatch_f32_to_bf16(tm.qks, tm.s_streams, tm.ckpts[li], t_len * s * d)
@@ -611,9 +613,15 @@ fn (tm: M5TrainModel) encode_body_bwd(t_len: Int) uses ffi {
     if has_sc_grad {
       run_plain(m.k_add, [tm.s_dstreams, tm.s_dstreams_sc], t_len * s * d, [u(t_len * s * d)])
     }
-    if !tm.engram.is_empty() && li == tm.engram[0].layer_idx {
-      tm.engram[0].encode_bwd(m, tm.s_dstreams, t_len)
-      if tm.rank == 0 { break }
+    var min_eg_layer = 999999
+    for ad in tm.engram {
+      if ad.layer_idx < min_eg_layer { min_eg_layer = ad.layer_idx }
+      if li == ad.layer_idx {
+        ad.encode_bwd(m, tm.s_dstreams, t_len)
+      }
+    }
+    if !tm.engram.is_empty() && tm.rank == 0 && li <= min_eg_layer {
+      break
     }
     li -= 1
   }

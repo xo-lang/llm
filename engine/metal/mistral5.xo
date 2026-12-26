@@ -112,6 +112,8 @@ struct M5 {
   decay_lb: Float
   n_experts: Int
   top_k: Int
+  min_k: Int = 0
+  router_top_p: Float = 0.0
   routed_scale: Float
   moe_inter: Int
   moe_latent: Int
@@ -794,8 +796,10 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) {
   run_plain(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, m.b_ids, m.b_streams], n * d, [u(d), u(n), u(s)])
 
   for li in 0..m.layers.len() {
-    if !m.engram.is_empty() && li == m.engram[0].layer_idx {
-      m.engram[0].encode_fwd(m, m.b_streams, n)
+    for ad in m.engram {
+      if li == ad.layer_idx {
+        ad.encode_fwd(m, m.b_streams, n)
+      }
     }
     let ly = m.layers[li]
     // 1. WideResidual read + input layernorm
@@ -899,7 +903,7 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) {
       m.lin8(ly.sh_w2, m.b_shh, m.b_sho, n, d, m.moe_inter)
       // Router on pre-mixer x_sc
       let _rg = kadd(m.k_bflin, [ly.gate_w, m.b_sc, m.b_rlog], 128, n * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(n)])
-      let _rk = kadd(m.k_router, [m.b_rlog, ly.router_bias, m.b_eids, m.b_ew], 32, n, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale)])
+      let _rk = kadd(m.k_router, [m.b_rlog, ly.router_bias, m.b_eids, m.b_ew], 32, n, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale), u(m.min_k), fbits(m.router_top_p)])
       // Latent down -> MXFP4 experts -> weighted sum -> RMSNorm -> up_proj -> + shared_out
       m.lin8(ly.down_proj, m.b_sc, m.b_lat, n, m.moe_latent, d)
       let _mw1 = kadd(m.k_moe_w1, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 3) / 4), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
@@ -927,10 +931,10 @@ fn (var m: M5) forward(ids: List[Int], p0: Int, want_tok: Bool) -> Int {
   let s = m.n_streams
   let eps = fbits(m.eps)
 
-  if !m.engram.is_empty() {
-    var ad = m.engram[0]
+  for ai in 0..m.engram.len() {
+    var ad = m.engram[ai]
     ad.prep_tokens(ids, p0 == 0)
-    m.engram[0] = ad
+    m.engram[ai] = ad
   }
 
   mg.xg_begin()
@@ -1058,6 +1062,14 @@ fn (var m: M5) verify_accept(batch: List[Int], p0: Int) -> List[Int] {
   let s = m.n_streams
   let eps = fbits(m.eps)
 
+  var saved_sufs: List[Str] = []
+  for ai in 0..m.engram.len() {
+    var ad = m.engram[ai]
+    saved_sufs.push(if p0 == 0 { "" } else { ad.suffix_text })
+    ad.prep_tokens(batch, p0 == 0)
+    m.engram[ai] = ad
+  }
+
   mg.xg_begin()
   m.encode_body(batch, p0, true)
   let _fo = kadd(m.k_wread, [m.b_streams, m.wide_readout_logit, m.norm_w, m.b_x], 128, n, 128, [u(d), u(s), eps])
@@ -1090,6 +1102,11 @@ fn (var m: M5) verify_accept(batch: List[Int], p0: Int) -> List[Int] {
   }
   if kept < n {
     m.restore_vsnap(kept)
+    for ai in 0..m.engram.len() {
+      var ad = m.engram[ai]
+      ad.suffix_text = ad.lookup.advance_suffix(batch[0..kept], saved_sufs[ai])
+      m.engram[ai] = ad
+    }
   }
   acc
 }
@@ -1107,6 +1124,14 @@ fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int) -> (List[Int], 
   let d = m.hidden
   let s = m.n_streams
   let eps = fbits(m.eps)
+
+  var saved_sufs: List[Str] = []
+  for ai in 0..m.engram.len() {
+    var ad = m.engram[ai]
+    saved_sufs.push(if p0 == 0 { "" } else { ad.suffix_text })
+    ad.prep_tokens(batch, p0 == 0)
+    m.engram[ai] = ad
+  }
 
   mg.xg_begin()
   m.encode_body(batch, p0, true)
@@ -1136,6 +1161,13 @@ fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int) -> (List[Int], 
   }
   if !m.mtp.is_empty() {
     mg.xg_copy_at(m.b_hlast, 0, m.b_hraw, (kept - 1) * d * 4, d * 4)
+  }
+  if kept < n {
+    for ai in 0..m.engram.len() {
+      var ad = m.engram[ai]
+      ad.suffix_text = ad.lookup.advance_suffix(batch[0..kept], saved_sufs[ai])
+      m.engram[ai] = ad
+    }
   }
   let defer_snap = if kept < n { kept } else { 0 }
   (acc, defer_snap)

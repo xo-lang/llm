@@ -138,7 +138,7 @@ fn engram_jint_list(v: json.Value, key: Str) -> List[Int] {
   out
 }
 
-fn load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str) -> EngramLookup ! Str uses (fs.read) {
+fn load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str, table_idx: Int = 0) -> EngramLookup ! Str uses (fs.read) {
   let meta_txt = fs.read_text("${engram_dir}/engram-token-map.bin.json") ?? e => return Err("engram-token-map.bin.json: ${e}")
   let meta = json.parse_value(meta_txt) ?? e => return Err("engram-token-map.bin.json: ${e}")
   let raw_vocab = muse_jint(meta, "raw_vocab", 129280)
@@ -147,25 +147,28 @@ fn load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str) -> EngramLookup !
   let order = muse_jint(meta, "order", 4)
   let heads = muse_jint(meta, "heads", 8)
 
-  var l1 = EngramLayerCfg{layer_id: 1, rows: 0, primes: [], offsets: [], multipliers: [], bin_path: "${engram_dir}/engram-l1-r0of1.bin"}
+  var lcfg = EngramLayerCfg{layer_id: 1, rows: 0, primes: [], offsets: [], multipliers: [], bin_path: "${engram_dir}/engram-l1-r0of1.bin"}
   match meta.get("layers") {
     Some(json.Value.List(layers)) => {
-      if !layers.is_empty() {
-        let lv = layers[0]
-        l1 = EngramLayerCfg{
-          layer_id: muse_jint(lv, "layer_id", 1),
+      if table_idx >= 0 && table_idx < layers.len() {
+        let lv = layers[table_idx]
+        let lid = muse_jint(lv, "layer_id", if table_idx == 0 { 1 } else { 14 })
+        lcfg = EngramLayerCfg{
+          layer_id: lid,
           rows: muse_jint(lv, "rows", 0),
           primes: engram_jint_list(lv, "primes"),
           offsets: engram_jint_list(lv, "offsets"),
           multipliers: engram_jint_list(lv, "multipliers"),
-          bin_path: "${engram_dir}/engram-l1-r0of1.bin",
+          bin_path: "${engram_dir}/engram-l${lid}-r0of1.bin",
         }
+      } else {
+        return Err("engram-token-map.bin.json: missing layer index ${table_idx}")
       }
     }
     _ => return Err("engram-token-map.bin.json: missing layers")
   }
-  if l1.primes.len() != ENGRAM_COLS || l1.offsets.len() != ENGRAM_COLS || l1.multipliers.len() != order {
-    return Err("engram layer1 config mismatch: primes=${l1.primes.len()}, offsets=${l1.offsets.len()}, mult=${l1.multipliers.len()}")
+  if lcfg.primes.len() != ENGRAM_COLS || lcfg.offsets.len() != ENGRAM_COLS || lcfg.multipliers.len() != order {
+    return Err("engram layer ${lcfg.layer_id} config mismatch: primes=${lcfg.primes.len()}, offsets=${lcfg.offsets.len()}, mult=${lcfg.multipliers.len()}")
   }
 
   let map_raw = fs.read("${engram_dir}/engram-token-map.bin") ?? e => return Err("engram-token-map.bin: ${e}")
@@ -185,7 +188,7 @@ fn load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str) -> EngramLookup !
   let ds_tok = chat.load_tokenizer(fs, engram_dir)?
   let m5_tok = chat.load_tokenizer(fs, model_dir)?
 
-  let has_table = fs.exists(l1.bin_path).ok() ?? false
+  let has_table = fs.exists(lcfg.bin_path).ok() ?? false
 
   Ok(EngramLookup{
     raw_vocab: raw_vocab,
@@ -193,7 +196,7 @@ fn load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str) -> EngramLookup !
     pad_id: pad_id,
     order: order,
     heads: heads,
-    layer1: l1,
+    layer1: lcfg,
     token_map: token_map,
     ds_tok: ds_tok,
     m5_tok: m5_tok,
@@ -240,14 +243,16 @@ fn (el: EngramLookup) bridge_suffix_rows(suffix: Str) -> List[Int] {
 }
 
 // Parallel NVMe pread of all `t_len * 24` Engram rows directly into GPU buffer `b_raw` (pure FFI!).
+// For multi-token sequences (t_len > 1, prefill or training), encodes the sequence text ONCE
+// with `ds_tok` and maps causal character offsets in O(T) instead of re-running BPE T times!
 fn (el: EngramLookup) pread_sequence_gpu(m5_ids: List[Int], initial_suffix: Str, b_raw: Int) -> Str uses ffi {
   let t_len = m5_ids.len()
   mg.xg_zero(b_raw)
   var suffix = initial_suffix
   var queued = 0
 
-  for t in 0..t_len {
-    let piece = el.m5_tok.decode([m5_ids[t]])
+  if t_len == 1 {
+    let piece = el.m5_tok.decode([m5_ids[0]])
     suffix = "${suffix}${piece}"
     if suffix.len() > 96 {
       let bytes = suffix.bytes()
@@ -259,8 +264,68 @@ fn (el: EngramLookup) pread_sequence_gpu(m5_ids: List[Int], initial_suffix: Str,
         suffix = bytes[cut..bytes.len()].to_str_lossy()
       }
     }
-    if !el.has_table { continue }
-    let rows = el.bridge_suffix_rows(suffix)
+    if el.has_table {
+      let rows = el.bridge_suffix_rows(suffix)
+      if rows.len() == ENGRAM_COLS {
+        for (ci, row_id) in rows.indexed() {
+          let dst_off = ci * ENGRAM_ROW_BYTES
+          let src_off = ENGRAM_DATA_OFFSET + row_id * ENGRAM_ROW_BYTES
+          mg.xg_fread_add(b_raw, dst_off, el.layer1.bin_path, src_off, ENGRAM_ROW_BYTES)
+          queued += 1
+        }
+      }
+    }
+    if queued > 0 { let _ = mg.xg_fread_run() }
+    return suffix
+  }
+
+  // Fast O(T) path for prefill / training (t_len > 1):
+  // 1. Decode each M5 token piece once and record cumulative byte length.
+  var sb = StrBuilder.new()
+  sb.write(initial_suffix)
+  var m5_ends: List[Int] = []
+  var cur_bytes = initial_suffix.len()
+  for t in 0..t_len {
+    let piece = el.m5_tok.decode([m5_ids[t]])
+    sb.write(piece)
+    cur_bytes += piece.len()
+    m5_ends.push(cur_bytes)
+  }
+  let full_str = sb.freeze()
+
+  // Compute trailing suffix for next streaming call
+  if full_str.len() > 96 {
+    let bytes = full_str.bytes()
+    var cut = bytes.len() - 64
+    while cut < bytes.len() && (Int(bytes[cut]) & 0xC0) == 0x80 {
+      cut += 1
+    }
+    suffix = if cut < bytes.len() { bytes[cut..bytes.len()].to_str_lossy() } else { full_str }
+  } else {
+    suffix = full_str
+  }
+
+  if !el.has_table || full_str.is_empty() { return suffix }
+
+  // 2. Encode the entire string ONCE with DeepSeek tokenizer + record cumulative byte offsets!
+  let ds_ids = el.ds_tok.encode(full_str)
+  if ds_ids.is_empty() { return suffix }
+  var ds_ends: List[Int] = []
+  var ds_bytes = 0
+  for did in ds_ids {
+    ds_bytes += el.ds_tok.decode([did]).len()
+    ds_ends.push(ds_bytes)
+  }
+
+  // 3. Causal pointer walk: for each M5 position t, advance ds_ptr while ds_ends[ds_ptr] <= m5_ends[t]
+  var ds_ptr = 0
+  for t in 0..t_len {
+    let target_b = m5_ends[t]
+    while ds_ptr < ds_ends.len() && ds_ends[ds_ptr] <= target_b {
+      ds_ptr += 1
+    }
+    if ds_ptr == 0 { continue }
+    let rows = el.hash_tail(ds_ids[0..ds_ptr])
     if rows.len() != ENGRAM_COLS { continue }
     for (ci, row_id) in rows.indexed() {
       let dst_off = (t * ENGRAM_COLS + ci) * ENGRAM_ROW_BYTES
@@ -302,12 +367,14 @@ fn engram_init_param(name: Str, shape: List[Int], zero_init: Bool, seed: Int) ->
   Ok(M5EngramParam{name: name, shape: shape, n: n, w: w, g: g, m: m, v: v})
 }
 
-fn init_m5_engram_adapter(fs: Fs, engram_dir: Str, model_dir: Str, hidden: Int, rank: Int, max_t: Int, layer_idx: Int = 1) -> M5EngramAdapter ! Str uses (ffi, fs.read) {
-  let lookup = load_engram_lookup(fs, engram_dir, model_dir)?
+fn init_m5_engram_adapter(fs: Fs, engram_dir: Str, model_dir: Str, hidden: Int, rank: Int, max_t: Int, layer_idx: Int = 1, table_idx: Int = 0) -> M5EngramAdapter ! Str uses (ffi, fs.read) {
+  let lookup = load_engram_lookup(fs, engram_dir, model_dir, table_idx)?
   let e_dim = ENGRAM_DIM
-  let w_down = engram_init_param("engram.w_down", [rank, e_dim], false, 41)?
-  let w_k = engram_init_param("engram.w_k", [hidden, rank], false, 42)?
-  let w_v = engram_init_param("engram.w_v", [hidden, rank], true, 43)?
+  let pfx = if layer_idx == 1 && table_idx == 0 { "engram" } else { "engram.l${layer_idx}" }
+  let s_off = table_idx * 17
+  let w_down = engram_init_param("${pfx}.w_down", [rank, e_dim], false, 41 + s_off)?
+  let w_k = engram_init_param("${pfx}.w_k", [hidden, rank], false, 42 + s_off)?
+  let w_v = engram_init_param("${pfx}.w_v", [hidden, rank], true, 43 + s_off)?
 
   let max_mat = if rank * e_dim > hidden * rank { rank * e_dim } else { hidden * rank }
   let xh_cap = if max_t * e_dim > max_mat { max_t * e_dim } else { max_mat }
@@ -352,6 +419,26 @@ fn (ad: M5EngramAdapter) all_params() -> List[M5EngramParam] {
 
 fn (var ad: M5EngramAdapter) reset() {
   ad.suffix_text = ""
+}
+
+// Advance suffix string for `m5_ids` without reading SSD (used for speculative rollback).
+fn (el: EngramLookup) advance_suffix(m5_ids: List[Int], initial_suffix: Str) -> Str {
+  var suffix = initial_suffix
+  for t in 0..m5_ids.len() {
+    let piece = el.m5_tok.decode([m5_ids[t]])
+    suffix = "${suffix}${piece}"
+    if suffix.len() > 96 {
+      let bytes = suffix.bytes()
+      var cut = bytes.len() - 64
+      while cut < bytes.len() && (Int(bytes[cut]) & 0xC0) == 0x80 {
+        cut += 1
+      }
+      if cut < bytes.len() {
+        suffix = bytes[cut..bytes.len()].to_str_lossy()
+      }
+    }
+  }
+  suffix
 }
 
 // Fetch Engram rows for `m5_ids` causally from SSD via parallel pread into `ad.b_raw`.
@@ -432,8 +519,11 @@ fn (ad: M5EngramAdapter) optimizer_step(bks: TrainBwdKernels, qks: TrainQ4Kernel
   Ok(gnorm)
 }
 
-fn save_m5_engram_adapter(fs: Fs, ad: M5EngramAdapter, out_path: Str) -> () ! Str uses (fs.write, ffi) {
-  let ps = ad.all_params()
+fn save_m5_engram_adapters(fs: Fs, ads: List[M5EngramAdapter], out_path: Str) -> () ! Str uses (fs.write, ffi) {
+  var ps: List[M5EngramParam] = []
+  for ad in ads {
+    for p in ad.all_params() { ps.push(p) }
+  }
   var hdr_sb = StrBuilder.new()
   hdr_sb.write("{")
   var off = 0
@@ -462,6 +552,10 @@ fn save_m5_engram_adapter(fs: Fs, ad: M5EngramAdapter, out_path: Str) -> () ! St
   for pl in payloads { out_bb.write(pl) }
   fs.write(out_path, out_bb.freeze()) ?? e => return Err("write ${out_path}: ${e}")
   Ok(())
+}
+
+fn save_m5_engram_adapter(fs: Fs, ad: M5EngramAdapter, out_path: Str) -> () ! Str uses (fs.write, ffi) {
+  save_m5_engram_adapters(fs, [ad], out_path)
 }
 
 fn load_m5_engram_weights(fs: Fs, ad: M5EngramAdapter, path: Str) -> () ! Str uses (fs.read, ffi) {
@@ -495,13 +589,20 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
   var data_path = ""
   var eval_path = ""
   var out_path = ""
+  var lora_out = ""
+  var lora_rank = 0
+  var lora_alpha = 16.0
+  var lora_lr = 0.0001
   var steps = 40
   var lr = 0.001
   var wd = 0.01
   var accum = 2
   var max_len = 256
   var rank = 512
-  var layer_idx = 1
+  var use_l14 = true
+  var topk_ov = 0
+  var mink_ov = 0
+  var topp_ov = 0.0
 
   var i = 1
   while i < args.len() {
@@ -511,49 +612,70 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
     if a == "--data" && i + 1 < args.len() { data_path = args[i + 1]; i += 2; continue }
     if a == "--eval" && i + 1 < args.len() { eval_path = args[i + 1]; i += 2; continue }
     if a == "--out" && i + 1 < args.len() { out_path = args[i + 1]; i += 2; continue }
+    if a == "--lora-out" && i + 1 < args.len() { lora_out = args[i + 1]; i += 2; continue }
+    if a == "--lora-rank" && i + 1 < args.len() { lora_rank = Int.parse(args[i + 1]) ?? lora_rank; i += 2; continue }
+    if a == "--lora-alpha" && i + 1 < args.len() { lora_alpha = Float.parse(args[i + 1]) ?? lora_alpha; i += 2; continue }
+    if a == "--lora-lr" && i + 1 < args.len() { lora_lr = Float.parse(args[i + 1]) ?? lora_lr; i += 2; continue }
     if a == "--steps" && i + 1 < args.len() { steps = Int.parse(args[i + 1]) ?? steps; i += 2; continue }
     if a == "--lr" && i + 1 < args.len() { lr = Float.parse(args[i + 1]) ?? lr; i += 2; continue }
     if a == "--wd" && i + 1 < args.len() { wd = Float.parse(args[i + 1]) ?? wd; i += 2; continue }
     if a == "--accum" && i + 1 < args.len() { accum = Int.parse(args[i + 1]) ?? accum; i += 2; continue }
     if a == "--max-len" && i + 1 < args.len() { max_len = Int.parse(args[i + 1]) ?? max_len; i += 2; continue }
     if a == "--rank" && i + 1 < args.len() { rank = Int.parse(args[i + 1]) ?? rank; i += 2; continue }
-    if a == "--layer" && i + 1 < args.len() { layer_idx = Int.parse(args[i + 1]) ?? layer_idx; i += 2; continue }
+    if a == "--no-l14" { use_l14 = false; i += 1; continue }
+    if a == "--topk" && i + 1 < args.len() { topk_ov = Int.parse(args[i + 1]) ?? topk_ov; i += 2; continue }
+    if a == "--mink" && i + 1 < args.len() { mink_ov = Int.parse(args[i + 1]) ?? mink_ov; i += 2; continue }
+    if a == "--topp" && i + 1 < args.len() { topp_ov = Float.parse(args[i + 1]) ?? topp_ov; i += 2; continue }
     i += 1
   }
   if model_dir == "" || engram_dir == "" || data_path == "" || out_path == "" {
-    return Err("usage: xollm train-m5-engram --model DIR --engram DIR --data FILE --out ADAPTER.safetensors [--steps 40] [--lr 1e-3] [--accum 2] [--max-len 256] [--rank 512]")
+    return Err("usage: xollm train-m5-engram --model DIR --engram DIR --data FILE --out ADAPTER.safetensors [--eval FILE] [--lora-rank 16 --lora-out LORA.safetensors] [--topk 6 --mink 2 --topp 0.55] [--steps 80]")
   }
 
   let t0 = clock.now()
-  io.println("[train-m5-engram] loading NemoChonk-Nano-95B ${model_dir} + Engram ${engram_dir} (rank=${rank}, layer=${layer_idx})...")
-  let m_base = load_m5(fs, model_dir, max_len + 64)?
-  var tm = wrap_m5_for_training(m_base, max_len, 0, 0.0, 64)?
-  var ad = init_m5_engram_adapter(fs, engram_dir, model_dir, tm.base.hidden, rank, max_len, layer_idx)?
-  if !ad.lookup.has_table {
-    return Err("engram table not found: ${ad.lookup.layer1.bin_path}")
+  var m_base = load_m5(fs, model_dir, max_len + 64)?
+  if topk_ov > 0 && topk_ov <= m_base.top_k { m_base.top_k = topk_ov }
+  if mink_ov > 0 { m_base.min_k = mink_ov }
+  if topp_ov > 0.0 { m_base.router_top_p = topp_ov }
+  io.println("[train-m5-engram] loading NemoChonk-Nano-95B (top_k=${m_base.top_k}, min_k=${m_base.min_k}, top_p=${m_base.router_top_p}, lora_rank=${lora_rank}) + Engram ${engram_dir} (rank=${rank})...")
+  var tm = wrap_m5_for_training(m_base, max_len, lora_rank, lora_alpha, 64)?
+  var ads: List[M5EngramAdapter] = []
+  let ad1 = init_m5_engram_adapter(fs, engram_dir, model_dir, tm.base.hidden, rank, max_len, 1, 0)?
+  if !ad1.lookup.has_table {
+    return Err("engram L1 table not found: ${ad1.lookup.layer1.bin_path}")
+  }
+  ads.push(ad1)
+  if use_l14 && (fs.exists("${engram_dir}/engram-l14-r0of1.bin").ok() ?? false) {
+    let ad14 = init_m5_engram_adapter(fs, engram_dir, model_dir, tm.base.hidden, rank, max_len, 14, 1)?
+    if ad14.lookup.has_table {
+      ads.push(ad14)
+      io.println("[train-m5-engram] 2-layer 196B SSD Engram active: Layer 1 + Layer 14!")
+    }
   }
 
   let texts = muse_load_train_texts(fs, data_path)?
   if texts.is_empty() { return Err("no texts in ${data_path}") }
   var seqs: List[List[Int]] = []
   for txt in texts {
-    let ids = ad.lookup.m5_tok.encode(txt)
+    let ids = ads[0].lookup.m5_tok.encode(txt)
     if ids.len() >= 16 {
       let n = if ids.len() > max_len { max_len } else { ids.len() }
       seqs.push(ids[0..n])
     }
   }
   if seqs.is_empty() { return Err("no sequences >= 16 tokens in ${data_path}") }
-  io.println("[train-m5-engram] ${seqs.len()} sequences | ${(ad.w_down.n + ad.w_k.n + ad.w_v.n) / 1000000}M trainable params (100% frozen 95B backbone) | ${steps} steps")
+  var eg_params = 0
+  for a in ads { eg_params += a.w_down.n + a.w_k.n + a.w_v.n }
+  io.println("[train-m5-engram] ${seqs.len()} sequences | ${eg_params / 1000000}M Engram params (${ads.len()} layers) + lora_rank=${lora_rank} | ${steps} steps")
 
-  tm.engram = [ad]
+  tm.engram = ads
 
   // Optional held-out eval sequences
   var eval_seqs: List[List[Int]] = []
   if eval_path != "" {
     let etexts = muse_load_train_texts(fs, eval_path)?
     for txt in etexts {
-      let ids = ad.lookup.m5_tok.encode(txt)
+      let ids = tm.engram[0].lookup.m5_tok.encode(txt)
       if ids.len() >= 16 {
         let n = if ids.len() > max_len { max_len } else { ids.len() }
         eval_seqs.push(ids[0..n])
@@ -564,7 +686,7 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
     eval_seqs.push(seqs[0])
   }
 
-  // Measure frozen baseline loss on eval set (w_v = 0 -> exact frozen 95B baseline!)
+  // Measure frozen baseline loss on eval set (w_v = 0, lora_b = 0 -> exact baseline!)
   var base_sum = 0.0
   for eids in eval_seqs {
     var etgts: List[Int] = []
@@ -575,9 +697,11 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
     }
     etgts.push(0)
     emsk.push(0.0)
-    var ad0 = tm.engram[0]
-    ad0.prep_tokens(eids, true)
-    tm.engram[0] = ad0
+    for ai in 0..tm.engram.len() {
+      var a0 = tm.engram[ai]
+      a0.prep_tokens(eids, true)
+      tm.engram[ai] = a0
+    }
     base_sum += tm.eval_loss(eids, etgts, emsk)?
   }
   let base_loss = base_sum / Float(eval_seqs.len())
@@ -587,7 +711,12 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
   let warmup = if steps / 10 > 3 { steps / 10 } else { 3 }
   for step in 1..(steps + 1) {
     let ts = clock.now()
-    tm.engram[0].zero_grads(tm.qks)
+    for ai in 0..tm.engram.len() {
+      tm.engram[ai].zero_grads(tm.qks)
+    }
+    if lora_rank > 0 {
+      tm.zero_grads()
+    }
     var loss_acc = 0.0
     for _ in 0..accum {
       let ids = seqs[ex_idx % seqs.len()]
@@ -600,19 +729,28 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
       }
       tgts.push(0)
       msk.push(0.0)
-      var ad_cur = tm.engram[0]
-      ad_cur.prep_tokens(ids, true)
-      tm.engram[0] = ad_cur
+      for ai in 0..tm.engram.len() {
+        var ac = tm.engram[ai]
+        ac.prep_tokens(ids, true)
+        tm.engram[ai] = ac
+      }
       let lv = tm.backward_sft(ids, tgts, msk, 1.0 / Float(accum))?
       loss_acc += lv
     }
-    let step_lr = if step <= warmup {
-      lr * Float(step) / Float(warmup)
+    let scale = if step <= warmup {
+      Float(step) / Float(warmup)
     } else {
       let prog = Float(step - warmup) / Float(if steps > warmup { steps - warmup } else { 1 })
-      lr * (0.1 + 0.9 * 0.5 * (1.0 + (prog * 3.1415926535).cos()))
+      0.1 + 0.9 * 0.5 * (1.0 + (prog * 3.1415926535).cos())
     }
-    let gnorm = tm.engram[0].optimizer_step(tm.bks, tm.qks, step_lr, wd, 1.0, step)?
+    let step_lr = lr * scale
+    var gnorm = 0.0
+    for ai in 0..tm.engram.len() {
+      gnorm = tm.engram[ai].optimizer_step(tm.bks, tm.qks, step_lr, wd, 1.0, step)?
+    }
+    if lora_rank > 0 {
+      let _lg = tm.optimizer_step(lora_lr * scale, wd, 1.0, step, 2.0)?
+    }
     let st_vals = gpu_read_f32(tm.engram[0].b_stats, 3)
     io.println("[M5-ENGRAM ${step}/${steps}] loss=${loss_acc / Float(accum)} gnorm=${gnorm} alpha0=${st_vals[0]} lr=${step_lr} dt=${clock.since(ts).millis()}ms")
   }
@@ -627,15 +765,21 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
     }
     etgts.push(0)
     emsk.push(0.0)
-    var ad1 = tm.engram[0]
-    ad1.prep_tokens(eids, true)
-    tm.engram[0] = ad1
+    for ai in 0..tm.engram.len() {
+      var a1 = tm.engram[ai]
+      a1.prep_tokens(eids, true)
+      tm.engram[ai] = a1
+    }
     post_sum += tm.eval_loss(eids, etgts, emsk)?
   }
   let post_loss = post_sum / Float(eval_seqs.len())
   io.println("[train-m5-engram] grafted eval (${eval_seqs.len()} seqs): loss=${post_loss} (ppl=${post_loss.exp()}, delta_loss=${post_loss - base_loss})")
 
-  save_m5_engram_adapter(fs, tm.engram[0], out_path)?
+  save_m5_engram_adapters(fs, tm.engram, out_path)?
+  if lora_rank > 0 && lora_out != "" {
+    save_m5_lora_safetensors(fs, lora_out, tm.all_loras(), lora_rank, lora_alpha)?
+    io.println("[train-m5-engram] saved joint spine LoRA to ${lora_out}")
+  }
   io.println("[train-m5-engram] saved ${out_path} in ${clock.since(t0).millis()}ms")
   Ok(())
 }

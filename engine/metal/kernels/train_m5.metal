@@ -714,6 +714,7 @@ kernel void m5_moe_mxfp4_w1_pre(device const uchar *w [[buffer(0)]], device cons
   if (row >= Eh) return;
   uint tok = slot / topk;
   uint eid = eids[slot];
+  if (eid == 0xFFFFFFFFu) return;
   uint ngrp = L >> 5;
   const device uchar *wr = w + (ulong(eid) * Eh + row) * (L >> 1);
   const device uchar *sr = s + (ulong(eid) * Eh + row) * ngrp;
@@ -755,6 +756,10 @@ kernel void m5_moe_mxfp4_w2_bwd(device const uchar *w [[buffer(0)]], device cons
   uint col = (g << 5) + li;
   uint tok = slot / topk;
   uint eid = eids[slot];
+  if (eid == 0xFFFFFFFFu) {
+    dmh[ulong(slot) * Eh + col] = 0.0f;
+    return;
+  }
   float w_route = ew[slot];
   const device float *dyr = dylat + ulong(tok) * L;
   uint row_bytes = Eh >> 1;
@@ -799,6 +804,7 @@ kernel void m5_moe_mxfp4_w1_bwd(device const uchar *w [[buffer(0)]], device cons
   for (uint k = 0u; k < topk; k++) {
     uint slot = tok * topk + k;
     uint eid = eids[slot];
+    if (eid == 0xFFFFFFFFu) continue;
     const device float *dmhr = dmh + ulong(slot) * Eh;
     const device uchar *we = w + ulong(eid) * Eh * row_bytes;
     const device uchar *se = s + ulong(eid) * Eh * cgrps;
