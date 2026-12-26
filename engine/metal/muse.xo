@@ -71,6 +71,9 @@ struct Muse {
   k_lin8: Int
   k_lin8_b: Int
   k_lin8_sg8: Int
+  k_lin8_r8: Int
+  k_qkvg_r8: Int
+  k_mlp_swiglu_r8: Int
   k_nax8: Int
   k_nax16: Int
   k_nax32: Int
@@ -372,6 +375,9 @@ fn load_muse(fs: Fs, dir: Str, max_pos: Int) -> Muse ! Str {
     k_lin8: mk_kernel(src_mu, "mu_lin8_f16")?,
     k_lin8_b: mk_kernel(src_mu, "mu_lin8_f16_b")?,
     k_lin8_sg8: mk_kernel(src_mu, "mu_lin8_f16_sg8")?,
+    k_lin8_r8: mk_kernel(src_mu, "mu_lin8_f16_r8")?,
+    k_qkvg_r8: mk_kernel(src_mu, "mu_qkvg_r8")?,
+    k_mlp_swiglu_r8: mk_kernel(src_mu, "mu_mlp_swiglu_r8")?,
     k_nax8: mk_kernel(src_mu, "mu_nax8")?,
     k_nax16: mk_kernel(src_mu, "mu_nax16")?,
     k_nax32: mk_kernel(src_mu, "mu_nax32")?,
@@ -436,7 +442,8 @@ fn (m: Muse) lin8(q: MuseQ8, x: Int, out: Int, in_dim: Int, out_dim: Int, n_tok:
   if n_tok == 1 {
     let _r = kadd(m.k_lin8, [q.w, q.s, q.b, x, out], 128, (out_dim + 3) / 4, 128, [u(in_dim), u(out_dim)])
   } else if n_tok <= 8 {
-    let _r = kadd(m.k_lin8_sg8, [q.w, q.s, q.b, x, out], 128, (out_dim + 63) / 64, 128, [u(in_dim), u(out_dim), u(n_tok)])
+    m.prep_xh(x, in_dim, n_tok)
+    let _r = kadd(m.k_lin8_r8, [q.w, q.s, q.b, m.b_xh, out], 128, (out_dim + 3) / 4, 128, [u(in_dim), u(out_dim), u(n_tok)])
   } else {
     m.prep_xh(x, in_dim, n_tok)
     m.lin8_xh(q, out, in_dim, out_dim, n_tok)
@@ -466,12 +473,16 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
     // Pre-attention centered RMSNorm
     let _n1 = kadd(m.k_rms, [m.b_x, ly.input_ln, m.b_xn], 128, n_tok, 128, [u(h), eps_b, u(1)])
 
-    // Q, K, V, Gate projections (convert b_xn -> b_xh ONCE for prefill n_tok > 8)
-    if n_tok <= 8 {
-      m.lin8(ly.wq, m.b_xn, m.b_q, h, q_dim, n_tok, true)
-      m.lin8(ly.wk, m.b_xn, m.b_k, h, kv_dim, n_tok, true)
-      m.lin8(ly.wv, m.b_xn, m.b_v, h, kv_dim, n_tok, true)
-      m.lin8(ly.wgate, m.b_xn, m.b_gate, h, q_dim, n_tok, true)
+    // Q, K, V, Gate projections
+    if n_tok == 1 {
+      m.lin8(ly.wq, m.b_xn, m.b_q, h, q_dim, 1, true)
+      m.lin8(ly.wk, m.b_xn, m.b_k, h, kv_dim, 1, true)
+      m.lin8(ly.wv, m.b_xn, m.b_v, h, kv_dim, 1, true)
+      m.lin8(ly.wgate, m.b_xn, m.b_gate, h, q_dim, 1, true)
+    } else if n_tok <= 8 {
+      m.prep_xh(m.b_xn, h, n_tok)
+      let tot_qkvg = 2 * q_dim + 2 * kv_dim
+      let _qkvg = kadd(m.k_qkvg_r8, [m.b_xh, ly.wq.w, ly.wq.s, ly.wq.b, ly.wk.w, ly.wk.s, ly.wk.b, ly.wv.w, ly.wv.s, ly.wv.b, ly.wgate.w, ly.wgate.s, ly.wgate.b, m.b_q, m.b_k, m.b_v, m.b_gate], 128, (tot_qkvg + 3) / 4, 128, [u(h), u(q_dim), u(kv_dim), u(n_tok)])
     } else {
       m.prep_xh(m.b_xn, h, n_tok)
       m.lin8_xh(ly.wq, m.b_q, h, q_dim, n_tok)
@@ -502,15 +513,19 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
 
     // Pre-FFN centered RMSNorm -> SwiGLU MLP -> post_feedforward centered norm + residual add
     let _n2 = kadd(m.k_rms, [m.b_x, ly.pre_ffn_ln, m.b_xn], 128, n_tok, 128, [u(h), eps_b, u(1)])
-    if n_tok <= 8 {
-      m.lin8(ly.mlp_gate, m.b_xn, m.b_mg, h, m.inter, n_tok, true)
-      m.lin8(ly.mlp_up, m.b_xn, m.b_mu, h, m.inter, n_tok, true)
+    if n_tok == 1 {
+      m.lin8(ly.mlp_gate, m.b_xn, m.b_mg, h, m.inter, 1, true)
+      m.lin8(ly.mlp_up, m.b_xn, m.b_mu, h, m.inter, 1, true)
+      run_plain(m.k_swiglu, [m.b_mg, m.b_mu, m.b_mg], m.inter, [u(m.inter)])
+    } else if n_tok <= 8 {
+      m.prep_xh(m.b_xn, h, n_tok)
+      let _ms = kadd(m.k_mlp_swiglu_r8, [m.b_xh, ly.mlp_gate.w, ly.mlp_gate.s, ly.mlp_gate.b, ly.mlp_up.w, ly.mlp_up.s, ly.mlp_up.b, m.b_mg], 128, (m.inter + 3) / 4, 128, [u(h), u(m.inter), u(n_tok)])
     } else {
       m.prep_xh(m.b_xn, h, n_tok)
       m.lin8_xh(ly.mlp_gate, m.b_mg, h, m.inter, n_tok)
       m.lin8_xh(ly.mlp_up, m.b_mu, h, m.inter, n_tok)
+      run_plain(m.k_swiglu, [m.b_mg, m.b_mu, m.b_mg], n_tok * m.inter, [u(n_tok * m.inter)])
     }
-    run_plain(m.k_swiglu, [m.b_mg, m.b_mu, m.b_mg], n_tok * m.inter, [u(n_tok * m.inter)])
     m.lin8(ly.mlp_down, m.b_mg, m.b_o, m.inter, h, n_tok, true)
     let _pf = kadd(m.k_post_add, [m.b_x, m.b_o, ly.post_ffn_ln], 128, n_tok, 128, [u(h), peps_b])
 

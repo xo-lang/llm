@@ -385,6 +385,170 @@ kernel void df2_q8_swiglu_f32(
   }
 }
 
+// ---- 1h. Fused Q4 QKV Batched GEMM (gs=64, 8 nibbles/uint32, 32 weights/uint4) ----
+// Grid: gx = 128 * ceil(T / 8), gy = (mq + 2*mkv + 3) / 4, tg = (128, 1, 1). p = [T, mq, mkv, K]
+kernel void df2_q4_qkv_f32(
+  const device float *x       [[buffer(0)]],
+  const device uint *qw       [[buffer(1)]],
+  const device ushort *qs     [[buffer(2)]],
+  const device ushort *qb     [[buffer(3)]],
+  const device uint *kw       [[buffer(4)]],
+  const device ushort *ks     [[buffer(5)]],
+  const device ushort *kb     [[buffer(6)]],
+  const device uint *vw       [[buffer(7)]],
+  const device ushort *vs     [[buffer(8)]],
+  const device ushort *vb     [[buffer(9)]],
+  device float *yq            [[buffer(10)]],
+  device float *yk            [[buffer(11)]],
+  device float *yv            [[buffer(12)]],
+  constant uint *p            [[buffer(30)]],
+  uint2 tgid [[threadgroup_position_in_grid]],
+  uint sg [[simdgroup_index_in_threadgroup]],
+  uint lane [[thread_index_in_simdgroup]]
+) {
+  uint T = p[0], mq = p[1], mkv = p[2], K = p[3];
+  uint tot = mq + 2u * mkv;
+  uint r = tgid.y * 4u + sg;
+  uint t0 = tgid.x << 3;
+  if (r >= tot || t0 >= T) return;
+  uint nt = min(8u, T - t0);
+  uint words = K >> 3;
+  uint quads = words >> 2; // 32 weights per uint4 -> 2 quads per 64-elem group
+  uint ng = K >> 6;
+
+  const device uint *w;
+  const device ushort *s;
+  const device ushort *b;
+  device float *y;
+  uint m, M_out;
+  if (r < mq) {
+    w = qw; s = qs; b = qb; y = yq; m = r; M_out = mq;
+  } else if (r < mq + mkv) {
+    w = kw; s = ks; b = kb; y = yk; m = r - mq; M_out = mkv;
+  } else {
+    w = vw; s = vs; b = vb; y = yv; m = r - mq - mkv; M_out = mkv;
+  }
+
+  const device uint4 *w4 = (const device uint4 *)(w + (ulong)m * words);
+  const device ushort *sr = s + (ulong)m * ng;
+  const device ushort *br = b + (ulong)m * ng;
+
+  float acc[8];
+  for (uint j = 0u; j < 8u; j++) acc[j] = 0.0f;
+
+  for (uint q = lane; q < quads; q += 32u) {
+    uint grp = q >> 1;
+    float sc = df2_bf(sr[grp]), bi = df2_bf(br[grp]);
+    uint4 v = w4[q];
+    uint base = q << 5;
+    float4 f0 = float4(float(v.x & 15u), float((v.x >> 4) & 15u), float((v.x >> 8) & 15u), float((v.x >> 12) & 15u));
+    float4 f1 = float4(float((v.x >> 16) & 15u), float((v.x >> 20) & 15u), float((v.x >> 24) & 15u), float(v.x >> 28));
+    float4 f2 = float4(float(v.y & 15u), float((v.y >> 4) & 15u), float((v.y >> 8) & 15u), float((v.y >> 12) & 15u));
+    float4 f3 = float4(float((v.y >> 16) & 15u), float((v.y >> 20) & 15u), float((v.y >> 24) & 15u), float(v.y >> 28));
+    float4 f4 = float4(float(v.z & 15u), float((v.z >> 4) & 15u), float((v.z >> 8) & 15u), float((v.z >> 12) & 15u));
+    float4 f5 = float4(float((v.z >> 16) & 15u), float((v.z >> 20) & 15u), float((v.z >> 24) & 15u), float(v.z >> 28));
+    float4 f6 = float4(float(v.w & 15u), float((v.w >> 4) & 15u), float((v.w >> 8) & 15u), float((v.w >> 12) & 15u));
+    float4 f7 = float4(float((v.w >> 16) & 15u), float((v.w >> 20) & 15u), float((v.w >> 24) & 15u), float(v.w >> 28));
+    for (uint j = 0u; j < nt; j++) {
+      const device float *xj = x + (ulong)(t0 + j) * K + base;
+      float4 x0 = df2_ld4(xj),       x1 = df2_ld4(xj + 4u),  x2 = df2_ld4(xj + 8u),  x3 = df2_ld4(xj + 12u);
+      float4 x4 = df2_ld4(xj + 16u), x5 = df2_ld4(xj + 20u), x6 = df2_ld4(xj + 24u), x7 = df2_ld4(xj + 28u);
+      float swx = dot(f0, x0) + dot(f1, x1) + dot(f2, x2) + dot(f3, x3) +
+                  dot(f4, x4) + dot(f5, x5) + dot(f6, x6) + dot(f7, x7);
+      float4 sx4 = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+      acc[j] += swx * sc + (sx4.x + sx4.y + sx4.z + sx4.w) * bi;
+    }
+  }
+  for (uint j = 0u; j < nt; j++) {
+    float val = simd_sum(acc[j]);
+    if (lane == 0u) {
+      y[(ulong)(t0 + j) * M_out + m] = val;
+    }
+  }
+}
+
+// ---- 1i. Fused Q4 Gate+Up+SwiGLU Batched GEMM (gs=64) ----
+// Grid: gx = 128 * ceil(T / 8), gy = (M + 3) / 4, tg = (128, 1, 1). p = [T, M, K]
+kernel void df2_q4_swiglu_f32(
+  const device float *x       [[buffer(0)]],
+  const device uint *gw       [[buffer(1)]],
+  const device ushort *gs     [[buffer(2)]],
+  const device ushort *gb     [[buffer(3)]],
+  const device uint *uw       [[buffer(4)]],
+  const device ushort *us     [[buffer(5)]],
+  const device ushort *ub     [[buffer(6)]],
+  device float *y             [[buffer(7)]],
+  constant uint *p            [[buffer(30)]],
+  uint2 tgid [[threadgroup_position_in_grid]],
+  uint sg [[simdgroup_index_in_threadgroup]],
+  uint lane [[thread_index_in_simdgroup]]
+) {
+  uint T = p[0], M = p[1], K = p[2];
+  uint m = tgid.y * 4u + sg;
+  uint t0 = tgid.x << 3;
+  if (m >= M || t0 >= T) return;
+  uint nt = min(8u, T - t0);
+  uint words = K >> 3;
+  uint quads = words >> 2;
+  uint ng = K >> 6;
+  const device uint4 *gw4 = (const device uint4 *)(gw + (ulong)m * words);
+  const device ushort *gsr = gs + (ulong)m * ng;
+  const device ushort *gbr = gb + (ulong)m * ng;
+  const device uint4 *uw4 = (const device uint4 *)(uw + (ulong)m * words);
+  const device ushort *usr = us + (ulong)m * ng;
+  const device ushort *ubr = ub + (ulong)m * ng;
+
+  float ga[8], ua[8];
+  for (uint j = 0u; j < 8u; j++) { ga[j] = 0.0f; ua[j] = 0.0f; }
+
+  for (uint q = lane; q < quads; q += 32u) {
+    uint grp = q >> 1;
+    float gsc = df2_bf(gsr[grp]), gbi = df2_bf(gbr[grp]);
+    float usc = df2_bf(usr[grp]), ubi = df2_bf(ubr[grp]);
+    uint4 gv = gw4[q];
+    uint4 uv = uw4[q];
+    uint base = q << 5;
+    float4 gf0 = float4(float(gv.x & 15u), float((gv.x >> 4) & 15u), float((gv.x >> 8) & 15u), float((gv.x >> 12) & 15u));
+    float4 gf1 = float4(float((gv.x >> 16) & 15u), float((gv.x >> 20) & 15u), float((gv.x >> 24) & 15u), float(gv.x >> 28));
+    float4 gf2 = float4(float(gv.y & 15u), float((gv.y >> 4) & 15u), float((gv.y >> 8) & 15u), float((gv.y >> 12) & 15u));
+    float4 gf3 = float4(float((gv.y >> 16) & 15u), float((gv.y >> 20) & 15u), float((gv.y >> 24) & 15u), float(gv.y >> 28));
+    float4 gf4 = float4(float(gv.z & 15u), float((gv.z >> 4) & 15u), float((gv.z >> 8) & 15u), float((gv.z >> 12) & 15u));
+    float4 gf5 = float4(float((gv.z >> 16) & 15u), float((gv.z >> 20) & 15u), float((gv.z >> 24) & 15u), float(gv.z >> 28));
+    float4 gf6 = float4(float(gv.w & 15u), float((gv.w >> 4) & 15u), float((gv.w >> 8) & 15u), float((gv.w >> 12) & 15u));
+    float4 gf7 = float4(float((gv.w >> 16) & 15u), float((gv.w >> 20) & 15u), float((gv.w >> 24) & 15u), float(gv.w >> 28));
+
+    float4 uf0 = float4(float(uv.x & 15u), float((uv.x >> 4) & 15u), float((uv.x >> 8) & 15u), float((uv.x >> 12) & 15u));
+    float4 uf1 = float4(float((uv.x >> 16) & 15u), float((uv.x >> 20) & 15u), float((uv.x >> 24) & 15u), float(uv.x >> 28));
+    float4 uf2 = float4(float(uv.y & 15u), float((uv.y >> 4) & 15u), float((uv.y >> 8) & 15u), float((uv.y >> 12) & 15u));
+    float4 uf3 = float4(float((uv.y >> 16) & 15u), float((uv.y >> 20) & 15u), float((uv.y >> 24) & 15u), float(uv.y >> 28));
+    float4 uf4 = float4(float(uv.z & 15u), float((uv.z >> 4) & 15u), float((uv.z >> 8) & 15u), float((uv.z >> 12) & 15u));
+    float4 uf5 = float4(float((uv.z >> 16) & 15u), float((uv.z >> 20) & 15u), float((uv.z >> 24) & 15u), float(uv.z >> 28));
+    float4 uf6 = float4(float(uv.w & 15u), float((uv.w >> 4) & 15u), float((uv.w >> 8) & 15u), float((uv.w >> 12) & 15u));
+    float4 uf7 = float4(float((uv.w >> 16) & 15u), float((uv.w >> 20) & 15u), float((uv.w >> 24) & 15u), float(uv.w >> 28));
+
+    for (uint j = 0u; j < nt; j++) {
+      const device float *xj = x + (ulong)(t0 + j) * K + base;
+      float4 x0 = df2_ld4(xj),       x1 = df2_ld4(xj + 4u),  x2 = df2_ld4(xj + 8u),  x3 = df2_ld4(xj + 12u);
+      float4 x4 = df2_ld4(xj + 16u), x5 = df2_ld4(xj + 20u), x6 = df2_ld4(xj + 24u), x7 = df2_ld4(xj + 28u);
+      float4 sx4 = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+      float sx = sx4.x + sx4.y + sx4.z + sx4.w;
+      float gwx = dot(gf0, x0) + dot(gf1, x1) + dot(gf2, x2) + dot(gf3, x3) +
+                  dot(gf4, x4) + dot(gf5, x5) + dot(gf6, x6) + dot(gf7, x7);
+      float uwx = dot(uf0, x0) + dot(uf1, x1) + dot(uf2, x2) + dot(uf3, x3) +
+                  dot(uf4, x4) + dot(uf5, x5) + dot(uf6, x6) + dot(uf7, x7);
+      ga[j] += gwx * gsc + sx * gbi;
+      ua[j] += uwx * usc + sx * ubi;
+    }
+  }
+  for (uint j = 0u; j < nt; j++) {
+    float g = simd_sum(ga[j]);
+    float u = simd_sum(ua[j]);
+    if (lane == 0u) {
+      y[(ulong)(t0 + j) * M + m] = (g / (1.0f + exp(-g))) * u;
+    }
+  }
+}
+
 // ---- 2. Standard RMSNorm (use_gemma_norm = false: y = x * inv_rms * w) ----
 // Grid: gx = 256, gy = T, tg = (256, 1, 1)
 // params: [T, H, eps_bits]
