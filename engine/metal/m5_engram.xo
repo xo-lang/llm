@@ -1,0 +1,641 @@
+// Pure-Xo Zero-Copy SSD-Backed Engram Conditional Memory Grafting for Mistral 5 Nano
+// (NemoChonk-Nano-95B-A7B) using DeepSeek-V4.1-Flash's pre-packed NVMe Engram tables.
+//
+// Components:
+//   1. Pre-packed NVMe Engram reader (`engram-l1-r0of1.bin`, 264 B/row = 256 FP8_E4M3 + 8 FP8_E8M0)
+//   2. Exact DeepSeek-V4.1-Flash compressed token map (`engram-token-map.bin`) + 24-head N-gram hash
+//   3. Causal UTF-8 cross-tokenizer suffix bridge (recipient M5 tokens -> UTF-8 -> DeepSeek tokens)
+//   4. Context-aware gated low-rank Metal residual adapter (W_down [R, 6144], W_k [D, R], W_v [D, R])
+//      zero-initialized at W_v so step 0 is an exact identity on the frozen 95B backbone.
+//   5. End-to-end pure-Xo Metal trainer (`xollm train-m5-engram`) reusing M5TrainModel's frozen
+//      39-layer backward pass to train the ~12.6 MB Engram bridge adapter.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use github.com/xo-lang/llm/engine/chat
+use std/json
+
+const K_ENGRAM: Str = embed("kernels/engram.metal")
+const ENGRAM_DATA_OFFSET: Int = 4096 // 4 KB page-aligned DSV1EN41 header
+const ENGRAM_ROW_BYTES: Int = 264
+const ENGRAM_HEAD_DIM: Int = 256
+const ENGRAM_COLS: Int = 24
+const ENGRAM_DIM: Int = 6144 // 24 * 256
+
+struct EngramLayerCfg {
+  layer_id: Int
+  rows: Int
+  primes: List[Int]
+  offsets: List[Int]
+  multipliers: List[Int]
+  bin_path: Str
+}
+
+struct EngramLookup {
+  raw_vocab: Int
+  compressed_vocab: Int
+  pad_id: Int
+  order: Int
+  heads: Int
+  layer1: EngramLayerCfg
+  token_map: List[Int]
+  ds_tok: chat.Tokenizer
+  m5_tok: chat.Tokenizer
+  has_table: Bool
+}
+
+struct M5EngramParam {
+  name: Str
+  shape: List[Int]
+  n: Int
+  w: Int
+  g: Int
+  m: Int
+  v: Int
+}
+
+struct M5EngramAdapter {
+  layer_idx: Int   // M5 layer index to inject before (default 1)
+  rank: Int        // Bottleneck rank (default 512)
+  hidden: Int      // M5 hidden size (3072)
+  e_dim: Int       // Raw Engram dim (6144)
+  // Trainable parameters (FP32 on GPU)
+  w_down: M5EngramParam // [rank, e_dim]
+  w_k: M5EngramParam    // [hidden, rank]
+  w_v: M5EngramParam    // [hidden, rank] (zero-initialized -> exact identity at step 0)
+  // Kernels
+  k_dequant: Int
+  k_gate_fwd: Int
+  k_gate_bwd: Int
+  k_f32_t_f16: Int
+  // Scratch buffers (allocated for up to max_t tokens)
+  max_t: Int
+  b_raw: Int       // [max_t * 24 * 264] bytes (parallel NVMe pread target)
+  b_e: Int         // [max_t, e_dim] FP32
+  b_u: Int         // [max_t, rank] FP32
+  b_k: Int         // [max_t, hidden] FP32
+  b_v: Int         // [max_t, hidden] FP32
+  b_h_save: Int    // [max_t, hidden] FP32
+  b_stats: Int     // [max_t, 3] FP32
+  b_dk: Int        // [max_t, hidden] FP32
+  b_dv: Int        // [max_t, hidden] FP32
+  b_du: Int        // [max_t, rank] FP32
+  b_du_tmp: Int    // [max_t, rank] FP32
+  b_xh: Int        // FP16 scratch for qwmmhh
+  b_wh: Int        // FP16 scratch for qwmmhh
+  b_dw_tmp: Int    // FP32 scratch for dW accumulation [rank * e_dim]
+  s_gnorm: Int     // [1] FP32
+  // CPU lookup state
+  lookup: EngramLookup
+  // Rolling UTF-8 suffix for streaming decode
+  suffix_text: Str = ""
+  last_alpha: Float = 0.0
+}
+
+fn engram_build_fp8_lut() -> List[Float] {
+  var lut: List[Float] = []
+  for b in 0..256 {
+    let sign = if (b & 128) != 0 { -1.0 } else { 1.0 }
+    let exp = (b >> 3) & 15
+    let mant = b & 7
+    if exp == 15 && mant == 7 {
+      lut.push(0.0)
+    } else if exp == 0 {
+      lut.push(sign * (Float(mant) / 512.0))
+    } else {
+      let scale = Float(2.0).pow(Float(exp - 7))
+      lut.push(sign * scale * (1.0 + Float(mant) / 8.0))
+    }
+  }
+  lut
+}
+
+fn engram_build_e8m0_lut() -> List[Float] {
+  var lut: List[Float] = []
+  for b in 0..256 {
+    if b == 255 {
+      lut.push(0.0)
+    } else {
+      lut.push(Float(2.0).pow(Float(b - 127)))
+    }
+  }
+  lut
+}
+
+fn engram_jint_list(v: json.Value, key: Str) -> List[Int] {
+  var out: List[Int] = []
+  match v.get(key) {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Int(x) => out.push(x)
+          json.Value.Num(x) => out.push(Int(x))
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+fn load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str) -> EngramLookup ! Str uses (fs.read) {
+  let meta_txt = fs.read_text("${engram_dir}/engram-token-map.bin.json") ?? e => return Err("engram-token-map.bin.json: ${e}")
+  let meta = json.parse_value(meta_txt) ?? e => return Err("engram-token-map.bin.json: ${e}")
+  let raw_vocab = muse_jint(meta, "raw_vocab", 129280)
+  let comp_vocab = muse_jint(meta, "compressed_vocab", 99092)
+  let pad_raw = muse_jint(meta, "pad", 2)
+  let order = muse_jint(meta, "order", 4)
+  let heads = muse_jint(meta, "heads", 8)
+
+  var l1 = EngramLayerCfg{layer_id: 1, rows: 0, primes: [], offsets: [], multipliers: [], bin_path: "${engram_dir}/engram-l1-r0of1.bin"}
+  match meta.get("layers") {
+    Some(json.Value.List(layers)) => {
+      if !layers.is_empty() {
+        let lv = layers[0]
+        l1 = EngramLayerCfg{
+          layer_id: muse_jint(lv, "layer_id", 1),
+          rows: muse_jint(lv, "rows", 0),
+          primes: engram_jint_list(lv, "primes"),
+          offsets: engram_jint_list(lv, "offsets"),
+          multipliers: engram_jint_list(lv, "multipliers"),
+          bin_path: "${engram_dir}/engram-l1-r0of1.bin",
+        }
+      }
+    }
+    _ => return Err("engram-token-map.bin.json: missing layers")
+  }
+  if l1.primes.len() != ENGRAM_COLS || l1.offsets.len() != ENGRAM_COLS || l1.multipliers.len() != order {
+    return Err("engram layer1 config mismatch: primes=${l1.primes.len()}, offsets=${l1.offsets.len()}, mult=${l1.multipliers.len()}")
+  }
+
+  let map_raw = fs.read("${engram_dir}/engram-token-map.bin") ?? e => return Err("engram-token-map.bin: ${e}")
+  let map_bytes = raw_vocab * 4
+  if map_raw.len() < map_bytes {
+    return Err("engram-token-map.bin too short: ${map_raw.len()} < ${map_bytes}")
+  }
+  let hdr_len = map_raw.len() - map_bytes
+  var token_map: List[Int] = []
+  for i in 0..raw_vocab {
+    let off = hdr_len + i * 4
+    let v = Int(map_raw[off]) + Int(map_raw[off + 1]) * 256 + Int(map_raw[off + 2]) * 65536 + Int(map_raw[off + 3]) * 16777216
+    token_map.push(v)
+  }
+  let pad_id = if pad_raw >= 0 && pad_raw < token_map.len() { token_map[pad_raw] } else { 2 }
+
+  let ds_tok = chat.load_tokenizer(fs, engram_dir)?
+  let m5_tok = chat.load_tokenizer(fs, model_dir)?
+
+  let has_table = fs.exists(l1.bin_path).ok() ?? false
+
+  Ok(EngramLookup{
+    raw_vocab: raw_vocab,
+    compressed_vocab: comp_vocab,
+    pad_id: pad_id,
+    order: order,
+    heads: heads,
+    layer1: l1,
+    token_map: token_map,
+    ds_tok: ds_tok,
+    m5_tok: m5_tok,
+    has_table: has_table,
+  })
+}
+
+fn (el: EngramLookup) hash_tail(ds_ids: List[Int]) -> List[Int] {
+  let n = ds_ids.len()
+  var toks: List[Int] = []
+  for shift in 0..el.order {
+    if n > shift {
+      let raw_id = ds_ids[n - 1 - shift]
+      let cid = if raw_id >= 0 && raw_id < el.token_map.len() { el.token_map[raw_id] } else { el.pad_id }
+      toks.push(cid)
+    } else {
+      toks.push(el.pad_id)
+    }
+  }
+  let mult = el.layer1.multipliers
+  let primes = el.layer1.primes
+  let offsets = el.layer1.offsets
+  var rolling = toks[0] * mult[0]
+  var rows: List[Int] = []
+  for i in 1..el.order {
+    rolling = rolling ^ (toks[i] * mult[i])
+    let base = (i - 1) * el.heads
+    for h in 0..el.heads {
+      let col = base + h
+      let r = (rolling % primes[col]) + offsets[col]
+      rows.push(r)
+    }
+  }
+  rows
+}
+
+fn (el: EngramLookup) bridge_suffix_rows(suffix: Str) -> List[Int] {
+  if suffix.is_empty() || suffix.ends_with("\u{FFFD}") {
+    return []
+  }
+  let ds_ids = el.ds_tok.encode(suffix)
+  if ds_ids.is_empty() { return [] }
+  el.hash_tail(ds_ids)
+}
+
+// Parallel NVMe pread of all `t_len * 24` Engram rows directly into GPU buffer `b_raw` (pure FFI!).
+fn (el: EngramLookup) pread_sequence_gpu(m5_ids: List[Int], initial_suffix: Str, b_raw: Int) -> Str uses ffi {
+  let t_len = m5_ids.len()
+  mg.xg_zero(b_raw)
+  var suffix = initial_suffix
+  var queued = 0
+
+  for t in 0..t_len {
+    let piece = el.m5_tok.decode([m5_ids[t]])
+    suffix = "${suffix}${piece}"
+    if suffix.len() > 96 {
+      let bytes = suffix.bytes()
+      var cut = bytes.len() - 64
+      while cut < bytes.len() && (Int(bytes[cut]) & 0xC0) == 0x80 {
+        cut += 1
+      }
+      if cut < bytes.len() {
+        suffix = bytes[cut..bytes.len()].to_str_lossy()
+      }
+    }
+    if !el.has_table { continue }
+    let rows = el.bridge_suffix_rows(suffix)
+    if rows.len() != ENGRAM_COLS { continue }
+    for (ci, row_id) in rows.indexed() {
+      let dst_off = (t * ENGRAM_COLS + ci) * ENGRAM_ROW_BYTES
+      let src_off = ENGRAM_DATA_OFFSET + row_id * ENGRAM_ROW_BYTES
+      mg.xg_fread_add(b_raw, dst_off, el.layer1.bin_path, src_off, ENGRAM_ROW_BYTES)
+      queued += 1
+    }
+  }
+  if queued > 0 {
+    let _ = mg.xg_fread_run()
+  }
+  suffix
+}
+
+fn engram_init_param(name: Str, shape: List[Int], zero_init: Bool, seed: Int) -> M5EngramParam ! Str uses ffi {
+  var n = 1
+  for d in shape { n *= d }
+  let w = m5_alloc_f(n)?
+  let g = m5_alloc_f(n)?
+  let m = m5_alloc_f(n)?
+  let v = m5_alloc_f(n)?
+  mg.xg_zero(g)
+  mg.xg_zero(m)
+  mg.xg_zero(v)
+  if zero_init {
+    mg.xg_zero(w)
+  } else {
+    let fan_in = shape[shape.len() - 1]
+    let scale = 0.5 / Float(fan_in).sqrt()
+    var st = (seed * 2654435761 + 1013904223) & 0x7FFFFFFF
+    var bb = BytesBuilder.with_capacity(n * 4)
+    for _ in 0..n {
+      st = (st * 1103515245 + 12345) & 0x7FFFFFFF
+      let u0 = Float(st & 65535) / 65536.0 - 0.5
+      bb.write_le(Int(fbits(u0 * 2.0 * scale)), 4)
+    }
+    mg.xg_write_at(w, 0, bb.freeze())
+  }
+  Ok(M5EngramParam{name: name, shape: shape, n: n, w: w, g: g, m: m, v: v})
+}
+
+fn init_m5_engram_adapter(fs: Fs, engram_dir: Str, model_dir: Str, hidden: Int, rank: Int, max_t: Int, layer_idx: Int = 1) -> M5EngramAdapter ! Str uses (ffi, fs.read) {
+  let lookup = load_engram_lookup(fs, engram_dir, model_dir)?
+  let e_dim = ENGRAM_DIM
+  let w_down = engram_init_param("engram.w_down", [rank, e_dim], false, 41)?
+  let w_k = engram_init_param("engram.w_k", [hidden, rank], false, 42)?
+  let w_v = engram_init_param("engram.w_v", [hidden, rank], true, 43)?
+
+  let max_mat = if rank * e_dim > hidden * rank { rank * e_dim } else { hidden * rank }
+  let xh_cap = if max_t * e_dim > max_mat { max_t * e_dim } else { max_mat }
+
+  Ok(M5EngramAdapter{
+    layer_idx: layer_idx,
+    rank: rank,
+    hidden: hidden,
+    e_dim: e_dim,
+    w_down: w_down,
+    w_k: w_k,
+    w_v: w_v,
+    k_dequant: mk_kernel(K_ENGRAM, "engram_dequant_fp8")?,
+    k_gate_fwd: mk_kernel(K_ENGRAM, "engram_gate_fwd")?,
+    k_gate_bwd: mk_kernel(K_ENGRAM, "engram_gate_bwd")?,
+    k_f32_t_f16: mk_kernel(K_TRAIN_M5_DFLASH2, "tdf2_f32_t_f16")?,
+    max_t: max_t,
+    b_raw: m5_alloc_b(max_t * ENGRAM_COLS * ENGRAM_ROW_BYTES)?,
+    b_e: m5_alloc_f(max_t * e_dim)?,
+    b_u: m5_alloc_f(max_t * rank)?,
+    b_k: m5_alloc_f(max_t * hidden)?,
+    b_v: m5_alloc_f(max_t * hidden)?,
+    b_h_save: m5_alloc_f(max_t * hidden)?,
+    b_stats: m5_alloc_f(max_t * 3)?,
+    b_dk: m5_alloc_f(max_t * hidden)?,
+    b_dv: m5_alloc_f(max_t * hidden)?,
+    b_du: m5_alloc_f(max_t * rank)?,
+    b_du_tmp: m5_alloc_f(max_t * rank)?,
+    b_xh: m5_alloc_b(xh_cap * 2)?,
+    b_wh: m5_alloc_b(xh_cap * 2)?,
+    b_dw_tmp: m5_alloc_f(max_mat)?,
+    s_gnorm: m5_alloc_f(1)?,
+    lookup: lookup,
+    suffix_text: "",
+    last_alpha: 0.0,
+  })
+}
+
+fn (ad: M5EngramAdapter) all_params() -> List[M5EngramParam] {
+  [ad.w_down, ad.w_k, ad.w_v]
+}
+
+fn (var ad: M5EngramAdapter) reset() {
+  ad.suffix_text = ""
+}
+
+// Fetch Engram rows for `m5_ids` causally from SSD via parallel pread into `ad.b_raw`.
+fn (var ad: M5EngramAdapter) prep_tokens(m5_ids: List[Int], reset_suffix: Bool) uses ffi {
+  let init_suf = if reset_suffix { "" } else { ad.suffix_text }
+  ad.suffix_text = ad.lookup.pread_sequence_gpu(m5_ids, init_suf, ad.b_raw)
+}
+
+fn (ad: M5EngramAdapter) mm_fwd(m: M5, x: Int, w: Int, y: Int, r: Int, m_dim: Int, k_dim: Int) uses ffi {
+  let none: List[UInt32] = []
+  run_plain(m.k_f2h4, [x, ad.b_xh], (r * k_dim) / 4, none)
+  run_plain(m.k_f2h4, [w, ad.b_wh], (m_dim * k_dim) / 4, none)
+  let _mm = kadd(m.k_mmhh, [ad.b_xh, ad.b_wh, y], 128 * ((m_dim + 63) / 64), (r + 31) / 32, 128, [u(r), u(m_dim), u(k_dim), u(0), u(0), u(0)])
+}
+
+fn (ad: M5EngramAdapter) mm_bwd(m: M5, x: Int, w: Int, dy: Int, dx: Int, dw: Int, r: Int, m_dim: Int, k_dim: Int, want_dx: Bool, accum_dx: Bool) uses ffi {
+  let none: List[UInt32] = []
+  if want_dx {
+    run_plain(m.k_f2h4, [dy, ad.b_xh], (r * m_dim) / 4, none)
+    run_plain(ad.k_f32_t_f16, [w, ad.b_wh], m_dim * k_dim, [u(m_dim), u(k_dim)])
+    let dst = if accum_dx { ad.b_du_tmp } else { dx }
+    let _m1 = kadd(m.k_mmhh, [ad.b_xh, ad.b_wh, dst], 128 * ((k_dim + 63) / 64), (r + 31) / 32, 128, [u(r), u(k_dim), u(m_dim), u(0), u(0), u(0)])
+    if accum_dx {
+      run_plain(m.k_add, [dx, ad.b_du_tmp], r * k_dim, [u(r * k_dim)])
+    }
+  }
+  run_plain(ad.k_f32_t_f16, [dy, ad.b_xh], r * m_dim, [u(r), u(m_dim)])
+  run_plain(ad.k_f32_t_f16, [x, ad.b_wh], r * k_dim, [u(r), u(k_dim)])
+  let _m2 = kadd(m.k_mmhh, [ad.b_xh, ad.b_wh, ad.b_dw_tmp], 128 * ((k_dim + 63) / 64), (m_dim + 31) / 32, 128, [u(m_dim), u(k_dim), u(r), u(0), u(0), u(0)])
+  run_plain(m.k_add, [dw, ad.b_dw_tmp], m_dim * k_dim, [u(m_dim * k_dim)])
+}
+
+// Forward: dequantize Engram rows on GPU and inject gated residual into M5 `streams`.
+fn (ad: M5EngramAdapter) encode_fwd(m: M5, streams: Int, t_len: Int) uses ffi {
+  let n_rows = t_len * ENGRAM_COLS
+  run_plain(ad.k_dequant, [ad.b_raw, ad.b_e], n_rows * ENGRAM_HEAD_DIM, [u(n_rows)])
+  ad.mm_fwd(m, ad.b_e, ad.w_down.w, ad.b_u, t_len, ad.rank, ad.e_dim)
+  ad.mm_fwd(m, ad.b_u, ad.w_k.w, ad.b_k, t_len, ad.hidden, ad.rank)
+  ad.mm_fwd(m, ad.b_u, ad.w_v.w, ad.b_v, t_len, ad.hidden, ad.rank)
+  let _g = kadd(ad.k_gate_fwd, [streams, ad.b_k, ad.b_v, ad.b_h_save, ad.b_stats], 128, t_len, 128, [u(t_len), u(m.n_streams), u(ad.hidden), fbits(m.eps)])
+}
+
+// Backward: accumulate exact gradients into w_v.g, w_k.g, w_down.g from upstream `d_streams`.
+fn (ad: M5EngramAdapter) encode_bwd(m: M5, d_streams: Int, t_len: Int) uses ffi {
+  let _gb = kadd(ad.k_gate_bwd, [d_streams, ad.b_k, ad.b_v, ad.b_h_save, ad.b_stats, ad.b_dk, ad.b_dv], 128, t_len, 128, [u(t_len), u(m.n_streams), u(ad.hidden)])
+  ad.mm_bwd(m, ad.b_u, ad.w_v.w, ad.b_dv, ad.b_du, ad.w_v.g, t_len, ad.hidden, ad.rank, true, false)
+  ad.mm_bwd(m, ad.b_u, ad.w_k.w, ad.b_dk, ad.b_du, ad.w_k.g, t_len, ad.hidden, ad.rank, true, true)
+  ad.mm_bwd(m, ad.b_e, ad.w_down.w, ad.b_du, 0, ad.w_down.g, t_len, ad.rank, ad.e_dim, false, false)
+}
+
+fn (ad: M5EngramAdapter) zero_grads(qks: TrainQ4Kernels) uses ffi {
+  mg.xg_begin()
+  for p in ad.all_params() {
+    dispatch_vec_zero(qks, p.g, p.n)
+  }
+  let _ = mg.xg_commit()
+}
+
+fn (ad: M5EngramAdapter) optimizer_step(bks: TrainBwdKernels, qks: TrainQ4Kernels, lr: Float, wd: Float, max_grad_norm: Float, step: Int) -> Float ! Str uses ffi {
+  let ps = ad.all_params()
+  mg.xg_begin()
+  dispatch_vec_zero(qks, ad.s_gnorm, 1)
+  for p in ps {
+    dispatch_vec_sq_sum_accum(bks, p.g, ad.s_gnorm, p.n)
+  }
+  if mg.xg_commit() < 0 { return Err("engram gnorm: ${mg.xg_last_error()}") }
+  let gnorm = gpu_read_f32(ad.s_gnorm, 1)[0].sqrt()
+  if gnorm.is_nan() || gnorm.is_inf() {
+    ad.zero_grads(qks)
+    return Ok(gnorm)
+  }
+  let clip = if max_grad_norm > 0.0 && gnorm > max_grad_norm { max_grad_norm / (gnorm + 1e-12) } else { 1.0 }
+  mg.xg_begin()
+  for p in ps {
+    dispatch_adamw_zero(bks, p.w, p.g, p.m, p.v, p.n, lr, 0.9, 0.999, 1e-8, wd, step, clip)
+  }
+  if mg.xg_commit() < 0 { return Err("engram adamw: ${mg.xg_last_error()}") }
+  Ok(gnorm)
+}
+
+fn save_m5_engram_adapter(fs: Fs, ad: M5EngramAdapter, out_path: Str) -> () ! Str uses (fs.write, ffi) {
+  let ps = ad.all_params()
+  var hdr_sb = StrBuilder.new()
+  hdr_sb.write("{")
+  var off = 0
+  var payloads: List[Bytes] = []
+  for (i, p) in ps.indexed() {
+    let fvals = gpu_read_f32(p.w, p.n)
+    let raw = muse_f32_list_to_bf16_bytes(fvals)
+    let next_off = off + raw.len()
+    if i > 0 { hdr_sb.write(",") }
+    var sh_sb = StrBuilder.new()
+    sh_sb.write("[")
+    for (si, dim) in p.shape.indexed() {
+      if si > 0 { sh_sb.write(",") }
+      sh_sb.write("${dim}")
+    }
+    sh_sb.write("]")
+    hdr_sb.write("\"${p.name}\":{\"dtype\":\"BF16\",\"shape\":${sh_sb.freeze()},\"data_offsets\":[${off},${next_off}]}")
+    payloads.push(raw)
+    off = next_off
+  }
+  hdr_sb.write("}")
+  let hdr_bytes = hdr_sb.freeze().bytes()
+  var out_bb = BytesBuilder.with_capacity(8 + hdr_bytes.len() + off)
+  out_bb.write_le(hdr_bytes.len(), 8)
+  out_bb.write(hdr_bytes)
+  for pl in payloads { out_bb.write(pl) }
+  fs.write(out_path, out_bb.freeze()) ?? e => return Err("write ${out_path}: ${e}")
+  Ok(())
+}
+
+fn load_m5_engram_weights(fs: Fs, ad: M5EngramAdapter, path: Str) -> () ! Str uses (fs.read, ffi) {
+  let (sf, data_start) = muse_open_st(fs, path)?
+  let fh = fs.open(path) ?? e => return Err("open ${path}: ${e}")
+  for p in ad.all_params() {
+    let t = sf.get(p.name) ?? return Err("${path}: missing ${p.name}")
+    let raw = (fh.read_at(data_start + t.offset, t.size) ?? e => return Err("read ${p.name}: ${e}")) ?? return Err("short read ${p.name}")
+    var nb: NumBuf[UInt32] = NumBuf.zeroed(p.n)
+    for i in 0..p.n {
+      let lo = UInt32(raw[i * 2])
+      let hi = UInt32(raw[i * 2 + 1])
+      nb.set(i, (lo | (hi << 8)) << 16)
+    }
+    mg.xg_write_at(p.w, 0, nb.freeze().as_bytes())
+  }
+  fh.close().ignore_err("close engram adapter")
+  Ok(())
+}
+
+// Pure-Xo Metal Trainer for Engram Grafting on Mistral 5 Nano (`xollm train-m5-engram`).
+// Freezes all 40 layers of NemoChonk-Nano-95B and trains ONLY the ~12.6 MB Engram bridge
+// (w_down, w_k, w_v) via exact end-to-end backprop through layers 1..39 + lm_head!
+fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, fs.write, stdio, clock, env) {
+  let fs = os.fs
+  let io = os.stdio
+  let clock = os.clock
+
+  var model_dir = ""
+  var engram_dir = ""
+  var data_path = ""
+  var eval_path = ""
+  var out_path = ""
+  var steps = 40
+  var lr = 0.001
+  var wd = 0.01
+  var accum = 2
+  var max_len = 256
+  var rank = 512
+  var layer_idx = 1
+
+  var i = 1
+  while i < args.len() {
+    let a = args[i]
+    if a == "--model" && i + 1 < args.len() { model_dir = args[i + 1]; i += 2; continue }
+    if a == "--engram" && i + 1 < args.len() { engram_dir = args[i + 1]; i += 2; continue }
+    if a == "--data" && i + 1 < args.len() { data_path = args[i + 1]; i += 2; continue }
+    if a == "--eval" && i + 1 < args.len() { eval_path = args[i + 1]; i += 2; continue }
+    if a == "--out" && i + 1 < args.len() { out_path = args[i + 1]; i += 2; continue }
+    if a == "--steps" && i + 1 < args.len() { steps = Int.parse(args[i + 1]) ?? steps; i += 2; continue }
+    if a == "--lr" && i + 1 < args.len() { lr = Float.parse(args[i + 1]) ?? lr; i += 2; continue }
+    if a == "--wd" && i + 1 < args.len() { wd = Float.parse(args[i + 1]) ?? wd; i += 2; continue }
+    if a == "--accum" && i + 1 < args.len() { accum = Int.parse(args[i + 1]) ?? accum; i += 2; continue }
+    if a == "--max-len" && i + 1 < args.len() { max_len = Int.parse(args[i + 1]) ?? max_len; i += 2; continue }
+    if a == "--rank" && i + 1 < args.len() { rank = Int.parse(args[i + 1]) ?? rank; i += 2; continue }
+    if a == "--layer" && i + 1 < args.len() { layer_idx = Int.parse(args[i + 1]) ?? layer_idx; i += 2; continue }
+    i += 1
+  }
+  if model_dir == "" || engram_dir == "" || data_path == "" || out_path == "" {
+    return Err("usage: xollm train-m5-engram --model DIR --engram DIR --data FILE --out ADAPTER.safetensors [--steps 40] [--lr 1e-3] [--accum 2] [--max-len 256] [--rank 512]")
+  }
+
+  let t0 = clock.now()
+  io.println("[train-m5-engram] loading NemoChonk-Nano-95B ${model_dir} + Engram ${engram_dir} (rank=${rank}, layer=${layer_idx})...")
+  let m_base = load_m5(fs, model_dir, max_len + 64)?
+  var tm = wrap_m5_for_training(m_base, max_len, 0, 0.0, 64)?
+  var ad = init_m5_engram_adapter(fs, engram_dir, model_dir, tm.base.hidden, rank, max_len, layer_idx)?
+  if !ad.lookup.has_table {
+    return Err("engram table not found: ${ad.lookup.layer1.bin_path}")
+  }
+
+  let texts = muse_load_train_texts(fs, data_path)?
+  if texts.is_empty() { return Err("no texts in ${data_path}") }
+  var seqs: List[List[Int]] = []
+  for txt in texts {
+    let ids = ad.lookup.m5_tok.encode(txt)
+    if ids.len() >= 16 {
+      let n = if ids.len() > max_len { max_len } else { ids.len() }
+      seqs.push(ids[0..n])
+    }
+  }
+  if seqs.is_empty() { return Err("no sequences >= 16 tokens in ${data_path}") }
+  io.println("[train-m5-engram] ${seqs.len()} sequences | ${(ad.w_down.n + ad.w_k.n + ad.w_v.n) / 1000000}M trainable params (100% frozen 95B backbone) | ${steps} steps")
+
+  tm.engram = [ad]
+
+  // Optional held-out eval sequences
+  var eval_seqs: List[List[Int]] = []
+  if eval_path != "" {
+    let etexts = muse_load_train_texts(fs, eval_path)?
+    for txt in etexts {
+      let ids = ad.lookup.m5_tok.encode(txt)
+      if ids.len() >= 16 {
+        let n = if ids.len() > max_len { max_len } else { ids.len() }
+        eval_seqs.push(ids[0..n])
+      }
+    }
+  }
+  if eval_seqs.is_empty() {
+    eval_seqs.push(seqs[0])
+  }
+
+  // Measure frozen baseline loss on eval set (w_v = 0 -> exact frozen 95B baseline!)
+  var base_sum = 0.0
+  for eids in eval_seqs {
+    var etgts: List[Int] = []
+    var emsk: List[Float] = []
+    for j in 0..(eids.len() - 1) {
+      etgts.push(eids[j + 1])
+      emsk.push(1.0)
+    }
+    etgts.push(0)
+    emsk.push(0.0)
+    var ad0 = tm.engram[0]
+    ad0.prep_tokens(eids, true)
+    tm.engram[0] = ad0
+    base_sum += tm.eval_loss(eids, etgts, emsk)?
+  }
+  let base_loss = base_sum / Float(eval_seqs.len())
+  io.println("[train-m5-engram] frozen baseline eval (${eval_seqs.len()} seqs): loss=${base_loss} (ppl=${base_loss.exp()})")
+
+  var ex_idx = 0
+  let warmup = if steps / 10 > 3 { steps / 10 } else { 3 }
+  for step in 1..(steps + 1) {
+    let ts = clock.now()
+    tm.engram[0].zero_grads(tm.qks)
+    var loss_acc = 0.0
+    for _ in 0..accum {
+      let ids = seqs[ex_idx % seqs.len()]
+      ex_idx += 1
+      var tgts: List[Int] = []
+      var msk: List[Float] = []
+      for j in 0..(ids.len() - 1) {
+        tgts.push(ids[j + 1])
+        msk.push(1.0)
+      }
+      tgts.push(0)
+      msk.push(0.0)
+      var ad_cur = tm.engram[0]
+      ad_cur.prep_tokens(ids, true)
+      tm.engram[0] = ad_cur
+      let lv = tm.backward_sft(ids, tgts, msk, 1.0 / Float(accum))?
+      loss_acc += lv
+    }
+    let step_lr = if step <= warmup {
+      lr * Float(step) / Float(warmup)
+    } else {
+      let prog = Float(step - warmup) / Float(if steps > warmup { steps - warmup } else { 1 })
+      lr * (0.1 + 0.9 * 0.5 * (1.0 + (prog * 3.1415926535).cos()))
+    }
+    let gnorm = tm.engram[0].optimizer_step(tm.bks, tm.qks, step_lr, wd, 1.0, step)?
+    let st_vals = gpu_read_f32(tm.engram[0].b_stats, 3)
+    io.println("[M5-ENGRAM ${step}/${steps}] loss=${loss_acc / Float(accum)} gnorm=${gnorm} alpha0=${st_vals[0]} lr=${step_lr} dt=${clock.since(ts).millis()}ms")
+  }
+
+  var post_sum = 0.0
+  for eids in eval_seqs {
+    var etgts: List[Int] = []
+    var emsk: List[Float] = []
+    for j in 0..(eids.len() - 1) {
+      etgts.push(eids[j + 1])
+      emsk.push(1.0)
+    }
+    etgts.push(0)
+    emsk.push(0.0)
+    var ad1 = tm.engram[0]
+    ad1.prep_tokens(eids, true)
+    tm.engram[0] = ad1
+    post_sum += tm.eval_loss(eids, etgts, emsk)?
+  }
+  let post_loss = post_sum / Float(eval_seqs.len())
+  io.println("[train-m5-engram] grafted eval (${eval_seqs.len()} seqs): loss=${post_loss} (ppl=${post_loss.exp()}, delta_loss=${post_loss - base_loss})")
+
+  save_m5_engram_adapter(fs, tm.engram[0], out_path)?
+  io.println("[train-m5-engram] saved ${out_path} in ${clock.since(t0).millis()}ms")
+  Ok(())
+}
