@@ -441,6 +441,102 @@ fn (el: EngramLookup) advance_suffix(m5_ids: List[Int], initial_suffix: Str) -> 
   suffix
 }
 
+// Shared multi-layer Engram prep: decodes M5 tokens and runs DeepSeek BPE ONCE,
+// then queues ALL layers (e.g. L1 + L14 = 48 NVMe preads/tok) into ONE single xg_fread_run()!
+fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_suffix: Bool) -> List[M5EngramAdapter] uses ffi {
+  if ads_in.is_empty() { return ads_in }
+  var ads = ads_in
+  let t_len = m5_ids.len()
+  let el0 = ads[0].lookup
+  let init_suf = if reset_suffix { "" } else { ads[0].suffix_text }
+  for ai in 0..ads.len() { mg.xg_zero(ads[ai].b_raw) }
+
+  var suffix = init_suf
+  var queued = 0
+
+  if t_len == 1 {
+    let piece = el0.m5_tok.decode([m5_ids[0]])
+    suffix = "${suffix}${piece}"
+    if suffix.len() > 96 {
+      let bytes = suffix.bytes()
+      var cut = bytes.len() - 64
+      while cut < bytes.len() && (Int(bytes[cut]) & 0xC0) == 0x80 { cut += 1 }
+      if cut < bytes.len() { suffix = bytes[cut..bytes.len()].to_str_lossy() }
+    }
+    if !suffix.is_empty() && !suffix.ends_with("\u{FFFD}") {
+      let ds_ids = el0.ds_tok.encode(suffix)
+      if !ds_ids.is_empty() {
+        for ai in 0..ads.len() {
+          let el = ads[ai].lookup
+          if !el.has_table { continue }
+          let rows = el.hash_tail(ds_ids)
+          if rows.len() == ENGRAM_COLS {
+            for (ci, row_id) in rows.indexed() {
+              mg.xg_fread_add(ads[ai].b_raw, ci * ENGRAM_ROW_BYTES, el.layer1.bin_path, ENGRAM_DATA_OFFSET + row_id * ENGRAM_ROW_BYTES, ENGRAM_ROW_BYTES)
+              queued += 1
+            }
+          }
+        }
+      }
+    }
+  } else {
+    var sb = StrBuilder.new()
+    sb.write(init_suf)
+    var m5_ends: List[Int] = []
+    var cur_bytes = init_suf.len()
+    for t in 0..t_len {
+      let piece = el0.m5_tok.decode([m5_ids[t]])
+      sb.write(piece)
+      cur_bytes += piece.len()
+      m5_ends.push(cur_bytes)
+    }
+    let full_str = sb.freeze()
+    if full_str.len() > 96 {
+      let bytes = full_str.bytes()
+      var cut = bytes.len() - 64
+      while cut < bytes.len() && (Int(bytes[cut]) & 0xC0) == 0x80 { cut += 1 }
+      suffix = if cut < bytes.len() { bytes[cut..bytes.len()].to_str_lossy() } else { full_str }
+    } else {
+      suffix = full_str
+    }
+    if !full_str.is_empty() {
+      let ds_ids = el0.ds_tok.encode(full_str)
+      if !ds_ids.is_empty() {
+        var ds_ends: List[Int] = []
+        var ds_bytes = 0
+        for did in ds_ids {
+          ds_bytes += el0.ds_tok.decode([did]).len()
+          ds_ends.push(ds_bytes)
+        }
+        var ds_ptr = 0
+        for t in 0..t_len {
+          let target_b = m5_ends[t]
+          while ds_ptr < ds_ends.len() && ds_ends[ds_ptr] <= target_b { ds_ptr += 1 }
+          if ds_ptr == 0 { continue }
+          let ds_prefix = ds_ids[0..ds_ptr]
+          for ai in 0..ads.len() {
+            let el = ads[ai].lookup
+            if !el.has_table { continue }
+            let rows = el.hash_tail(ds_prefix)
+            if rows.len() != ENGRAM_COLS { continue }
+            for (ci, row_id) in rows.indexed() {
+              mg.xg_fread_add(ads[ai].b_raw, (t * ENGRAM_COLS + ci) * ENGRAM_ROW_BYTES, el.layer1.bin_path, ENGRAM_DATA_OFFSET + row_id * ENGRAM_ROW_BYTES, ENGRAM_ROW_BYTES)
+              queued += 1
+            }
+          }
+        }
+      }
+    }
+  }
+  if queued > 0 { let _ = mg.xg_fread_run() }
+  for ai in 0..ads.len() {
+    var ad = ads[ai]
+    ad.suffix_text = suffix
+    ads[ai] = ad
+  }
+  ads
+}
+
 // Fetch Engram rows for `m5_ids` causally from SSD via parallel pread into `ad.b_raw`.
 fn (var ad: M5EngramAdapter) prep_tokens(m5_ids: List[Int], reset_suffix: Bool) uses ffi {
   let init_suf = if reset_suffix { "" } else { ad.suffix_text }
@@ -600,6 +696,7 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
   var max_len = 256
   var rank = 512
   var use_l14 = true
+  var mask_after_inst = false
   var topk_ov = 0
   var mink_ov = 0
   var topp_ov = 0.0
@@ -623,6 +720,7 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
     if a == "--max-len" && i + 1 < args.len() { max_len = Int.parse(args[i + 1]) ?? max_len; i += 2; continue }
     if a == "--rank" && i + 1 < args.len() { rank = Int.parse(args[i + 1]) ?? rank; i += 2; continue }
     if a == "--no-l14" { use_l14 = false; i += 1; continue }
+    if a == "--mask-after-inst" { mask_after_inst = true; i += 1; continue }
     if a == "--topk" && i + 1 < args.len() { topk_ov = Int.parse(args[i + 1]) ?? topk_ov; i += 2; continue }
     if a == "--mink" && i + 1 < args.len() { mink_ov = Int.parse(args[i + 1]) ?? mink_ov; i += 2; continue }
     if a == "--topp" && i + 1 < args.len() { topp_ov = Float.parse(args[i + 1]) ?? topp_ov; i += 2; continue }
@@ -686,6 +784,9 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
     eval_seqs.push(seqs[0])
   }
 
+  let inst_end_ids = tm.engram[0].lookup.m5_tok.encode("[/INST]")
+  let inst_end_tok = if !inst_end_ids.is_empty() { inst_end_ids[inst_end_ids.len() - 1] } else { -1 }
+
   // Measure frozen baseline loss on eval set (w_v = 0, lora_b = 0 -> exact baseline!)
   var base_sum = 0.0
   for eids in eval_seqs {
@@ -697,15 +798,11 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
     }
     etgts.push(0)
     emsk.push(0.0)
-    for ai in 0..tm.engram.len() {
-      var a0 = tm.engram[ai]
-      a0.prep_tokens(eids, true)
-      tm.engram[ai] = a0
-    }
+    tm.engram = m5_engram_prep_all(tm.engram, eids, true)
     base_sum += tm.eval_loss(eids, etgts, emsk)?
   }
   let base_loss = base_sum / Float(eval_seqs.len())
-  io.println("[train-m5-engram] frozen baseline eval (${eval_seqs.len()} seqs): loss=${base_loss} (ppl=${base_loss.exp()})")
+  io.println("[train-m5-engram] frozen baseline eval (${eval_seqs.len()} seqs, mask_after_inst=${mask_after_inst}): loss=${base_loss} (ppl=${base_loss.exp()})")
 
   var ex_idx = 0
   let warmup = if steps / 10 > 3 { steps / 10 } else { 3 }
@@ -721,19 +818,21 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
     for _ in 0..accum {
       let ids = seqs[ex_idx % seqs.len()]
       ex_idx += 1
+      var inst_at = -1
+      if mask_after_inst && inst_end_tok >= 0 {
+        for j in 0..(ids.len() - 1) {
+          if ids[j] == inst_end_tok { inst_at = j }
+        }
+      }
       var tgts: List[Int] = []
       var msk: List[Float] = []
       for j in 0..(ids.len() - 1) {
         tgts.push(ids[j + 1])
-        msk.push(1.0)
+        msk.push(if inst_at >= 0 && j < inst_at { 0.0 } else { 1.0 })
       }
       tgts.push(0)
       msk.push(0.0)
-      for ai in 0..tm.engram.len() {
-        var ac = tm.engram[ai]
-        ac.prep_tokens(ids, true)
-        tm.engram[ai] = ac
-      }
+      tm.engram = m5_engram_prep_all(tm.engram, ids, true)
       let lv = tm.backward_sft(ids, tgts, msk, 1.0 / Float(accum))?
       loss_acc += lv
     }
@@ -765,11 +864,7 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
     }
     etgts.push(0)
     emsk.push(0.0)
-    for ai in 0..tm.engram.len() {
-      var a1 = tm.engram[ai]
-      a1.prep_tokens(eids, true)
-      tm.engram[ai] = a1
-    }
+    tm.engram = m5_engram_prep_all(tm.engram, eids, true)
     post_sum += tm.eval_loss(eids, etgts, emsk)?
   }
   let post_loss = post_sum / Float(eval_seqs.len())

@@ -1,12 +1,14 @@
 // chat.serve's Engine over mistral5.xo (Mistral 5 Nano / NemoChonk-Nano-95B):
-// one conversation with full GDP conv/SSM state save/restore for multi-turn
-// prefix caching, Tekken tokenization, Mistral v15 chat/tool format, load-time
-// spine LoRA folding (`--lora`), and 2-tier SuffixIndex + 3-token native MTP
-// speculative decoding (`--mtp`, `--mtp-shortlist`).
+// multi-slot KV + DSA indexer K + 32-layer GDP conv/SSM + MTP prefix snapshot
+// pool (default 4 kept conversations, compact 0..pos snapshots), Tekken
+// tokenization, Mistral v15 chat/tool format, load-time spine LoRA folding
+// (`--lora`), and 3-tier SuffixIndex + DFlash 2 + 3-token native MTP
+// speculative decoding (`--dflash2`, `--mtp`, `--mtp-shortlist`).
 
 use c "xometal.h" link "libxometal.dylib" as mg
 
 const M5_BACK = 8
+const M5_GEN_MARK_STRIDE = 256
 
 struct M5StateCopy {
   q_st: List[Int]
@@ -15,15 +17,38 @@ struct M5StateCopy {
   ssm: List[Int]
 }
 
+struct M5Slot {
+  held: List[Int]
+  has_snap: Bool
+  snap_len: Int
+  snap_bytes: Int
+  gdp: M5StateCopy
+  mark: Int
+  has_mark_gdp: Bool
+  mark_gdp: M5StateCopy
+  dsa_k: List[Int]
+  dsa_v: List[Int]
+  dsa_ik: List[Int]
+  mtp_k: Int
+  mtp_v: Int
+  mtp_hlast: Int
+}
+
 struct M5Run {
   m: M5
+  active_slot: Int
+  next_slot_id: Int
+  slots: Map[Int, M5Slot]
+  snap_bytes: Int
   held: List[Int]
-  taken: Bool
   mark: Int
   saved: M5StateCopy
   pend_pos: Int
   pend_in: List[Int]
   pend_out: List[Int]
+  pend_snap: Int
+  pend_feed_toks: List[Int]
+  pend_feed_pos: Int
 }
 
 struct M5Lm {
@@ -38,6 +63,66 @@ fn (var r: M5Run) clear_pend() {
   r.pend_pos = -1
   r.pend_in = []
   r.pend_out = []
+}
+
+fn (var r: M5Run) flush_deferred() {
+  if r.pend_snap > 0 {
+    r.m.restore_vsnap(r.pend_snap)
+    r.pend_snap = 0
+  }
+  if !r.pend_feed_toks.is_empty() && !r.m.mtp.is_empty() {
+    let _f = r.m.mtp[0].feed_true(r.m, r.pend_feed_toks, r.m.b_hraw, r.pend_feed_pos)
+    r.pend_feed_toks = []
+  }
+}
+
+fn m5_empty_state_copy() -> M5StateCopy {
+  M5StateCopy{q_st: [], k_st: [], v_st: [], ssm: []}
+}
+
+fn m5_empty_slot(held: List[Int]) -> M5Slot {
+  M5Slot{
+    held: held,
+    has_snap: false,
+    snap_len: 0,
+    snap_bytes: 0,
+    gdp: m5_empty_state_copy(),
+    mark: -1,
+    has_mark_gdp: false,
+    mark_gdp: m5_empty_state_copy(),
+    dsa_k: [],
+    dsa_v: [],
+    dsa_ik: [],
+    mtp_k: 0,
+    mtp_v: 0,
+    mtp_hlast: 0,
+  }
+}
+
+fn m5_free_list(hs: List[Int]) {
+  for h in hs {
+    if h != 0 { mg.xg_free(h) }
+  }
+}
+
+fn m5_slot_free(sl: M5Slot) {
+  if !sl.has_snap { return }
+  m5_free_list(sl.gdp.q_st)
+  m5_free_list(sl.gdp.k_st)
+  m5_free_list(sl.gdp.v_st)
+  m5_free_list(sl.gdp.ssm)
+  if sl.has_mark_gdp {
+    m5_free_list(sl.mark_gdp.q_st)
+    m5_free_list(sl.mark_gdp.k_st)
+    m5_free_list(sl.mark_gdp.v_st)
+    m5_free_list(sl.mark_gdp.ssm)
+  }
+  m5_free_list(sl.dsa_k)
+  m5_free_list(sl.dsa_v)
+  m5_free_list(sl.dsa_ik)
+  if sl.mtp_k != 0 { mg.xg_free(sl.mtp_k) }
+  if sl.mtp_v != 0 { mg.xg_free(sl.mtp_v) }
+  if sl.mtp_hlast != 0 { mg.xg_free(sl.mtp_hlast) }
 }
 
 fn m5_alloc_state_copy(m: M5) -> M5StateCopy ! Str {
@@ -84,8 +169,242 @@ fn m5_copy_states(m: M5, sc: M5StateCopy, save: Bool) {
   }
 }
 
+fn m5_copy_state_copy(m: M5, dst: M5StateCopy, src: M5StateCopy) {
+  let q_bytes = (m.lin_conv_k - 1) * m.lin_h * m.lin_kd * 4
+  let k_bytes = (m.lin_conv_k - 1) * m.lin_h * m.lin_nh * m.lin_kd * 4
+  let v_bytes = (m.lin_conv_k - 1) * m.lin_h * m.lin_nh * m.lin_vd * 4
+  let s_bytes = m.lin_h * m.lin_vd * m.lin_kd * 4
+  for (i, ly) in m.layers.indexed() {
+    if ly.is_linear {
+      mg.xg_copy(dst.q_st[i], src.q_st[i], q_bytes)
+      mg.xg_copy(dst.k_st[i], src.k_st[i], k_bytes)
+      mg.xg_copy(dst.v_st[i], src.v_st[i], v_bytes)
+      mg.xg_copy(dst.ssm[i], src.ssm[i], s_bytes)
+    }
+  }
+}
+
+// Compute compact snapshot byte size for `n_pos` tokens (used for telemetry & tests).
+pub fn m5_snapshot_bytes(
+  n_lin: Int,
+  n_dsa: Int,
+  lin_conv_st: Int,
+  lin_h: Int,
+  lin_kd: Int,
+  lin_vd: Int,
+  lin_nh: Int,
+  n_kv: Int,
+  head_dim: Int,
+  idx_head_dim: Int,
+  has_mtp: Bool,
+  hidden: Int,
+  n_pos: Int,
+) -> Int {
+  let gdp_per = (lin_conv_st * lin_h * lin_kd + lin_conv_st * lin_h * lin_nh * lin_kd + lin_conv_st * lin_h * lin_nh * lin_vd + lin_h * lin_vd * lin_kd) * 4
+  let dsa_per = n_pos * (n_kv * head_dim * 2 * 2 + idx_head_dim * 2)
+  let mtp_b = if has_mtp { n_pos * n_kv * head_dim * 2 * 2 + hidden * 4 } else { 0 }
+  n_lin * gdp_per + n_dsa * dsa_per + mtp_b
+}
+
+// Snapshot the currently active M5 GPU state (0..held.len()) and optional mark
+// checkpoint GDP state into a compact M5Slot.
+fn m5_capture_slot(m: M5, held: List[Int], mark: Int, saved: M5StateCopy) -> M5Slot ! Str {
+  let n_pos = held.len()
+  let gdp = m5_alloc_state_copy(m)?
+  m5_copy_states(m, gdp, true)
+
+  var has_mark_gdp = false
+  var slot_mark = -1
+  var mark_gdp = m5_empty_state_copy()
+  if mark >= 0 && mark <= n_pos && saved.ssm.len() == m.layers.len() {
+    mark_gdp = m5_alloc_state_copy(m)?
+    m5_copy_state_copy(m, mark_gdp, saved)
+    has_mark_gdp = true
+    slot_mark = mark
+  }
+
+  let kv_bytes = n_pos * m.n_kv * m.head_dim * 2
+  let ik_bytes = n_pos * m.idx_head_dim * 2
+  var dk: List[Int] = []
+  var dv: List[Int] = []
+  var dik: List[Int] = []
+  var total = 0
+  let gdp_per = ((m.lin_conv_k - 1) * m.lin_h * m.lin_kd + (m.lin_conv_k - 1) * m.lin_h * m.lin_nh * m.lin_kd + (m.lin_conv_k - 1) * m.lin_h * m.lin_nh * m.lin_vd + m.lin_h * m.lin_vd * m.lin_kd) * 4
+
+  for ly in m.layers {
+    if ly.is_linear {
+      dk.push(0); dv.push(0); dik.push(0)
+      total += gdp_per
+      if has_mark_gdp { total += gdp_per }
+    } else if n_pos > 0 {
+      let kb = m5_alloc_b(kv_bytes)?
+      let vb = m5_alloc_b(kv_bytes)?
+      mg.xg_copy(kb, ly.k16, kv_bytes)
+      mg.xg_copy(vb, ly.v16, kv_bytes)
+      var ikb = 0
+      if ly.has_indexer && ly.ik16 != 0 && ik_bytes > 0 {
+        ikb = m5_alloc_b(ik_bytes)?
+        mg.xg_copy(ikb, ly.ik16, ik_bytes)
+        total += ik_bytes
+      }
+      dk.push(kb); dv.push(vb); dik.push(ikb)
+      total += kv_bytes * 2
+    } else {
+      dk.push(0); dv.push(0); dik.push(0)
+    }
+  }
+
+  var mtp_k = 0
+  var mtp_v = 0
+  var mtp_hl = 0
+  if !m.mtp.is_empty() {
+    let mtp = m.mtp[0]
+    if n_pos > 0 && kv_bytes > 0 {
+      mtp_k = m5_alloc_b(kv_bytes)?
+      mtp_v = m5_alloc_b(kv_bytes)?
+      mg.xg_copy(mtp_k, mtp.k16, kv_bytes)
+      mg.xg_copy(mtp_v, mtp.v16, kv_bytes)
+      total += kv_bytes * 2
+    }
+    let hl_bytes = m.hidden * 4
+    mtp_hl = m5_alloc_b(hl_bytes)?
+    mg.xg_copy(mtp_hl, m.b_hlast, hl_bytes)
+    total += hl_bytes
+  }
+
+  Ok(M5Slot{
+    held: held,
+    has_snap: true,
+    snap_len: n_pos,
+    snap_bytes: total,
+    gdp: gdp,
+    mark: slot_mark,
+    has_mark_gdp: has_mark_gdp,
+    mark_gdp: mark_gdp,
+    dsa_k: dk,
+    dsa_v: dv,
+    dsa_ik: dik,
+    mtp_k: mtp_k,
+    mtp_v: mtp_v,
+    mtp_hlast: mtp_hl,
+  })
+}
+
+fn m5_restore_slot(var m: M5, sl: M5Slot) {
+  if !sl.has_snap {
+    m.reset()
+    return
+  }
+  m5_copy_states(m, sl.gdp, false)
+  let n_pos = sl.snap_len
+  let kv_bytes = n_pos * m.n_kv * m.head_dim * 2
+  let ik_bytes = n_pos * m.idx_head_dim * 2
+  for (i, ly) in m.layers.indexed() {
+    if !ly.is_linear && n_pos > 0 {
+      if sl.dsa_k[i] != 0 { mg.xg_copy(ly.k16, sl.dsa_k[i], kv_bytes) }
+      if sl.dsa_v[i] != 0 { mg.xg_copy(ly.v16, sl.dsa_v[i], kv_bytes) }
+      if ly.has_indexer && ly.ik16 != 0 && sl.dsa_ik[i] != 0 {
+        mg.xg_copy(ly.ik16, sl.dsa_ik[i], ik_bytes)
+      }
+    }
+  }
+  if !m.mtp.is_empty() {
+    var mtp = m.mtp[0]
+    if n_pos > 0 && sl.mtp_k != 0 { mg.xg_copy(mtp.k16, sl.mtp_k, kv_bytes) }
+    if n_pos > 0 && sl.mtp_v != 0 { mg.xg_copy(mtp.v16, sl.mtp_v, kv_bytes) }
+    if sl.mtp_hlast != 0 { mg.xg_copy(m.b_hlast, sl.mtp_hlast, m.hidden * 4) }
+    mtp.reset_shortlist()
+    mtp.note_all(sl.held)
+    m.mtp[0] = mtp
+  }
+  if !m.dflash2.is_empty() {
+    var df2 = m.dflash2[0]
+    df2.reset()
+    df2.note_tokens(sl.held)
+    df2.min_pos = sl.held.len()
+    m.dflash2[0] = df2
+  }
+}
+
+fn (var r: M5Run) save_active_slot() -> Bool {
+  if r.active_slot < 0 { return true }
+  match r.slots.get(r.active_slot) {
+    Some(old) => {
+      if old.has_snap {
+        r.snap_bytes -= old.snap_bytes
+        m5_slot_free(old)
+      }
+    }
+    None => {}
+  }
+  r.flush_deferred()
+  match m5_capture_slot(r.m, r.held, r.mark, r.saved) {
+    Ok(sl) => {
+      r.snap_bytes += sl.snap_bytes
+      r.slots.put(r.active_slot, sl)
+      true
+    }
+    Err(_) => false
+  }
+}
+
+fn (var r: M5Run) activate_slot(sid: Int) -> Bool {
+  if r.active_slot == sid { return true }
+  if !r.save_active_slot() { return false }
+  match r.slots.get(sid) {
+    Some(sl) => {
+      m5_restore_slot(r.m, sl)
+      let held_copy = sl.held
+      var restored_mark = -1
+      if sl.has_mark_gdp && sl.mark >= 0 && sl.mark <= held_copy.len() {
+        m5_copy_state_copy(r.m, r.saved, sl.mark_gdp)
+        restored_mark = sl.mark
+      }
+      if sl.has_snap {
+        r.snap_bytes -= sl.snap_bytes
+        m5_slot_free(sl)
+      }
+      r.slots.put(sid, m5_empty_slot(held_copy))
+      r.active_slot = sid
+      r.held = held_copy
+      r.mark = restored_mark
+      r.clear_pend()
+      true
+    }
+    None => false
+  }
+}
+
+fn (var r: M5Run) new_slot() -> Int {
+  if !r.save_active_slot() { return -1 }
+  let sid = r.next_slot_id
+  r.next_slot_id += 1
+  r.active_slot = sid
+  r.held = []
+  r.mark = -1
+  r.clear_pend()
+  r.m.reset()
+  if !r.m.mtp.is_empty() {
+    var mtp = r.m.mtp[0]
+    mtp.reset_shortlist()
+    r.m.mtp[0] = mtp
+  }
+  if !r.m.dflash2.is_empty() {
+    var df2 = r.m.dflash2[0]
+    df2.reset()
+    r.m.dflash2[0] = df2
+  }
+  for ai in 0..r.m.engram.len() {
+    var eg = r.m.engram[ai]
+    eg.reset()
+    r.m.engram[ai] = eg
+  }
+  r.slots.put(sid, m5_empty_slot([]))
+  sid
+}
+
 fn load_m5lm(os: Os, dir: Str) -> M5Lm ! Str {
-  load_m5lm_opts(os, dir, "", -1, "", 0.0, "")
+  load_m5lm_opts(os, dir, "", -1, "", 0.0, "", -1)
 }
 
 fn load_m5lm_opts(
@@ -96,8 +415,10 @@ fn load_m5lm_opts(
   lora_flag: Str,
   lora_scale_flag: Float,
   dflash2_flag: Str = "",
+  ctx_flag: Int = -1,
 ) -> M5Lm ! Str {
-  let mp = Int.parse(os.env.get("XO_M5_POS") ?? "") ?? 16384
+  let env_ctx = Int.parse(os.env.get("XO_M5_CTX") ?? "") ?? (Int.parse(os.env.get("XO_M5_POS") ?? "") ?? 65536)
+  let mp = if ctx_flag > 0 { ctx_flag } else { env_ctx }
   var m = load_m5(os.fs, dir, if mp < 64 { 64 } else { mp })?
   match os.env.get("XO_M5_DSA_TOPK") {
     Some(sv) => {
@@ -107,6 +428,40 @@ fn load_m5lm_opts(
       }
     }
     None => {}
+  }
+  match os.env.get("XO_M5_TOPK") {
+    Some(sv) => {
+      match Int.parse(sv) {
+        Some(tk) => {
+          if tk >= 1 && tk <= m.top_k {
+            m.top_k = tk
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  match os.env.get("XO_M5_MINK") {
+    Some(sv) => {
+      match Int.parse(sv) {
+        Some(mk) => { m.min_k = mk }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  match os.env.get("XO_M5_TOPP") {
+    Some(sv) => {
+      match Float.parse(sv) {
+        Some(tp) => { m.router_top_p = tp }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  if m.top_k < 10 || m.router_top_p > 0.0 {
+    os.stdio.println("mistral5: adaptive MoE routing top_k=${m.top_k}, min_k=${m.min_k}, top_p=${m.router_top_p}")
   }
   let saved = m5_alloc_state_copy(m)?
 
@@ -184,8 +539,10 @@ fn load_m5lm_opts(
   let cap = m.max_pos
   Ok(M5Lm{
     cell: Mutex.new(M5Run{
-      m: m, held: [], taken: false, mark: -1, saved: saved,
+      m: m, active_slot: -1, next_slot_id: 1, slots: {}, snap_bytes: 0,
+      held: [], mark: -1, saved: saved,
       pend_pos: -1, pend_in: [], pend_out: [],
+      pend_snap: 0, pend_feed_toks: [], pend_feed_pos: 0,
     }),
     eos: [2],
     cap: cap,
@@ -194,11 +551,22 @@ fn load_m5lm_opts(
   })
 }
 
-fn (var r: M5Run) reconcile(want_len: Int) -> Bool {
-  if want_len < 0 || want_len > r.held.len() { return false }
+fn (var r: M5Run) maybe_mark_gen(pos: Int) {
+  if r.mark < 0 || pos - r.mark >= M5_GEN_MARK_STRIDE {
+    r.flush_deferred()
+    m5_copy_states(r.m, r.saved, true)
+    r.mark = pos
+  }
+}
+
+// Plan a rollback to `want_len`: restores `r.saved` if `r.mark` covers it, else
+// resets the model to 0. Returns `(ok, from_pos, replay_tokens)`.
+fn (var r: M5Run) reconcile_plan(want_len: Int) -> (Bool, Int, Int) {
+  if want_len < 0 || want_len > r.held.len() { return (false, -1, 0) }
   r.clear_pend()
-  if want_len == r.held.len() { return true }
-  let keep = r.held[0..want_len]
+  if want_len == r.held.len() { return (true, want_len, 0) }
+  r.pend_snap = 0
+  r.pend_feed_toks = []
   var from = 0
   if r.mark >= 0 && r.mark <= want_len {
     m5_copy_states(r.m, r.saved, false)
@@ -207,8 +575,16 @@ fn (var r: M5Run) reconcile(want_len: Int) -> Bool {
     r.m.reset()
     r.mark = -1
   }
+  (true, from, want_len - from)
+}
+
+fn (var r: M5Run) reconcile(want_len: Int) -> Bool {
+  let (ok, from, replay) = r.reconcile_plan(want_len)
+  if !ok { return false }
+  if want_len == r.held.len() { return true }
+  let keep = r.held[0..want_len]
   var good = true
-  if from < want_len {
+  if replay > 0 {
     if !r.m.mtp.is_empty() {
       good = r.m.prefill_with_mtp(keep[from..want_len], from) >= 0
     } else {
@@ -223,24 +599,14 @@ fn (var r: M5Run) reconcile(want_len: Int) -> Bool {
 
 fn (n: M5Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
   let start = cache.len
-  let tok = n.cell.with(fn(var r) {
+  let (tok, sid) = n.cell.with(fn(var r) {
+    var slot_id = -1
     if cache.keys.is_empty() {
-      if r.taken { return -1 }
-      r.taken = true
-      r.held = []
-      r.mark = -1
-      r.clear_pend()
-      r.m.reset()
-      if !r.m.mtp.is_empty() {
-        var mtp = r.m.mtp[0]
-        mtp.reset_shortlist()
-        r.m.mtp[0] = mtp
-      }
-      if !r.m.dflash2.is_empty() {
-        var df2 = r.m.dflash2[0]
-        df2.reset()
-        r.m.dflash2[0] = df2
-      }
+      slot_id = r.new_slot()
+      if slot_id < 0 { return (-1, -1) }
+    } else {
+      slot_id = cache.keys[0]
+      if !r.activate_slot(slot_id) { return (-1, -1) }
     }
     if reply && ids.len() == 1 {
       let idx = start - r.pend_pos
@@ -249,13 +615,14 @@ fn (n: M5Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
         if idx + 1 >= r.pend_out.len() {
           r.clear_pend()
         }
-        return out_t
+        return (out_t, slot_id)
       }
     }
     if start != r.held.len() {
-      if !r.reconcile(start) { return -1 }
+      if !r.reconcile(start) { return (-1, slot_id) }
     } else {
       r.clear_pend()
+      r.flush_deferred()
     }
     var t = -1
     if !reply {
@@ -291,6 +658,7 @@ fn (n: M5Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
       }
     } else {
       for (i, id) in ids.indexed() {
+        r.maybe_mark_gen(start + i)
         if !r.m.mtp.is_empty() && start + i > 0 {
           let _f = r.m.mtp[0].feed_true(r.m, [id], r.m.b_hlast, start + i - 1)
         }
@@ -306,12 +674,12 @@ fn (n: M5Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
     if t >= 0 {
       for id in ids { r.held.push(id) }
     }
-    t
+    (t, slot_id)
   })
-  if tok < 0 {
+  if tok < 0 || sid < 0 {
     return (-1, cache)
   }
-  (tok, Cache{keys: [0], values: [], len: start + ids.len()})
+  (tok, Cache{keys: [sid], values: [], len: start + ids.len()})
 }
 
 fn (n: M5Lm) read(ids: List[Int], cache: Cache) -> (Int, Cache) {
@@ -342,13 +710,14 @@ fn (n: M5Lm) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cac
   (out_t, out_c)
 }
 
-// 2-tier speculative decode:
-//   0. Buffered MTP hit (`pend_in`/`pend_out`): 0 ms!
+// 3-tier lossless speculative decode:
+//   0. Buffered verified hit (`pend_in`/`pend_out`): 0 ms!
 //   1. Tier 1 (SuffixIndex n-gram match with >= 2 guesses, i.e. toks.len() >= 3):
 //      verify up to M5_VSPEC=8 tokens in one command buffer with zero-replay rollback.
-//   2. Tier 2 (Native 3-token MTP when attached and < 2 n-gram guesses):
-//      draft 1..3 tokens on GPU in 1 command buffer, verify with zero-replay rollback,
-//      and buffer accepted tokens in `pend_in`/`pend_out`.
+//   2. Tier 2 (DFlash 2 block-diffusion drafter when attached):
+//      draft up to 7 tokens in 1 command buffer, verify with zero-replay rollback.
+//   3. Tier 3 (Native 3-token MTP fallback when attached):
+//      draft 1..3 tokens on GPU in 1 command buffer, verify with zero-replay rollback.
 fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
   if toks.is_empty() { return ([], cache) }
   if cache.keys.is_empty() {
@@ -356,8 +725,13 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
     return if t < 0 { ([], cache) } else { ([t], c) }
   }
   let start = cache.len
+  let sid = cache.keys[0]
   let out = n.cell.with(fn(var r) {
-    // 0. Fast path: consume previously verified MTP buffer
+    if !r.activate_slot(sid) {
+      let empty: List[Int] = []
+      return empty
+    }
+    // 0. Fast path: consume previously verified buffer
     let idx = start - r.pend_pos
     if r.pend_pos >= 0 && idx >= 0 && idx < r.pend_out.len() && r.pend_in[idx] == toks[0] {
       var res: List[Int] = [r.pend_out[idx]]
@@ -385,7 +759,9 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
         }
       } else {
         r.clear_pend()
+        r.flush_deferred()
       }
+      r.maybe_mark_gen(start)
       if mtp_on {
         let _f0 = r.m.mtp[0].feed_true(r.m, [toks[0]], r.m.b_hlast, start - 1)
       }
@@ -425,7 +801,9 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
         }
       } else {
         r.clear_pend()
+        r.flush_deferred()
       }
+      r.maybe_mark_gen(start)
       var dk = r.m.dflash2[0].block_size - 1
       if dk > M5_VSPEC - 1 { dk = M5_VSPEC - 1 }
       if dk > rem - 1 { dk = rem - 1 }
@@ -468,7 +846,7 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
       }
     }
 
-    // 3. Tier 3: Native 3-token MTP fallback when attached
+    // 3. Tier 3: Native MTP with fused restore_vsnap + feed_true + draft_k (2 GPU syncs/round)
     if mtp_on && rem >= 2 && start > 0 {
       if start != r.held.len() {
         if !r.reconcile(start) {
@@ -478,27 +856,35 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
       } else {
         r.clear_pend()
       }
+      r.maybe_mark_gen(start)
       var dk = n.mtp_k
       if dk > rem - 1 { dk = rem - 1 }
       var mtp = r.m.mtp[0]
-      let drafts = mtp.draft_k(r.m, toks[0], r.m.b_hlast, start - 1, dk)
+      let drafts = mtp.feed_restore_and_draft_k(
+        r.m, r.pend_snap, r.pend_feed_toks, r.m.b_hraw, r.pend_feed_pos,
+        toks[0], r.m.b_hlast, start - 1, dk,
+      )
       r.m.mtp[0] = mtp
+      r.pend_snap = 0
+      r.pend_feed_toks = []
       if !drafts.is_empty() {
         var batch: List[Int] = [toks[0]]
         for dtok in drafts { batch.push(dtok) }
-        let acc = r.m.verify_accept(batch, start)
+        let (acc, defer_snap) = r.m.verify_accept_deferred(batch, start)
         if acc.is_empty() {
           let empty: List[Int] = []
           return empty
         }
         let kept = acc.len()
+        r.pend_snap = defer_snap
         var mtp2 = r.m.mtp[0]
         mtp2.draft_proposed += drafts.len()
         mtp2.draft_accepted += (kept - 1)
         mtp2.note_all(acc)
         r.m.mtp[0] = mtp2
         if kept > 1 {
-          let _f1 = r.m.mtp[0].feed_true(r.m, acc[0..(kept - 1)], r.m.b_hraw, start)
+          r.pend_feed_toks = acc[0..(kept - 1)]
+          r.pend_feed_pos = start
           r.pend_pos = start
           r.pend_in = batch[0..kept]
           r.pend_out = acc
@@ -508,7 +894,7 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
       }
     }
 
-    // 3. Fallback: single-token step (or 2-token verify when no MTP)
+    // 4. Fallback: single-token step (or 2-token verify when no MTP/DFlash2)
     if toks.len() == 2 && rem >= 2 && start > 0 {
       if start != r.held.len() {
         if !r.reconcile(start) {
@@ -517,7 +903,9 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
         }
       } else {
         r.clear_pend()
+        r.flush_deferred()
       }
+      r.maybe_mark_gen(start)
       let batch = toks[0..2]
       let acc = r.m.verify_accept(batch, start)
       if acc.is_empty() {
@@ -532,7 +920,7 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
     empty
   })
   if !out.is_empty() {
-    return (out, Cache{keys: [0], values: [], len: start + out.len()})
+    return (out, Cache{keys: [sid], values: [], len: start + out.len()})
   }
   let (t, c) = n.step([toks[0]], cache)
   if t < 0 { ([], cache) } else { ([t], c) }
@@ -570,29 +958,69 @@ fn (n: M5Lm) sample_last(opts: SampleOpts) -> Int {
 }
 
 fn (n: M5Lm) truncate(cache: Cache, k: Int) -> Cache {
+  if cache.keys.is_empty() { return Cache{keys: [], values: [], len: 0} }
+  let sid = cache.keys[0]
   let ok = n.cell.with(fn(var r) {
+    if !r.activate_slot(sid) { return false }
     r.reconcile(k)
   })
   if !ok { return Cache{keys: [], values: [], len: 0} }
-  Cache{keys: [0], values: [], len: k}
+  Cache{keys: [sid], values: [], len: k}
 }
 
 fn (n: M5Lm) fork(cache: Cache, k: Int) -> Cache {
-  Cache{keys: [], values: [], len: 0}
+  if cache.keys.is_empty() || k <= 0 { return Cache{keys: [], values: [], len: 0} }
+  let src_sid = cache.keys[0]
+  let new_sid = n.cell.with(fn(var r) {
+    if !r.activate_slot(src_sid) { return -1 }
+    if k != r.held.len() { return -1 }
+    // Snapshot src_sid so it remains intact, and keep the live GPU state under new_sid!
+    if !r.save_active_slot() { return -1 }
+    let sid2 = r.next_slot_id
+    r.next_slot_id += 1
+    r.active_slot = sid2
+    r.slots.put(sid2, m5_empty_slot(r.held))
+    sid2
+  })
+  if new_sid < 0 { return Cache{keys: [], values: [], len: 0} }
+  Cache{keys: [new_sid], values: [], len: k}
 }
 
-fn (n: M5Lm) mark(cache: Cache) {}
+fn (n: M5Lm) mark(cache: Cache) {
+  if cache.keys.is_empty() { return }
+  let sid = cache.keys[0]
+  n.cell.with(fn(var r) {
+    if r.active_slot == sid && cache.len == r.held.len() {
+      m5_copy_states(r.m, r.saved, true)
+      r.mark = cache.len
+    }
+  })
+}
 
 fn (n: M5Lm) resume(ids: List[Int], marks: List[Int], cache: Cache) -> (Cache, Int) {
   (Cache{keys: [], values: [], len: 0}, 0)
 }
 
 fn (n: M5Lm) free(cache: Cache) {
+  if cache.keys.is_empty() { return }
+  let sid = cache.keys[0]
   n.cell.with(fn(var r) {
-    r.taken = false
-    r.held = []
-    r.mark = -1
-    r.clear_pend()
+    match r.slots.get(sid) {
+      Some(sl) => {
+        if sl.has_snap {
+          r.snap_bytes -= sl.snap_bytes
+          m5_slot_free(sl)
+        }
+        r.slots.remove(sid)
+      }
+      None => {}
+    }
+    if r.active_slot == sid {
+      r.active_slot = -1
+      r.held = []
+      r.mark = -1
+      r.clear_pend()
+    }
   })
 }
 
@@ -601,7 +1029,7 @@ fn (n: M5Lm) is_gemma() -> Bool { false }
 fn (n: M5Lm) last_error() -> Str { mg.xg_last_error() }
 fn (n: M5Lm) stats() -> Str {
   n.cell.with(fn(r) {
-    var s = "mistral5: ${r.m.runs} runs, ${r.m.gpu_us / 1000} ms gpu"
+    var s = "mistral5: ${r.m.runs} runs, ${r.m.gpu_us / 1000} ms gpu, slots=${r.slots.len()}, snap_mb=${r.snap_bytes / 1048576}"
     if !r.m.dflash2.is_empty() {
       let df2 = r.m.dflash2[0]
       s += ", dflash2 ${df2.draft_accepted}/${df2.draft_proposed} (${df2.draft_rounds} rounds)"

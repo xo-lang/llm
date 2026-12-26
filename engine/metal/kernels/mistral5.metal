@@ -122,25 +122,127 @@ kernel void m5_lin8_f16(device const uchar *w [[buffer(0)]], device const half *
   uint row = gt.y * 4u + sg;
   if (row >= N) return;
   uint ngrp = K >> 6;
-  const device uchar4 *wr4 = (const device uchar4 *)(w + ulong(row) * K);
+  const device uint4 *w16 = (const device uint4 *)(w + ulong(row) * K);
   const device float4 *x4 = (const device float4 *)x;
   const device half *sr = s + ulong(row) * ngrp;
   const device half *br = b + ulong(row) * ngrp;
-  uint half_sg = li >> 4;    // 0 or 1 -> handles group g or g+1
-  uint lane16 = li & 15u;    // 0..15 -> 4 elements each = 64 elements/group
+  uint g_sub8 = li >> 2;
+  uint l4 = li & 3u;
   float acc = 0.0f;
-  for (uint g = half_sg; g < ngrp; g += 2u) {
-    uint idx4 = (g << 4) + lane16;
-    uchar4 q = wr4[idx4];
-    float4 xv = x4[idx4];
-    float sc = float(sr[g]);
-    float bi = float(br[g]);
-    float dq = float(q.x) * xv.x + float(q.y) * xv.y + float(q.z) * xv.z + float(q.w) * xv.w;
-    float sx = xv.x + xv.y + xv.z + xv.w;
+  for (uint g = g_sub8; g < ngrp; g += 8u) {
+    uint4 qw = w16[(g << 2) + l4];
+    float sc = float(sr[g]), bi = float(br[g]);
+    uint base4 = (g << 4) + (l4 << 2);
+    uchar4 b0 = as_type<uchar4>(qw.x), b1 = as_type<uchar4>(qw.y),
+           b2 = as_type<uchar4>(qw.z), b3 = as_type<uchar4>(qw.w);
+    float4 xv0 = x4[base4], xv1 = x4[base4 + 1u], xv2 = x4[base4 + 2u], xv3 = x4[base4 + 3u];
+    float dq = dot(float4(b0), xv0) + dot(float4(b1), xv1) + dot(float4(b2), xv2) + dot(float4(b3), xv3);
+    float4 sx4 = xv0 + xv1 + xv2 + xv3;
+    float sx = sx4.x + sx4.y + sx4.z + sx4.w;
     acc += dq * sc + sx * bi;
   }
   acc = simd_sum(acc);
   if (li == 0u) out[row] = acc;
+}
+
+// Fused Q/K/V/Gate 8-bit affine matmul for linear-attention layers at n_tok = 4 or 5 (MTP verify).
+// Eliminates 96 kernel dispatches per verify round across 32 GDP linear layers!
+// p: K, q_dim, k_dim, v_dim, o_dim, n_tok
+kernel void m5_qkvg_f16_b(device const float *x [[buffer(0)]],
+                          device const uchar *wq [[buffer(1)]], device const half *sq [[buffer(2)]], device const half *bq [[buffer(3)]],
+                          device const uchar *wk [[buffer(4)]], device const half *sk [[buffer(5)]], device const half *bk [[buffer(6)]],
+                          device const uchar *wv [[buffer(7)]], device const half *sv [[buffer(8)]], device const half *bv [[buffer(9)]],
+                          device const uchar *wg [[buffer(10)]], device const half *sg_ [[buffer(11)]], device const half *bg [[buffer(12)]],
+                          device float *oq [[buffer(13)]], device float *ok [[buffer(14)]],
+                          device float *ov [[buffer(15)]], device float *og [[buffer(16)]],
+                          constant uint *p [[buffer(30)]],
+                          uint2 gt [[thread_position_in_grid]],
+                          uint sg [[simdgroup_index_in_threadgroup]],
+                          uint li [[thread_index_in_simdgroup]]) {
+  uint K = p[0], qd = p[1], kd = p[2], vd = p[3], od = p[4], n_tok = p[5];
+  uint tot = qd + kd + vd + od;
+  uint gr = gt.y * 4u + sg;
+  if (gr >= tot) return;
+  const device uchar *w; const device half *s; const device half *b; device float *out;
+  uint row, N;
+  if (gr < qd) { w = wq; s = sq; b = bq; out = oq; row = gr; N = qd; }
+  else if (gr < qd + kd) { w = wk; s = sk; b = bk; out = ok; row = gr - qd; N = kd; }
+  else if (gr < qd + kd + vd) { w = wv; s = sv; b = bv; out = ov; row = gr - qd - kd; N = vd; }
+  else { w = wg; s = sg_; b = bg; out = og; row = gr - qd - kd - vd; N = od; }
+
+  uint ngrp = K >> 6;
+  uint k4 = K >> 2;
+  const device uint4 *w16 = (const device uint4 *)(w + ulong(row) * K);
+  const device half *sr = s + ulong(row) * ngrp;
+  const device half *br = b + ulong(row) * ngrp;
+  const device float4 *x4 = (const device float4 *)x;
+  uint g_sub8 = li >> 2;
+  uint l4 = li & 3u;
+
+  if (n_tok == 6u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint4 qw = w16[(g << 2) + l4];
+      float sc = float(sr[g]), bi = float(br[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      float4 wf0 = float4(as_type<uchar4>(qw.x)) * sc + bi;
+      float4 wf1 = float4(as_type<uchar4>(qw.y)) * sc + bi;
+      float4 wf2 = float4(as_type<uchar4>(qw.z)) * sc + bi;
+      float4 wf3 = float4(as_type<uchar4>(qw.w)) * sc + bi;
+      a0 += dot(wf0, x4[base4]) + dot(wf1, x4[base4 + 1u]) + dot(wf2, x4[base4 + 2u]) + dot(wf3, x4[base4 + 3u]);
+      a1 += dot(wf0, x4[k4 + base4]) + dot(wf1, x4[k4 + base4 + 1u]) + dot(wf2, x4[k4 + base4 + 2u]) + dot(wf3, x4[k4 + base4 + 3u]);
+      a2 += dot(wf0, x4[2ul * k4 + base4]) + dot(wf1, x4[2ul * k4 + base4 + 1u]) + dot(wf2, x4[2ul * k4 + base4 + 2u]) + dot(wf3, x4[2ul * k4 + base4 + 3u]);
+      a3 += dot(wf0, x4[3ul * k4 + base4]) + dot(wf1, x4[3ul * k4 + base4 + 1u]) + dot(wf2, x4[3ul * k4 + base4 + 2u]) + dot(wf3, x4[3ul * k4 + base4 + 3u]);
+      a4 += dot(wf0, x4[4ul * k4 + base4]) + dot(wf1, x4[4ul * k4 + base4 + 1u]) + dot(wf2, x4[4ul * k4 + base4 + 2u]) + dot(wf3, x4[4ul * k4 + base4 + 3u]);
+      a5 += dot(wf0, x4[5ul * k4 + base4]) + dot(wf1, x4[5ul * k4 + base4 + 1u]) + dot(wf2, x4[5ul * k4 + base4 + 2u]) + dot(wf3, x4[5ul * k4 + base4 + 3u]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3); a4 = simd_sum(a4); a5 = simd_sum(a5);
+    if (li == 0u) {
+      out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3; out[4ul * N + row] = a4; out[5ul * N + row] = a5;
+    }
+    return;
+  }
+  if (n_tok == 5u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint4 qw = w16[(g << 2) + l4];
+      float sc = float(sr[g]), bi = float(br[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      float4 wf0 = float4(as_type<uchar4>(qw.x)) * sc + bi;
+      float4 wf1 = float4(as_type<uchar4>(qw.y)) * sc + bi;
+      float4 wf2 = float4(as_type<uchar4>(qw.z)) * sc + bi;
+      float4 wf3 = float4(as_type<uchar4>(qw.w)) * sc + bi;
+      a0 += dot(wf0, x4[base4]) + dot(wf1, x4[base4 + 1u]) + dot(wf2, x4[base4 + 2u]) + dot(wf3, x4[base4 + 3u]);
+      a1 += dot(wf0, x4[k4 + base4]) + dot(wf1, x4[k4 + base4 + 1u]) + dot(wf2, x4[k4 + base4 + 2u]) + dot(wf3, x4[k4 + base4 + 3u]);
+      a2 += dot(wf0, x4[2ul * k4 + base4]) + dot(wf1, x4[2ul * k4 + base4 + 1u]) + dot(wf2, x4[2ul * k4 + base4 + 2u]) + dot(wf3, x4[2ul * k4 + base4 + 3u]);
+      a3 += dot(wf0, x4[3ul * k4 + base4]) + dot(wf1, x4[3ul * k4 + base4 + 1u]) + dot(wf2, x4[3ul * k4 + base4 + 2u]) + dot(wf3, x4[3ul * k4 + base4 + 3u]);
+      a4 += dot(wf0, x4[4ul * k4 + base4]) + dot(wf1, x4[4ul * k4 + base4 + 1u]) + dot(wf2, x4[4ul * k4 + base4 + 2u]) + dot(wf3, x4[4ul * k4 + base4 + 3u]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3); a4 = simd_sum(a4);
+    if (li == 0u) {
+      out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3; out[4ul * N + row] = a4;
+    }
+    return;
+  }
+  // n_tok == 4
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (uint g = g_sub8; g < ngrp; g += 8u) {
+    uint4 qw = w16[(g << 2) + l4];
+    float sc = float(sr[g]), bi = float(br[g]);
+    uint base4 = (g << 4) + (l4 << 2);
+    float4 wf0 = float4(as_type<uchar4>(qw.x)) * sc + bi;
+    float4 wf1 = float4(as_type<uchar4>(qw.y)) * sc + bi;
+    float4 wf2 = float4(as_type<uchar4>(qw.z)) * sc + bi;
+    float4 wf3 = float4(as_type<uchar4>(qw.w)) * sc + bi;
+    a0 += dot(wf0, x4[base4]) + dot(wf1, x4[base4 + 1u]) + dot(wf2, x4[base4 + 2u]) + dot(wf3, x4[base4 + 3u]);
+    a1 += dot(wf0, x4[k4 + base4]) + dot(wf1, x4[k4 + base4 + 1u]) + dot(wf2, x4[k4 + base4 + 2u]) + dot(wf3, x4[k4 + base4 + 3u]);
+    a2 += dot(wf0, x4[2ul * k4 + base4]) + dot(wf1, x4[2ul * k4 + base4 + 1u]) + dot(wf2, x4[2ul * k4 + base4 + 2u]) + dot(wf3, x4[2ul * k4 + base4 + 3u]);
+    a3 += dot(wf0, x4[3ul * k4 + base4]) + dot(wf1, x4[3ul * k4 + base4 + 1u]) + dot(wf2, x4[3ul * k4 + base4 + 2u]) + dot(wf3, x4[3ul * k4 + base4 + 3u]);
+  }
+  a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+  if (li == 0u) {
+    out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3;
+  }
 }
 
 // Batched 8-bit affine (F16 scales/biases, gs=64) matmul for small verify batches (n_tok <= 15):
@@ -666,7 +768,7 @@ kernel void m5_router_topk(device const float *logits [[buffer(0)]], device cons
 }
 
 // Fused OCP MXFP4 (gs=32, E8M0) MoE w1 + clamped_relu2:
-// Vectorized: 8 threads per group of 32 (4 nibbles = 2 bytes per thread), 4 groups/iter -> 6 iters for L=768!
+// Vectorized: 4 threads per group of 32 (8 nibbles = 1 uint load per thread), 8 groups/iter -> 3 iters for L=768!
 // p: L, Eh, topk, clamp_scale_bits
 kernel void m5_moe_mxfp4_w1(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
                             device const float *z [[buffer(2)]], device const uint *eids [[buffer(3)]],
@@ -684,19 +786,22 @@ kernel void m5_moe_mxfp4_w1(device const uchar *w [[buffer(0)]], device const uc
   uint eid = eids[slot];
   if (eid == 0xFFFFFFFFu) return;
   uint ngrp = L >> 5;
-  const device uchar *wr = w + (ulong(eid) * Eh + row) * (L >> 1);
+  const device uint *wr4 = (const device uint *)(w + (ulong(eid) * Eh + row) * (L >> 1));
   const device uchar *sr = s + (ulong(eid) * Eh + row) * ngrp;
   const device float4 *z4 = (const device float4 *)(z + ulong(tok) * L);
-  uint g_sub = li >> 3;     // 0..3 -> 4 groups in parallel per simdgroup
-  uint lane8 = li & 7u;     // 0..7 -> 4 elements = 2 bytes each
+  uint g_sub = li >> 2;     // 0..7 -> 8 groups in parallel per simdgroup
+  uint lane4 = li & 3u;     // 0..3 -> 8 elements = 4 bytes (1 uint) each
   float acc = 0.0f;
-  for (uint g = g_sub; g < ngrp; g += 4u) {
-    uint bo = (g << 4) + (lane8 << 1);
-    uchar b0 = wr[bo], b1 = wr[bo + 1u];
-    float4 zv = z4[(g << 3) + lane8];
+  for (uint g = g_sub; g < ngrp; g += 8u) {
+    uint w32 = wr4[(g << 2) + lane4];
+    uint z_idx = (g << 3) + (lane4 << 1);
+    float4 zv0 = z4[z_idx];
+    float4 zv1 = z4[z_idx + 1u];
     float sc = m5_e8m0(sr[g]);
-    float d = m5_fp4(b0 & 15u) * zv.x + m5_fp4(b0 >> 4) * zv.y
-            + m5_fp4(b1 & 15u) * zv.z + m5_fp4(b1 >> 4) * zv.w;
+    float d = m5_fp4(w32 & 15u) * zv0.x + m5_fp4((w32 >> 4) & 15u) * zv0.y
+            + m5_fp4((w32 >> 8) & 15u) * zv0.z + m5_fp4((w32 >> 12) & 15u) * zv0.w
+            + m5_fp4((w32 >> 16) & 15u) * zv1.x + m5_fp4((w32 >> 20) & 15u) * zv1.y
+            + m5_fp4((w32 >> 24) & 15u) * zv1.z + m5_fp4(w32 >> 28) * zv1.w;
     acc += d * sc;
   }
   acc = simd_sum(acc);
@@ -704,7 +809,7 @@ kernel void m5_moe_mxfp4_w1(device const uchar *w [[buffer(0)]], device const uc
 }
 
 // Parallel OCP MXFP4 (gs=32, E8M0) MoE w2 per-expert partial: 10x more threadgroups for full GPU occupancy!
-// Vectorized: 8 threads/group (4 nibbles = 2 bytes), 4 groups/iter -> 32 iters for Eh=4096!
+// Vectorized: 4 threads/group (8 nibbles = 1 uint load), 8 groups/iter -> 16 iters for Eh=4096!
 // out_part: [T, topk, L]. p: Eh, L, topk
 kernel void m5_moe_mxfp4_w2_part(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
                                  device const float *h [[buffer(2)]], device const uint *eids [[buffer(3)]],
@@ -720,19 +825,22 @@ kernel void m5_moe_mxfp4_w2_part(device const uchar *w [[buffer(0)]], device con
   uint eid = eids[slot];
   if (eid == 0xFFFFFFFFu) return;
   uint ngrp = Eh >> 5;
-  const device uchar *wr = w + (ulong(eid) * L + row) * (Eh >> 1);
+  const device uint *wr4 = (const device uint *)(w + (ulong(eid) * L + row) * (Eh >> 1));
   const device uchar *sr = s + (ulong(eid) * L + row) * ngrp;
   const device float4 *h4 = (const device float4 *)(h + ulong(slot) * Eh);
-  uint g_sub = li >> 3;
-  uint lane8 = li & 7u;
+  uint g_sub = li >> 2;
+  uint lane4 = li & 3u;
   float acc = 0.0f;
-  for (uint g = g_sub; g < ngrp; g += 4u) {
-    uint bo = (g << 4) + (lane8 << 1);
-    uchar b0 = wr[bo], b1 = wr[bo + 1u];
-    float4 hv = h4[(g << 3) + lane8];
+  for (uint g = g_sub; g < ngrp; g += 8u) {
+    uint w32 = wr4[(g << 2) + lane4];
+    uint h_idx = (g << 3) + (lane4 << 1);
+    float4 hv0 = h4[h_idx];
+    float4 hv1 = h4[h_idx + 1u];
     float sc = m5_e8m0(sr[g]);
-    float d = m5_fp4(b0 & 15u) * hv.x + m5_fp4(b0 >> 4) * hv.y
-            + m5_fp4(b1 & 15u) * hv.z + m5_fp4(b1 >> 4) * hv.w;
+    float d = m5_fp4(w32 & 15u) * hv0.x + m5_fp4((w32 >> 4) & 15u) * hv0.y
+            + m5_fp4((w32 >> 8) & 15u) * hv0.z + m5_fp4((w32 >> 12) & 15u) * hv0.w
+            + m5_fp4((w32 >> 16) & 15u) * hv1.x + m5_fp4((w32 >> 20) & 15u) * hv1.y
+            + m5_fp4((w32 >> 24) & 15u) * hv1.z + m5_fp4(w32 >> 28) * hv1.w;
     acc += d * sc;
   }
   acc = simd_sum(acc);
@@ -895,7 +1003,7 @@ kernel void m5_concat_f32(device const float *a [[buffer(0)]], device const floa
 }
 
 // GGUF Q8_0 matvec: 34 bytes per 32-element block (half d, char qs[32]).
-// 4 simdgroups (128 threads) = 4 output rows per threadgroup; gt.y = tok * ceil(N/4) + rgrp.
+// Vectorized: 4 blocks/iter per simdgroup (8 threads/block, 4 elems/thread), 4x fewer loop iters & scale reads.
 // p: K, N, n_tok
 kernel void m5_lin_q8_0(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
                         device float *y [[buffer(2)]], constant uint *p [[buffer(30)]],
@@ -909,14 +1017,18 @@ kernel void m5_lin_q8_0(device const uchar *w [[buffer(0)]], device const float 
   if (row >= N) return;
   uint nblk = K >> 5;
   const device uchar *wr = w + ulong(row) * ulong(nblk) * 34ul;
-  const device float *xr = x + ulong(tok) * K;
+  const device float4 *x4 = (const device float4 *)(x + ulong(tok) * K);
+  uint b_sub = li >> 3;   // 0..3 -> 4 blocks/iter
+  uint lane8 = li & 7u;   // 0..7 -> 4 elems each
   float acc = 0.0f;
-  for (uint b = 0; b < nblk; b++) {
+  for (uint b = b_sub; b < nblk; b += 4u) {
     const device uchar *bp = wr + ulong(b) * 34ul;
     ushort dh = ushort(bp[0]) | (ushort(bp[1]) << 8);
     float d = float(as_type<half>(dh));
-    char q = char(bp[2u + li]);
-    acc += (float(q) * d) * xr[(b << 5) + li];
+    uint qoff = 2u + (lane8 << 2);
+    float4 qf = float4(float(char(bp[qoff])), float(char(bp[qoff + 1u])),
+                       float(char(bp[qoff + 2u])), float(char(bp[qoff + 3u])));
+    acc += dot(qf, x4[(b << 3) + lane8]) * d;
   }
   acc = simd_sum(acc);
   if (li == 0u) y[ulong(tok) * N + row] = acc;
@@ -1018,8 +1130,7 @@ kernel void m5_moe_gguf_mxfp4_w2_part(device const uchar *w [[buffer(0)]],
 }
 
 // Shortlisted 8-bit affine (F16 scales/biases, gs=64) lm_head matvec for MTP drafting:
-// only scans `sl_n` rows indexed by `short_ids[0..sl_n]`.
-// 4 simdgroups (128 threads) = 4 shortlist rows per threadgroup (gt.y). p: K, sl_n
+// Coalesced 16-byte uint4 loads (8 groups/iter, 4 threads/group). p: K, sl_n
 kernel void m5_lin8_f16_shortlist(device const uchar *w [[buffer(0)]], device const half *s [[buffer(1)]],
                                   device const half *b [[buffer(2)]], device const float *x [[buffer(3)]],
                                   device const uint *short_ids [[buffer(4)]], device float *y [[buffer(5)]],
@@ -1031,20 +1142,23 @@ kernel void m5_lin8_f16_shortlist(device const uchar *w [[buffer(0)]], device co
   if (out_idx >= sl_n) return;
   uint row = short_ids[out_idx];
   uint ngrp = K >> 6;
-  const device uchar4 *w4 = (const device uchar4 *)(w + ulong(row) * K);
+  const device uint4 *w16 = (const device uint4 *)(w + ulong(row) * K);
   const device half *sr = s + ulong(row) * ngrp;
   const device half *br = b + ulong(row) * ngrp;
   const device float4 *x4 = (const device float4 *)x;
-  uint g_sub = li >> 4;
-  uint lane16 = li & 15u;
+  uint g_sub8 = li >> 2;
+  uint l4 = li & 3u;
   float acc = 0.0f;
-  for (uint g = g_sub; g < ngrp; g += 2u) {
-    uint idx = (g << 4) + lane16;
-    uchar4 q = w4[idx];
-    float4 xv = x4[idx];
+  for (uint g = g_sub8; g < ngrp; g += 8u) {
+    uint4 qw = w16[(g << 2) + l4];
     float sc = float(sr[g]), bi = float(br[g]);
-    float4 qf = float4(q);
-    acc += dot(qf * sc + bi, xv);
+    uint base4 = (g << 4) + (l4 << 2);
+    float4 wf0 = float4(as_type<uchar4>(qw.x)) * sc + bi;
+    float4 wf1 = float4(as_type<uchar4>(qw.y)) * sc + bi;
+    float4 wf2 = float4(as_type<uchar4>(qw.z)) * sc + bi;
+    float4 wf3 = float4(as_type<uchar4>(qw.w)) * sc + bi;
+    acc += dot(wf0, x4[base4]) + dot(wf1, x4[base4 + 1u])
+         + dot(wf2, x4[base4 + 2u]) + dot(wf3, x4[base4 + 3u]);
   }
   acc = simd_sum(acc);
   if (li == 0u) y[out_idx] = acc;

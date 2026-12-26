@@ -1,5 +1,8 @@
 // Pure-CPU unit tests for Mistral 5 Nano native DSA sparse indexer math,
-// ord16 float encoding, and 2-pass 8-bit radix histogram top-K selection.
+// ord16 float encoding, 2-pass 8-bit radix histogram top-K selection, and
+// M5Lm multi-slot mark checkpoint preservation across slot switches.
+
+use c "xometal.h" link "libxometal.dylib" as mg
 
 fn test_m5_ord16(x: Float) -> Int {
   let b = Int(fbits(x))
@@ -193,4 +196,168 @@ test "m5_dflash2_shortlist_and_swiglu_bwd" {
   let du_an = dy * s
   expect((dg_an - dg_num).abs() < 0.0001)
   expect((du_an - du_num).abs() < 0.0001)
+}
+
+test "m5_snapshot_bytes compact sizing at 150, 8000, and 65536 tokens" {
+  // Mistral 5 Nano: 32 GDP layers, 8 DSA layers, conv_st=3, lin_h=24, kd=128, vd=64, nh=3,
+  // n_kv=1, hd=256, idx_hd=128, hidden=3072.
+  let b150 = m5_snapshot_bytes(32, 8, 3, 24, 128, 64, 3, 1, 256, 128, false, 3072, 150)
+  let b8k = m5_snapshot_bytes(32, 8, 3, 24, 128, 64, 3, 1, 256, 128, false, 3072, 8000)
+  let b8k_mtp = m5_snapshot_bytes(32, 8, 3, 24, 128, 64, 3, 1, 256, 128, true, 3072, 8000)
+  // 32 GDP layers = 30.1875 MiB; 8 DSA layers = 10 KB/tok -> 8000 tok = 78.125 MiB -> ~108.3 MiB
+  expect(b150 / 1048576 == 31)
+  expect(b8k / 1048576 == 108)
+  expect(b8k_mtp / 1048576 == 116)
+}
+
+fn test_m5_write_f32_buf(h: Int, val: Float) {
+  var nb: NumBuf[Float32] = NumBuf.zeroed(4)
+  for i in 0..4 { nb.set(i, Float32(val)) }
+  let tmp = mg.xg_buffer(nb.freeze().as_bytes())
+  mg.xg_copy(h, tmp, 16)
+  mg.xg_free(tmp)
+}
+
+fn test_m5_read_f32_0(h: Int) -> Float {
+  let v = mg.xg_read(h).view[Float32]()
+  Float(v[0])
+}
+
+fn test_m5_tiny_run() -> M5Run {
+  let q_st = mg.xg_alloc(8)
+  let k_st = mg.xg_alloc(8)
+  let v_st = mg.xg_alloc(8)
+  let ssm = mg.xg_alloc(16)
+  let zq = m5_none_q8()
+  let zmx = m5_none_mx4()
+  let ly = M5Layer{
+    is_linear: true, ffn_type: 0,
+    attn_read_logit: 0, attn_write_logit: 0, attn_ret_logit: 0, input_ln_w: 0,
+    ffn_read_logit: 0, ffn_write_logit: 0, ffn_ret_logit: 0, post_ln_w: 0,
+    wq: zq, wk: zq, wv: zq, wo_gate: zq, wo: zq,
+    w_decay: 0, w_beta: 0, q_conv_w: 0, k_conv_w: 0, v_conv_w: 0,
+    a_log: 0, dt_bias: 0, o_norm_w: 0,
+    q_st: q_st, k_st: k_st, v_st: v_st, ssm: ssm,
+    dq: zq, dk: zq, dv: zq, do: zq, k16: 0, v16: 0,
+    dw1: zq, dw2: zq,
+    sc_read_logit: 0, sc_norm_w: 0, gate_w: 0, router_bias: 0,
+    down_proj: zq, routed_norm_w: 0, up_proj: zq,
+    exp_w1: zmx, exp_w2: zmx, sh_w1: zq, sh_w2: zq,
+  }
+  let m = M5{
+    hidden: 8, inter: 8, head_dim: 4, n_heads: 1, n_kv: 1,
+    eps: 0.00001, vocab: 16, clamp_scale: 1.0, n_streams: 1, max_forget: 0.99,
+    lin_h: 1, lin_kd: 2, lin_vd: 2, lin_conv_k: 2, lin_nh: 1,
+    has_decay_lb: false, decay_lb: 0.0,
+    n_experts: 0, top_k: 0, routed_scale: 1.0, moe_inter: 0, moe_latent: 0,
+    bias_in_score: false, max_pos: 16384,
+    embed: zq, layers: [ly], wide_readout_logit: 0, norm_w: 0, lm_head: zq, keep: [],
+    k_emb: 0, k_wread: 0, k_wread_raw: 0, k_wwrite: 0,
+    k_lin8: 0, k_lin8_b: 0, k_qkvg_b: 0, k_deq8h: 0, k_mmhh: 0, k_f2h4: 0, k_bflin: 0,
+    k_gdp_conv: 0, k_gdp_conv_snap: 0, k_gdp_ssm: 0, k_gdp_ssm_snap: 0,
+    k_gnorm: 0, k_kv_write: 0, k_dsa_att: 0, k_dsa_split: 0, k_dsa_comb: 0,
+    k_crelu2: 0, k_router: 0, k_moe_w1: 0, k_moe_w2: 0, k_moe_w2_part: 0, k_moe_w2_sum: 0,
+    k_rms: 0, k_add: 0, k_argp: 0, k_argr: 0, k_argp_row: 0, k_argr_at: 0, k_copy_f4: 0,
+    b_cap: 0, b_ids: 0, b_streams: 0, b_x: 0, b_sc: 0, b_upd: 0,
+    b_q: 0, b_k: 0, b_v: 0, b_qc: 0, b_kc: 0, b_vc: 0,
+    b_gate: 0, b_decay: 0, b_beta: 0, b_o: 0, b_on: 0, b_ffn: 0,
+    b_rlog: 0, b_eids: 0, b_ew: 0, b_lat: 0, b_mh: 0, b_w2part: 0,
+    b_ylat: 0, b_ylatn: 0, b_shh: 0, b_sho: 0, b_dsa_po: 0, b_dsa_ml: 0,
+    b_xh: 0, b_wh: 0, b_logits: 0, b_vlogits: 0, b_hraw: 0, b_hlast: 0,
+    arg_part: 0, arg_pick: 0, arg_vpicks: 0,
+    mtp: [], vsnap_ready: false, gpu_us: 0, runs: 0,
+  }
+  let saved = m5_alloc_state_copy(m) ?? _ => m5_empty_state_copy()
+  M5Run{
+    m: m, active_slot: -1, next_slot_id: 1, slots: {}, snap_bytes: 0,
+    held: [], mark: -1, saved: saved,
+    pend_pos: -1, pend_in: [], pend_out: [],
+    pend_snap: 0, pend_feed_toks: [], pend_feed_pos: 0,
+  }
+}
+
+test "m5_slot_mark_preserved_across_switch_and_reconcile (#2548)" {
+  // Reproduces the Turn 1 -> side request -> Turn 2 extend regression (#2548):
+  // - Slot 1: prefill P1 (7796 tokens, mark M=7793) + generate G=94 tokens (ending in EOS) -> held=7890
+  // - Slot 2: unrelated 73-token request + 48 generated (switches active slot away from Slot 1)
+  // - Slot 1 again: extend with want_len = len(P1) + len(G) - 1 = 7889 (< held.len() = 7890)
+  // - Assert reconcile starts from M=7793 (NOT 0) and replays only 7889 - 7793 = 96 tokens.
+  var r = test_m5_tiny_run()
+  let sid1 = r.new_slot()
+  expect(sid1 == 1)
+
+  // Slot 1: prefill P1 (7796) with mark at M=7793, then generate G=94 tokens (total held=7890).
+  let p1_len = 7796
+  let mark_m = 7793
+  let gen_g = 94
+  test_m5_write_f32_buf(r.m.layers[0].ssm, 42.5)
+  m5_copy_states(r.m, r.saved, true)
+  r.mark = mark_m
+  for i in 0..(p1_len + gen_g) {
+    r.held.push((i % 1000) + 10)
+  }
+  // Post-generation live GDP state differs from mark GDP state.
+  test_m5_write_f32_buf(r.m.layers[0].ssm, 99.25)
+
+  // Slot 2: unrelated 73-token title request switches active slot away from Slot 1.
+  let sid2 = r.new_slot()
+  expect(sid2 == 2)
+  // Slot 1 snapshot must preserve both live GDP (40B) and mark GDP (40B) = 80B.
+  expect(r.snap_bytes == 80)
+  match r.slots.get(sid1) {
+    Some(sl1) => {
+      expect(sl1.has_snap)
+      expect(sl1.has_mark_gdp)
+      expect(sl1.mark == mark_m)
+    }
+    None => expect(false)
+  }
+
+  // Overwrite live GDP and r.saved during Slot 2's 73-token prompt + 48-token reply.
+  test_m5_write_f32_buf(r.m.layers[0].ssm, 777.0)
+  m5_copy_states(r.m, r.saved, true)
+  r.mark = 65
+  for i in 0..(73 + 48) {
+    r.held.push(2000 + i)
+  }
+  test_m5_write_f32_buf(r.m.layers[0].ssm, 888.0)
+
+  // Turn 2: reactivate Slot 1 and extend with want_len = len(P1) + len(G) - 1 = 7889.
+  expect(r.activate_slot(sid1))
+  expect(r.active_slot == sid1)
+  expect(r.held.len() == p1_len + gen_g)
+  expect(r.mark == mark_m)
+  expect((test_m5_read_f32_0(r.saved.ssm[0]) - 42.5).abs() < 0.001)
+  expect((test_m5_read_f32_0(r.m.layers[0].ssm) - 99.25).abs() < 0.001)
+
+  let want_len = p1_len + gen_g - 1
+  let (ok, from_pos, replay_tokens) = r.reconcile_plan(want_len)
+  expect(ok)
+  expect(from_pos == mark_m)
+  expect(replay_tokens == want_len - mark_m)
+  expect(replay_tokens == 96)
+  // reconcile_plan restored r.saved (42.5) into live r.m.layers[0].ssm
+  expect((test_m5_read_f32_0(r.m.layers[0].ssm) - 42.5).abs() < 0.001)
+
+  // Also verify fallback to 0 when want_len < mark_m.
+  let (ok2, from2, replay2) = r.reconcile_plan(5000)
+  expect(ok2)
+  expect(from2 == 0)
+  expect(replay2 == 5000)
+  expect(r.mark == -1)
+  expect(test_m5_read_f32_0(r.m.layers[0].ssm).abs() < 0.001)
+
+  // Free all allocated buffers cleanly.
+  match r.slots.get(sid2) {
+    Some(sl2) => m5_slot_free(sl2)
+    None => {}
+  }
+  m5_free_list(r.saved.q_st)
+  m5_free_list(r.saved.k_st)
+  m5_free_list(r.saved.v_st)
+  m5_free_list(r.saved.ssm)
+  mg.xg_free(r.m.layers[0].q_st)
+  mg.xg_free(r.m.layers[0].k_st)
+  mg.xg_free(r.m.layers[0].v_st)
+  mg.xg_free(r.m.layers[0].ssm)
 }
