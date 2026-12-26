@@ -1,0 +1,435 @@
+// Pure-Xo Muse Glimmer 1.5 DFlash-2 Domain-Adaptation / Self-Distillation Trainer
+// (`xollm train-muse-dflash2`).
+//
+// Adapts the rank-256 Markov `candidate_selector` (`hidden_projection.weight`,
+// `predecessor_codebook`, `successor_codebook`) of an existing Muse DFlash-2
+// checkpoint directly on frozen Muse target taps + frozen 5-layer DFlash-2
+// top-16 candidates from domain text/code (Xo, Go, hxo logs, or JSONL).
+// Writes a drop-in `config.json` + `model.safetensors` directly loadable by
+// `xollm serve --dflash2 OUT_DIR`.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use github.com/xo-lang/llm/engine/chat
+use std/json
+
+fn muse_bf16_to_f32(b: UInt16) -> Float {
+  let bits = UInt32(b) << 16
+  // Decode IEEE-754 float32 bits via NumBuf
+  var nb: NumBuf[UInt32] = NumBuf.zeroed(1)
+  nb.set(0, bits)
+  let fv = nb.freeze().as_bytes().view[Float32]()
+  Float(fv[0])
+}
+
+fn muse_f32_to_bf16(v: Float) -> Int {
+  let bits = Int(fbits(v))
+  let rb = bits + 0x7FFF + ((bits >> 16) & 1)
+  (rb >> 16) & 0xFFFF
+}
+
+fn muse_read_bf16_as_f32(buf: Int, count: Int) -> List[Float] uses ffi {
+  let raw = mg.xg_read_at(buf, 0, count * 2)
+  var nb: NumBuf[UInt32] = NumBuf.zeroed(count)
+  for i in 0..count {
+    let lo = UInt32(raw[i * 2])
+    let hi = UInt32(raw[i * 2 + 1])
+    nb.set(i, (lo | (hi << 8)) << 16)
+  }
+  let fv = nb.freeze().as_bytes().view[Float32]()
+  var out: List[Float] = []
+  for i in 0..count {
+    out.push(Float(fv[i]))
+  }
+  out
+}
+
+fn muse_f32_list_to_bf16_bytes(vals: List[Float]) -> Bytes {
+  var bb = BytesBuilder.with_capacity(vals.len() * 2)
+  for v in vals {
+    bb.write_le(muse_f32_to_bf16(v), 2)
+  }
+  bb.freeze()
+}
+
+struct MuseSelSample {
+  norm_h: List[Float]   // [hidden]
+  top_ids: List[Int]    // [top_k]
+  top_lps: List[Float]  // [top_k]
+  prev_tok: Int
+  target_idx: Int       // index in 0..top_k-1 matching ground-truth token
+}
+
+fn muse_load_train_texts(fs: Fs, path: Str) -> List[Str] ! Str uses fs.read {
+  let raw = fs.read_text(path) ?? e => return Err("read ${path}: ${e}")
+  var texts: List[Str] = []
+  if path.ends_with(".jsonl") {
+    for line in raw.split("\n") {
+      let s = line.trim()
+      if s.is_empty() { continue }
+      match json.parse_value(s) {
+        Ok(v) => {
+          match v.get("text") {
+            Some(json.Value.Str(t)) => {
+              if !t.is_empty() { texts.push(t) }
+            }
+            _ => {
+              match v.get("messages") {
+                Some(json.Value.List(msgs)) => {
+                  var sb = StrBuilder.new()
+                  for msg in msgs {
+                    match msg.get("content") {
+                      Some(json.Value.Str(c)) => {
+                        sb.write(c)
+                        sb.write("\n")
+                      }
+                      _ => {}
+                    }
+                  }
+                  let joined = sb.freeze()
+                  if !joined.is_empty() { texts.push(joined) }
+                }
+                _ => {}
+              }
+            }
+          }
+        }
+        Err(_) => {}
+      }
+    }
+  } else {
+    if !raw.is_empty() { texts.push(raw) }
+  }
+  Ok(texts)
+}
+
+// Save updated BF16 candidate_selector weights into a drop-in Muse DFlash-2 checkpoint
+// by copying all frozen tensors verbatim from `src_dir/model.safetensors` and replacing
+// the 3 candidate_selector tensors with the adapted weights.
+fn save_muse_df2_adapted(
+  fs: Fs,
+  src_dir: Str,
+  out_dir: Str,
+  h_proj: List[Float],
+  pred_cb: List[Float],
+  succ_cb: List[Float],
+) -> () ! Str uses (fs.read, fs.write) {
+  let _ = fs.create_dir_all(out_dir).ignore_err("ensure out_dir")
+  let cfg_bytes = fs.read("${src_dir}/config.json") ?? e => return Err("read config.json: ${e}")
+  fs.write("${out_dir}/config.json", cfg_bytes) ?? e => return Err("write config.json: ${e}")
+
+  let src_st = "${src_dir}/model.safetensors"
+  let (sf, data_start) = muse_open_st(fs, src_st)?
+  let fh = fs.open(src_st) ?? e => return Err("open ${src_st}: ${e}")
+
+  let b_hproj = muse_f32_list_to_bf16_bytes(h_proj)
+  let b_pred = muse_f32_list_to_bf16_bytes(pred_cb)
+  let b_succ = muse_f32_list_to_bf16_bytes(succ_cb)
+
+  var hdr_sb = StrBuilder.new()
+  hdr_sb.write("{")
+  var off = 0
+  var payloads: List[Bytes] = []
+  for (i, t) in sf.tensors.indexed() {
+    let name = t.name
+    var payload = Bytes.zeroed(0)
+    if name == "candidate_selector.hidden_projection.weight" {
+      payload = b_hproj
+    } else if name == "candidate_selector.predecessor_codebook" {
+      payload = b_pred
+    } else if name == "candidate_selector.successor_codebook" {
+      payload = b_succ
+    } else {
+      payload = (fh.read_at(data_start + t.offset, t.size) ?? e => return Err("read ${name}: ${e}")) ?? return Err("short read ${name}")
+    }
+    let next_off = off + payload.len()
+    if i > 0 { hdr_sb.write(",") }
+    var sh_sb = StrBuilder.new()
+    sh_sb.write("[")
+    for (si, dim) in t.shape.indexed() {
+      if si > 0 { sh_sb.write(",") }
+      sh_sb.write("${dim}")
+    }
+    sh_sb.write("]")
+    hdr_sb.write("\"${name}\":{\"dtype\":\"${t.dtype}\",\"shape\":${sh_sb.freeze()},\"data_offsets\":[${off},${next_off}]}")
+    payloads.push(payload)
+    off = next_off
+  }
+  fh.close().ignore_err("close src safetensors")
+  hdr_sb.write("}")
+  let hdr_bytes = hdr_sb.freeze().bytes()
+
+  // Write header + payloads sequentially so we don't allocate a single 3 GB buffer in RAM
+  let out_path = "${out_dir}/model.safetensors"
+  var hbb = BytesBuilder.with_capacity(8 + hdr_bytes.len())
+  hbb.write_le(hdr_bytes.len(), 8)
+  hbb.write(hdr_bytes)
+  let out_f = fs.create(out_path) ?? e => return Err("create ${out_path}: ${e}")
+  out_f.write(hbb.freeze()) ?? e => return Err("write header: ${e}")
+  for pl in payloads {
+    out_f.write(pl) ?? e => return Err("write payload: ${e}")
+  }
+  out_f.close().ignore_err("close out safetensors")
+  Ok(())
+}
+
+fn muse_eval_sel(samples: List[MuseSelSample], h_proj: List[Float], pred_cb: List[Float], succ_cb: List[Float], rank: Int, h: Int, tk_k: Int) -> (Float, Float) {
+  var tot_loss = 0.0
+  var hits = 0
+  for s in samples {
+    var hp: List[Float] = []
+    for r in 0..rank {
+      var acc = 0.0
+      let roff = r * h
+      for j in 0..h { acc += s.norm_h[j] * h_proj[roff + j] }
+      hp.push(acc)
+    }
+    var q: List[Float] = []
+    let poff = s.prev_tok * rank
+    for r in 0..rank { q.push(pred_cb[poff + r] * hp[r]) }
+    var scores: List[Float] = []
+    var max_s = -1000000000.0
+    var best_k = 0
+    for k in 0..tk_k {
+      let cid = s.top_ids[k]
+      var sc = s.top_lps[k]
+      if cid >= 0 {
+        let soff = cid * rank
+        var dot = 0.0
+        for r in 0..rank { dot += q[r] * succ_cb[soff + r] }
+        sc += dot
+      }
+      scores.push(sc)
+      if sc > max_s {
+        max_s = sc
+        best_k = k
+      }
+    }
+    if best_k == s.target_idx { hits += 1 }
+    var z = 0.0
+    for sc in scores { z += (sc - max_s).exp() }
+    tot_loss += (max_s + z.log() - scores[s.target_idx])
+  }
+  let n = Float(samples.len())
+  (tot_loss / n, Float(hits) * 100.0 / n)
+}
+
+fn cmd_train_muse_dflash2(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, fs.write, stdio, clock, env) {
+  let fs = os.fs
+  let io = os.stdio
+  let clock = os.clock
+
+  var model_dir = ""
+  var df2_dir = ""
+  var data_path = ""
+  var out_dir = ""
+  var epochs = 3
+  var lr = 0.0005
+  var cb_lr = 0.01
+  var prox_wd = 0.01
+  var max_len = 512
+  var stride = 16
+  var max_samples = 2048
+
+  var i = 1
+  while i < args.len() {
+    let a = args[i]
+    if a == "--model" && i + 1 < args.len() { model_dir = args[i + 1]; i += 2; continue }
+    if a == "--dflash2" && i + 1 < args.len() { df2_dir = args[i + 1]; i += 2; continue }
+    if a == "--data" && i + 1 < args.len() { data_path = args[i + 1]; i += 2; continue }
+    if a == "--out" && i + 1 < args.len() { out_dir = args[i + 1]; i += 2; continue }
+    if a == "--epochs" && i + 1 < args.len() { epochs = Int.parse(args[i + 1]) ?? epochs; i += 2; continue }
+    if a == "--lr" && i + 1 < args.len() { lr = Float.parse(args[i + 1]) ?? lr; i += 2; continue }
+    if a == "--cb-lr" && i + 1 < args.len() { cb_lr = Float.parse(args[i + 1]) ?? cb_lr; i += 2; continue }
+    if a == "--prox-wd" && i + 1 < args.len() { prox_wd = Float.parse(args[i + 1]) ?? prox_wd; i += 2; continue }
+    if a == "--max-len" && i + 1 < args.len() { max_len = Int.parse(args[i + 1]) ?? max_len; i += 2; continue }
+    if a == "--stride" && i + 1 < args.len() { stride = Int.parse(args[i + 1]) ?? stride; i += 2; continue }
+    if a == "--max-samples" && i + 1 < args.len() { max_samples = Int.parse(args[i + 1]) ?? max_samples; i += 2; continue }
+    i += 1
+  }
+  if model_dir == "" || df2_dir == "" || data_path == "" || out_dir == "" {
+    return Err("usage: xollm train-muse-dflash2 --model DIR --dflash2 DIR --data FILE --out DIR [--epochs 3] [--lr 0.002] [--cb-lr 0.02] [--max-len 512] [--stride 16]")
+  }
+
+  let t0 = clock.now()
+  io.println("[train-muse-dflash2] loading tokenizer + Muse target + DFlash-2 drafter...")
+  let tk = chat.load_tokenizer(fs, model_dir)?
+  var m = load_muse(fs, model_dir, max_len + 64)?
+  var df2 = load_muse_dflash2(os, df2_dir, m.vocab)?
+  m.dflash2 = [df2]
+
+  let texts = muse_load_train_texts(fs, data_path)?
+  if texts.is_empty() { return Err("no training texts in ${data_path}") }
+
+  // 1. Collect supervised top-16 candidate_selector training samples from frozen target + drafter
+  let d1 = df2.block_size - 1
+  let tk_k = df2.top_k
+  let h = df2.hidden
+  let rank = df2.rank
+  var samples: List[MuseSelSample] = []
+  var total_pos = 0
+  var in_topk = 0
+
+  for (ti, txt) in texts.indexed() {
+    if samples.len() >= max_samples { break }
+    let full_ids = tk.encode(txt)
+    if full_ids.len() < df2.block_size + 16 { continue }
+    let seq_len = if full_ids.len() > max_len { max_len } else { full_ids.len() }
+    let ids = full_ids[0..seq_len]
+
+    m.reset()
+    df2 = m.dflash2[0]
+    df2.note_tokens(ids)
+    m.dflash2[0] = df2
+
+    // Teacher forward captures taps + ingests into DFlash-2 KV ring
+    if m.forward_tokens(ids, 0, false) < 0 {
+      return Err("teacher forward failed on example ${ti}")
+    }
+
+    var pos = 8
+    while pos + df2.block_size < seq_len && samples.len() < max_samples {
+      var df_cur = m.dflash2[0]
+      let _chain = df_cur.draft_block(m, ids[pos], pos)
+      m.dflash2[0] = df_cur
+
+      let norm_v = mg.xg_read_at(df_cur.norm_d1, 0, d1 * h * 4).view[Float32]()
+      let tids_v = mg.xg_read_at(df_cur.top_ids, 0, d1 * tk_k * 4).view[Int32]()
+      let tlps_v = mg.xg_read_at(df_cur.top_lps, 0, d1 * tk_k * 4).view[Float32]()
+
+      for p in 0..d1 {
+        let prev_tok = ids[pos + p]
+        let tgt_tok = ids[pos + p + 1]
+        total_pos += 1
+        var y_idx = -1
+        var c_ids: List[Int] = []
+        var c_lps: List[Float] = []
+        for k in 0..tk_k {
+          let cid = Int(tids_v[p * tk_k + k])
+          c_ids.push(cid)
+          c_lps.push(Float(tlps_v[p * tk_k + k]))
+          if cid == tgt_tok { y_idx = k }
+        }
+        if y_idx >= 0 {
+          in_topk += 1
+          var nh: List[Float] = []
+          let base = p * h
+          for j in 0..h { nh.push(Float(norm_v[base + j])) }
+          samples.push(MuseSelSample{
+            norm_h: nh,
+            top_ids: c_ids,
+            top_lps: c_lps,
+            prev_tok: prev_tok,
+            target_idx: y_idx,
+          })
+          if samples.len() >= max_samples { break }
+        }
+      }
+      pos += stride
+    }
+  }
+
+  let recall = if total_pos > 0 { Float(in_topk) * 100.0 / Float(total_pos) } else { 0.0 }
+  io.println("[train-muse-dflash2] collected ${samples.len()} supervised samples (${in_topk}/${total_pos} top-${tk_k} recall = ${recall}%) in ${clock.since(t0).millis()}ms")
+  if samples.is_empty() { return Err("no supervised top-k samples collected") }
+
+  // 2. Load candidate_selector weights into FP32 for exact AdamW / sparse proximal SGD
+  var h_proj = muse_read_bf16_as_f32(df2.sel_h_proj, rank * h)
+  var pred_cb = muse_read_bf16_as_f32(df2.sel_pred, m.vocab * rank)
+  var succ_cb = muse_read_bf16_as_f32(df2.sel_succ, m.vocab * rank)
+
+  var h_proj_0: List[Float] = []
+  for v in h_proj { h_proj_0.push(v) }
+
+  let (loss0, acc0) = muse_eval_sel(samples, h_proj, pred_cb, succ_cb, rank, h, tk_k)
+  io.println("[train-muse-dflash2] baseline: loss=${loss0}, top-1-of-${tk_k} acc=${acc0}%")
+
+  // 3. Train with exact analytical gradients + proximal L2 decay
+  for ep in 1..(epochs + 1) {
+    let ts = clock.now()
+    var ep_loss = 0.0
+    var ep_hits = 0
+    for s in samples {
+      var hp: List[Float] = []
+      for r in 0..rank {
+        var acc = 0.0
+        let roff = r * h
+        for j in 0..h { acc += s.norm_h[j] * h_proj[roff + j] }
+        hp.push(acc)
+      }
+      var q: List[Float] = []
+      let poff = s.prev_tok * rank
+      for r in 0..rank { q.push(pred_cb[poff + r] * hp[r]) }
+
+      var scores: List[Float] = []
+      var max_s = -1000000000.0
+      var best_k = 0
+      for k in 0..tk_k {
+        let cid = s.top_ids[k]
+        var sc = s.top_lps[k]
+        if cid >= 0 {
+          let soff = cid * rank
+          var dot = 0.0
+          for r in 0..rank { dot += q[r] * succ_cb[soff + r] }
+          sc += dot
+        }
+        scores.push(sc)
+        if sc > max_s {
+          max_s = sc
+          best_k = k
+        }
+      }
+      if best_k == s.target_idx { ep_hits += 1 }
+      var z = 0.0
+      var probs: List[Float] = []
+      for sc in scores {
+        let e = (sc - max_s).exp()
+        probs.push(e)
+        z += e
+      }
+      ep_loss += (max_s + z.log() - scores[s.target_idx])
+      var ds: List[Float] = []
+      for k in 0..tk_k {
+        let pk = probs[k] / z
+        ds.push(if k == s.target_idx { pk - 1.0 } else { pk })
+      }
+
+      // Compute dq and update sparse succ_cb[cand_k] rows
+      var dq: List[Float] = []
+      for _ in 0..rank { dq.push(0.0) }
+      for k in 0..tk_k {
+        let cid = s.top_ids[k]
+        if cid < 0 { continue }
+        let dsk = ds[k]
+        let soff = cid * rank
+        for r in 0..rank {
+          let sv = succ_cb[soff + r]
+          dq[r] += dsk * sv
+          succ_cb[soff + r] = sv - cb_lr * (dsk * q[r])
+        }
+      }
+
+      // Update sparse pred_cb[prev_tok] row and h_proj
+      for r in 0..rank {
+        let pv = pred_cb[poff + r]
+        let dh = dq[r] * pv
+        pred_cb[poff + r] = pv - cb_lr * (dq[r] * hp[r])
+        let roff = r * h
+        let step_dh = lr * dh
+        for j in 0..h {
+          let idx = roff + j
+          let wv = h_proj[idx]
+          h_proj[idx] = wv - step_dh * s.norm_h[j] - lr * prox_wd * (wv - h_proj_0[idx])
+        }
+      }
+    }
+    let n = Float(samples.len())
+    io.println("[train-muse-dflash2] epoch ${ep}/${epochs}: train_loss=${ep_loss / n}, acc=${Float(ep_hits) * 100.0 / n}% (${clock.since(ts).millis()}ms)")
+  }
+
+  let (loss1, acc1) = muse_eval_sel(samples, h_proj, pred_cb, succ_cb, rank, h, tk_k)
+  io.println("[train-muse-dflash2] adapted:  loss=${loss1}, top-1-of-${tk_k} acc=${acc1}% (delta=+${acc1 - acc0}%)")
+  io.println("[train-muse-dflash2] writing adapted checkpoint to ${out_dir}...")
+  save_muse_df2_adapted(fs, df2_dir, out_dir, h_proj, pred_cb, succ_cb)?
+  io.println("[train-muse-dflash2] done in ${clock.since(t0).millis()}ms! Load with: xollm serve ${model_dir} --dflash2 ${out_dir}")
+  Ok(())
+}

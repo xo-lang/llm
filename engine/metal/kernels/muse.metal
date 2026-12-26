@@ -880,6 +880,179 @@ kernel void mu_qkv_prep(device float *q [[buffer(0)]], device const float *k [[b
   }
 }
 
+// Tree-masked QK-norm + qk_scale + optional NeoX RoPE + KV FP16 write for speculative tree verify (n_tok <= 8).
+// Uses `tree_pos[tok]` (depth offset 0..7) for RoPE position `pos0 + tree_pos[tok]`,
+// and writes KV to temporary tree slot `(pos0 + tok) % ring_cap` (or `pos0 + tok` if linear).
+// p: n_heads, n_kv, head_dim, pos0, eps_bits, qk_scale_bits, theta_bits, ring_cap
+kernel void mu_qkv_prep_tree(device float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                             device const float *v [[buffer(2)]], device half *k16 [[buffer(3)]],
+                             device half *v16 [[buffer(4)]], device const uint *tree_pos [[buffer(5)]],
+                             constant uint *p [[buffer(30)]],
+                             uint2 gt [[thread_position_in_grid]],
+                             uint li [[thread_index_in_simdgroup]]) {
+  uint n_heads = p[0], n_kv = p[1], hd = p[2], pos0 = p[3];
+  float eps = as_type<float>(p[4]);
+  float qk_scale = as_type<float>(p[5]);
+  float theta = as_type<float>(p[6]);
+  uint ring_cap = p[7];
+  uint total_h = n_heads + 2u * n_kv;
+  uint tok = gt.y / total_h;
+  uint h = gt.y % total_h;
+  uint rope_pos = pos0 + tree_pos[tok];
+  uint kv_pos = pos0 + tok;
+  uint slot = ring_cap > 0u ? (kv_pos % ring_cap) : kv_pos;
+  uint half_hd = hd >> 1;
+
+  if (h < n_heads) {
+    device float *qp = q + (ulong(tok) * n_heads + h) * hd;
+    float ss = 0.0f;
+    for (uint i = li; i < hd; i += 32u) { float val = qp[i]; ss += val * val; }
+    ss = simd_sum(ss);
+    float sc = rsqrt(ss / float(hd) + eps) * qk_scale;
+    if (theta > 0.0f) {
+      for (uint i = li; i < half_hd; i += 32u) {
+        float x0 = qp[i] * sc, x1 = qp[i + half_hd] * sc;
+        float ang = float(rope_pos) * pow(theta, -float(2u * i) / float(hd));
+        float c = cos(ang), s_ = sin(ang);
+        qp[i] = x0 * c - x1 * s_;
+        qp[i + half_hd] = x1 * c + x0 * s_;
+      }
+    } else {
+      for (uint i = li; i < hd; i += 32u) qp[i] *= sc;
+    }
+  } else if (h < n_heads + n_kv) {
+    uint kh = h - n_heads;
+    const device float *kp = k + (ulong(tok) * n_kv + kh) * hd;
+    device half *kd = k16 + (ulong(slot) * n_kv + kh) * hd;
+    float ss = 0.0f;
+    for (uint i = li; i < hd; i += 32u) { float val = kp[i]; ss += val * val; }
+    ss = simd_sum(ss);
+    float sc = rsqrt(ss / float(hd) + eps);
+    if (theta > 0.0f) {
+      for (uint i = li; i < half_hd; i += 32u) {
+        float x0 = kp[i] * sc, x1 = kp[i + half_hd] * sc;
+        float ang = float(rope_pos) * pow(theta, -float(2u * i) / float(hd));
+        float c = cos(ang), s_ = sin(ang);
+        kd[i] = half(x0 * c - x1 * s_);
+        kd[i + half_hd] = half(x1 * c + x0 * s_);
+      }
+    } else {
+      for (uint i = li; i < hd; i += 32u) kd[i] = half(kp[i] * sc);
+    }
+  } else {
+    uint vh = h - n_heads - n_kv;
+    const device float *vp = v + (ulong(tok) * n_kv + vh) * hd;
+    device half *vd = v16 + (ulong(slot) * n_kv + vh) * hd;
+    for (uint i = li; i < hd; i += 32u) vd[i] = half(vp[i]);
+  }
+}
+
+// Tree-masked GQA attention for speculative tree verify (n_tok <= 8):
+// Attends to history [j0 .. pos0-1] and to tree nodes j in 0..n_tok-1 where (tree_mask[tok] >> j) & 1.
+// p: n_heads, n_kv, head_dim, pos0, scale_bits, window, ring_cap, n_tok
+kernel void mu_attend_tree(device const float *q [[buffer(0)]], device const half *k16 [[buffer(1)]],
+                           device const half *v16 [[buffer(2)]], device float *out [[buffer(3)]],
+                           device const uint *tree_pos [[buffer(4)]], device const uint *tree_mask [[buffer(5)]],
+                           constant uint *p [[buffer(30)]],
+                           uint2 gt [[thread_position_in_grid]],
+                           uint li [[thread_index_in_simdgroup]]) {
+  uint n_heads = p[0], n_kv = p[1], hd = p[2], pos0 = p[3];
+  float scale = as_type<float>(p[4]);
+  uint window = p[5], ring_cap = p[6], n_tok = p[7];
+  uint tok = gt.y / n_heads;
+  uint head = gt.y % n_heads;
+  uint kv_h = head / (n_heads / n_kv);
+  uint rope_pos = pos0 + tree_pos[tok];
+  uint mask = tree_mask[tok];
+  uint j0 = (window > 0u && rope_pos + 1u > window) ? (rope_pos + 1u - window) : 0u;
+  const device float *qp = q + (ulong(tok) * n_heads + head) * hd;
+  device float *op = out + (ulong(tok) * n_heads + head) * hd;
+
+  float q0 = qp[li], q1 = qp[li + 32u], q2 = qp[li + 64u], q3 = qp[li + 96u];
+  float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+  float m = -INFINITY, l = 0.0f;
+
+  // 1. Committed prefix [j0 .. pos0-1]
+  for (uint j = j0; j < pos0; j++) {
+    uint slot = ring_cap > 0u ? (j % ring_cap) : j;
+    const device half *kp = k16 + (ulong(slot) * n_kv + kv_h) * hd;
+    const device half *vp = v16 + (ulong(slot) * n_kv + kv_h) * hd;
+    float s = q0 * float(kp[li]) + q1 * float(kp[li + 32u]) +
+              q2 * float(kp[li + 64u]) + q3 * float(kp[li + 96u]);
+    s = simd_sum(s) * scale;
+    float mn = max(m, s);
+    float ef = exp(m - mn);
+    float ew = exp(s - mn);
+    o0 = o0 * ef + ew * float(vp[li]);
+    o1 = o1 * ef + ew * float(vp[li + 32u]);
+    o2 = o2 * ef + ew * float(vp[li + 64u]);
+    o3 = o3 * ef + ew * float(vp[li + 96u]);
+    l = l * ef + ew;
+    m = mn;
+  }
+
+  // 2. Active tree ancestors in [0 .. n_tok-1]
+  for (uint j = 0u; j < n_tok; j++) {
+    if (((mask >> j) & 1u) == 0u) continue;
+    uint kv_pos = pos0 + j;
+    uint slot = ring_cap > 0u ? (kv_pos % ring_cap) : kv_pos;
+    const device half *kp = k16 + (ulong(slot) * n_kv + kv_h) * hd;
+    const device half *vp = v16 + (ulong(slot) * n_kv + kv_h) * hd;
+    float s = q0 * float(kp[li]) + q1 * float(kp[li + 32u]) +
+              q2 * float(kp[li + 64u]) + q3 * float(kp[li + 96u]);
+    s = simd_sum(s) * scale;
+    float mn = max(m, s);
+    float ef = exp(m - mn);
+    float ew = exp(s - mn);
+    o0 = o0 * ef + ew * float(vp[li]);
+    o1 = o1 * ef + ew * float(vp[li + 32u]);
+    o2 = o2 * ef + ew * float(vp[li + 64u]);
+    o3 = o3 * ef + ew * float(vp[li + 96u]);
+    l = l * ef + ew;
+    m = mn;
+  }
+
+  float inv = l > 0.0f ? (1.0f / l) : 0.0f;
+  op[li] = o0 * inv;
+  op[li + 32u] = o1 * inv;
+  op[li + 64u] = o2 * inv;
+  op[li + 96u] = o3 * inv;
+}
+
+// Compact winning tree branch KV entries in-place: for i in 0..kept-1 (in ascending order,
+// since win_nodes[i] >= i always holds for topological tree order!):
+//   k16[slot(pos0 + i)] = k16[slot(pos0 + win_nodes[i])]
+//   v16[slot(pos0 + i)] = v16[slot(pos0 + win_nodes[i])]
+// 1 thread per element of kv_dim (256 threads). p: kv_dim, pos0, kept, ring_cap
+kernel void mu_kv_compact(device half *k16 [[buffer(0)]], device half *v16 [[buffer(1)]],
+                          device const uint *win_nodes [[buffer(2)]],
+                          constant uint *p [[buffer(30)]], uint t [[thread_position_in_grid]]) {
+  uint kv_dim = p[0], pos0 = p[1], kept = p[2], ring_cap = p[3];
+  if (t >= kv_dim) return;
+  for (uint i = 0u; i < kept; i++) {
+    uint src_n = win_nodes[i];
+    if (src_n == i) continue;
+    uint dst_slot = ring_cap > 0u ? ((pos0 + i) % ring_cap) : (pos0 + i);
+    uint src_slot = ring_cap > 0u ? ((pos0 + src_n) % ring_cap) : (pos0 + src_n);
+    k16[ulong(dst_slot) * kv_dim + t] = k16[ulong(src_slot) * kv_dim + t];
+    v16[ulong(dst_slot) * kv_dim + t] = v16[ulong(src_slot) * kv_dim + t];
+  }
+}
+
+// Compact winning tree branch DFlash-2 taps in-place:
+//   taps[i * tap_dim + t] = taps[win_nodes[i] * tap_dim + t]
+// p: tap_dim, kept
+kernel void mu_taps_compact(device float *taps [[buffer(0)]], device const uint *win_nodes [[buffer(1)]],
+                            constant uint *p [[buffer(30)]], uint t [[thread_position_in_grid]]) {
+  uint tap_dim = p[0], kept = p[1];
+  if (t >= tap_dim) return;
+  for (uint i = 0u; i < kept; i++) {
+    uint src_n = win_nodes[i];
+    if (src_n == i) continue;
+    taps[ulong(i) * tap_dim + t] = taps[ulong(src_n) * tap_dim + t];
+  }
+}
+
 // Causal GQA attention (supports both linear global and ring-buffered SWA).
 // 1 simdgroup (32 threads) per (tok, head). gt.y = tok * n_heads + head.
 // p: n_heads, n_kv, head_dim, pos0, scale_bits, window (0 = full), ring_cap (0 = linear)

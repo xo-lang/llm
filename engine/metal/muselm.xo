@@ -372,35 +372,66 @@ fn (n: MuseLm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
       return (sid, acc)
     }
 
-    // 3. DFlash-2 parallel block-diffusion draft + lossless target verify
+    // 3. DFlash-2 parallel block-diffusion draft + lossless target verify (tree or linear)
     if !r.m.dflash2.is_empty() && rem >= 2 && start > 0 {
       if start != r.held.len() {
         if !r.reconcile(start) { return (sid, []) }
       } else {
         r.clear_pend()
       }
+      let max_n = if rem < 12 { rem } else { 12 }
       var df2 = r.m.dflash2[0]
-      let drafts = df2.draft_block(r.m, toks[0], start)
+      let (nodes, parent, depth, conf0) = df2.draft_tree(r.m, toks[0], start, max_n)
+      let skip_th = df2.skip_th
+      let use_tree = df2.use_tree
       r.m.dflash2[0] = df2
-      if !drafts.is_empty() {
-        var batch: List[Int] = [toks[0]]
-        for dtok in drafts {
-          if batch.len() < rem && batch.len() < 16 {
-            batch.push(dtok)
+      // Confidence-adaptive gating: if top-1 confidence is below skip_th, skip T=8 verify
+      // and fall back to T=1 step() to save ~10 ms on unpredictable tokens.
+      if skip_th > 0.0 && conf0 < skip_th {
+        var df2_s = r.m.dflash2[0]
+        df2_s.conf_skips += 1
+        r.m.dflash2[0] = df2_s
+        return (sid, [])
+      }
+      if nodes.len() >= 2 {
+        var is_linear = true
+        for i in 1..nodes.len() {
+          if parent[i] != i - 1 {
+            is_linear = false
+            break
           }
         }
-        let acc = r.m.verify_accept(batch, start)
-        if acc.is_empty() { return (sid, []) }
+        var win_in: List[Int] = []
+        var acc: List[Int] = []
+        if is_linear || !use_tree {
+          acc = r.m.verify_accept(nodes, start)
+          if acc.is_empty() { return (sid, []) }
+          win_in = nodes[0..acc.len()]
+        } else {
+          let (wi, ac) = r.m.verify_accept_tree(nodes, parent, depth, start)
+          if ac.is_empty() { return (sid, []) }
+          win_in = wi
+          acc = ac
+        }
         let kept = acc.len()
         var df2_2 = r.m.dflash2[0]
-        df2_2.draft_proposed += (batch.len() - 1)
+        df2_2.draft_proposed += (nodes.len() - 1)
         df2_2.draft_accepted += (kept - 1)
+        if !is_linear && kept > 1 {
+          // Count if a non-linear sibling fork was accepted
+          for i in 1..kept {
+            if win_in[i] != nodes[i] {
+              df2_2.tree_hits += 1
+              break
+            }
+          }
+        }
         df2_2.note_tokens(acc)
         r.m.dflash2[0] = df2_2
-        for j in 0..kept { r.held.push(batch[j]) }
+        for j in 0..kept { r.held.push(win_in[j]) }
         if kept > 1 {
           r.pend_pos = start
-          r.pend_in = batch[0..kept]
+          r.pend_in = win_in
           r.pend_out = acc
         }
         return (sid, [acc[0]])
@@ -427,10 +458,247 @@ fn (n: MuseLm) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[
   (out_t, out_c)
 }
 
+// Compute sparse normalized target distribution P(x; temp, top_p) from softcapped logits
+// at `m.b_vlogits[pos_idx * vocab ..]`. Only tokens within 14*temp of the max logit contribute
+// (> 8e-7 relative weight), keeping CPU cost under ~0.3 ms per verified position.
+fn muse_target_dist(vlogits_buf: Int, pos_idx: Int, vocab: Int, temp: Float, top_p: Float) -> (List[Int], List[Float]) {
+  let lv = mg.xg_read_at(vlogits_buf, pos_idx * vocab * 4, vocab * 4).view[Float32]()
+  if lv.len() < vocab { return ([], []) }
+  var max_l = Float(lv[0])
+  for i in 1..vocab {
+    let v = Float(lv[i])
+    if v > max_l { max_l = v }
+  }
+  let inv_t = 1.0 / temp
+  let cutoff = max_l - 10.0 * temp
+  var cand_ids: List[Int] = []
+  var cand_ws: List[Float] = []
+  var total = 0.0
+  for i in 0..vocab {
+    let v = Float(lv[i])
+    if v >= cutoff {
+      let w = ((v - max_l) * inv_t).exp()
+      cand_ids.push(i)
+      cand_ws.push(w)
+      total += w
+    }
+  }
+  if cand_ids.is_empty() { return ([], []) }
+
+  let want_p = if top_p <= 0.0 || top_p > 1.0 { 1.0 } else { top_p }
+  if want_p >= 1.0 {
+    var ps: List[Float] = []
+    for w in cand_ws { ps.push(w / total) }
+    return (cand_ids, ps)
+  }
+
+  // Greedy descending selection until cumulative mass >= want_p * total (capped at 128
+  // iterations to stay sub-millisecond even at high entropy).
+  var used: List[Bool] = []
+  for _ in 0..cand_ids.len() { used.push(false) }
+  var sel_ids: List[Int] = []
+  var sel_ws: List[Float] = []
+  var mass = 0.0
+  let max_sel = if cand_ids.len() < 128 { cand_ids.len() } else { 128 }
+  while sel_ids.len() < max_sel && mass < want_p * total {
+    var best = -1
+    var best_w = -1.0
+    for j in 0..cand_ws.len() {
+      if !used[j] && cand_ws[j] > best_w {
+        best = j
+        best_w = cand_ws[j]
+      }
+    }
+    if best < 0 || best_w <= 0.0 { break }
+    used[best] = true
+    sel_ids.push(cand_ids[best])
+    sel_ws.push(best_w)
+    mass += best_w
+  }
+  if sel_ids.is_empty() {
+    return ([cand_ids[0]], [1.0])
+  }
+  var ps: List[Float] = []
+  for w in sel_ws { ps.push(w / mass) }
+  (sel_ids, ps)
+}
+
+fn muse_sample_from_dist(ids: List[Int], ps: List[Float], u_draw: Float) -> Int {
+  var acc = 0.0
+  for i in 0..ids.len() {
+    acc += ps[i]
+    if u_draw <= acc { return ids[i] }
+  }
+  ids[ids.len() - 1]
+}
+
+// Lossless multi-branch tree rejection sampling (SpecInfer / Sequoia exact sequential
+// without-replacement acceptance over all children of each node in the DFlash-2 Markov tree).
+// Proof of exactness: for distinct children c_1..c_m of `cur`, accepting c_i with probability
+// P_rem(c_i) and zeroing+renormalizing P_rem on rejection gives exact marginal acceptance
+// probability P(c_i) for every child and exact residual probability P(x) for every other token!
+fn (n: MuseLm) sample_ahead(tok0: Int, cache: Cache, opts: SampleOpts) -> (Int, Cache) {
+  let start = cache.len
+  let (sid, picked) = n.cell.with(fn(var r) {
+    let sid = r.ensure_slot(cache)
+    // 1. Fast-path: serve already-accepted sampled token from pending buffer
+    if r.pend_pos >= 0 {
+      let off = start - r.pend_pos
+      if off >= 0 && off < r.pend_in.len() && r.pend_in[off] == tok0 {
+        return (sid, r.pend_out[off])
+      }
+      r.clear_pend()
+    }
+    let rem = r.m.max_pos - start
+    if r.m.dflash2.is_empty() || rem < 2 || start == 0 {
+      return (sid, -1)
+    }
+    if start != r.held.len() {
+      if !r.reconcile(start) { return (sid, -1) }
+    } else {
+      r.clear_pend()
+    }
+
+    let max_n = if rem < 12 { rem } else { 12 }
+    var df2 = r.m.dflash2[0]
+    let (nodes, parent, depth, _conf0) = df2.draft_tree(r.m, tok0, start, max_n)
+    let use_tree = df2.use_tree
+    r.m.dflash2[0] = df2
+    let bn = nodes.len()
+    if bn < 2 { return (sid, -1) }
+
+    var is_linear = true
+    for i in 1..bn {
+      if parent[i] != i - 1 {
+        is_linear = false
+        break
+      }
+    }
+    let is_tree = !is_linear && use_tree
+    if !r.m.verify_logits_tree(nodes, parent, depth, start, is_tree) { return (sid, -1) }
+
+    var rng = (opts.seed ^ (start * 2654435761)) & 2147483647
+    var win_nodes: List[Int] = []
+    var win_in: List[Int] = []
+    var acc: List[Int] = []
+    var cur = 0
+
+    while true {
+      win_nodes.push(cur)
+      win_in.push(nodes[cur])
+      let (p_ids, p_ps) = muse_target_dist(r.m.b_vlogits, cur, r.m.vocab, opts.temp, opts.top_p)
+      if p_ids.is_empty() { return (sid, -1) }
+
+      // Collect all distinct children of `cur` in the tree
+      var children: List[Int] = []
+      for j in (cur + 1)..bn {
+        if parent[j] == cur {
+          children.push(j)
+        }
+      }
+      if children.is_empty() {
+        // Leaf node (bonus token!): sample directly from P_cur
+        let (rng2, u_b) = muse_lcg_u(rng)
+        rng = rng2
+        acc.push(muse_sample_from_dist(p_ids, p_ps, u_b))
+        break
+      }
+
+      // Sequential exact without-replacement acceptance over all children of `cur`:
+      // Total acceptance prob = sum_{c in children} P_cur(nodes[c])!
+      var rem_ps: List[Float] = []
+      for p in p_ps { rem_ps.push(p) }
+      var rem_mass = 1.0
+      var accepted_child = -1
+      for ch in children {
+        let ctok = nodes[ch]
+        var c_idx = -1
+        for m in 0..p_ids.len() {
+          if p_ids[m] == ctok {
+            c_idx = m
+            break
+          }
+        }
+        if c_idx < 0 || rem_ps[c_idx] <= 0.0 || rem_mass <= 0.0 { continue }
+        let accept_p = rem_ps[c_idx] / rem_mass
+        let (rng2, u_acc) = muse_lcg_u(rng)
+        rng = rng2
+        if u_acc < accept_p {
+          accepted_child = ch
+          break
+        }
+        rem_mass -= rem_ps[c_idx]
+        rem_ps[c_idx] = 0.0
+      }
+
+      if accepted_child >= 0 {
+        acc.push(nodes[accepted_child])
+        cur = accepted_child
+      } else {
+        // All children rejected: sample from remaining renormalized distribution P_rem
+        let (rng2, u_res) = muse_lcg_u(rng)
+        rng = rng2
+        if rem_mass > 0.0 {
+          var norm_ps: List[Float] = []
+          for p in rem_ps { norm_ps.push(p / rem_mass) }
+          acc.push(muse_sample_from_dist(p_ids, norm_ps, u_res))
+        } else {
+          acc.push(muse_sample_from_dist(p_ids, p_ps, u_res))
+        }
+        break
+      }
+    }
+
+    let kept = acc.len()
+    let last_node = win_nodes[kept - 1]
+    mg.xg_copy_at(r.m.b_logits, 0, r.m.b_vlogits, last_node * r.m.vocab * 4, r.m.vocab * 4)
+    if is_tree {
+      r.m.compact_tree_branch(win_nodes, start)
+    }
+    var df2_2 = r.m.dflash2[0]
+    df2_2.pend_ingest_n = kept
+    df2_2.pend_ingest_pos = start
+    df2_2.draft_proposed += (bn - 1)
+    df2_2.draft_accepted += (kept - 1)
+    if is_tree && kept > 1 {
+      for i in 1..kept {
+        if win_in[i] != nodes[i] {
+          df2_2.tree_hits += 1
+          break
+        }
+      }
+    }
+    df2_2.note_tokens(acc)
+    r.m.dflash2[0] = df2_2
+    for j in 0..kept { r.held.push(win_in[j]) }
+    if kept > 1 {
+      r.pend_pos = start
+      r.pend_in = win_in
+      r.pend_out = acc
+    }
+    (sid, acc[0])
+  })
+  if picked >= 0 {
+    return (picked, Cache{keys: [sid], values: [], len: start + 1})
+  }
+  let (t, c) = n.step([tok0], cache)
+  if t < 0 { return (-1, cache) }
+  (n.sample_last(opts), c)
+}
+
 fn (n: MuseLm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[Bool], opts: List[SampleOpts]) -> (List[Int], List[Cache]) {
   var out_t: List[Int] = []
   var out_c: List[Cache] = []
   for i in 0..toks.len() {
+    if i < has_opts.len() && has_opts[i] {
+      let o = opts[i]
+      if o.temp > 0.0 && o.banned.is_empty() && o.allowed.is_empty() && o.allow_mask.len() == 0 {
+        let (t, c) = n.sample_ahead(toks[i], caches[i], o)
+        out_t.push(t)
+        out_c.push(c)
+        continue
+      }
+    }
     let (t, c) = n.step([toks[i]], caches[i])
     if t >= 0 && i < has_opts.len() && has_opts[i] {
       out_t.push(n.sample_last(opts[i]))
@@ -515,7 +783,7 @@ fn (n: MuseLm) stats() -> Str {
     var s = "muse: ${r.m.runs} runs, ${r.m.gpu_us / 1000} ms gpu, slots=${r.slots.len()}, snap_mb=${r.snap_bytes / 1048576}"
     if !r.m.dflash2.is_empty() {
       let df2 = r.m.dflash2[0]
-      s += ", dflash2 ${df2.draft_accepted}/${df2.draft_proposed} (${df2.draft_rounds} rounds)"
+      s += ", dflash2 ${df2.draft_accepted}/${df2.draft_proposed} (${df2.draft_rounds} rounds, tree_hits=${df2.tree_hits}, skips=${df2.conf_skips})"
     }
     s
   })

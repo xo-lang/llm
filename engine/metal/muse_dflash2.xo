@@ -117,6 +117,8 @@ struct MuseDFlash2 {
   // State
   min_pos: Int
   cum_th: Float
+  use_tree: Bool
+  skip_th: Float
   pend_ingest_n: Int = 0
   pend_ingest_pos: Int = 0
   // Shortlist (65536 base + 1024 dynamic context ring)
@@ -132,6 +134,8 @@ struct MuseDFlash2 {
   draft_rounds: Int
   draft_proposed: Int
   draft_accepted: Int
+  tree_hits: Int = 0
+  conf_skips: Int = 0
 }
 
 fn (var l: MuseLoader) df2_q8_bf16(name: Str) -> MuseDF2Q8 ! Str {
@@ -176,6 +180,8 @@ fn load_muse_dflash2(os: Os, dir: Str, vocab: Int) -> MuseDFlash2 ! Str {
   let env_block = Int.parse(os.env.get("XO_MUSE_DF2_BLOCK") ?? "") ?? 8
   let block_size = if env_block < 2 { 2 } else if env_block > cfg_block { cfg_block } else { env_block }
   let cum_th = Float.parse(os.env.get("XO_MUSE_DF2_CUM_TH") ?? "") ?? 0.0
+  let use_tree = (Int.parse(os.env.get("XO_MUSE_DF2_TREE") ?? "") ?? 1) != 0
+  let skip_th = Float.parse(os.env.get("XO_MUSE_DF2_SKIP_TH") ?? "") ?? 0.0
   let sl_req = Int.parse(os.env.get("XO_MUSE_DF2_SHORTLIST") ?? "") ?? 65536
   let mask_id = muse_jint(dfc, "mask_token_id", 201818)
   let conv_group = muse_jint(dfc, "conv_group_size", 16)
@@ -344,6 +350,8 @@ fn load_muse_dflash2(os: Os, dir: Str, vocab: Int) -> MuseDFlash2 ! Str {
     out_conf: muse_alloc_f(d1)?,
     min_pos: 0,
     cum_th: cum_th,
+    use_tree: use_tree,
+    skip_th: skip_th,
     use_shortlist: use_shortlist,
     shortlist_buf: shortlist_buf,
     shortlist_base: sl_base,
@@ -617,4 +625,108 @@ fn (var df: MuseDFlash2) draft_block(m: Muse, anchor_tok: Int, pos: Int) -> List
     out.push(tid)
   }
   out
+}
+
+// Build a confidence-pruned topological speculative tree of up to `max_nodes` (<= block_size)
+// from the already-computed DFlash-2 top-16 candidates (`out_ids`, `out_conf`, `top_ids`, `top_lps`).
+// Returns `(nodes, parent, depth, conf0)`.
+// When the main chain is high-confidence, naturally produces the linear chain `[anchor, c0..c_{d1-1}]`;
+// when early positions are uncertain, trades low-probability tail positions for high-probability
+// rank-#2/#3 sibling forks at the earliest uncertain positions.
+fn (var df: MuseDFlash2) draft_tree(m: Muse, anchor_tok: Int, pos: Int, max_nodes: Int) -> (List[Int], List[Int], List[Int], Float) {
+  let chain = df.draft_block(m, anchor_tok, pos)
+  if chain.is_empty() { return ([], [], [], 0.0) }
+  let d1 = df.block_size - 1
+  let raw_c = mg.xg_read_at(df.out_conf, 0, d1 * 4)
+  let conf_v = raw_c.view[Float32]()
+  let conf0 = Float(conf_v[0])
+  let cap_n = if max_nodes < df.block_size { max_nodes } else { df.block_size }
+
+  if !df.use_tree || cap_n <= 2 {
+    var nodes: List[Int] = [anchor_tok]
+    var parent: List[Int] = [-1]
+    var depth: List[Int] = [0]
+    for (i, tok) in chain.indexed() {
+      if nodes.len() >= cap_n { break }
+      nodes.push(tok)
+      parent.push(i)
+      depth.push(i + 1)
+    }
+    return (nodes, parent, depth, conf0)
+  }
+
+  let raw_tids = mg.xg_read_at(df.top_ids, 0, d1 * df.top_k * 4)
+  let tids_v = raw_tids.view[Int32]()
+  let raw_tlps = mg.xg_read_at(df.top_lps, 0, d1 * df.top_k * 4)
+  let tlps_v = raw_tlps.view[Float32]()
+
+  var nodes: List[Int] = [anchor_tok]
+  var parent: List[Int] = [-1]
+  var depth: List[Int] = [0]
+  var chain_idx: List[Int] = [0]
+  var reach: List[Float] = [1.0]
+  var next_k = 0
+  var fork_r: List[Int] = []
+  for _ in 0..d1 { fork_r.push(0) }
+
+  while nodes.len() < cap_n {
+    // Candidate A: extend main chain at next_k
+    var chain_score = -1.0
+    if next_k < chain.len() {
+      let c_p = Float(conf_v[next_k])
+      // Always place c_0 first so chain has at least depth 1
+      chain_score = if next_k == 0 { 2.0 } else { reach[next_k] * c_p }
+    }
+
+    // Candidate B: best unused sibling fork at any active chain position k
+    var best_fork_score = -1.0
+    var best_k = -1
+    var best_r = -1
+    let max_k = if chain_idx.len() < chain.len() { chain_idx.len() } else { chain.len() }
+    for k in 0..max_k {
+      var r = fork_r[k]
+      while r < df.top_k {
+        let cand = Int(tids_v[k * df.top_k + r])
+        if cand >= 0 && cand != chain[k] { break }
+        r += 1
+      }
+      fork_r[k] = r
+      if r < df.top_k {
+        let lp = Float(tlps_v[k * df.top_k + r])
+        let sc = reach[k] * lp.exp()
+        if sc > best_fork_score {
+          best_fork_score = sc
+          best_k = k
+          best_r = r
+        }
+      }
+    }
+
+    if chain_score >= best_fork_score && next_k < chain.len() {
+      let p_idx = chain_idx[next_k]
+      let new_idx = nodes.len()
+      nodes.push(chain[next_k])
+      parent.push(p_idx)
+      depth.push(next_k + 1)
+      chain_idx.push(new_idx)
+      reach.push(reach[next_k] * Float(conf_v[next_k]))
+      next_k += 1
+    } else if best_k >= 0 {
+      let p_idx = chain_idx[best_k]
+      let cand = Int(tids_v[best_k * df.top_k + best_r])
+      nodes.push(cand)
+      parent.push(p_idx)
+      depth.push(best_k + 1)
+      fork_r[best_k] = best_r + 1
+    } else {
+      break
+    }
+  }
+  (nodes, parent, depth, conf0)
+}
+
+// Fast 31-bit LCG PRNG step returning uniform float in [0, 1).
+fn muse_lcg_u(state: Int) -> (Int, Float) {
+  let ns = (state * 1103515245 + 12345) & 2147483647
+  (ns, Float(ns) / 2147483648.0)
 }

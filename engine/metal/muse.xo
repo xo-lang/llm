@@ -84,9 +84,13 @@ struct Muse {
   k_mmhh: Int
   k_f2h4: Int
   k_qkv_prep: Int
+  k_qkv_prep_tree: Int
   k_attend: Int
+  k_attend_tree: Int
   k_attend_split: Int
   k_attend_comb: Int
+  k_kv_compact: Int
+  k_taps_compact: Int
   k_sigmoid_mul: Int
   k_sigmoid_mul_h: Int
   k_swiglu: Int
@@ -116,6 +120,9 @@ struct Muse {
   arg_part: Int
   arg_pick: Int
   arg_vpicks: Int
+  b_tree_pos: Int
+  b_tree_mask: Int
+  b_win_nodes: Int
   // Optional DFlash-2 drafter
   dflash2: List[MuseDFlash2] = []
   // Telemetry
@@ -392,9 +399,13 @@ fn load_muse(fs: Fs, dir: Str, max_pos: Int) -> Muse ! Str {
     k_mmhh: mk_kernel(src_qw, "qwmmhh")?,
     k_f2h4: mk_kernel(src_mu, "mu_f2h4")?,
     k_qkv_prep: mk_kernel(src_mu, "mu_qkv_prep")?,
+    k_qkv_prep_tree: mk_kernel(src_mu, "mu_qkv_prep_tree")?,
     k_attend: mk_kernel(src_mu, "mu_attend")?,
+    k_attend_tree: mk_kernel(src_mu, "mu_attend_tree")?,
     k_attend_split: mk_kernel(src_mu, "mu_attend_split")?,
     k_attend_comb: mk_kernel(src_mu, "mu_attend_combine")?,
+    k_kv_compact: mk_kernel(src_mu, "mu_kv_compact")?,
+    k_taps_compact: mk_kernel(src_mu, "mu_taps_compact")?,
     k_sigmoid_mul: mk_kernel(src_mu, "mu_sigmoid_mul")?,
     k_sigmoid_mul_h: mk_kernel(src_mu, "mu_sigmoid_mul_h")?,
     k_swiglu: mk_kernel(src_mu, "mu_swiglu")?,
@@ -423,6 +434,9 @@ fn load_muse(fs: Fs, dir: Str, max_pos: Int) -> Muse ! Str {
     arg_part: muse_alloc_f(128)?,
     arg_pick: muse_alloc_b(4)?,
     arg_vpicks: muse_alloc_b(16 * 4)?,
+    b_tree_pos: muse_alloc_b(16 * 4)?,
+    b_tree_mask: muse_alloc_b(16 * 4)?,
+    b_win_nodes: muse_alloc_b(16 * 4)?,
     dflash2: [],
     weight_bytes: loader.bytes,
     gpu_us: 0,
@@ -463,7 +477,8 @@ fn (m: Muse) lin8(q: MuseQ8, x: Int, out: Int, in_dim: Int, out_dim: Int, n_tok:
 // Encode a forward chunk of `n_tok` tokens starting at `pos0` (ids already in m.b_ids).
 // If `want_logits == 1`: compute final logits for the LAST token into `m.b_logits` + argmax into `m.arg_pick`.
 // If `want_logits == 2`: compute final logits for ALL `n_tok` tokens (<= 16) into `m.b_vlogits` + argmax into `m.arg_vpicks`.
-fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_taps: Bool) {
+// If `is_tree` is true (n_tok <= 12): uses `m.b_tree_pos` for RoPE depths and `m.b_tree_mask` for ancestor-masked attention.
+fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_taps: Bool, is_tree: Bool = false) {
   let h = m.hidden
   let q_dim = m.n_heads * m.head_dim
   let kv_dim = m.n_kv * m.head_dim
@@ -505,12 +520,18 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
 
     // QK-norm + qk_scale + optional NeoX RoPE + KV FP16 write
     let total_h = m.n_heads + 2 * m.n_kv
-    let _qp = kadd(m.k_qkv_prep, [m.b_q, m.b_k, m.b_v, ly.k16, ly.v16], 32, n_tok * total_h, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(pos0), eps_b, qk_b, fbits(ly.theta), u(ly.ring_cap)])
+    if is_tree {
+      let _qp = kadd(m.k_qkv_prep_tree, [m.b_q, m.b_k, m.b_v, ly.k16, ly.v16, m.b_tree_pos], 32, n_tok * total_h, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(pos0), eps_b, qk_b, fbits(ly.theta), u(ly.ring_cap)])
+    } else {
+      let _qp = kadd(m.k_qkv_prep, [m.b_q, m.b_k, m.b_v, ly.k16, ly.v16], 32, n_tok * total_h, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(pos0), eps_b, qk_b, fbits(ly.theta), u(ly.ring_cap)])
+    }
 
-    // GQA Attention (8-split FlashDecoding for T=1 long-context, direct otherwise)
+    // GQA Attention (8-split FlashDecoding for T=1 long-context, tree-masked for tree verify, direct otherwise)
     let win = if ly.is_local { m.window } else { 0 }
     let attend_len = if win > 0 && pos0 + 1 > win { win } else { pos0 + 1 }
-    if n_tok == 1 && attend_len > 256 {
+    if is_tree {
+      let _at = kadd(m.k_attend_tree, [m.b_q, ly.k16, ly.v16, m.b_att, m.b_tree_pos, m.b_tree_mask], 32, n_tok * m.n_heads, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(pos0), att_scale_b, u(win), u(ly.ring_cap), u(n_tok)])
+    } else if n_tok == 1 && attend_len > 256 {
       let n_splits = 8
       let _as = kadd(m.k_attend_split, [m.b_q, ly.k16, ly.v16, m.b_po, m.b_pml], 32, m.n_heads * n_splits, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(pos0), att_scale_b, u(win), u(ly.ring_cap), u(n_splits)])
       run_plain(m.k_attend_comb, [m.b_po, m.b_pml, m.b_att], q_dim, [u(m.n_heads), u(m.head_dim), u(n_splits)])
@@ -710,6 +731,141 @@ fn (var m: Muse) verify_accept(batch: List[Int], pos0: Int) -> List[Int] {
     m.dflash2[0] = df2
   }
   acc
+}
+
+// Lossless tree speculative verification: verifies a topological tree `nodes` (2..12 nodes,
+// `parent[0] = -1`, `0 <= parent[i] < i`, `depth[i]` = distance from root) in ONE forward pass
+// with the exact same `r8` GEMM cost as linear verify. Walks the winning root-to-node branch
+// matching target argmax at each step, compacts KV + DFlash-2 taps in-place if the winning path
+// diverged from `[0..kept-1]`, and returns `(win_in, acc)`.
+fn (var m: Muse) verify_accept_tree(nodes: List[Int], parent: List[Int], depth: List[Int], pos0: Int) -> (List[Int], List[Int]) {
+  let n = nodes.len()
+  if n == 0 || n > 12 { return ([], []) }
+  let has_df2 = !m.dflash2.is_empty()
+  // Build ancestor bitmask for each node (bit j set iff j is an ancestor of i or j == i)
+  var masks: List[Int] = []
+  for i in 0..n {
+    var msk = 1 << i
+    if parent[i] >= 0 {
+      msk = msk | masks[parent[i]]
+    }
+    masks.push(msk)
+  }
+  muse_write_ids(m.b_ids, nodes)
+  muse_write_ids(m.b_tree_pos, depth)
+  muse_write_ids(m.b_tree_mask, masks)
+  mg.xg_begin()
+  m.encode_forward(n, pos0, 2, has_df2, true)
+  let us = mg.xg_commit()
+  if us < 0 { return ([], []) }
+  m.gpu_us += us
+  m.runs += 1
+  let picks = muse_read_u32(m.arg_vpicks, n)
+
+  var win_nodes: List[Int] = []
+  var win_in: List[Int] = []
+  var acc: List[Int] = []
+  var cur = 0
+  while true {
+    win_nodes.push(cur)
+    win_in.push(nodes[cur])
+    let tok = picks[cur]
+    acc.push(tok)
+    var next_cur = -1
+    for j in (cur + 1)..n {
+      if parent[j] == cur && nodes[j] == tok {
+        next_cur = j
+        break
+      }
+    }
+    if next_cur < 0 { break }
+    cur = next_cur
+  }
+  let kept = acc.len()
+  let last_node = win_nodes[kept - 1]
+  mg.xg_copy_at(m.b_logits, 0, m.b_vlogits, last_node * m.vocab * 4, m.vocab * 4)
+
+  var need_compact = false
+  for i in 0..kept {
+    if win_nodes[i] != i {
+      need_compact = true
+      break
+    }
+  }
+  if need_compact {
+    let kv_dim = m.n_kv * m.head_dim
+    muse_write_ids(m.b_win_nodes, win_nodes)
+    mg.xg_begin()
+    for ly in m.layers {
+      run_plain(m.k_kv_compact, [ly.k16, ly.v16, m.b_win_nodes], kv_dim, [u(kv_dim), u(pos0), u(kept), u(ly.ring_cap)])
+    }
+    if has_df2 {
+      let tap_dim = m.dflash2[0].target_layers.len() * m.hidden
+      run_plain(m.k_taps_compact, [m.dflash2[0].taps, m.b_win_nodes], tap_dim, [u(tap_dim), u(kept)])
+    }
+    let cus = mg.xg_commit()
+    if cus > 0 { m.gpu_us += cus }
+  }
+
+  if has_df2 {
+    var df2 = m.dflash2[0]
+    df2.pend_ingest_n = kept
+    df2.pend_ingest_pos = pos0
+    m.dflash2[0] = df2
+  }
+  (win_in, acc)
+}
+
+// Run target tree forward pass for `nodes` (2..12 nodes) at `pos0`, leaving softcapped
+// logits for all `nodes.len()` positions in `m.b_vlogits` (for exact tree rejection sampling).
+fn (var m: Muse) verify_logits_tree(nodes: List[Int], parent: List[Int], depth: List[Int], pos0: Int, is_tree: Bool) -> Bool {
+  let n = nodes.len()
+  if n == 0 || n > 12 { return false }
+  let has_df2 = !m.dflash2.is_empty()
+  muse_write_ids(m.b_ids, nodes)
+  if is_tree {
+    var masks: List[Int] = []
+    for i in 0..n {
+      var msk = 1 << i
+      if parent[i] >= 0 { msk = msk | masks[parent[i]] }
+      masks.push(msk)
+    }
+    muse_write_ids(m.b_tree_pos, depth)
+    muse_write_ids(m.b_tree_mask, masks)
+  }
+  mg.xg_begin()
+  m.encode_forward(n, pos0, 2, has_df2, is_tree)
+  let us = mg.xg_commit()
+  if us < 0 { return false }
+  m.gpu_us += us
+  m.runs += 1
+  true
+}
+
+// Compact KV cache and DFlash-2 taps in-place for a winning tree branch `win_nodes`.
+fn (var m: Muse) compact_tree_branch(win_nodes: List[Int], pos0: Int) {
+  let kept = win_nodes.len()
+  var need_compact = false
+  for i in 0..kept {
+    if win_nodes[i] != i {
+      need_compact = true
+      break
+    }
+  }
+  if !need_compact { return }
+  let has_df2 = !m.dflash2.is_empty()
+  let kv_dim = m.n_kv * m.head_dim
+  muse_write_ids(m.b_win_nodes, win_nodes)
+  mg.xg_begin()
+  for ly in m.layers {
+    run_plain(m.k_kv_compact, [ly.k16, ly.v16, m.b_win_nodes], kv_dim, [u(kv_dim), u(pos0), u(kept), u(ly.ring_cap)])
+  }
+  if has_df2 {
+    let tap_dim = m.dflash2[0].target_layers.len() * m.hidden
+    run_plain(m.k_taps_compact, [m.dflash2[0].taps, m.b_win_nodes], tap_dim, [u(tap_dim), u(kept)])
+  }
+  let cus = mg.xg_commit()
+  if cus > 0 { m.gpu_us += cus }
 }
 
 fn (var m: Muse) reset() {
