@@ -385,6 +385,11 @@ fn (var tr: M5DF2Trainer) forward_backward_seq(ids: List[Int], step_seed: Int) -
 
   // 1. Frozen Mistral 5 Nano teacher forward to populate `tr.taps[0..t_len-1, n_taps*H]`
   tr.m.reset()
+  for ai in 0..tr.m.engram.len() {
+    var eg = tr.m.engram[ai]
+    eg.reset()
+    tr.m.engram[ai] = eg
+  }
   var off = 0
   while off < t_len {
     var end = off + tr.m.b_cap
@@ -488,10 +493,10 @@ fn (var tr: M5DF2Trainer) forward_backward_seq(ids: List[Int], step_seed: Int) -
     run_plain(tr.m.k_add, [tr.x_cur, tr.dx_tmp], n_blk * h, [u(n_blk * h)])
   }
 
-  // Gather supervised slots (1..b-1) -> final_norm -> frozen M5 lm_head -> weighted CE
+  // Gather supervised slots (1..b-1) -> final_norm -> frozen M5 lm_head (NAX TensorOps) -> weighted CE
   run_plain(tr.tks.k_gather_sup, [tr.x_cur, tr.x_sup], n_sup * h, [u(tr.n_blocks), u(b), u(h)])
   let _rnf = kadd(tr.tks.k_rms_fwd, [tr.x_sup, tr.final_norm.w, tr.norm_sup], 128, n_sup, 128, [u(n_sup), u(h), eps_u])
-  let _lm = kadd(tr.m.k_lin8_b, [tr.m.lm_head.w, tr.m.lm_head.s, tr.m.lm_head.b, tr.norm_sup, tr.logits], 128, (tr.m.vocab + 3) / 4, 128, [u(h), u(tr.m.vocab), u(n_sup)])
+  m5_train_lin8_fwd(tr.m, tr.m.lm_head, tr.norm_sup, tr.logits, tr.xh_buf, tr.wh_buf, tr.wh_cap, n_sup, tr.m.vocab, h)
   let _ce = kadd(tr.tks.k_wce_bwd, [tr.logits, tr.tgt_ids_buf, tr.tgt_w_buf, tr.dlogits, tr.loss_buf], 256, n_sup, 256, [u(n_sup), u(tr.m.vocab)])
 
   // 4. Backward through frozen M5 lm_head (slabbed Metal 4 NAX TensorOps!) + final_norm + scatter
@@ -657,8 +662,42 @@ fn save_m5_dflash2_checkpoint(fs: Fs, tr: M5DF2Trainer, out_dir: Str) -> () ! St
   Ok(())
 }
 
+fn load_m5_dflash2_resume(fs: Fs, tr: M5DF2Trainer, resume_dir: Str) -> Int ! Str uses (fs.read, ffi) {
+  let st_path = "${resume_dir}/model.safetensors"
+  let (sf, data_start) = muse_open_st(fs, st_path)?
+  let fh = fs.open(st_path) ?? e => return Err("open ${st_path}: ${e}")
+  var loaded = 0
+  for p in tr.all_params() {
+    let t_opt = sf.get(p.name)
+    match t_opt {
+      Some(t) => {
+        if t.size != p.n * 2 {
+          fh.close().ignore_err("close resume st")
+          return Err("resume ${p.name}: expected ${p.n * 2} BF16 bytes, got ${t.size}")
+        }
+        let raw = (fh.read_at(data_start + t.offset, t.size) ?? e => return Err("read ${p.name}: ${e}")) ?? return Err("short read ${p.name}")
+        var nb: NumBuf[UInt32] = NumBuf.zeroed(p.n)
+        for i in 0..p.n {
+          let lo = UInt32(raw[i * 2])
+          let hi = UInt32(raw[i * 2 + 1])
+          nb.set(i, (lo | (hi << 8)) << 16)
+        }
+        mg.xg_write_at(p.w, 0, nb.freeze().as_bytes())
+        loaded += 1
+      }
+      None => {}
+    }
+  }
+  fh.close().ignore_err("close resume st")
+  Ok(loaded)
+}
+
 fn cmd_train_m5_dflash2(fs: Fs, io: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (ffi, fs.read, fs.write, stdio) {
   var model_dir = ""
+  var lora_path = ""
+  var engram_dir = ""
+  var engram_adapter = ""
+  var resume_dir = ""
   var data_path = ""
   var out_dir = ""
   var steps = 200
@@ -672,11 +711,18 @@ fn cmd_train_m5_dflash2(fs: Fs, io: Stdio, clock: Clock, args: List[Str]) -> () 
   var inter = 3072
   var max_grad_norm = 1.0
   var save_every = 0
+  var topk_ov = 0
+  var mink_ov = 0
+  var topp_ov = 0.0
 
   var i = 1
   while i < args.len() {
     let a = args[i]
     if a == "--model" && i + 1 < args.len() { model_dir = args[i + 1]; i += 2; continue }
+    if a == "--lora" && i + 1 < args.len() { lora_path = args[i + 1]; i += 2; continue }
+    if a == "--engram" && i + 1 < args.len() { engram_dir = args[i + 1]; i += 2; continue }
+    if a == "--engram-adapter" && i + 1 < args.len() { engram_adapter = args[i + 1]; i += 2; continue }
+    if a == "--resume" && i + 1 < args.len() { resume_dir = args[i + 1]; i += 2; continue }
     if a == "--data" && i + 1 < args.len() { data_path = args[i + 1]; i += 2; continue }
     if a == "--out" && i + 1 < args.len() { out_dir = args[i + 1]; i += 2; continue }
     if a == "--steps" && i + 1 < args.len() { steps = Int.parse(args[i + 1]) ?? steps; i += 2; continue }
@@ -689,19 +735,46 @@ fn cmd_train_m5_dflash2(fs: Fs, io: Stdio, clock: Clock, args: List[Str]) -> () 
     if a == "--layers" && i + 1 < args.len() { n_layers = Int.parse(args[i + 1]) ?? n_layers; i += 2; continue }
     if a == "--inter" && i + 1 < args.len() { inter = Int.parse(args[i + 1]) ?? inter; i += 2; continue }
     if a == "--save-every" && i + 1 < args.len() { save_every = Int.parse(args[i + 1]) ?? save_every; i += 2; continue }
+    if a == "--topk" && i + 1 < args.len() { topk_ov = Int.parse(args[i + 1]) ?? topk_ov; i += 2; continue }
+    if a == "--mink" && i + 1 < args.len() { mink_ov = Int.parse(args[i + 1]) ?? mink_ov; i += 2; continue }
+    if a == "--topp" && i + 1 < args.len() { topp_ov = Float.parse(args[i + 1]) ?? topp_ov; i += 2; continue }
     i += 1
   }
   if model_dir == "" || data_path == "" || out_dir == "" {
-    return Err("usage: metal train-m5-dflash2 --model DIR --data JSONL --out DIR [--steps 200] [--lr 3e-4] [--accum 4] [--max-len 512] [--blocks 8] [--block-size 8] [--layers 2] [--inter 3072]")
+    return Err("usage: metal train-m5-dflash2 --model DIR --data JSONL --out DIR [--lora PATH] [--engram DIR --engram-adapter PATH] [--resume DIR] [--topk N --mink N --topp F] [--steps 200] [--lr 3e-4] [--accum 4] [--max-len 512] [--blocks 8] [--block-size 8] [--layers 2] [--inter 3072] [--save-every 1000]")
   }
 
   let t0 = clock.now()
   io.println("[train-m5-dflash2] loading Mistral 5 Nano ${model_dir} (max_len=${max_len}, layers=${n_layers}, inter=${inter}, block=${block_size}, blocks=${n_blocks})...")
-  let m = load_m5(fs, model_dir, max_len + 64)?
+  var m = load_m5(fs, model_dir, max_len + 64)?
+  if topk_ov > 0 && topk_ov <= m.top_k { m.top_k = topk_ov }
+  if mink_ov > 0 { m.min_k = mink_ov }
+  if topp_ov > 0.0 { m.router_top_p = topp_ov }
+  if lora_path != "" {
+    let (nf, _sc) = m5_apply_lora(fs, m, lora_path, 0.0)?
+    io.println("[train-m5-dflash2] folded ${nf} spine LoRA tensors from ${lora_path}")
+  }
+  if engram_dir != "" {
+    var egs: List[M5EngramAdapter] = []
+    let eg1 = init_m5_engram_adapter(fs, engram_dir, model_dir, m.hidden, 512, max_len + 64, 1, 0)?
+    if engram_adapter != "" { load_m5_engram_weights(fs, eg1, engram_adapter)? }
+    egs.push(eg1)
+    if fs.exists("${engram_dir}/engram-l14-r0of1.bin").ok() ?? false {
+      let eg14 = init_m5_engram_adapter(fs, engram_dir, model_dir, m.hidden, 512, max_len + 64, 14, 1)?
+      if engram_adapter != "" { load_m5_engram_weights(fs, eg14, engram_adapter)? }
+      egs.push(eg14)
+    }
+    m.engram = egs
+    io.println("[train-m5-dflash2] loaded ${egs.len()}-layer SSD Engram (${engram_adapter})")
+  }
   let examples = load_m5_training_jsonl(fs, model_dir, data_path, max_len, false)?
   if examples.is_empty() { return Err("no training examples in ${data_path}") }
 
   var tr = init_m5_dflash2_trainer(fs, m, n_layers, inter, 16, 4, 128, block_size, n_blocks, max_len, [19, 25, 31, 37])?
+  if resume_dir != "" {
+    let nl = load_m5_dflash2_resume(fs, tr, resume_dir)?
+    io.println("[train-m5-dflash2] warm-started ${nl} tensors from ${resume_dir}")
+  }
   var total_params = 0
   for p in tr.all_params() { total_params += p.n }
   io.println("[train-m5-dflash2] ${examples.len()} examples | ${total_params / 1000000}M params (~${total_params / 1048576} MB Q8) | ${steps} steps (accum=${accum})")
@@ -731,6 +804,8 @@ fn cmd_train_m5_dflash2(fs: Fs, io: Stdio, clock: Clock, args: List[Str]) -> () 
     io.println("[M5-DF2 ${step}/${steps}] loss=${avg_loss} gnorm=${gnorm} lr=${step_lr} dt=${clock.since(ts).millis()}ms")
     if save_every > 0 && step % save_every == 0 && step < steps {
       save_m5_dflash2_checkpoint(fs, tr, "${out_dir}/step_${step}")?
+      save_m5_dflash2_checkpoint(fs, tr, out_dir)?
+      io.println("[train-m5-dflash2] saved checkpoint at step ${step} -> ${out_dir}")
     }
   }
   save_m5_dflash2_checkpoint(fs, tr, out_dir)?
