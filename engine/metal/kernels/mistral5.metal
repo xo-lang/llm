@@ -179,6 +179,33 @@ kernel void m5_qkvg_f16_b(device const float *x [[buffer(0)]],
   uint g_sub8 = li >> 2;
   uint l4 = li & 3u;
 
+  if (n_tok == 8u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint4 qw = w16[(g << 2) + l4];
+      float sc = float(sr[g]), bi = float(br[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      float4 wf0 = float4(as_type<uchar4>(qw.x)) * sc + bi;
+      float4 wf1 = float4(as_type<uchar4>(qw.y)) * sc + bi;
+      float4 wf2 = float4(as_type<uchar4>(qw.z)) * sc + bi;
+      float4 wf3 = float4(as_type<uchar4>(qw.w)) * sc + bi;
+      a0 += dot(wf0, x4[base4]) + dot(wf1, x4[base4 + 1u]) + dot(wf2, x4[base4 + 2u]) + dot(wf3, x4[base4 + 3u]);
+      a1 += dot(wf0, x4[k4 + base4]) + dot(wf1, x4[k4 + base4 + 1u]) + dot(wf2, x4[k4 + base4 + 2u]) + dot(wf3, x4[k4 + base4 + 3u]);
+      a2 += dot(wf0, x4[2ul * k4 + base4]) + dot(wf1, x4[2ul * k4 + base4 + 1u]) + dot(wf2, x4[2ul * k4 + base4 + 2u]) + dot(wf3, x4[2ul * k4 + base4 + 3u]);
+      a3 += dot(wf0, x4[3ul * k4 + base4]) + dot(wf1, x4[3ul * k4 + base4 + 1u]) + dot(wf2, x4[3ul * k4 + base4 + 2u]) + dot(wf3, x4[3ul * k4 + base4 + 3u]);
+      a4 += dot(wf0, x4[4ul * k4 + base4]) + dot(wf1, x4[4ul * k4 + base4 + 1u]) + dot(wf2, x4[4ul * k4 + base4 + 2u]) + dot(wf3, x4[4ul * k4 + base4 + 3u]);
+      a5 += dot(wf0, x4[5ul * k4 + base4]) + dot(wf1, x4[5ul * k4 + base4 + 1u]) + dot(wf2, x4[5ul * k4 + base4 + 2u]) + dot(wf3, x4[5ul * k4 + base4 + 3u]);
+      a6 += dot(wf0, x4[6ul * k4 + base4]) + dot(wf1, x4[6ul * k4 + base4 + 1u]) + dot(wf2, x4[6ul * k4 + base4 + 2u]) + dot(wf3, x4[6ul * k4 + base4 + 3u]);
+      a7 += dot(wf0, x4[7ul * k4 + base4]) + dot(wf1, x4[7ul * k4 + base4 + 1u]) + dot(wf2, x4[7ul * k4 + base4 + 2u]) + dot(wf3, x4[7ul * k4 + base4 + 3u]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+    a4 = simd_sum(a4); a5 = simd_sum(a5); a6 = simd_sum(a6); a7 = simd_sum(a7);
+    if (li == 0u) {
+      out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3;
+      out[4ul * N + row] = a4; out[5ul * N + row] = a5; out[6ul * N + row] = a6; out[7ul * N + row] = a7;
+    }
+    return;
+  }
   if (n_tok == 6u) {
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f;
     for (uint g = g_sub8; g < ngrp; g += 8u) {
@@ -199,6 +226,26 @@ kernel void m5_qkvg_f16_b(device const float *x [[buffer(0)]],
     a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3); a4 = simd_sum(a4); a5 = simd_sum(a5);
     if (li == 0u) {
       out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3; out[4ul * N + row] = a4; out[5ul * N + row] = a5;
+    }
+    return;
+  }
+  if (n_tok == 3u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint4 qw = w16[(g << 2) + l4];
+      float sc = float(sr[g]), bi = float(br[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      float4 wf0 = float4(as_type<uchar4>(qw.x)) * sc + bi;
+      float4 wf1 = float4(as_type<uchar4>(qw.y)) * sc + bi;
+      float4 wf2 = float4(as_type<uchar4>(qw.z)) * sc + bi;
+      float4 wf3 = float4(as_type<uchar4>(qw.w)) * sc + bi;
+      a0 += dot(wf0, x4[base4]) + dot(wf1, x4[base4 + 1u]) + dot(wf2, x4[base4 + 2u]) + dot(wf3, x4[base4 + 3u]);
+      a1 += dot(wf0, x4[k4 + base4]) + dot(wf1, x4[k4 + base4 + 1u]) + dot(wf2, x4[k4 + base4 + 2u]) + dot(wf3, x4[k4 + base4 + 3u]);
+      a2 += dot(wf0, x4[2ul * k4 + base4]) + dot(wf1, x4[2ul * k4 + base4 + 1u]) + dot(wf2, x4[2ul * k4 + base4 + 2u]) + dot(wf3, x4[2ul * k4 + base4 + 3u]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2);
+    if (li == 0u) {
+      out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2;
     }
     return;
   }
@@ -343,6 +390,36 @@ kernel void m5_lin8_f16_b(device const uchar *w [[buffer(0)]], device const half
     }
     return;
   }
+  if (n_tok == 8u) {
+    const device uint4 *w16 = (const device uint4 *)(w + ulong(row) * K);
+    uint g_sub8 = li >> 2;
+    uint l4 = li & 3u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint4 qw = w16[(g << 2) + l4];
+      float sc = float(sr[g]), bi = float(br[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      uchar4 b0 = as_type<uchar4>(qw.x), b1 = as_type<uchar4>(qw.y),
+             b2 = as_type<uchar4>(qw.z), b3 = as_type<uchar4>(qw.w);
+      float4 wf0 = float4(b0) * sc + bi, wf1 = float4(b1) * sc + bi,
+             wf2 = float4(b2) * sc + bi, wf3 = float4(b3) * sc + bi;
+      a0 += dot(wf0, x4[base4]) + dot(wf1, x4[base4 + 1u]) + dot(wf2, x4[base4 + 2u]) + dot(wf3, x4[base4 + 3u]);
+      a1 += dot(wf0, x4[k4 + base4]) + dot(wf1, x4[k4 + base4 + 1u]) + dot(wf2, x4[k4 + base4 + 2u]) + dot(wf3, x4[k4 + base4 + 3u]);
+      a2 += dot(wf0, x4[2ul * k4 + base4]) + dot(wf1, x4[2ul * k4 + base4 + 1u]) + dot(wf2, x4[2ul * k4 + base4 + 2u]) + dot(wf3, x4[2ul * k4 + base4 + 3u]);
+      a3 += dot(wf0, x4[3ul * k4 + base4]) + dot(wf1, x4[3ul * k4 + base4 + 1u]) + dot(wf2, x4[3ul * k4 + base4 + 2u]) + dot(wf3, x4[3ul * k4 + base4 + 3u]);
+      a4 += dot(wf0, x4[4ul * k4 + base4]) + dot(wf1, x4[4ul * k4 + base4 + 1u]) + dot(wf2, x4[4ul * k4 + base4 + 2u]) + dot(wf3, x4[4ul * k4 + base4 + 3u]);
+      a5 += dot(wf0, x4[5ul * k4 + base4]) + dot(wf1, x4[5ul * k4 + base4 + 1u]) + dot(wf2, x4[5ul * k4 + base4 + 2u]) + dot(wf3, x4[5ul * k4 + base4 + 3u]);
+      a6 += dot(wf0, x4[6ul * k4 + base4]) + dot(wf1, x4[6ul * k4 + base4 + 1u]) + dot(wf2, x4[6ul * k4 + base4 + 2u]) + dot(wf3, x4[6ul * k4 + base4 + 3u]);
+      a7 += dot(wf0, x4[7ul * k4 + base4]) + dot(wf1, x4[7ul * k4 + base4 + 1u]) + dot(wf2, x4[7ul * k4 + base4 + 2u]) + dot(wf3, x4[7ul * k4 + base4 + 3u]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+    a4 = simd_sum(a4); a5 = simd_sum(a5); a6 = simd_sum(a6); a7 = simd_sum(a7);
+    if (li == 0u) {
+      out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3;
+      out[4ul * N + row] = a4; out[5ul * N + row] = a5; out[6ul * N + row] = a6; out[7ul * N + row] = a7;
+    }
+    return;
+  }
   if (n_tok == 2u) {
     float a0 = 0.0f, a1 = 0.0f;
     for (uint g = g_sub; g < ngrp; g += 2u) {
@@ -358,15 +435,21 @@ kernel void m5_lin8_f16_b(device const uchar *w [[buffer(0)]], device const half
     return;
   }
   if (n_tok == 3u) {
+    const device uint4 *w16 = (const device uint4 *)(w + ulong(row) * K);
+    uint g_sub8 = li >> 2;
+    uint l4 = li & 3u;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-    for (uint g = g_sub; g < ngrp; g += 2u) {
-      uint idx4 = (g << 4) + lane16;
-      uchar4 q = w4[idx4];
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint4 qw = w16[(g << 2) + l4];
       float sc = float(sr[g]), bi = float(br[g]);
-      float4 wf = float4(q) * sc + bi;
-      a0 += dot(wf, x4[idx4]);
-      a1 += dot(wf, x4[k4 + idx4]);
-      a2 += dot(wf, x4[2ul * k4 + idx4]);
+      uint base4 = (g << 4) + (l4 << 2);
+      uchar4 b0 = as_type<uchar4>(qw.x), b1 = as_type<uchar4>(qw.y),
+             b2 = as_type<uchar4>(qw.z), b3 = as_type<uchar4>(qw.w);
+      float4 wf0 = float4(b0) * sc + bi, wf1 = float4(b1) * sc + bi,
+             wf2 = float4(b2) * sc + bi, wf3 = float4(b3) * sc + bi;
+      a0 += dot(wf0, x4[base4]) + dot(wf1, x4[base4 + 1u]) + dot(wf2, x4[base4 + 2u]) + dot(wf3, x4[base4 + 3u]);
+      a1 += dot(wf0, x4[k4 + base4]) + dot(wf1, x4[k4 + base4 + 1u]) + dot(wf2, x4[k4 + base4 + 2u]) + dot(wf3, x4[k4 + base4 + 3u]);
+      a2 += dot(wf0, x4[2ul * k4 + base4]) + dot(wf1, x4[2ul * k4 + base4 + 1u]) + dot(wf2, x4[2ul * k4 + base4 + 2u]) + dot(wf3, x4[2ul * k4 + base4 + 3u]);
     }
     a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2);
     if (li == 0u) { out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; }
@@ -456,6 +539,60 @@ kernel void m5_bflin_b(device const ushort *w [[buffer(0)]], device const float 
   uint k4 = K >> 2;
   const device ushort4 *w4 = (const device ushort4 *)(w + ulong(row) * K);
   const device float4 *x4 = (const device float4 *)x;
+  if (n_tok == 8u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (uint i = li; i < k4; i += 32u) {
+      ushort4 bw = w4[i];
+      float4 wf = float4(m5_bf(bw.x), m5_bf(bw.y), m5_bf(bw.z), m5_bf(bw.w));
+      a0 += dot(wf, x4[i]);
+      a1 += dot(wf, x4[k4 + i]);
+      a2 += dot(wf, x4[2ul * k4 + i]);
+      a3 += dot(wf, x4[3ul * k4 + i]);
+      a4 += dot(wf, x4[4ul * k4 + i]);
+      a5 += dot(wf, x4[5ul * k4 + i]);
+      a6 += dot(wf, x4[6ul * k4 + i]);
+      a7 += dot(wf, x4[7ul * k4 + i]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+    a4 = simd_sum(a4); a5 = simd_sum(a5); a6 = simd_sum(a6); a7 = simd_sum(a7);
+    if (li == 0u) {
+      out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3;
+      out[4ul * N + row] = a4; out[5ul * N + row] = a5; out[6ul * N + row] = a6; out[7ul * N + row] = a7;
+    }
+    return;
+  }
+  if (n_tok == 6u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f;
+    for (uint i = li; i < k4; i += 32u) {
+      ushort4 bw = w4[i];
+      float4 wf = float4(m5_bf(bw.x), m5_bf(bw.y), m5_bf(bw.z), m5_bf(bw.w));
+      a0 += dot(wf, x4[i]);
+      a1 += dot(wf, x4[k4 + i]);
+      a2 += dot(wf, x4[2ul * k4 + i]);
+      a3 += dot(wf, x4[3ul * k4 + i]);
+      a4 += dot(wf, x4[4ul * k4 + i]);
+      a5 += dot(wf, x4[5ul * k4 + i]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3); a4 = simd_sum(a4); a5 = simd_sum(a5);
+    if (li == 0u) {
+      out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2;
+      out[3ul * N + row] = a3; out[4ul * N + row] = a4; out[5ul * N + row] = a5;
+    }
+    return;
+  }
+  if (n_tok == 3u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    for (uint i = li; i < k4; i += 32u) {
+      ushort4 bw = w4[i];
+      float4 wf = float4(m5_bf(bw.x), m5_bf(bw.y), m5_bf(bw.z), m5_bf(bw.w));
+      a0 += dot(wf, x4[i]);
+      a1 += dot(wf, x4[k4 + i]);
+      a2 += dot(wf, x4[2ul * k4 + i]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2);
+    if (li == 0u) { out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; }
+    return;
+  }
   if (n_tok == 5u) {
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
     for (uint i = li; i < k4; i += 32u) {

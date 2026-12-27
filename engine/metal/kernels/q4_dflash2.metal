@@ -749,6 +749,60 @@ kernel void df2_dyn_conv2_post_add(
   x[gid] += acc;
 }
 
+// ---- 4b. Dynamic 4-tap group-16 causal pre-convolution ----
+// out[t, c] = sum_{k=0..min(3,t)} (base[0, k, c] + dyn[t, k*G + g]) * x[t-k, c]
+// Grid: gx = T * H, gy = 1
+// params: [T, H, conv_group]
+kernel void df2_dyn_conv4_pre(
+  const device float *x       [[buffer(0)]],
+  const device float *dyn     [[buffer(1)]],
+  const device ushort *base_k [[buffer(2)]],
+  device float *out           [[buffer(3)]],
+  constant uint *p            [[buffer(30)]],
+  uint gid [[thread_position_in_grid]]
+) {
+  uint T = p[0], H = p[1], grp = p[2];
+  if (gid >= T * H) return;
+  uint t = gid / H;
+  uint c = gid - t * H;
+  uint G = H / grp;
+  uint g = c / grp;
+  const device float *dr = dyn + (ulong)t * (8u * G);
+  float acc = 0.0f;
+  uint kmax = min(t, 3u);
+  for (uint k = 0u; k <= kmax; ++k) {
+    acc += (df2_bf(base_k[k * H + c]) + dr[k * G + g]) * x[gid - k * H];
+  }
+  out[gid] = acc;
+}
+
+// ---- 4c. Dynamic 4-tap group-16 causal post-convolution + residual add ----
+// x[t, c] += sum_{k=0..min(3,t)} (base[1, k, c] + dyn[t, (4+k)*G + g]) * tmp[t-k, c]
+// Grid: gx = T * H, gy = 1
+// params: [T, H, conv_group]
+kernel void df2_dyn_conv4_post_add(
+  const device float *tmp     [[buffer(0)]],
+  const device float *dyn     [[buffer(1)]],
+  const device ushort *base_k [[buffer(2)]],
+  device float *x             [[buffer(3)]],
+  constant uint *p            [[buffer(30)]],
+  uint gid [[thread_position_in_grid]]
+) {
+  uint T = p[0], H = p[1], grp = p[2];
+  if (gid >= T * H) return;
+  uint t = gid / H;
+  uint c = gid - t * H;
+  uint G = H / grp;
+  uint g = c / grp;
+  const device float *dr = dyn + (ulong)t * (8u * G);
+  float acc = 0.0f;
+  uint kmax = min(t, 3u);
+  for (uint k = 0u; k <= kmax; ++k) {
+    acc += (df2_bf(base_k[(4u + k) * H + c]) + dr[(4u + k) * G + g]) * tmp[gid - k * H];
+  }
+  x[gid] += acc;
+}
+
 // ---- 5. Per-head RMSNorm + full-dim NeoX RoPE + FP16 Ring KV Store ----
 // When nq > 0: normalizes & RoPEs q[T, nq, hd] in-place AND k[T, nkv, hd] -> k_ring, v -> v_ring.
 // When nq == 0 (context commit): only writes k_ring and v_ring (q & q_norm unused, pass dummy).
@@ -789,9 +843,12 @@ kernel void df2_qk_norm_rope_ring(
     for (uint d = lane; d < half_hd; d += 32u) {
       float x0 = qh[d] * inv * df2_bf(q_norm[d]);
       float x1 = qh[d + half_hd] * inv * df2_bf(q_norm[d + half_hd]);
-      float freq = pow(theta, -float(2u * d) / float(hd));
-      float ang = float(pos) * freq;
-      float cs = cos(ang), sn = sin(ang);
+      float cs = 1.0f, sn = 0.0f;
+      if (theta > 0.0f) {
+        float freq = pow(theta, -float(2u * d) / float(hd));
+        float ang = float(pos) * freq;
+        cs = cos(ang); sn = sin(ang);
+      }
       qh[d] = x0 * cs - x1 * sn;
       qh[d + half_hd] = x1 * cs + x0 * sn;
     }
@@ -813,9 +870,12 @@ kernel void df2_qk_norm_rope_ring(
     for (uint d = lane; d < half_hd; d += 32u) {
       float x0 = ks[d] * inv * df2_bf(k_norm[d]);
       float x1 = ks[d + half_hd] * inv * df2_bf(k_norm[d + half_hd]);
-      float freq = pow(theta, -float(2u * d) / float(hd));
-      float ang = float(pos) * freq;
-      float cs = cos(ang), sn = sin(ang);
+      float cs = 1.0f, sn = 0.0f;
+      if (theta > 0.0f) {
+        float freq = pow(theta, -float(2u * d) / float(hd));
+        float ang = float(pos) * freq;
+        cs = cos(ang); sn = sin(ang);
+      }
       kd[d] = half(x0 * cs - x1 * sn);
       kd[d + half_hd] = half(x1 * cs + x0 * sn);
       vd[d] = half(vs[d]);

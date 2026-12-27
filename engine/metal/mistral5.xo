@@ -230,6 +230,7 @@ struct M5 {
 
 fn m5_jint(obj: json.Value, key: Str, def: Int) -> Int {
   match obj.get(key) {
+    Some(json.Value.Int(x)) => x
     Some(json.Value.Num(x)) => Int(x)
     _ => def
   }
@@ -238,6 +239,7 @@ fn m5_jint(obj: json.Value, key: Str, def: Int) -> Int {
 fn m5_jfloat(obj: json.Value, key: Str, def: Float) -> Float {
   match obj.get(key) {
     Some(json.Value.Num(x)) => x
+    Some(json.Value.Int(x)) => Float(x)
     _ => def
   }
 }
@@ -808,8 +810,8 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) {
     let ly = m.layers[li]
     // 1. WideResidual read + input layernorm
     let _rn = kadd(m.k_wread, [m.b_streams, ly.attn_read_logit, ly.input_ln_w, m.b_x], 128, n, 128, [u(d), u(s), eps])
-    // Capture target hidden tap for DFlash 2 (layer li-1's post-layer readout is already in b_x!)
-    if !m.dflash2.is_empty() && li > 0 {
+    // Capture target hidden tap for legacy 2L DFlash 2 (layer li-1's post-layer readout is already in b_x!)
+    if !m.dflash2.is_empty() && !m.dflash2[0].block_readout && li > 0 {
       let df = m.dflash2[0]
       for (ti, tl) in df.target_layers.indexed() {
         if tl == li - 1 {
@@ -831,7 +833,7 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) {
 
     // 2. Mixer (GDP linear attention or NoPE DSA MQA)
     if ly.is_linear {
-      if n == 4 || n == 5 || n == 6 {
+      if n == 3 || n == 4 || n == 5 || n == 6 || n == 8 {
         let tot_qkvg = q_dim + k_dim + v_dim + o_dim
         let _qkvg = kadd(m.k_qkvg_b, [m.b_x, ly.wq.w, ly.wq.s, ly.wq.b, ly.wk.w, ly.wk.s, ly.wk.b, ly.wv.w, ly.wv.s, ly.wv.b, ly.wo_gate.w, ly.wo_gate.s, ly.wo_gate.b, m.b_q, m.b_k, m.b_v, m.b_gate], 128, (tot_qkvg + 3) / 4, 128, [u(d), u(q_dim), u(k_dim), u(v_dim), u(o_dim), u(n)])
       } else {
@@ -840,7 +842,7 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) {
         m.lin8(ly.wv, m.b_x, m.b_v, n, v_dim, d)
         m.lin8(ly.wo_gate, m.b_x, m.b_gate, n, o_dim, d)
       }
-      if n == 4 || n == 5 {
+      if n == 3 || n == 4 || n == 5 || n == 6 || n == 8 {
         let _wd = kadd(m.k_bflin_b, [ly.w_decay, m.b_x, m.b_decay], 128, (m.lin_h + 3) / 4, 128, [u(d), u(m.lin_h), u(n)])
         let _wb = kadd(m.k_bflin_b, [ly.w_beta, m.b_x, m.b_beta], 128, (m.lin_h * m.lin_nh + 3) / 4, 128, [u(d), u(m.lin_h * m.lin_nh), u(n)])
       } else {
@@ -916,7 +918,7 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) {
       run_plain(m.k_crelu2, [m.b_shh], n * m.moe_inter, [u(n * m.moe_inter), cs])
       m.lin8(ly.sh_w2, m.b_shh, m.b_sho, n, d, m.moe_inter)
       // Router on pre-mixer x_sc
-      if n == 4 || n == 5 {
+      if n == 3 || n == 4 || n == 5 || n == 6 || n == 8 {
         let _rg = kadd(m.k_bflin_b, [ly.gate_w, m.b_sc, m.b_rlog], 128, (m.n_experts + 3) / 4, 128, [u(d), u(m.n_experts), u(n)])
       } else {
         let _rg = kadd(m.k_bflin, [ly.gate_w, m.b_sc, m.b_rlog], 128, n * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(n)])
@@ -931,6 +933,17 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) {
       m.lin8(ly.up_proj, m.b_ylatn, m.b_upd, n, d, m.moe_latent)
       run_plain(m.k_add, [m.b_upd, m.b_sho], n * d, [u(n * d)])
       run_plain(m.k_wwrite, [m.b_streams, m.b_upd, ly.ffn_write_logit, ly.ffn_ret_logit], n * d, [u(d), u(s), u(n), mf])
+    }
+
+    // Capture exact post-block WideResidual readout tap for DFlash2DraftModel (tap_mode="block_readout")
+    if !m.dflash2.is_empty() && m.dflash2[0].block_readout {
+      let df = m.dflash2[0]
+      for (ti, tl) in df.target_layers.indexed() {
+        if tl == li {
+          let _tr = kadd(m.k_wread, [m.b_streams, m.wide_readout_logit, m.norm_w, m.b_upd], 128, n, 128, [u(d), u(s), eps])
+          df.record_tap_in_batch(m.b_upd, n, ti)
+        }
+      }
     }
   }
 
@@ -1111,7 +1124,10 @@ fn (var m: M5) verify_accept(batch: List[Int], p0: Int) -> List[Int] {
   }
   let kept = acc.len()
   if !m.dflash2.is_empty() {
-    let _ct = m.dflash2[0].commit_taps(kept, p0)
+    var df = m.dflash2[0]
+    df.pend_ingest_n = kept
+    df.pend_ingest_pos = p0
+    m.dflash2[0] = df
   }
   if !m.mtp.is_empty() {
     mg.xg_copy_at(m.b_hlast, 0, m.b_hraw, (kept - 1) * d * 4, d * 4)
@@ -1173,7 +1189,10 @@ fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int) -> (List[Int], 
   }
   let kept = acc.len()
   if !m.dflash2.is_empty() {
-    let _ct = m.dflash2[0].commit_taps(kept, p0)
+    var df = m.dflash2[0]
+    df.pend_ingest_n = kept
+    df.pend_ingest_pos = p0
+    m.dflash2[0] = df
   }
   if !m.mtp.is_empty() {
     mg.xg_copy_at(m.b_hlast, 0, m.b_hraw, (kept - 1) * d * 4, d * 4)
@@ -1233,10 +1252,12 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
   }
   if df2_dir != "" {
     let td0 = os.clock.now()
-    let df2 = load_m5_dflash2(os.fs, m, df2_dir, mtp_sl)?
+    let df2_q4 = (os.env.get("XO_M5_DF2_Q4") ?? "0") == "1"
+    let df2_blk = Int.parse(os.env.get("XO_M5_DF2_BLOCK") ?? "") ?? 8
+    let df2 = load_m5_dflash2(os.fs, m, df2_dir, mtp_sl, df2_q4, df2_blk)?
     m.dflash2 = [df2]
     let _ = m.ensure_vsnap()
-    os.stdio.println("m5ids: loaded DFlash2 from ${df2_dir} (${df2.bytes / 1048576} MB Q8, block=${df2.block_size}, shortlist=${df2.shortlist_base}) in ${os.clock.since(td0).millis()}ms")
+    os.stdio.println("m5ids: loaded DFlash2 from ${df2_dir} (${df2.bytes / 1048576} MB, block=${df2.block_size}, shortlist=${df2.shortlist_base}) in ${os.clock.since(td0).millis()}ms")
   }
   if mtp_path != "" {
     let tm0 = os.clock.now()
