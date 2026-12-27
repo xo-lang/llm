@@ -435,6 +435,7 @@ struct Q4BasaltFlags {
   mtp_path: Str = ""
   lora_path: Str = ""
   lora_scale: Float = 0.0
+  ctx_len: Int = -1
 }
 
 fn q4_parse_flag_int(name: Str, val: Str) -> Int ! Str {
@@ -453,6 +454,7 @@ fn q4_parse_basalt_flags(args: List[Str]) -> Q4BasaltFlags ! Str {
   var mtp_path = ""
   var lora_path = ""
   var lora_scale = 0.0
+  var ctx_len = -1
   var i = 1
   while i < args.len() {
     let a = args[i]
@@ -545,6 +547,18 @@ fn q4_parse_basalt_flags(args: List[Str]) -> Q4BasaltFlags ! Str {
       i += 1
       continue
     }
+    if a == "--ctx" {
+      if i + 1 >= args.len() { return Err("--ctx requires a value") }
+      ctx_len = Int.parse(args[i + 1]) ?? return Err("invalid --ctx: ${args[i + 1]}")
+      i += 2
+      continue
+    }
+    if a.starts_with("--ctx=") {
+      let cv = a.trim_prefix("--ctx=")
+      ctx_len = Int.parse(cv) ?? return Err("invalid --ctx: ${cv}")
+      i += 1
+      continue
+    }
     if a.starts_with("--") {
       return Err("unknown option: ${a}")
     }
@@ -561,6 +575,7 @@ fn q4_parse_basalt_flags(args: List[Str]) -> Q4BasaltFlags ! Str {
     mtp_path: mtp_path,
     lora_path: lora_path,
     lora_scale: lora_scale,
+    ctx_len: ctx_len,
   })
 }
 
@@ -568,19 +583,20 @@ fn q4_parse_basalt_flags(args: List[Str]) -> Q4BasaltFlags ! Str {
 // kept (each its own key and value buffers), and one
 // position through every layer first, so the first request does not pay
 // the weights' and kernels' first use.
-fn serve_metal(os: Os, dir: Str, addr: Str, fast: Bool, sessions: Int, piece: Int, kvdir: Str, slots: Int, mtp_window: Int = -1, mtp_shortlist: Int = -1, slot_init_kv: Int = -1, swap_dir: Str = "", dflash2_dir: Str = "", mtp_path: Str = "", lora_path: Str = "", lora_scale: Float = 0.0) -> () ! Str {
+fn serve_metal(os: Os, dir: Str, addr: Str, fast: Bool, sessions: Int, piece: Int, kvdir: Str, slots: Int, mtp_window: Int = -1, mtp_shortlist: Int = -1, slot_init_kv: Int = -1, swap_dir: Str = "", dflash2_dir: Str = "", mtp_path: Str = "", lora_path: Str = "", lora_scale: Float = 0.0, ctx_len: Int = -1) -> () ! Str {
   let tk = chat.load_tokenizer(os.fs, dir)?
   let cfg = os.fs.read_text("${dir}/config.json") ?? e => return Err("${e}")
   if cfg.contains("muse_glimmer") {
-    let mu = load_muselm(os, dir, dflash2_dir, -1)?
+    let mu = load_muselm(os, dir, dflash2_dir, ctx_len)?
     let mu_sessions = Int.parse(os.env.get("XO_MUSE_SESSIONS") ?? "") ?? (if sessions > 0 { sessions } else { 4 })
     os.stdio.println("muse: ${mu_sessions} kept conversation slot(s), ${mu.cap} positions")
     return chat.serve(os, mu, tk, dir, addr, mu_sessions, if piece > 0 { piece } else { 4096 }, kvdir)
   }
   if cfg.contains("mistral_large5") {
-    let m5 = load_m5lm_opts(os, dir, mtp_path, mtp_shortlist, lora_path, lora_scale, dflash2_dir)?
-    os.stdio.println("mistral5: one conversation, ${m5.cap} positions")
-    return chat.serve(os, m5, tk, dir, addr, 1, if piece > 0 { piece } else { 4096 }, kvdir)
+    let m5 = load_m5lm_opts(os, dir, mtp_path, mtp_shortlist, lora_path, lora_scale, dflash2_dir, ctx_len)?
+    let m5_sessions = Int.parse(os.env.get("XO_M5_SESSIONS") ?? "") ?? (if sessions > 0 { sessions } else { 4 })
+    os.stdio.println("mistral5: ${m5_sessions} kept conversation slot(s), ${m5.cap} positions")
+    return chat.serve(os, m5, tk, dir, addr, m5_sessions, if piece > 0 { piece } else { 4096 }, kvdir)
   }
   if cfg.contains("inkling2") {
     // Inkling 2 Mini (ink.xo, inklm.xo): one conversation by default, or XO_INK_SLOTS=2..8 concurrent batched slots
@@ -911,6 +927,27 @@ fn main(os: Os) {
     None => {}
   }
   os.stdio.println("metal on ${mg.xg_device()}")
+  let sub = args.get(0) ?? ""
+  if sub == "" || sub == "help" || sub == "-h" || sub == "--help" {
+    os.stdio.println("usage: xollm <command> [args...]")
+    os.stdio.println("commands:")
+    os.stdio.println("  info                       Print GPU device and Metal backend info")
+    os.stdio.println("  kcheck                     Compile-check all embedded Metal kernels (no model needed)")
+    os.stdio.println("  gen MODEL PROMPT [MAX_TOK] Generate text from a model directory")
+    os.stdio.println("  serve MODEL [ADDR ...]     Start OpenAI/Anthropic HTTP server (see: xollm serve --help)")
+    os.stdio.println("  train-m5-lora ...          Pure-Xo Mistral 5 Nano LoRA trainer")
+    os.stdio.println("  train-m5-dflash2 ...       Pure-Xo Mistral 5 Nano DFlash 2 drafter trainer")
+    os.stdio.println("  train-m5-engram ...        Pure-Xo Mistral 5 Nano Engram graft trainer")
+    os.stdio.println("  train-m5-mtp ...           Pure-Xo Mistral 5 Nano MTP head adapter trainer")
+    os.stdio.println("  train-muse-dflash2 ...     Pure-Xo Muse 1.5 DFlash-2 candidate_selector trainer")
+    os.stdio.println("  train-q4-lora ...          Pure-Xo Qwen 4 LoRA trainer")
+    os.stdio.println("  fuse-lora ...              Single-pass GPU LoRA weight fusion")
+    return
+  }
+  if sub == "info" {
+    os.stdio.println("xollm: backend=metal device=\"${mg.xg_device()}\"")
+    return
+  }
   if (args.get(0) ?? "") == "mmbench" {
     // mmbench [ROUNDS]: matmul2d's rate by operand type on Inkling's shapes (mmbench.xo, task #1040); no model
     mmbench(os, Int.parse(args.get(1) ?? "") ?? 7)
@@ -984,9 +1021,24 @@ fn main(os: Os) {
   }
   if (args.get(0) ?? "") == "serve" {
     // serve DIR [ADDR [fast|exact [SESSIONS [PIECE [KVDIR [SLOTS]]]]]] [--mtp-window N] [--mtp-shortlist N] [--slot-init-kv N] [--slot-swap-dir DIR] [--dflash2 DIR]:
+    let s1 = args.get(1) ?? ""
+    if s1 == "" || s1 == "-h" || s1 == "--help" {
+      os.stdio.println("usage: xollm serve MODEL_DIR [ADDR [fast|exact [SESSIONS [PIECE [KVDIR [SLOTS]]]]]] [flags]")
+      os.stdio.println("flags:")
+      os.stdio.println("  --lora PATH                Load/fold LoRA adapter (safetensors file or dir)")
+      os.stdio.println("  --lora-scale FLOAT         Override LoRA scale")
+      os.stdio.println("  --mtp PATH                 Load native MTP draft weights (GGUF)")
+      os.stdio.println("  --mtp-shortlist N          Draft-vocabulary shortlist size (default 65536)")
+      os.stdio.println("  --mtp-window N             MTP sliding KV window")
+      os.stdio.println("  --dflash2 DIR              Load DFlash 2 block-diffusion drafter")
+      os.stdio.println("  --ctx N                    Context window length (default 65536 for Mistral 5)")
+      os.stdio.println("  --slot-init-kv N           Initial per-slot KV capacity")
+      os.stdio.println("  --slot-swap-dir DIR        Directory for KV slot swap files")
+      return
+    }
     match q4_parse_basalt_flags(args) {
       Ok(fl) => {
-        match serve_metal(os, fl.pos.get(0) ?? ".", fl.pos.get(1) ?? "127.0.0.1:8089", (fl.pos.get(2) ?? "") == "fast", Int.parse(fl.pos.get(3) ?? "4") ?? 4, Int.parse(fl.pos.get(4) ?? "0") ?? 0, fl.pos.get(5) ?? "", Int.parse(fl.pos.get(6) ?? "16") ?? 16, fl.mtp_window, fl.mtp_shortlist, fl.slot_init_kv, fl.swap_dir, fl.dflash2_dir, fl.mtp_path, fl.lora_path, fl.lora_scale) {
+        match serve_metal(os, fl.pos.get(0) ?? ".", fl.pos.get(1) ?? "127.0.0.1:8089", (fl.pos.get(2) ?? "") == "fast", Int.parse(fl.pos.get(3) ?? "4") ?? 4, Int.parse(fl.pos.get(4) ?? "0") ?? 0, fl.pos.get(5) ?? "", Int.parse(fl.pos.get(6) ?? "16") ?? 16, fl.mtp_window, fl.mtp_shortlist, fl.slot_init_kv, fl.swap_dir, fl.dflash2_dir, fl.mtp_path, fl.lora_path, fl.lora_scale, fl.ctx_len) {
           Ok(_) => {}
           Err(e) => os.stdio.println("serve: ${e}")
         }
@@ -1273,6 +1325,13 @@ fn main(os: Os) {
     match cmd_train_m5_engram(os, args) {
       Ok(_) => {}
       Err(e) => os.stdio.println("train-m5-engram: ${e}")
+    }
+    return
+  }
+  if (args.get(0) ?? "") == "train-m5-mtp" {
+    match cmd_train_m5_mtp(os, args) {
+      Ok(_) => {}
+      Err(e) => os.stdio.println("train-m5-mtp: ${e}")
     }
     return
   }

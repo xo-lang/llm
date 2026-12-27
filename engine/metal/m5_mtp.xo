@@ -173,6 +173,11 @@ struct M5MTP {
   draft_steps: Int
   draft_accepted: Int
   draft_proposed: Int
+  // Optional low-rank post-norm output residual adapter (XO_M5_MTP_ADAPTER)
+  adapt_r: Int
+  adapt_wa: Int
+  adapt_wb: Int
+  b_adapt_u: Int
 }
 
 fn m5_gguf_load_buf(idx: M5GgufIndex, path: Str, name: Str) -> Int ! Str {
@@ -298,6 +303,7 @@ fn load_m5_mtp(fs: Fs, m: M5, gguf_path: Str, shortlist_n: Int) -> M5MTP ! Str {
     short_static_n: short_static_n, ring_cap: ring_cap,
     ring_head: 0, ring_len: 0, ring_buf: ring_buf, in_short: in_short,
     draft_steps: 0, draft_accepted: 0, draft_proposed: 0,
+    adapt_r: 0, adapt_wa: 0, adapt_wb: 0, b_adapt_u: 0,
   })
 }
 
@@ -408,13 +414,21 @@ fn (mtp: M5MTP) encode_layer(
   // 6. Optional head projection -> argmax into mtp.b_draft_ids[out_id_idx]
   if want_pick {
     let _hn2 = kadd(mtp.k_rms_f32, [out_h_buf, mtp.shared_head_norm, mtp.b_fn], 128, 1, 128, [u(d), eps])
+    var head_in = mtp.b_fn
+    if mtp.adapt_r > 0 && mtp.adapt_wa != 0 && mtp.adapt_wb != 0 {
+      // Write adapted output into mtp.b_x2 so mtp.b_fn stays untouched for recursive draft steps 1..k-1!
+      let _aa = kadd(mtp.k_f32_lin, [mtp.adapt_wa, mtp.b_fn, mtp.b_adapt_u], 128, (mtp.adapt_r + 3) / 4, 128, [u(d), u(mtp.adapt_r), u(1)])
+      let _ab = kadd(mtp.k_f32_lin, [mtp.adapt_wb, mtp.b_adapt_u, mtp.b_x2], 128, (d + 3) / 4, 128, [u(mtp.adapt_r), u(d), u(1)])
+      run_plain(m.k_add, [mtp.b_x2, mtp.b_fn], d, [u(d)])
+      head_in = mtp.b_x2
+    }
     if mtp.short_ids != 0 && mtp.short_n > 0 {
       let sl_n = mtp.short_n
-      let _hd = kadd(mtp.k_lin8_sl, [m.lm_head.w, m.lm_head.s, m.lm_head.b, mtp.b_fn, mtp.short_ids, m.b_logits], 128, (sl_n + 3) / 4, 128, [u(d), u(sl_n)])
+      let _hd = kadd(mtp.k_lin8_sl, [m.lm_head.w, m.lm_head.s, m.lm_head.b, head_in, mtp.short_ids, m.b_logits], 128, (sl_n + 3) / 4, 128, [u(d), u(sl_n)])
       let _ap = kadd(m.k_argp, [m.b_logits, m.arg_part], 256, 64, 256, [u(sl_n), u(64)])
       let _ar = kadd(mtp.k_argr_map_at, [m.arg_part, mtp.short_ids, mtp.b_draft_ids], 32, 1, 32, [u(64), u(out_id_idx)])
     } else {
-      m.lin8(m.lm_head, mtp.b_fn, m.b_logits, 1, m.vocab, d)
+      m.lin8(m.lm_head, head_in, m.b_logits, 1, m.vocab, d)
       let _ap = kadd(m.k_argp, [m.b_logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(64)])
       let _ar = kadd(mtp.k_argr_at, [m.arg_part, mtp.b_draft_ids], 32, 1, 32, [u(64), u(out_id_idx)])
     }
