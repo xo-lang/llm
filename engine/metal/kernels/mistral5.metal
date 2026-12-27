@@ -10,10 +10,12 @@ using namespace metal;
 
 static inline float m5_bf(ushort h) { return as_type<float>(uint(h) << 16); }
 
+constant float M5_FP4_LUT[16] = {
+  0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+ -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+};
 static inline float m5_fp4(uint c) {
-  uint m = c & 7u;
-  float v = m < 4u ? float(m) * 0.5f : (m == 4u ? 2.0f : (m == 5u ? 3.0f : (m == 6u ? 4.0f : 6.0f)));
-  return (c & 8u) != 0u ? -v : v;
+  return M5_FP4_LUT[c & 15u];
 }
 
 // OCP MXFP4 E8M0 scale: unsigned 8-bit exponent with bias 127 -> 2^(s - 127).
@@ -179,6 +181,23 @@ kernel void m5_qkvg_f16_b(device const float *x [[buffer(0)]],
   uint g_sub8 = li >> 2;
   uint l4 = li & 3u;
 
+  if (n_tok == 1u) {
+    float a0 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint4 qw = w16[(g << 2) + l4];
+      float sc = float(sr[g]), bi = float(br[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      uchar4 b0 = as_type<uchar4>(qw.x), b1 = as_type<uchar4>(qw.y),
+             b2 = as_type<uchar4>(qw.z), b3 = as_type<uchar4>(qw.w);
+      float4 xv0 = x4[base4], xv1 = x4[base4 + 1u], xv2 = x4[base4 + 2u], xv3 = x4[base4 + 3u];
+      float dq = dot(float4(b0), xv0) + dot(float4(b1), xv1) + dot(float4(b2), xv2) + dot(float4(b3), xv3);
+      float4 sx4 = xv0 + xv1 + xv2 + xv3;
+      a0 += dq * sc + (sx4.x + sx4.y + sx4.z + sx4.w) * bi;
+    }
+    a0 = simd_sum(a0);
+    if (li == 0u) out[row] = a0;
+    return;
+  }
   if (n_tok == 8u) {
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
     for (uint g = g_sub8; g < ngrp; g += 8u) {
@@ -972,22 +991,35 @@ kernel void m5_moe_mxfp4_w1(device const uchar *w [[buffer(0)]], device const uc
   uint eid = eids[slot];
   if (eid == 0xFFFFFFFFu) return;
   uint ngrp = L >> 5;
-  const device uint *wr4 = (const device uint *)(w + (ulong(eid) * Eh + row) * (L >> 1));
+  const device uint4 *wr16 = (const device uint4 *)(w + (ulong(eid) * Eh + row) * (L >> 1));
   const device uchar *sr = s + (ulong(eid) * Eh + row) * ngrp;
   const device float4 *z4 = (const device float4 *)(z + ulong(tok) * L);
-  uint g_sub = li >> 2;     // 0..7 -> 8 groups in parallel per simdgroup
-  uint lane4 = li & 3u;     // 0..3 -> 8 elements = 4 bytes (1 uint) each
   float acc = 0.0f;
-  for (uint g = g_sub; g < ngrp; g += 8u) {
-    uint w32 = wr4[(g << 2) + lane4];
-    uint z_idx = (g << 3) + (lane4 << 1);
-    float4 zv0 = z4[z_idx];
-    float4 zv1 = z4[z_idx + 1u];
+  for (uint g = li; g < ngrp; g += 32u) {
+    uint4 qw = wr16[g];
+    uint z_idx = g << 3;
     float sc = m5_e8m0(sr[g]);
-    float d = m5_fp4(w32 & 15u) * zv0.x + m5_fp4((w32 >> 4) & 15u) * zv0.y
-            + m5_fp4((w32 >> 8) & 15u) * zv0.z + m5_fp4((w32 >> 12) & 15u) * zv0.w
-            + m5_fp4((w32 >> 16) & 15u) * zv1.x + m5_fp4((w32 >> 20) & 15u) * zv1.y
-            + m5_fp4((w32 >> 24) & 15u) * zv1.z + m5_fp4(w32 >> 28) * zv1.w;
+    float4 zv0 = z4[z_idx],      zv1 = z4[z_idx + 1u];
+    float4 zv2 = z4[z_idx + 2u], zv3 = z4[z_idx + 3u];
+    float4 zv4 = z4[z_idx + 4u], zv5 = z4[z_idx + 5u];
+    float4 zv6 = z4[z_idx + 6u], zv7 = z4[z_idx + 7u];
+    uint w0 = qw.x, w1 = qw.y, w2 = qw.z, w3 = qw.w;
+    float d = M5_FP4_LUT[w0 & 15u] * zv0.x + M5_FP4_LUT[(w0 >> 4) & 15u] * zv0.y
+            + M5_FP4_LUT[(w0 >> 8) & 15u] * zv0.z + M5_FP4_LUT[(w0 >> 12) & 15u] * zv0.w
+            + M5_FP4_LUT[(w0 >> 16) & 15u] * zv1.x + M5_FP4_LUT[(w0 >> 20) & 15u] * zv1.y
+            + M5_FP4_LUT[(w0 >> 24) & 15u] * zv1.z + M5_FP4_LUT[w0 >> 28] * zv1.w
+            + M5_FP4_LUT[w1 & 15u] * zv2.x + M5_FP4_LUT[(w1 >> 4) & 15u] * zv2.y
+            + M5_FP4_LUT[(w1 >> 8) & 15u] * zv2.z + M5_FP4_LUT[(w1 >> 12) & 15u] * zv2.w
+            + M5_FP4_LUT[(w1 >> 16) & 15u] * zv3.x + M5_FP4_LUT[(w1 >> 20) & 15u] * zv3.y
+            + M5_FP4_LUT[(w1 >> 24) & 15u] * zv3.z + M5_FP4_LUT[w1 >> 28] * zv3.w
+            + M5_FP4_LUT[w2 & 15u] * zv4.x + M5_FP4_LUT[(w2 >> 4) & 15u] * zv4.y
+            + M5_FP4_LUT[(w2 >> 8) & 15u] * zv4.z + M5_FP4_LUT[(w2 >> 12) & 15u] * zv4.w
+            + M5_FP4_LUT[(w2 >> 16) & 15u] * zv5.x + M5_FP4_LUT[(w2 >> 20) & 15u] * zv5.y
+            + M5_FP4_LUT[(w2 >> 24) & 15u] * zv5.z + M5_FP4_LUT[w2 >> 28] * zv5.w
+            + M5_FP4_LUT[w3 & 15u] * zv6.x + M5_FP4_LUT[(w3 >> 4) & 15u] * zv6.y
+            + M5_FP4_LUT[(w3 >> 8) & 15u] * zv6.z + M5_FP4_LUT[(w3 >> 12) & 15u] * zv6.w
+            + M5_FP4_LUT[(w3 >> 16) & 15u] * zv7.x + M5_FP4_LUT[(w3 >> 20) & 15u] * zv7.y
+            + M5_FP4_LUT[(w3 >> 24) & 15u] * zv7.z + M5_FP4_LUT[w3 >> 28] * zv7.w;
     acc += d * sc;
   }
   acc = simd_sum(acc);
@@ -1011,22 +1043,35 @@ kernel void m5_moe_mxfp4_w2_part(device const uchar *w [[buffer(0)]], device con
   uint eid = eids[slot];
   if (eid == 0xFFFFFFFFu) return;
   uint ngrp = Eh >> 5;
-  const device uint *wr4 = (const device uint *)(w + (ulong(eid) * L + row) * (Eh >> 1));
+  const device uint4 *wr16 = (const device uint4 *)(w + (ulong(eid) * L + row) * (Eh >> 1));
   const device uchar *sr = s + (ulong(eid) * L + row) * ngrp;
   const device float4 *h4 = (const device float4 *)(h + ulong(slot) * Eh);
-  uint g_sub = li >> 2;
-  uint lane4 = li & 3u;
   float acc = 0.0f;
-  for (uint g = g_sub; g < ngrp; g += 8u) {
-    uint w32 = wr4[(g << 2) + lane4];
-    uint h_idx = (g << 3) + (lane4 << 1);
-    float4 hv0 = h4[h_idx];
-    float4 hv1 = h4[h_idx + 1u];
+  for (uint g = li; g < ngrp; g += 32u) {
+    uint4 qw = wr16[g];
+    uint h_idx = g << 3;
     float sc = m5_e8m0(sr[g]);
-    float d = m5_fp4(w32 & 15u) * hv0.x + m5_fp4((w32 >> 4) & 15u) * hv0.y
-            + m5_fp4((w32 >> 8) & 15u) * hv0.z + m5_fp4((w32 >> 12) & 15u) * hv0.w
-            + m5_fp4((w32 >> 16) & 15u) * hv1.x + m5_fp4((w32 >> 20) & 15u) * hv1.y
-            + m5_fp4((w32 >> 24) & 15u) * hv1.z + m5_fp4(w32 >> 28) * hv1.w;
+    float4 hv0 = h4[h_idx],      hv1 = h4[h_idx + 1u];
+    float4 hv2 = h4[h_idx + 2u], hv3 = h4[h_idx + 3u];
+    float4 hv4 = h4[h_idx + 4u], hv5 = h4[h_idx + 5u];
+    float4 hv6 = h4[h_idx + 6u], hv7 = h4[h_idx + 7u];
+    uint w0 = qw.x, w1 = qw.y, w2 = qw.z, w3 = qw.w;
+    float d = M5_FP4_LUT[w0 & 15u] * hv0.x + M5_FP4_LUT[(w0 >> 4) & 15u] * hv0.y
+            + M5_FP4_LUT[(w0 >> 8) & 15u] * hv0.z + M5_FP4_LUT[(w0 >> 12) & 15u] * hv0.w
+            + M5_FP4_LUT[(w0 >> 16) & 15u] * hv1.x + M5_FP4_LUT[(w0 >> 20) & 15u] * hv1.y
+            + M5_FP4_LUT[(w0 >> 24) & 15u] * hv1.z + M5_FP4_LUT[w0 >> 28] * hv1.w
+            + M5_FP4_LUT[w1 & 15u] * hv2.x + M5_FP4_LUT[(w1 >> 4) & 15u] * hv2.y
+            + M5_FP4_LUT[(w1 >> 8) & 15u] * hv2.z + M5_FP4_LUT[(w1 >> 12) & 15u] * hv2.w
+            + M5_FP4_LUT[(w1 >> 16) & 15u] * hv3.x + M5_FP4_LUT[(w1 >> 20) & 15u] * hv3.y
+            + M5_FP4_LUT[(w1 >> 24) & 15u] * hv3.z + M5_FP4_LUT[w1 >> 28] * hv3.w
+            + M5_FP4_LUT[w2 & 15u] * hv4.x + M5_FP4_LUT[(w2 >> 4) & 15u] * hv4.y
+            + M5_FP4_LUT[(w2 >> 8) & 15u] * hv4.z + M5_FP4_LUT[(w2 >> 12) & 15u] * hv4.w
+            + M5_FP4_LUT[(w2 >> 16) & 15u] * hv5.x + M5_FP4_LUT[(w2 >> 20) & 15u] * hv5.y
+            + M5_FP4_LUT[(w2 >> 24) & 15u] * hv5.z + M5_FP4_LUT[w2 >> 28] * hv5.w
+            + M5_FP4_LUT[w3 & 15u] * hv6.x + M5_FP4_LUT[(w3 >> 4) & 15u] * hv6.y
+            + M5_FP4_LUT[(w3 >> 8) & 15u] * hv6.z + M5_FP4_LUT[(w3 >> 12) & 15u] * hv6.w
+            + M5_FP4_LUT[(w3 >> 16) & 15u] * hv7.x + M5_FP4_LUT[(w3 >> 20) & 15u] * hv7.y
+            + M5_FP4_LUT[(w3 >> 24) & 15u] * hv7.z + M5_FP4_LUT[w3 >> 28] * hv7.w;
     acc += d * sc;
   }
   acc = simd_sum(acc);
