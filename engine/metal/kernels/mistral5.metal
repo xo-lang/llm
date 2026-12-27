@@ -419,6 +419,7 @@ kernel void m5_deq8_f16_h(device const uchar *w [[buffer(0)]], device const half
 }
 
 // BF16 matmul (T >= 1): 4 rows per 128-thread TG. p: K, N, n_tok
+// Vectorized BF16 matmul (ushort4 = 4 elems/thread, 4x fewer iters). p: K, N, n_tok
 kernel void m5_bflin(device const ushort *w [[buffer(0)]], device const float *x [[buffer(1)]],
                      device float *out [[buffer(2)]], constant uint *p [[buffer(30)]],
                      uint2 gt [[thread_position_in_grid]],
@@ -429,14 +430,62 @@ kernel void m5_bflin(device const ushort *w [[buffer(0)]], device const float *x
   uint tok = gt.y / rgrps;
   uint row = (gt.y % rgrps) * 4u + sg;
   if (row >= N) return;
-  const device ushort *wr = w + ulong(row) * K;
-  const device float *xr = x + ulong(tok) * K;
+  uint k4 = K >> 2;
+  const device ushort4 *w4 = (const device ushort4 *)(w + ulong(row) * K);
+  const device float4 *x4 = (const device float4 *)(x + ulong(tok) * K);
   float acc = 0.0f;
-  for (uint i = li; i < K; i += 32u) {
-    acc += m5_bf(wr[i]) * xr[i];
+  for (uint i = li; i < k4; i += 32u) {
+    ushort4 bw = w4[i];
+    float4 wf = float4(m5_bf(bw.x), m5_bf(bw.y), m5_bf(bw.z), m5_bf(bw.w));
+    acc += dot(wf, x4[i]);
   }
   acc = simd_sum(acc);
   if (li == 0u) out[ulong(tok) * N + row] = acc;
+}
+
+// Batched BF16 matmul for n_tok = 4 or 5: reads each BF16 weight row ONCE (4x less router/decay traffic!).
+// 4 rows/TG, gt.y = (N+3)/4. p: K, N, n_tok
+kernel void m5_bflin_b(device const ushort *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                       device float *out [[buffer(2)]], constant uint *p [[buffer(30)]],
+                       uint2 gt [[thread_position_in_grid]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint li [[thread_index_in_simdgroup]]) {
+  uint K = p[0], N = p[1], n_tok = p[2];
+  uint row = gt.y * 4u + sg;
+  if (row >= N) return;
+  uint k4 = K >> 2;
+  const device ushort4 *w4 = (const device ushort4 *)(w + ulong(row) * K);
+  const device float4 *x4 = (const device float4 *)x;
+  if (n_tok == 5u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    for (uint i = li; i < k4; i += 32u) {
+      ushort4 bw = w4[i];
+      float4 wf = float4(m5_bf(bw.x), m5_bf(bw.y), m5_bf(bw.z), m5_bf(bw.w));
+      a0 += dot(wf, x4[i]);
+      a1 += dot(wf, x4[k4 + i]);
+      a2 += dot(wf, x4[2ul * k4 + i]);
+      a3 += dot(wf, x4[3ul * k4 + i]);
+      a4 += dot(wf, x4[4ul * k4 + i]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3); a4 = simd_sum(a4);
+    if (li == 0u) {
+      out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3; out[4ul * N + row] = a4;
+    }
+    return;
+  }
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (uint i = li; i < k4; i += 32u) {
+    ushort4 bw = w4[i];
+    float4 wf = float4(m5_bf(bw.x), m5_bf(bw.y), m5_bf(bw.z), m5_bf(bw.w));
+    a0 += dot(wf, x4[i]);
+    a1 += dot(wf, x4[k4 + i]);
+    a2 += dot(wf, x4[2ul * k4 + i]);
+    a3 += dot(wf, x4[3ul * k4 + i]);
+  }
+  a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+  if (li == 0u) {
+    out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3;
+  }
 }
 
 // GDP causal depthwise conv1d (K=4) + SiLU + state update for T >= 1 tokens.

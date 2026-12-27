@@ -1,0 +1,286 @@
+// atlus-h2h: Pure-Xo 15-task programmatically graded head-to-head benchmark
+// (6 compiled/unit-tested coding tasks, 5 math tasks, 4 long-tail facts tasks)
+// against any OpenAI-compatible `/v1/chat/completions` endpoint.
+//
+// Usage:
+//   xo run ./bench/atlus-h2h http://127.0.0.1:18799 [MODEL] [MAX_TOKENS]
+use std/http
+use std/json
+
+struct Task {
+  cat: Str
+  id: Str
+  prompt: Str
+  kind: Str   // "py", "go", "substr_all", "tail_any"
+  code: Str   // unit test suffix for py, or pipe-separated check tokens
+}
+
+fn json_esc(s: Str) -> Str {
+  var sb = StrBuilder.new()
+  sb.write("\"")
+  for b in s.bytes() {
+    let c = Int(b)
+    if c == 34 { sb.write("\\\"") } else if c == 92 { sb.write("\\\\") } else if c == 10 { sb.write("\\n") } else if c == 13 { sb.write("\\r") } else if c == 9 { sb.write("\\t") } else { sb.write(Bytes.from_list([b]).to_str_lossy()) }
+  }
+  sb.write("\"")
+  sb.freeze()
+}
+
+fn extract_fenced(text: Str) -> Str {
+  var last = ""
+  var rest = text
+  while true {
+    match rest.find("```") {
+      None => break
+      Some(s0) => {
+        let after = rest[s0 + 3..rest.len()]
+        let body_start = match after.find("\n") {
+          Some(nl) => nl + 1
+          None => 0
+        }
+        let body = after[body_start..after.len()]
+        match body.find("```") {
+          Some(e0) => {
+            last = body[0..e0]
+            rest = body[e0 + 3..body.len()]
+          }
+          None => {
+            last = body
+            break
+          }
+        }
+      }
+    }
+  }
+  if last != "" { last } else { text }
+}
+
+fn run_py_check(os: Os, reply: Str, test_code: Str) -> Bool uses (fs, proc) {
+  let code = extract_fenced(reply) + "\n\n" + test_code + "\n"
+  let tmp = "/tmp/atlus_h2h_test.py"
+  match os.fs.write(tmp, code.bytes()) {
+    Err(_) => return false
+    Ok(_) => {}
+  }
+  let res = os.proc.cmd("python3", [tmp]).output()
+  os.fs.remove(tmp).ignore_err("cleanup tmp py")
+  match res {
+    Ok(o) => o.code == 0
+    Err(_) => false
+  }
+}
+
+fn run_go_ring_check(os: Os, reply: Str) -> Bool uses (fs, proc) {
+  let dir = "/tmp/atlus_h2h_goring"
+  os.proc.cmd("rm", ["-rf", dir]).output().ignore_err("cleanup prior goring")
+  os.proc.cmd("mkdir", ["-p", dir]).output().ignore_err("mkdir goring")
+  var code = extract_fenced(reply)
+  if !code.contains("package ring") {
+    code = "package ring\n" + code
+  }
+  let go_mod = "module ring\n\ngo 1.21\n"
+  let go_test = "package ring\nimport (\"sync\"; \"testing\")\nfunc TestRing(t *testing.T) {\n  r := New(3)\n  if _, ok := r.Pop(); ok { t.Fatal(\"expected empty\") }\n  if !r.Push(1) || !r.Push(2) || !r.Push(3) { t.Fatal(\"push failed\") }\n  if r.Push(4) { t.Fatal(\"expected full\") }\n  for _, want := range []int{1, 2, 3} {\n    v, ok := r.Pop()\n    if !ok || v != want { t.Fatalf(\"got %d,%v want %d\", v, ok, want) }\n  }\n  var wg sync.WaitGroup\n  wg.Add(2)\n  go func() { defer wg.Done(); for i := 0; i < 100; i++ { for !r.Push(i) {} } }()\n  go func() { defer wg.Done(); for i := 0; i < 100; i++ { for { if _, ok := r.Pop(); ok { break } } } }()\n  wg.Wait()\n}\n"
+  os.fs.write("${dir}/go.mod", go_mod.bytes()).ignore_err("write go.mod")
+  os.fs.write("${dir}/ring.go", code.bytes()).ignore_err("write ring.go")
+  os.fs.write("${dir}/ring_test.go", go_test.bytes()).ignore_err("write ring_test.go")
+  let res = os.proc.cmd("go", ["test", "-race", "."]).dir(dir).output()
+  os.proc.cmd("rm", ["-rf", dir]).output().ignore_err("cleanup goring")
+  match res {
+    Ok(o) => o.code == 0
+    Err(_) => false
+  }
+}
+
+fn check_groups(text: Str, spec: Str, tail_only: Bool) -> Bool {
+  let src = if tail_only && text.len() > 160 {
+    text[text.len() - 160..text.len()].to_lower()
+  } else {
+    text.to_lower()
+  }
+  // `&`-separated required groups; each group has `|`-separated acceptable alternatives
+  for grp in spec.split("&") {
+    var ok_grp = false
+    for alt in grp.split("|") {
+      if alt != "" && src.contains(alt) {
+        ok_grp = true
+        break
+      }
+    }
+    if !ok_grp { return false }
+  }
+  true
+}
+
+fn all_tasks() -> List[Task] {
+  [
+    Task{
+      cat: "coding", id: "py_lru", kind: "py",
+      prompt: "Write a Python class `LRUCache` with `__init__(self, capacity: int)`, `get(self, key: int) -> int` (returns -1 if missing), and `put(self, key: int, value: int) -> None`, all in O(1) time. Output only a single ```python code block.",
+      code: "c = LRUCache(2)\nc.put(1, 1); c.put(2, 2)\nassert c.get(1) == 1\nc.put(3, 3)\nassert c.get(2) == -1\nc.put(4, 4)\nassert c.get(1) == -1 and c.get(3) == 3 and c.get(4) == 4\nc1 = LRUCache(1); c1.put(1, 10); c1.put(2, 20); assert c1.get(1) == -1 and c1.get(2) == 20",
+    },
+    Task{
+      cat: "coding", id: "py_intervals", kind: "py",
+      prompt: "Write a Python function `merge_intervals(intervals: list[list[int]]) -> list[list[int]]` that merges all overlapping intervals and returns them sorted by start time. Output only a single ```python code block.",
+      code: "assert merge_intervals([[1,3],[2,6],[8,10],[15,18]]) == [[1,6],[8,10],[15,18]]\nassert merge_intervals([[1,4],[4,5]]) == [[1,5]]\nassert merge_intervals([]) == []\nassert merge_intervals([[5,7],[1,2],[2,6]]) == [[1,7]]",
+    },
+    Task{
+      cat: "coding", id: "py_toposort", kind: "py",
+      prompt: "Write a Python function `topo_sort(n: int, edges: list[tuple[int, int]]) -> list[int] | None` for nodes `0..n-1` with directed edges `(u, v)` meaning `u` before `v`. Return a valid topological ordering or `None` if a cycle exists. Output only a single ```python code block.",
+      code: "o = topo_sort(4, [(0,1),(0,2),(1,3),(2,3)])\nassert o is not None and len(o) == 4 and set(o) == {0,1,2,3}\nassert o.index(0) < o.index(1) < o.index(3) and o.index(0) < o.index(2) < o.index(3)\nassert topo_sort(3, [(0,1),(1,2),(2,0)]) is None\nassert len(topo_sort(3, [])) == 3",
+    },
+    Task{
+      cat: "coding", id: "py_regex", kind: "py",
+      prompt: "Write a Python function `is_match(s: str, p: str) -> bool` implementing full-string regular expression matching with `.` (any single char) and `*` (zero or more of preceding element). Output only a single ```python code block.",
+      code: "assert is_match('aa', 'a') is False\nassert is_match('aa', 'a*') is True\nassert is_match('ab', '.*') is True\nassert is_match('aab', 'c*a*b') is True\nassert is_match('mississippi', 'mis*is*p*.') is False\nassert is_match('mississippi', 'mis*is*ip*.') is True\nassert is_match('', 'a*b*') is True",
+    },
+    Task{
+      cat: "coding", id: "go_ring", kind: "go",
+      prompt: "Write a Go package `ring` implementing a thread-safe bounded `RingBuffer` with `New(cap int) *RingBuffer`, `Push(v int) bool` (returns false if full), and `Pop() (int, bool)` (returns 0, false if empty), safe under `go test -race`. Output only a single ```go code block.",
+      code: "",
+    },
+    Task{
+      cat: "coding", id: "py_calc", kind: "py",
+      prompt: "Write a Python function `eval_expr(s: str) -> int` that evaluates an arithmetic expression with non-negative integers, `+`, `-`, `*`, `/` (integer division truncating toward zero), parentheses `()`, and spaces (plus optional unary minus). Output only a single ```python code block.",
+      code: "assert eval_expr('3+2*2') == 7\nassert eval_expr(' (1+(4+5+2)-3)+(6+8) ') == 23\nassert eval_expr('14 - 3/2') == 13\nassert eval_expr('(2+6*3+5-(3*14/7+2)*5)+3') == -12\nassert eval_expr('-7/2') == -3",
+    },
+    Task{
+      cat: "math", id: "math_balls", kind: "tail_any",
+      prompt: "How many ways can 10 identical balls be placed into 4 distinct boxes such that every box has at least 1 ball? Give a brief derivation and end with `FINAL: <number>`.",
+      code: "84",
+    },
+    Task{
+      cat: "math", id: "math_coins", kind: "tail_any",
+      prompt: "A fair coin is flipped repeatedly until the pattern HTH appears. What is the exact expected number of flips? Derive it briefly and end with `FINAL: <number>`.",
+      code: "10",
+    },
+    Task{
+      cat: "math", id: "math_mod", kind: "tail_any",
+      prompt: "Compute 7^100 mod 13. Show the brief modular reduction and end with `FINAL: <number>`.",
+      code: "9",
+    },
+    Task{
+      cat: "math", id: "math_eigen", kind: "tail_any",
+      prompt: "For the 2x2 matrix [[4, 2], [1, 3]], find the sum and product of its eigenvalues. End with `FINAL: sum=<S>, prod=<P>`.",
+      code: "7&10",
+    },
+    Task{
+      cat: "math", id: "math_prob", kind: "tail_any",
+      prompt: "Two fair 6-sided dice are rolled. Given that the sum of the two dice is at least 9, what is the exact probability (as a reduced fraction) that at least one die shows a 6? End with `FINAL: <a/b>`.",
+      code: "7/10|7 / 10|0.7",
+    },
+    Task{
+      cat: "facts", id: "fact_westphalia", kind: "substr_all",
+      prompt: "In what year was the Peace of Westphalia signed, and in which two German cities were the treaties negotiated?",
+      code: "1648&nster&osnabr",
+    },
+    Task{
+      cat: "facts", id: "fact_rfc", kind: "substr_all",
+      prompt: "What protocol does RFC 8446 define, how many round-trips (RTTs) does its standard full handshake take, and what key-exchange family is mandatory (replacing static RSA key transport)?",
+      code: "tls 1.3|transport layer security&1-rtt|1 rtt|one round&dh|diffie",
+    },
+    Task{
+      cat: "facts", id: "fact_tov", kind: "substr_all",
+      prompt: "What is the approximate Tolman-Oppenheimer-Volkoff (TOV) mass limit in solar masses, and what happens to a neutron star core that exceeds it?",
+      code: "2.0|2.1|2.2|2.3|2.4|2.5|2 to 3|2-3|2–3&black hole",
+    },
+    Task{
+      cat: "facts", id: "fact_iouring", kind: "substr_all",
+      prompt: "Which Linux kernel version introduced `io_uring`, and what are the exact names of the two ring buffers shared between user space and the kernel?",
+      code: "5.1&submission&completion",
+    },
+  ]
+}
+
+fn j_str(v: json.Value, k: Str) -> Str {
+  match v.get(k) {
+    Some(json.Value.Str(s)) => s
+    _ => ""
+  }
+}
+
+fn j_int(v: json.Value, k: Str) -> Int {
+  match v.get(k) {
+    Some(json.Value.Int(n)) => n
+    Some(json.Value.Num(f)) => Int(f)
+    _ => 0
+  }
+}
+
+fn main(os: Os) {
+  let args = os.env.args()
+  if args.is_empty() {
+    os.stdio.eprintln("usage: atlus-h2h URL [MODEL] [MAX_TOKENS]")
+    os.proc.exit(2)
+  }
+  let url = args[0].trim_suffix("/")
+  let model = if args.len() > 1 { args[1] } else { "m5" }
+  let max_tok = if args.len() > 2 { Int.parse(args[2]) ?? 1024 } else { 1024 }
+  let client = http.client(os.net, timeout: 180s)
+
+  // Warmup
+  let wb = "{\"model\":${json_esc(model)},\"messages\":[{\"role\":\"user\",\"content\":\"Say ok\"}],\"max_tokens\":8,\"temperature\":0}"
+  client.send(http.new_request("POST", "${url}/v1/chat/completions", headers: {"Content-Type": "application/json"}, body: wb.bytes())).ignore_err("warmup")
+
+  var pass_code = 0
+  var pass_math = 0
+  var pass_fact = 0
+  var tot_tok = 0
+  var tot_ms = 0
+
+  os.stdio.println("================ atlus-h2h (${model} @ ${url}) ================")
+  for t in all_tasks() {
+    let body = "{\"model\":${json_esc(model)},\"messages\":[{\"role\":\"user\",\"content\":${json_esc(t.prompt)}}],\"max_tokens\":${max_tok},\"temperature\":0}"
+    let t0 = os.clock.now()
+    let resp = client.send(http.new_request("POST", "${url}/v1/chat/completions", headers: {"Content-Type": "application/json"}, body: body.bytes()))
+    let dt_ms = os.clock.since(t0).millis()
+    var ntok = 0
+    var ok = false
+    match resp {
+      Ok(r) => {
+        match json.parse_value(r.body.to_str_lossy()) {
+          Ok(v) => {
+            match v.get("usage") {
+              Some(u) => { ntok = j_int(u, "completion_tokens") }
+              None => {}
+            }
+            var content = ""
+            match v.get("choices") {
+              Some(json.Value.List(cs)) => {
+                if !cs.is_empty() {
+                  match cs[0].get("message") {
+                    Some(msg) => { content = j_str(msg, "content") }
+                    None => {}
+                  }
+                }
+              }
+              _ => {}
+            }
+            if t.kind == "py" {
+              ok = run_py_check(os, content, t.code)
+            } else if t.kind == "go" {
+              ok = run_go_ring_check(os, content)
+            } else if t.kind == "tail_any" {
+              ok = check_groups(content, t.code, true)
+            } else {
+              ok = check_groups(content, t.code, false)
+            }
+          }
+          Err(_) => {}
+        }
+      }
+      Err(_) => {}
+    }
+    tot_tok += ntok
+    tot_ms += dt_ms
+    if ok {
+      if t.cat == "coding" { pass_code += 1 } else if t.cat == "math" { pass_math += 1 } else { pass_fact += 1 }
+    }
+    let dt_s = Float(dt_ms) / 1000.0
+    let tps = if dt_ms > 0 { Float(ntok) * 1000.0 / Float(dt_ms) } else { 0.0 }
+    let tag = if ok { "PASS" } else { "FAIL" }
+    os.stdio.println("  [${tag}] ${t.id} | ${ntok} tok in ${dt_s}s = ${tps} tok/s")
+  }
+  let score = pass_code + pass_math + pass_fact
+  let avg_tps = if tot_ms > 0 { Float(tot_tok) * 1000.0 / Float(tot_ms) } else { 0.0 }
+  os.stdio.println("SUMMARY ${model}: ${score}/15 (coding ${pass_code}/6, math ${pass_math}/5, facts ${pass_fact}/4) | ${tot_tok} tok in ${Float(tot_ms) / 1000.0}s = ${avg_tps} tok/s overall")
+}

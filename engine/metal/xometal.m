@@ -1104,6 +1104,27 @@ void xg_fread_cached(int64_t on) {
   for (NSString *k in fr_fds) fcntl(((NSNumber *)fr_fds[k]).intValue, F_NOCACHE, fr_cached ? 0 : 1);
   pthread_mutex_unlock(&fr_mu);
 }
+// Fast 4-slot C path->fd cache + 262,144-slot direct-mapped C hot-row cache (69 MB) for 264-byte Engram rows.
+#define FR_FAST_MAX 4
+static char fr_fast_paths[FR_FAST_MAX][512];
+static int fr_fast_fds[FR_FAST_MAX];
+static int fr_fast_n = 0;
+
+#define EG_CACHE_BITS 18
+#define EG_CACHE_SLOTS (1u << EG_CACHE_BITS)
+#define EG_CACHE_MASK (EG_CACHE_SLOTS - 1u)
+#define EG_ROW_BYTES 264u
+typedef struct {
+  uint64_t tag;
+  unsigned char data[EG_ROW_BYTES];
+} eg_cache_slot;
+static eg_cache_slot *eg_cache = NULL;
+
+static inline uint32_t eg_slot_idx(uint64_t tag) {
+  uint64_t h = tag * 0x9e3779b97f4a7c15ULL;
+  return (uint32_t)((h >> (64 - EG_CACHE_BITS)) & EG_CACHE_MASK);
+}
+
 void xg_fread_close_all(void) {
   pthread_mutex_lock(&fr_mu);
   if (fr_fds) {
@@ -1113,6 +1134,8 @@ void xg_fread_close_all(void) {
     }
     [fr_fds removeAllObjects];
   }
+  fr_fast_n = 0;
+  if (eg_cache) memset(eg_cache, 0, EG_CACHE_SLOTS * sizeof(eg_cache_slot));
   pthread_mutex_unlock(&fr_mu);
 }
 struct xg_win xg_contents(int64_t buffer) {
@@ -1189,27 +1212,51 @@ void xg_fread_add(int64_t buffer, int64_t at, const char *path, int64_t file_off
     fr_bad = 1;
     return;
   }
-  NSString *key = [NSString stringWithUTF8String:path];
-  if (!key) { fr_bad = 1; return; }
-  pthread_mutex_lock(&fr_mu);
-  if (!fr_fds) fr_fds = [NSMutableDictionary dictionary];
-  NSNumber *have = fr_fds[key];
-  int fd;
-  if (have) {
-    fd = have.intValue;
-  } else {
-    fd = open(path, O_RDONLY);
-    if (fd < 0) { pthread_mutex_unlock(&fr_mu); fr_bad = 1; return; }
-    // (not through the file cache: the pool is the copy kept; fr_read keeps its reads page aligned for it)
-    if (!fr_cached) fcntl(fd, F_NOCACHE, 1);
-    fr_fds[key] = @(fd);
+  int fd = -1;
+  for (int fi = 0; fi < fr_fast_n; fi++) {
+    if (strcmp(fr_fast_paths[fi], path) == 0) { fd = fr_fast_fds[fi]; break; }
   }
-  pthread_mutex_unlock(&fr_mu);
+  if (fd < 0) {
+    NSString *key = [NSString stringWithUTF8String:path];
+    if (!key) { fr_bad = 1; return; }
+    pthread_mutex_lock(&fr_mu);
+    if (!fr_fds) fr_fds = [NSMutableDictionary dictionary];
+    NSNumber *have = fr_fds[key];
+    if (have) {
+      fd = have.intValue;
+    } else {
+      fd = open(path, O_RDONLY);
+      if (fd < 0) { pthread_mutex_unlock(&fr_mu); fr_bad = 1; return; }
+      // Keep OS page cache enabled for small random Engram row reads (n <= 512); F_NOCACHE only for bulk weight loads.
+      if (!fr_cached && n > 512) fcntl(fd, F_NOCACHE, 1);
+      fr_fds[key] = @(fd);
+    }
+    if (fr_fast_n < FR_FAST_MAX && strlen(path) < sizeof(fr_fast_paths[0])) {
+      strcpy(fr_fast_paths[fr_fast_n], path);
+      fr_fast_fds[fr_fast_n] = fd;
+      fr_fast_n++;
+    }
+    pthread_mutex_unlock(&fr_mu);
+  }
+  char *dst = (char *)b.contents + base + at;
+  if ((size_t)n == EG_ROW_BYTES) {
+    if (!eg_cache) {
+      eg_cache = (eg_cache_slot *)calloc(EG_CACHE_SLOTS, sizeof(eg_cache_slot));
+    }
+    if (eg_cache) {
+      uint64_t tag = (((uint64_t)(uint32_t)fd + 1ULL) << 44) | ((uint64_t)file_off & ((1ULL << 44) - 1ULL));
+      uint32_t slot = eg_slot_idx(tag);
+      if (eg_cache[slot].tag == tag) {
+        memcpy(dst, eg_cache[slot].data, EG_ROW_BYTES);
+        return;
+      }
+    }
+  }
   if (fr_n == fr_cap) {
     fr_cap = fr_cap ? fr_cap * 2 : 256;
     fr_jobs = realloc(fr_jobs, fr_cap * sizeof(fread_job));
   }
-  fr_jobs[fr_n++] = (fread_job){(char *)b.contents + base + at, fd, (off_t)file_off, (size_t)n};
+  fr_jobs[fr_n++] = (fread_job){dst, fd, (off_t)file_off, (size_t)n};
 }
 // The microseconds xg_fread_run has taken in all, and the bytes it has read.
 static int64_t fr_us, fr_bytes;
@@ -1227,6 +1274,16 @@ int64_t xg_fread_run(void) {
   dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
     if (fr_read(jobs[i].fd, (char *)jobs[i].dst, jobs[i].n, jobs[i].off) != 0) bad = 1;
   });
+  if (!bad && eg_cache) {
+    for (size_t i = 0; i < n; i++) {
+      if (jobs[i].n == EG_ROW_BYTES) {
+        uint64_t tag = (((uint64_t)(uint32_t)jobs[i].fd + 1ULL) << 44) | ((uint64_t)jobs[i].off & ((1ULL << 44) - 1ULL));
+        uint32_t slot = eg_slot_idx(tag);
+        eg_cache[slot].tag = tag;
+        memcpy(eg_cache[slot].data, jobs[i].dst, EG_ROW_BYTES);
+      }
+    }
+  }
   {
     mach_timebase_info_data_t tb1;
     mach_timebase_info(&tb1);
