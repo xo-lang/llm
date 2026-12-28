@@ -152,3 +152,53 @@ test "SIMD ASCII fast-path matches UTF-8 runes path across word splitters and sp
   expect(tot_fast > 0 && tot_slow > tot_fast) == true
   os.stdio.println("bench(tok words_qwen ~10KB x20): ascii_simd=${us_fast}us runes_fallback=${us_slow}us")
 }
+
+test "piece_bytes and decode_bytes handle split multi-byte UTF-8 sequences via contiguous arena" {
+  // 1. Byte-level BPE with 4-byte emoji 😀 (F0 9F 98 80) split across two tokens:
+  //    token 0 = [0xF0, 0x9F], token 1 = [0x98, 0x80], token 2 = "!"
+  let br = byte_table()
+  var rb: Map[Int, Int] = {}
+  for (b, r) in br.indexed() {
+    rb.put(Int(r), b)
+  }
+  let t0 = "${br[0xF0]}${br[0x9F]}"
+  let t1 = "${br[0x98]}${br[0x80]}"
+  let tokens = [t0, t1, "!"]
+  var vocab: Map[Str, Int] = {}
+  for (i, s) in tokens.indexed() { vocab.put(s, i) }
+  let tok = Tokenizer{vocab: vocab, tokens: tokens, ranks: {}, specials: [], byte_rune: br, rune_byte: rb}.with_piece_arena()
+
+  // O(1) piece_bytes returns exact incomplete raw UTF-8 slices without replacement
+  expect(tok.piece_bytes(0)) == Bytes.from_list([UInt8(0xF0), UInt8(0x9F)])
+  expect(tok.piece_bytes(1)) == Bytes.from_list([UInt8(0x98), UInt8(0x80)])
+  expect(tok.piece_bytes(2)) == b"!"
+  expect(tok.piece_bytes(-1)) == b""
+  expect(tok.piece_bytes(99)) == b""
+
+  // decode_bytes concatenates raw bytes before UTF-8 validation
+  let raw = tok.decode_bytes([0, 1, 2])
+  expect(raw) == Bytes.from_list([UInt8(0xF0), UInt8(0x9F), UInt8(0x98), UInt8(0x80), UInt8(0x21)])
+  expect(raw.to_str() ?? "") == "😀!"
+  expect(tok.decode([0, 1, 2])) == "😀!"
+  expect(tok.decode_bytes([])) == b""
+  expect(tok.decode_bytes([0])) == Bytes.from_list([UInt8(0xF0), UInt8(0x9F)])
+
+  // 2. SentencePiece with 3-byte CJK 中 (E4 B8 AD) split into <0xE4>, <0xB8>, <0xAD> + ▁hi
+  var sp_id_byte: Map[Int, Int] = {}
+  sp_id_byte.put(0, 0xE4)
+  sp_id_byte.put(1, 0xB8)
+  sp_id_byte.put(2, 0xAD)
+  let sp_tok = Tokenizer{
+    vocab: {},
+    tokens: ["<0xE4>", "<0xB8>", "<0xAD>", "\u{2581}hi"],
+    ranks: {},
+    specials: [],
+    byte_rune: [],
+    rune_byte: {},
+    sp: true,
+    id_byte: sp_id_byte,
+  }.with_piece_arena()
+  expect(sp_tok.piece_bytes(0)) == Bytes.from_list([UInt8(0xE4)])
+  expect(sp_tok.piece_bytes(3)) == b" hi"
+  expect(sp_tok.decode_bytes([0, 1, 2, 3]).to_str() ?? "") == "中 hi"
+}

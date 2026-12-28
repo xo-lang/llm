@@ -40,6 +40,10 @@ pub struct Tokenizer {
   tekken: Bool = false
   tk_bytes: List[Bytes] = []
   tk_offset: Int = 1000
+  // Contiguous raw byte-piece arena (task #2623): piece_arena[piece_offs[id]..piece_offs[id+1]]
+  // provides O(1) zero-allocation raw Bytes slices for every token id.
+  piece_arena: Bytes = b""
+  piece_offs: List[Int] = []
 }
 
 const SHIFT = 1048576
@@ -148,7 +152,7 @@ pub fn load_tokenizer(fs: Fs, dir: Str) -> Tokenizer ! Str uses fs.read {
     Some(json.Value.Bool(b)) => b
     _ => false
   }
-  Ok(Tokenizer{vocab: vocab, tokens: tokens, ranks: ranks, specials: specials, byte_rune: byte_rune, byte_strs: byte_strs, rune_byte: rune_byte, split: split_kind(t), ignore_merges: ignore})
+  Ok(Tokenizer{vocab: vocab, tokens: tokens, ranks: ranks, specials: specials, byte_rune: byte_rune, byte_strs: byte_strs, rune_byte: rune_byte, split: split_kind(t), ignore_merges: ignore}.with_piece_arena())
 }
 
 // The word pattern a tokenizer.json's pre_tokenizer asks for: 1 for
@@ -242,39 +246,121 @@ fn load_sp(model: json.Value, vocab: Map[Str, Int], tokens: List[Str], specials:
       id_byte.put(id, b)
     }
   }
-  Ok(Tokenizer{vocab: vocab, tokens: tokens, ranks: {}, specials: specials, byte_rune: [], rune_byte: {}, sp: true, pairs: pairs, bridge: bridge, byte_ids: byte_ids, id_byte: id_byte})
+  Ok(Tokenizer{vocab: vocab, tokens: tokens, ranks: {}, specials: specials, byte_rune: [], rune_byte: {}, sp: true, pairs: pairs, bridge: bridge, byte_ids: byte_ids, id_byte: id_byte}.with_piece_arena())
+}
+
+/// Builds the contiguous raw vocabulary byte arena for O(1) zero-allocation
+/// `piece_bytes(id)` and fast `decode_bytes(ids)` (task #2623).
+pub fn (t: Tokenizer) with_piece_arena() -> Tokenizer {
+  let n = if t.tekken { t.tk_bytes.len() } else { t.tokens.len() }
+  var arena = BytesBuilder.with_capacity(n * 4)
+  var offs: List[Int] = List.with_capacity(n + 1)
+  var pos = 0
+  offs.push(0)
+  for id in 0..n {
+    if t.tekken {
+      let raw = t.tk_bytes[id]
+      arena.write(raw)
+      pos += raw.len()
+    } else if t.sp {
+      match t.id_byte.get(id) {
+        Some(x) => {
+          arena.write_byte(UInt8(x))
+          pos += 1
+        }
+        None => {
+          let s = t.tokens[id].replace("\u{2581}", " ")
+          let bs = s.bytes()
+          arena.write(bs)
+          pos += bs.len()
+        }
+      }
+    } else {
+      let tok = t.tokens[id]
+      for r in tok.runes() {
+        match t.rune_byte.get(Int(r)) {
+          Some(x) => {
+            arena.write_byte(UInt8(x))
+            pos += 1
+          }
+          None => {
+            let s = "${r}"
+            let bs = s.bytes()
+            arena.write(bs)
+            pos += bs.len()
+          }
+        }
+      }
+    }
+    offs.push(pos)
+  }
+  t with {piece_arena: arena.freeze(), piece_offs: offs}
+}
+
+/// Returns the raw decoded bytes for token `id` as an O(1) zero-allocation
+/// slice into the contiguous vocabulary arena (or `b""` for out-of-range ids).
+pub fn (t: Tokenizer) piece_bytes(id: Int) -> Bytes {
+  if id < 0 {
+    return b""
+  }
+  if id + 1 < t.piece_offs.len() {
+    return t.piece_arena[t.piece_offs[id]..t.piece_offs[id + 1]]
+  }
+  // Fallback for hand-constructed Tokenizers without a prebuilt arena
+  if t.tekken {
+    return t.tk_bytes.get(id) ?? b""
+  }
+  if t.sp {
+    match t.id_byte.get(id) {
+      Some(x) => return Bytes.from_list([UInt8(x)])
+      None => return (t.tokens.get(id) ?? "").replace("\u{2581}", " ").bytes()
+    }
+  }
+  let tok = t.tokens.get(id) ?? ""
+  if tok.is_empty() {
+    return b""
+  }
+  var b = BytesBuilder.with_capacity(tok.len())
+  for r in tok.runes() {
+    match t.rune_byte.get(Int(r)) {
+      Some(x) => b.write_byte(UInt8(x))
+      None => b.write_rune(r)
+    }
+  }
+  b.freeze()
 }
 
 pub fn (t: Tokenizer) decode(ids: List[Int]) -> Str {
   t.decode_bytes(ids).to_str_lossy()
 }
 
-// The bytes ids stand for; they may end inside a UTF-8 character.
+// The raw bytes `ids` stand for, concatenated before UTF-8 validation
+// (they may start or end inside a multi-byte UTF-8 character).
 pub fn (t: Tokenizer) decode_bytes(ids: List[Int]) -> Bytes {
+  if ids.is_empty() {
+    return b""
+  }
+  if !t.piece_offs.is_empty() {
+    if ids.len() == 1 {
+      return t.piece_bytes(ids[0])
+    }
+    var total = 0
+    for id in ids {
+      if id >= 0 && id + 1 < t.piece_offs.len() {
+        total += t.piece_offs[id + 1] - t.piece_offs[id]
+      }
+    }
+    var b = BytesBuilder.with_capacity(total)
+    for id in ids {
+      if id >= 0 && id + 1 < t.piece_offs.len() {
+        b.write(t.piece_arena[t.piece_offs[id]..t.piece_offs[id + 1]])
+      }
+    }
+    return b.freeze()
+  }
   var b = BytesBuilder.new()
-  if t.tekken {
-    for id in ids {
-      b.write(t.tk_bytes.get(id) ?? b"")
-    }
-    return b.freeze()
-  }
-  if t.sp {
-    for id in ids {
-      match t.id_byte.get(id) {
-        Some(x) => b.write_byte(UInt8(x))
-        None => b.write_str((t.tokens.get(id) ?? "").replace("\u{2581}", " "))
-      }
-    }
-    return b.freeze()
-  }
   for id in ids {
-    let tok = t.tokens.get(id) ?? ""
-    for r in tok.runes() {
-      match t.rune_byte.get(Int(r)) {
-        Some(x) => b.write_byte(UInt8(x))
-        None => b.write_rune(r)
-      }
-    }
+    b.write(t.piece_bytes(id))
   }
   b.freeze()
 }
