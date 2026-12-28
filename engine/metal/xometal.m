@@ -1325,7 +1325,7 @@ static int fr_read(int fd, char *dst, size_t n, off_t off) {
     }
     return 0;
   }
-  if (((uintptr_t)dst % PG) == 0 && ((size_t)off % PG) == 0 && (n % PG) == 0) {
+  if (n <= 512 || (((uintptr_t)dst % PG) == 0 && ((size_t)off % PG) == 0 && (n % PG) == 0)) {
     while (done < n) {
       fr_note(dst + done, n - done, off + (off_t)done);
       ssize_t r = pread(fd, dst + done, n - done, off + (off_t)done);

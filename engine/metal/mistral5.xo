@@ -197,9 +197,14 @@ struct M5 {
   k_crelu2: Int
   k_router: Int
   k_moe_w1: Int
+  k_moe_w1_b2: Int = 0
   k_moe_w2: Int
   k_moe_w2_part: Int
+  k_moe_w2_part_b2: Int = 0
   k_moe_w2_sum: Int
+  k_moe_w2_sum_rms: Int = 0
+  moe_2row: Bool = true
+  interleave_moe: Bool = true
   k_moe_sort: Int = 0
   k_moe_gather: Int = 0
   k_moe_gw1: Int = 0
@@ -726,9 +731,12 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int) -> M5 ! Str {
     k_crelu2: mk_kernel(src_m5, "m5_clamped_relu2")?,
     k_router: mk_kernel(src_m5, "m5_router_topk")?,
     k_moe_w1: mk_kernel(src_m5, "m5_moe_mxfp4_w1")?,
+    k_moe_w1_b2: mk_kernel(src_m5, "m5_moe_mxfp4_w1_b2")?,
     k_moe_w2: mk_kernel(src_m5, "m5_moe_mxfp4_w2_red")?,
     k_moe_w2_part: mk_kernel(src_m5, "m5_moe_mxfp4_w2_part")?,
+    k_moe_w2_part_b2: mk_kernel(src_m5, "m5_moe_mxfp4_w2_part_b2")?,
     k_moe_w2_sum: mk_kernel(src_m5, "m5_moe_w2_sum")?,
+    k_moe_w2_sum_rms: mk_kernel(src_m5, "m5_moe_w2_sum_rms")?,
     k_moe_sort: mk_kernel(src_m5, "m5_moe_sort_bin")?,
     k_moe_gather: mk_kernel(src_m5, "m5_moe_gather_x")?,
     k_moe_gw1: mk_kernel(src_m5, "m5_moe_grouped_mxfp4_w1")?,
@@ -981,6 +989,17 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> List[(Int, I
     }
 
     // 2. Mixer (GDP linear attention or NoPE DSA MQA)
+    // Bit-exact MoE dispatch interleaving (n < 16): start independent b_sc router+down_proj
+    // alongside mixer qkvg so XO_METAL_CONC=7 overlaps both chains across every barrier!
+    let do_il = m.interleave_moe && ly.ffn_type == 2 && n < 16
+    if do_il {
+      if n == 3 || n == 4 || n == 5 || n == 6 || n == 8 {
+        let _rg = kadd(m.k_bflin_b, [ly.gate_w, m.b_sc, m.b_rlog], 128, (m.n_experts + 3) / 4, 128, [u(d), u(m.n_experts), u(n)])
+      } else {
+        let _rg = kadd(m.k_bflin, [ly.gate_w, m.b_sc, m.b_rlog], 128, n * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(n)])
+      }
+      m.lin8(ly.down_proj, m.b_sc, m.b_lat, n, m.moe_latent, d)
+    }
     if ly.is_linear {
       if n == 1 || n == 3 || n == 4 || n == 5 || n == 6 || n == 8 {
         let tot_qkvg = q_dim + k_dim + v_dim + o_dim
@@ -1043,10 +1062,15 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> List[(Int, I
         let gw = if want_idx_k { ly.idx_wk } else { ly.dv }
         let go = if want_idx_k { m.b_idx_k } else { m.b_v }
         if ly.dq.is_q4 && ly.dk.is_q4 && ly.dv.is_q4 && m.k_qkvg_q4_b2 != 0 {
-          let tot_qkv3 = dsa_q + dsa_kv + dsa_kv
-          let _qkv = kadd(m.k_qkvg_q4_b2, [m.b_x, ly.dq.w, ly.dq.s, ly.dq.b, ly.dk.w, ly.dk.s, ly.dk.b, ly.dv.w, ly.dv.s, ly.dv.b, ly.dv.w, ly.dv.s, ly.dv.b, m.b_q, m.b_k, m.b_v, m.b_v], 128, (tot_qkv3 + 7) / 8, 128, [u(d), u(dsa_q), u(dsa_kv), u(dsa_kv), u(0), u(n)])
-          if want_idx_k {
-            m.lin8(ly.idx_wk, m.b_x, m.b_idx_k, n, m.idx_head_dim, d)
+          if want_idx_k && ly.idx_wk.is_q4 {
+            let tot_qkv4 = dsa_q + dsa_kv + dsa_kv + m.idx_head_dim
+            let _qkv = kadd(m.k_qkvg_q4_b2, [m.b_x, ly.dq.w, ly.dq.s, ly.dq.b, ly.dk.w, ly.dk.s, ly.dk.b, ly.dv.w, ly.dv.s, ly.dv.b, ly.idx_wk.w, ly.idx_wk.s, ly.idx_wk.b, m.b_q, m.b_k, m.b_v, m.b_idx_k], 128, (tot_qkv4 + 7) / 8, 128, [u(d), u(dsa_q), u(dsa_kv), u(dsa_kv), u(m.idx_head_dim), u(n)])
+          } else {
+            let tot_qkv3 = dsa_q + dsa_kv + dsa_kv
+            let _qkv = kadd(m.k_qkvg_q4_b2, [m.b_x, ly.dq.w, ly.dq.s, ly.dq.b, ly.dk.w, ly.dk.s, ly.dk.b, ly.dv.w, ly.dv.s, ly.dv.b, ly.dv.w, ly.dv.s, ly.dv.b, m.b_q, m.b_k, m.b_v, m.b_v], 128, (tot_qkv3 + 7) / 8, 128, [u(d), u(dsa_q), u(dsa_kv), u(dsa_kv), u(0), u(n)])
+            if want_idx_k {
+              m.lin8(ly.idx_wk, m.b_x, m.b_idx_k, n, m.idx_head_dim, d)
+            }
           }
         } else {
           let _qkv = kadd(m.k_qkvg_b, [m.b_x, ly.dq.w, ly.dq.s, ly.dq.b, ly.dk.w, ly.dk.s, ly.dk.b, ly.dv.w, ly.dv.s, ly.dv.b, gw.w, gw.s, gw.b, m.b_q, m.b_k, m.b_v, go], 128, (tot_dsa + 3) / 4, 128, [u(d), u(dsa_q), u(dsa_kv), u(dsa_kv), u(idx_d), u(n)])
@@ -1135,34 +1159,69 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> List[(Int, I
       }
     } else if ly.ffn_type == 2 {
       let _wr = kadd(m.k_wwrite_rn, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit, ly.ffn_read_logit, ly.post_ln_w, m.b_x], 128, n, 128, [u(d), u(s), eps, mf])
-      // Shared expert on x_ffn
-      m.lin8(ly.sh_w1, m.b_x, m.b_shh, n, m.moe_inter, d)
-      run_plain(m.k_crelu2, [m.b_shh], n * m.moe_inter, [u(n * m.moe_inter), cs])
-      m.lin8(ly.sh_w2, m.b_shh, m.b_sho, n, d, m.moe_inter)
-      // Router on pre-mixer x_sc
-      if n == 3 || n == 4 || n == 5 || n == 6 || n == 8 {
-        let _rg = kadd(m.k_bflin_b, [ly.gate_w, m.b_sc, m.b_rlog], 128, (m.n_experts + 3) / 4, 128, [u(d), u(m.n_experts), u(n)])
+      if do_il {
+        // Interleaved routed MoE + shared expert (100% disjoint buffers at every stage!)
+        let _rk = kadd(m.k_router, [m.b_rlog, ly.router_bias, m.b_eids, m.b_ew], 32, n, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale), u(m.min_k), fbits(m.router_top_p)])
+        m.lin8(ly.sh_w1, m.b_x, m.b_shh, n, m.moe_inter, d)
+        if m.moe_2row && m.k_moe_w1_b2 != 0 && m.k_moe_w2_part_b2 != 0 {
+          let _mw1 = kadd(m.k_moe_w1_b2, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 7) / 8), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+        } else {
+          let _mw1 = kadd(m.k_moe_w1, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 3) / 4), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+        }
+        run_plain(m.k_crelu2, [m.b_shh], n * m.moe_inter, [u(n * m.moe_inter), cs])
+        if m.moe_2row && m.k_moe_w1_b2 != 0 && m.k_moe_w2_part_b2 != 0 {
+          let _mw2p = kadd(m.k_moe_w2_part_b2, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 7) / 8), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+        } else {
+          let _mw2p = kadd(m.k_moe_w2_part, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+        }
+        m.lin8(ly.sh_w2, m.b_shh, m.b_sho, n, d, m.moe_inter)
+        if m.k_moe_w2_sum_rms != 0 {
+          let _sr = kadd(m.k_moe_w2_sum_rms, [m.b_w2part, m.b_ew, ly.routed_norm_w, m.b_ylatn], 128, n, 128, [u(m.moe_latent), u(m.top_k), eps])
+        } else {
+          run_plain(m.k_moe_w2_sum, [m.b_w2part, m.b_ew, m.b_ylat], n * m.moe_latent, [u(m.moe_latent), u(m.top_k), u(n)])
+          let _rn2 = kadd(m.k_rms, [m.b_ylat, ly.routed_norm_w, m.b_ylatn], 128, n, 128, [u(m.moe_latent), eps])
+        }
+        m.lin8(ly.up_proj, m.b_ylatn, m.b_upd, n, d, m.moe_latent)
       } else {
-        let _rg = kadd(m.k_bflin, [ly.gate_w, m.b_sc, m.b_rlog], 128, n * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(n)])
+        // Shared expert on x_ffn
+        m.lin8(ly.sh_w1, m.b_x, m.b_shh, n, m.moe_inter, d)
+        run_plain(m.k_crelu2, [m.b_shh], n * m.moe_inter, [u(n * m.moe_inter), cs])
+        m.lin8(ly.sh_w2, m.b_shh, m.b_sho, n, d, m.moe_inter)
+        // Router on pre-mixer x_sc
+        if n == 3 || n == 4 || n == 5 || n == 6 || n == 8 {
+          let _rg = kadd(m.k_bflin_b, [ly.gate_w, m.b_sc, m.b_rlog], 128, (m.n_experts + 3) / 4, 128, [u(d), u(m.n_experts), u(n)])
+        } else {
+          let _rg = kadd(m.k_bflin, [ly.gate_w, m.b_sc, m.b_rlog], 128, n * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(n)])
+        }
+        let _rk = kadd(m.k_router, [m.b_rlog, ly.router_bias, m.b_eids, m.b_ew], 32, n, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale), u(m.min_k), fbits(m.router_top_p)])
+        // Latent down -> MXFP4 experts -> weighted sum -> RMSNorm -> up_proj
+        m.lin8(ly.down_proj, m.b_sc, m.b_lat, n, m.moe_latent, d)
+        if m.use_grouped_moe && n >= 32 && m.k_moe_sort != 0 && m.b_g_ind != 0 {
+          let nt_w1 = (m.moe_inter + 15) / 16
+          let nt_w2 = (m.moe_latent + 15) / 16
+          let _ms = kadd(m.k_moe_sort, [m.b_eids, m.b_ew, m.b_g_stok, m.b_g_sw, m.b_g_meta, m.b_g_ind], 256, 1, 256, [u(n), u(m.top_k), u(m.n_experts), u(16), u(nt_w1), u(nt_w2)])
+          let _mg = mg.xg_add(m.k_moe_gather, view_of([m.b_lat, m.b_g_stok, m.b_g_ind, m.b_g_xs]), m.moe_latent, n * m.top_k, 0, view_of([u(m.moe_latent)]))
+          let _gw1 = mg.xg_add_indirect(m.k_moe_gw1, view_of([m.b_g_xs, ly.exp_w1.w, ly.exp_w1.s, m.b_g_meta, m.b_mh]), m.b_g_ind, 0, 128, view_of([u(m.moe_inter), u(m.moe_latent), cs]))
+          let _gw2 = mg.xg_add_indirect(m.k_moe_gw2, view_of([m.b_mh, ly.exp_w2.w, ly.exp_w2.s, m.b_g_meta, m.b_w2part]), m.b_g_ind, 16, 128, view_of([u(m.moe_latent), u(m.moe_inter)]))
+          let _msc = mg.xg_add(m.k_moe_scatter, view_of([m.b_w2part, m.b_g_stok, m.b_g_sw, m.b_g_ind, m.b_ylat]), m.moe_latent, n, 0, view_of([u(n), u(m.moe_latent)]))
+          let _rn2 = kadd(m.k_rms, [m.b_ylat, ly.routed_norm_w, m.b_ylatn], 128, n, 128, [u(m.moe_latent), eps])
+        } else {
+          if m.moe_2row && m.k_moe_w1_b2 != 0 && m.k_moe_w2_part_b2 != 0 {
+            let _mw1 = kadd(m.k_moe_w1_b2, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 7) / 8), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+            let _mw2p = kadd(m.k_moe_w2_part_b2, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 7) / 8), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+          } else {
+            let _mw1 = kadd(m.k_moe_w1, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 3) / 4), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+            let _mw2p = kadd(m.k_moe_w2_part, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+          }
+          if m.k_moe_w2_sum_rms != 0 {
+            let _sr = kadd(m.k_moe_w2_sum_rms, [m.b_w2part, m.b_ew, ly.routed_norm_w, m.b_ylatn], 128, n, 128, [u(m.moe_latent), u(m.top_k), eps])
+          } else {
+            run_plain(m.k_moe_w2_sum, [m.b_w2part, m.b_ew, m.b_ylat], n * m.moe_latent, [u(m.moe_latent), u(m.top_k), u(n)])
+            let _rn2 = kadd(m.k_rms, [m.b_ylat, ly.routed_norm_w, m.b_ylatn], 128, n, 128, [u(m.moe_latent), eps])
+          }
+        }
+        m.lin8(ly.up_proj, m.b_ylatn, m.b_upd, n, d, m.moe_latent)
       }
-      let _rk = kadd(m.k_router, [m.b_rlog, ly.router_bias, m.b_eids, m.b_ew], 32, n, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale), u(m.min_k), fbits(m.router_top_p)])
-      // Latent down -> MXFP4 experts -> weighted sum -> RMSNorm -> up_proj -> fused (+ shared_out) + wide_write
-      m.lin8(ly.down_proj, m.b_sc, m.b_lat, n, m.moe_latent, d)
-      if m.use_grouped_moe && n >= 32 && m.k_moe_sort != 0 && m.b_g_ind != 0 {
-        let nt_w1 = (m.moe_inter + 15) / 16
-        let nt_w2 = (m.moe_latent + 15) / 16
-        let _ms = kadd(m.k_moe_sort, [m.b_eids, m.b_ew, m.b_g_stok, m.b_g_sw, m.b_g_meta, m.b_g_ind], 256, 1, 256, [u(n), u(m.top_k), u(m.n_experts), u(16), u(nt_w1), u(nt_w2)])
-        let _mg = mg.xg_add(m.k_moe_gather, view_of([m.b_lat, m.b_g_stok, m.b_g_ind, m.b_g_xs]), m.moe_latent, n * m.top_k, 0, view_of([u(m.moe_latent)]))
-        let _gw1 = mg.xg_add_indirect(m.k_moe_gw1, view_of([m.b_g_xs, ly.exp_w1.w, ly.exp_w1.s, m.b_g_meta, m.b_mh]), m.b_g_ind, 0, 128, view_of([u(m.moe_inter), u(m.moe_latent), cs]))
-        let _gw2 = mg.xg_add_indirect(m.k_moe_gw2, view_of([m.b_mh, ly.exp_w2.w, ly.exp_w2.s, m.b_g_meta, m.b_w2part]), m.b_g_ind, 16, 128, view_of([u(m.moe_latent), u(m.moe_inter)]))
-        let _msc = mg.xg_add(m.k_moe_scatter, view_of([m.b_w2part, m.b_g_stok, m.b_g_sw, m.b_g_ind, m.b_ylat]), m.moe_latent, n, 0, view_of([u(n), u(m.moe_latent)]))
-      } else {
-        let _mw1 = kadd(m.k_moe_w1, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 3) / 4), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
-        let _mw2p = kadd(m.k_moe_w2_part, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
-        run_plain(m.k_moe_w2_sum, [m.b_w2part, m.b_ew, m.b_ylat], n * m.moe_latent, [u(m.moe_latent), u(m.top_k), u(n)])
-      }
-      let _rn2 = kadd(m.k_rms, [m.b_ylat, ly.routed_norm_w, m.b_ylatn], 128, n, 128, [u(m.moe_latent), eps])
-      m.lin8(ly.up_proj, m.b_ylatn, m.b_upd, n, d, m.moe_latent)
       if can_fuse_next {
         let nxt = m.layers[li + 1]
         if nxt.ffn_type == 2 {

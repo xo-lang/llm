@@ -255,6 +255,123 @@ kernel void m5_df2_swiglu(device const float *g [[buffer(0)]], device const floa
 // 128 threads (4 simdgroups = 4 vocab rows) per TG.
 // x: [d1, H], w/s/b: M5 Q8 lm_head, sl: [n_rows] uint (or unused if use_sl==0), out: [d1, n_rows].
 // p: d1, H, n_rows, use_sl
+// Shortlisted F16-scale Q8 lm_head projection for d1 tokens (2-row/simdgroup = 8 rows/TG for d1=2,3).
+// Grid: gx = 128 * ceil(d1 / 8), gy = (n_rows + 7) / 8, tg = 128. p: d1, H, n_rows, use_sl
+kernel void m5_df2_head_sl_b2(device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
+                              device const half *s [[buffer(2)]], device const half *b [[buffer(3)]],
+                              device const uint *sl [[buffer(4)]], device float *out [[buffer(5)]],
+                              constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint li [[thread_index_in_simdgroup]]) {
+  uint d1 = p[0], H = p[1], n_rows = p[2], use_sl = p[3];
+  uint r0 = gt.y * 8u + sg * 2u;
+  if (r0 >= n_rows) return;
+  uint r1 = min(r0 + 1u, n_rows - 1u);
+  bool has1 = (r0 + 1u) < n_rows;
+  uint t0 = (gt.x >> 7) * 8u;
+  if (t0 >= d1) return;
+  uint tn = min(8u, d1 - t0);
+  uint vrow0 = (use_sl != 0u) ? sl[r0] : r0;
+  uint vrow1 = (use_sl != 0u) ? sl[r1] : r1;
+  uint ngrp = H >> 6;
+  const device uint4 *w16_0 = (const device uint4 *)(w + ulong(vrow0) * H);
+  const device uint4 *w16_1 = (const device uint4 *)(w + ulong(vrow1) * H);
+  const device half *sr0 = s + ulong(vrow0) * ngrp, *br0 = b + ulong(vrow0) * ngrp;
+  const device half *sr1 = s + ulong(vrow1) * ngrp, *br1 = b + ulong(vrow1) * ngrp;
+  const device float4 *x4 = (const device float4 *)x;
+  uint h4 = H >> 2;
+  uint g_sub8 = li >> 2;
+  uint l4 = li & 3u;
+
+  if (tn == 2u) {
+    float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint idx = (g << 2) + l4;
+      uint4 qw0 = w16_0[idx], qw1 = w16_1[idx];
+      float sc0 = float(sr0[g]), bi0 = float(br0[g]);
+      float sc1 = float(sr1[g]), bi1 = float(br1[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      ulong o0 = ulong(t0 + 0u) * h4 + base4;
+      ulong o1 = ulong(t0 + 1u) * h4 + base4;
+      float4 x00 = x4[o0], x01 = x4[o0 + 1u], x02 = x4[o0 + 2u], x03 = x4[o0 + 3u];
+      float4 x10 = x4[o1], x11 = x4[o1 + 1u], x12 = x4[o1 + 2u], x13 = x4[o1 + 3u];
+      float4 w00 = float4(as_type<uchar4>(qw0.x)) * sc0 + bi0, w01 = float4(as_type<uchar4>(qw0.y)) * sc0 + bi0,
+             w02 = float4(as_type<uchar4>(qw0.z)) * sc0 + bi0, w03 = float4(as_type<uchar4>(qw0.w)) * sc0 + bi0;
+      a0 += dot(w00, x00) + dot(w01, x01) + dot(w02, x02) + dot(w03, x03);
+      a1 += dot(w00, x10) + dot(w01, x11) + dot(w02, x12) + dot(w03, x13);
+      float4 w10 = float4(as_type<uchar4>(qw1.x)) * sc1 + bi1, w11 = float4(as_type<uchar4>(qw1.y)) * sc1 + bi1,
+             w12 = float4(as_type<uchar4>(qw1.z)) * sc1 + bi1, w13 = float4(as_type<uchar4>(qw1.w)) * sc1 + bi1;
+      b0 += dot(w10, x00) + dot(w11, x01) + dot(w12, x02) + dot(w13, x03);
+      b1 += dot(w10, x10) + dot(w11, x11) + dot(w12, x12) + dot(w13, x13);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); b0 = simd_sum(b0); b1 = simd_sum(b1);
+    if (li == 0u) {
+      out[ulong(t0 + 0u) * n_rows + r0] = a0; out[ulong(t0 + 1u) * n_rows + r0] = a1;
+      if (has1) { out[ulong(t0 + 0u) * n_rows + r1] = b0; out[ulong(t0 + 1u) * n_rows + r1] = b1; }
+    }
+    return;
+  }
+  if (tn == 3u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint idx = (g << 2) + l4;
+      uint4 qw0 = w16_0[idx], qw1 = w16_1[idx];
+      float sc0 = float(sr0[g]), bi0 = float(br0[g]);
+      float sc1 = float(sr1[g]), bi1 = float(br1[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      ulong o0 = ulong(t0 + 0u) * h4 + base4;
+      ulong o1 = ulong(t0 + 1u) * h4 + base4;
+      ulong o2 = ulong(t0 + 2u) * h4 + base4;
+      float4 x00 = x4[o0], x01 = x4[o0 + 1u], x02 = x4[o0 + 2u], x03 = x4[o0 + 3u];
+      float4 x10 = x4[o1], x11 = x4[o1 + 1u], x12 = x4[o1 + 2u], x13 = x4[o1 + 3u];
+      float4 x20 = x4[o2], x21 = x4[o2 + 1u], x22 = x4[o2 + 2u], x23 = x4[o2 + 3u];
+      float4 w00 = float4(as_type<uchar4>(qw0.x)) * sc0 + bi0, w01 = float4(as_type<uchar4>(qw0.y)) * sc0 + bi0,
+             w02 = float4(as_type<uchar4>(qw0.z)) * sc0 + bi0, w03 = float4(as_type<uchar4>(qw0.w)) * sc0 + bi0;
+      a0 += dot(w00, x00) + dot(w01, x01) + dot(w02, x02) + dot(w03, x03);
+      a1 += dot(w00, x10) + dot(w01, x11) + dot(w02, x12) + dot(w03, x13);
+      a2 += dot(w00, x20) + dot(w01, x21) + dot(w02, x22) + dot(w03, x23);
+      float4 w10 = float4(as_type<uchar4>(qw1.x)) * sc1 + bi1, w11 = float4(as_type<uchar4>(qw1.y)) * sc1 + bi1,
+             w12 = float4(as_type<uchar4>(qw1.z)) * sc1 + bi1, w13 = float4(as_type<uchar4>(qw1.w)) * sc1 + bi1;
+      b0 += dot(w10, x00) + dot(w11, x01) + dot(w12, x02) + dot(w13, x03);
+      b1 += dot(w10, x10) + dot(w11, x11) + dot(w12, x12) + dot(w13, x13);
+      b2 += dot(w10, x20) + dot(w11, x21) + dot(w12, x22) + dot(w13, x23);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2);
+    b0 = simd_sum(b0); b1 = simd_sum(b1); b2 = simd_sum(b2);
+    if (li == 0u) {
+      out[ulong(t0 + 0u) * n_rows + r0] = a0; out[ulong(t0 + 1u) * n_rows + r0] = a1; out[ulong(t0 + 2u) * n_rows + r0] = a2;
+      if (has1) { out[ulong(t0 + 0u) * n_rows + r1] = b0; out[ulong(t0 + 1u) * n_rows + r1] = b1; out[ulong(t0 + 2u) * n_rows + r1] = b2; }
+    }
+    return;
+  }
+  float acc0[8], acc1[8];
+  for (uint j = 0u; j < 8u; j++) { acc0[j] = 0.0f; acc1[j] = 0.0f; }
+  for (uint g = g_sub8; g < ngrp; g += 8u) {
+    uint idx = (g << 2) + l4;
+    uint4 qw0 = w16_0[idx], qw1 = w16_1[idx];
+    float sc0 = float(sr0[g]), bi0 = float(br0[g]);
+    float sc1 = float(sr1[g]), bi1 = float(br1[g]);
+    uint base4 = (g << 4) + (l4 << 2);
+    float4 w00 = float4(as_type<uchar4>(qw0.x)) * sc0 + bi0, w01 = float4(as_type<uchar4>(qw0.y)) * sc0 + bi0,
+           w02 = float4(as_type<uchar4>(qw0.z)) * sc0 + bi0, w03 = float4(as_type<uchar4>(qw0.w)) * sc0 + bi0;
+    float4 w10 = float4(as_type<uchar4>(qw1.x)) * sc1 + bi1, w11 = float4(as_type<uchar4>(qw1.y)) * sc1 + bi1,
+           w12 = float4(as_type<uchar4>(qw1.z)) * sc1 + bi1, w13 = float4(as_type<uchar4>(qw1.w)) * sc1 + bi1;
+    for (uint j = 0u; j < tn; j++) {
+      ulong oj = ulong(t0 + j) * h4 + base4;
+      float4 x0 = x4[oj], x1 = x4[oj + 1u], x2 = x4[oj + 2u], x3 = x4[oj + 3u];
+      acc0[j] += dot(w00, x0) + dot(w01, x1) + dot(w02, x2) + dot(w03, x3);
+      acc1[j] += dot(w10, x0) + dot(w11, x1) + dot(w12, x2) + dot(w13, x3);
+    }
+  }
+  for (uint j = 0u; j < tn; j++) {
+    float va = simd_sum(acc0[j]), vb = simd_sum(acc1[j]);
+    if (li == 0u) {
+      out[ulong(t0 + j) * n_rows + r0] = va;
+      if (has1) out[ulong(t0 + j) * n_rows + r1] = vb;
+    }
+  }
+}
+
 // Shortlisted F16-scale Q8 lm_head projection for d1 tokens (tiled 8 tokens per x-tile).
 // Grid: gx = 128 * ceil(d1 / 8), gy = (n_rows + 3) / 4, tg = 128. p: d1, H, n_rows, use_sl
 kernel void m5_df2_head_sl(device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
