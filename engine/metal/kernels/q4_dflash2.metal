@@ -1245,6 +1245,94 @@ kernel void df2_q4_swiglu_f32(
   }
 }
 
+// ---- 1j. 2-row/SG Fused Q4 Gate+Up+SwiGLU Batched GEMM for T=2,3 (gs=64) ----
+// Halves x memory reads and TG count (8 rows/TG). Grid: gx = 128, gy = (M + 7) / 8, tg = (128, 1, 1).
+kernel void df2_q4_swiglu_f32_b2(
+  const device float *x       [[buffer(0)]],
+  const device uint *gw       [[buffer(1)]],
+  const device ushort *gs     [[buffer(2)]],
+  const device ushort *gb     [[buffer(3)]],
+  const device uint *uw       [[buffer(4)]],
+  const device ushort *us     [[buffer(5)]],
+  const device ushort *ub     [[buffer(6)]],
+  device float *y             [[buffer(7)]],
+  constant uint *p            [[buffer(30)]],
+  uint2 tgid [[threadgroup_position_in_grid]],
+  uint sg [[simdgroup_index_in_threadgroup]],
+  uint lane [[thread_index_in_simdgroup]]
+) {
+  uint T = p[0], M = p[1], K = p[2];
+  uint m0 = tgid.y * 8u + sg * 2u;
+  if (m0 >= M) return;
+  uint m1 = min(m0 + 1u, M - 1u);
+  bool has1 = (m0 + 1u) < M;
+  uint words = K >> 3;
+  uint quads = words >> 2;
+  uint ng = K >> 6;
+  const device uint4 *gw0 = (const device uint4 *)(gw + (ulong)m0 * words);
+  const device uint4 *gw1 = (const device uint4 *)(gw + (ulong)m1 * words);
+  const device ushort *gs0 = gs + (ulong)m0 * ng, *gb0 = gb + (ulong)m0 * ng;
+  const device ushort *gs1 = gs + (ulong)m1 * ng, *gb1 = gb + (ulong)m1 * ng;
+  const device uint4 *uw0 = (const device uint4 *)(uw + (ulong)m0 * words);
+  const device uint4 *uw1 = (const device uint4 *)(uw + (ulong)m1 * words);
+  const device ushort *us0 = us + (ulong)m0 * ng, *ub0 = ub + (ulong)m0 * ng;
+  const device ushort *us1 = us + (ulong)m1 * ng, *ub1 = ub + (ulong)m1 * ng;
+
+  float g00 = 0.0f, g01 = 0.0f, g02 = 0.0f;
+  float u00 = 0.0f, u01 = 0.0f, u02 = 0.0f;
+  float g10 = 0.0f, g11 = 0.0f, g12 = 0.0f;
+  float u10 = 0.0f, u11 = 0.0f, u12 = 0.0f;
+
+  for (uint q = lane; q < quads; q += 32u) {
+    uint grp = q >> 1;
+    uint base = q << 5;
+    float gsc0 = df2_bf(gs0[grp]), gbi0 = df2_bf(gb0[grp]);
+    float usc0 = df2_bf(us0[grp]), ubi0 = df2_bf(ub0[grp]);
+    float gsc1 = df2_bf(gs1[grp]), gbi1 = df2_bf(gb1[grp]);
+    float usc1 = df2_bf(us1[grp]), ubi1 = df2_bf(ub1[grp]);
+    uint4 gv0 = gw0[q], uv0 = uw0[q], gv1 = gw1[q], uv1 = uw1[q];
+
+    const device float *xa = x + base;
+    const device float *xb = x + K + base;
+    const device float *xc = (T > 2u) ? (x + 2ul * K + base) : xa;
+
+    #define DF2_SWB2_W(COMP, OFF) { \
+      float4 xa0 = df2_ld4(xa + OFF), xa1 = df2_ld4(xa + OFF + 4u); \
+      float4 xb0 = df2_ld4(xb + OFF), xb1 = df2_ld4(xb + OFF + 4u); \
+      float4 g0l = df2_nib4(gv0.COMP) * gsc0 + gbi0, g0h = df2_nib4(gv0.COMP >> 16) * gsc0 + gbi0; \
+      float4 u0l = df2_nib4(uv0.COMP) * usc0 + ubi0, u0h = df2_nib4(uv0.COMP >> 16) * usc0 + ubi0; \
+      float4 g1l = df2_nib4(gv1.COMP) * gsc1 + gbi1, g1h = df2_nib4(gv1.COMP >> 16) * gsc1 + gbi1; \
+      float4 u1l = df2_nib4(uv1.COMP) * usc1 + ubi1, u1h = df2_nib4(uv1.COMP >> 16) * usc1 + ubi1; \
+      g00 += dot(g0l, xa0) + dot(g0h, xa1); u00 += dot(u0l, xa0) + dot(u0h, xa1); \
+      g10 += dot(g1l, xa0) + dot(g1h, xa1); u10 += dot(u1l, xa0) + dot(u1h, xa1); \
+      g01 += dot(g0l, xb0) + dot(g0h, xb1); u01 += dot(u0l, xb0) + dot(u0h, xb1); \
+      g11 += dot(g1l, xb0) + dot(g1h, xb1); u11 += dot(u1l, xb0) + dot(u1h, xb1); \
+      if (T > 2u) { \
+        float4 xc0 = df2_ld4(xc + OFF), xc1 = df2_ld4(xc + OFF + 4u); \
+        g02 += dot(g0l, xc0) + dot(g0h, xc1); u02 += dot(u0l, xc0) + dot(u0h, xc1); \
+        g12 += dot(g1l, xc0) + dot(g1h, xc1); u12 += dot(u1l, xc0) + dot(u1h, xc1); \
+      } \
+    }
+    DF2_SWB2_W(x, 0u); DF2_SWB2_W(y, 8u); DF2_SWB2_W(z, 16u); DF2_SWB2_W(w, 24u);
+    #undef DF2_SWB2_W
+  }
+  g00 = simd_sum(g00); u00 = simd_sum(u00); g10 = simd_sum(g10); u10 = simd_sum(u10);
+  g01 = simd_sum(g01); u01 = simd_sum(u01); g11 = simd_sum(g11); u11 = simd_sum(u11);
+  if (T > 2u) {
+    g02 = simd_sum(g02); u02 = simd_sum(u02); g12 = simd_sum(g12); u12 = simd_sum(u12);
+  }
+  if (lane == 0u) {
+    y[m0] = (g00 / (1.0f + exp(-g00))) * u00;
+    y[(ulong)M + m0] = (g01 / (1.0f + exp(-g01))) * u01;
+    if (T > 2u) y[2ul * M + m0] = (g02 / (1.0f + exp(-g02))) * u02;
+    if (has1) {
+      y[m1] = (g10 / (1.0f + exp(-g10))) * u10;
+      y[(ulong)M + m1] = (g11 / (1.0f + exp(-g11))) * u11;
+      if (T > 2u) y[2ul * M + m1] = (g12 / (1.0f + exp(-g12))) * u12;
+    }
+  }
+}
+
 // ---- 2. Standard RMSNorm (use_gemma_norm = false: y = x * inv_rms * w) ----
 // Grid: gx = 256, gy = T, tg = (256, 1, 1)
 // params: [T, H, eps_bits]
@@ -1393,6 +1481,54 @@ kernel void df2_dyn_conv4_post_add(
     acc += (df2_bf(base_k[(4u + k) * H + c]) + dr[(4u + k) * G + g]) * tmp[gid - k * H];
   }
   x[gid] += acc;
+}
+
+// ---- 4d. Fused dynamic 4-tap post-conv + residual add + RMSNorm ----
+// Eliminates 9 dispatches + 9 wave-drain barriers per 5-layer DFlash-2 draft pass!
+// Grid: gx = 256, gy = T, tg = (256, 1, 1). params: [T, H, conv_group, eps_bits]
+kernel void df2_dyn_conv4_post_add_rms(
+  const device float *tmp     [[buffer(0)]],
+  const device float *dyn     [[buffer(1)]],
+  const device ushort *base_k [[buffer(2)]],
+  device float *x             [[buffer(3)]],
+  const device ushort *nw     [[buffer(4)]],
+  device float *xn            [[buffer(5)]],
+  constant uint *p            [[buffer(30)]],
+  uint2 tgid [[threadgroup_position_in_grid]],
+  uint tid [[thread_index_in_threadgroup]],
+  uint sg [[simdgroup_index_in_threadgroup]],
+  uint lane [[thread_index_in_simdgroup]]
+) {
+  uint T = p[0], H = p[1], grp = p[2];
+  float eps = as_type<float>(p[3]);
+  uint t = tgid.y;
+  if (t >= T) return;
+  uint G = H / grp;
+  const device float *dr = dyn + (ulong)t * (8u * G);
+  uint kmax = min(t, 3u);
+  ulong row_off = (ulong)t * H;
+
+  float ss = 0.0f;
+  for (uint c = tid; c < H; c += 256u) {
+    uint g = c / grp;
+    float acc = 0.0f;
+    for (uint k = 0u; k <= kmax; ++k) {
+      acc += (df2_bf(base_k[(4u + k) * H + c]) + dr[(4u + k) * G + g]) * tmp[row_off - (ulong)k * H + c];
+    }
+    float v = x[row_off + c] + acc;
+    x[row_off + c] = v;
+    ss += v * v;
+  }
+  ss = simd_sum(ss);
+  threadgroup float sh[8];
+  if (lane == 0u) sh[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = (lane < 8u) ? sh[lane] : 0.0f;
+  tot = simd_sum(tot);
+  float inv = rsqrt(tot / float(H) + eps);
+  for (uint c = tid; c < H; c += 256u) {
+    xn[row_off + c] = x[row_off + c] * inv * df2_bf(nw[c]);
+  }
 }
 
 // ---- 5. Per-head RMSNorm + full-dim NeoX RoPE + FP16 Ring KV Store ----

@@ -99,10 +99,12 @@ struct M5DFlash2 {
   k_q4_qkv: Int = 0
   k_q4_qkv_b2: Int = 0
   k_q4_swiglu: Int = 0
+  k_q4_swiglu_b2: Int = 0
   k_bf16_mm: Int = 0
   k_rms: Int
   k_conv_pre: Int = 0
   k_conv_post: Int = 0
+  k_conv_post_rms: Int = 0
   k_embed_blk: Int
   k_qk_ring: Int
   k_gqa: Int
@@ -469,6 +471,7 @@ fn load_m5_dflash2(fs: Fs, m: M5, dir: Str, shortlist_req: Int, use_q4: Bool = f
   let k_q4_qkv = if mix_on { mk_kernel(K_Q4_DFLASH2, "df2_q4_qkv_f32")? } else { k_q8_qkv }
   let k_q4_qkv_b2 = if mix_on || q4_on { mk_kernel(K_Q4_DFLASH2, "df2_q4_qkv_f32_b2")? } else { 0 }
   let k_q4_swiglu = if mix_on { mk_kernel(K_Q4_DFLASH2, "df2_q4_swiglu_f32")? } else { k_q8_swiglu }
+  let k_q4_swiglu_b2 = if mix_on || q4_on { mk_kernel(K_Q4_DFLASH2, "df2_q4_swiglu_f32_b2")? } else { 0 }
   let k_bf16_mm = if has_selector { mk_kernel(K_Q4_DFLASH2, "df2_bf16_mm_f32")? } else { 0 }
   let k_rms = if has_conv { mk_kernel(K_Q4_DFLASH2, "df2_rms_norm")? } else { mk_kernel(src, "m5_df2_rms")? }
   let k_conv_pre = if has_conv {
@@ -476,6 +479,9 @@ fn load_m5_dflash2(fs: Fs, m: M5, dir: Str, shortlist_req: Int, use_q4: Bool = f
   } else { 0 }
   let k_conv_post = if has_conv {
     mk_kernel(K_Q4_DFLASH2, if conv_k == 2 { "df2_dyn_conv2_post_add" } else { "df2_dyn_conv4_post_add" })?
+  } else { 0 }
+  let k_conv_post_rms = if has_conv && conv_k != 2 {
+    mk_kernel(K_Q4_DFLASH2, "df2_dyn_conv4_post_add_rms")?
   } else { 0 }
   let k_qk_ring = if has_conv { mk_kernel(K_Q4_DFLASH2, "df2_qk_norm_rope_ring")? } else { mk_kernel(src, "m5_df2_qk_ring")? }
   let k_gqa = if has_conv { mk_kernel(K_Q4_DFLASH2, "df2_gqa_ring_attn")? } else { mk_kernel(src, "m5_df2_gqa")? }
@@ -509,10 +515,12 @@ fn load_m5_dflash2(fs: Fs, m: M5, dir: Str, shortlist_req: Int, use_q4: Bool = f
     k_q4_qkv: k_q4_qkv,
     k_q4_qkv_b2: k_q4_qkv_b2,
     k_q4_swiglu: k_q4_swiglu,
+    k_q4_swiglu_b2: k_q4_swiglu_b2,
     k_bf16_mm: k_bf16_mm,
     k_rms: k_rms,
     k_conv_pre: k_conv_pre,
     k_conv_post: k_conv_post,
+    k_conv_post_rms: k_conv_post_rms,
     k_embed_blk: mk_kernel(src, "m5_df2_embed_block")?,
     k_qk_ring: k_qk_ring,
     k_gqa: k_gqa,
@@ -709,10 +717,14 @@ fn (df: M5DFlash2) encode_backbone(m: M5, anchor_tok: Int, pos: Int, rec: Bool =
   run_plain(df.k_embed_blk, [m.embed.w, m.embed.s, m.embed.b, df.mask_emb, df.pos_emb, df.x], b * h, [u(b), u(h), u(anchor_tok), u(df.mask_id), use_me_u])
 
   // 2. N GQA + SwiGLU layers (with dynamic conv pre/post when has_conv)
+  var skip_in_norm = false
   for l in 0..df.n_layers {
     let ly = df.layers[l]
     let ly_theta = if ly.no_rope { 0.0 } else { df.theta }
-    df.rms_norm(df.x, ly.in_norm, df.xn, b)
+    if !skip_in_norm {
+      df.rms_norm(df.x, ly.in_norm, df.xn, b)
+    }
+    skip_in_norm = false
     if df.has_conv {
       let kqkv = if ly.is_q4 { df.k_q4_qkv } else { df.k_q8_qkv }
       let ksw = if ly.is_q4 { df.k_q4_swiglu } else { df.k_q8_swiglu }
@@ -756,14 +768,26 @@ fn (df: M5DFlash2) encode_backbone(m: M5, anchor_tok: Int, pos: Int, rec: Bool =
         let _ga = kadd(df.k_gqa, [df.q_buf, ly.k_ring, ly.v_ring, df.att_out], df.n_head * 32, b, 32, [u(b), u(df.n_head), u(df.n_kv), u(df.head_dim), u(pos), u(min_p), u(df.window), u(df.cap), causal_u])
       }
       df.q8_mm(df.att_out, ly.o, df.tmp, b, h, aq, ly.is_q4)
-      let _c2 = mg.xg_add(df.k_conv_post, view_of([df.tmp, df.dyn, ly.attn_base, df.x]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
-
-      df.rms_norm(df.x, ly.post_norm, df.xn, b)
+      if df.k_conv_post_rms != 0 {
+        let _c2 = kadd(df.k_conv_post_rms, [df.tmp, df.dyn, ly.attn_base, df.x, ly.post_norm, df.xn], 256, b, 256, [u(b), u(h), u(df.conv_group), fbits(df.eps)])
+      } else {
+        let _c2 = mg.xg_add(df.k_conv_post, view_of([df.tmp, df.dyn, ly.attn_base, df.x]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
+        df.rms_norm(df.x, ly.post_norm, df.xn, b)
+      }
       df.q8_mm(df.xn, ly.mlp_proj, df.dyn, b, dyn_cols, h, ly.is_q4)
       let _c3 = mg.xg_add(df.k_conv_pre, view_of([df.xn, df.dyn, ly.mlp_base, df.conv_out]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
-      let _sw = kadd(ksw, [df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out], 128 * nt_b, (df.inter + 3) / 4, 128, [u(b), u(df.inter), u(h)])
+      if ly.is_q4 && df.use_2row && df.k_q4_swiglu_b2 != 0 && (b == 2 || b == 3) {
+        let _sw = kadd(df.k_q4_swiglu_b2, [df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out], 128, (df.inter + 7) / 8, 128, [u(b), u(df.inter), u(h)])
+      } else {
+        let _sw = kadd(ksw, [df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out], 128 * nt_b, (df.inter + 3) / 4, 128, [u(b), u(df.inter), u(h)])
+      }
       df.q8_mm(df.sw_out, ly.down, df.tmp, b, h, df.inter, ly.is_q4)
-      let _c4 = mg.xg_add(df.k_conv_post, view_of([df.tmp, df.dyn, ly.mlp_base, df.x]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
+      if df.k_conv_post_rms != 0 && l + 1 < df.n_layers {
+        let _c4 = kadd(df.k_conv_post_rms, [df.tmp, df.dyn, ly.mlp_base, df.x, df.layers[l + 1].in_norm, df.xn], 256, b, 256, [u(b), u(h), u(df.conv_group), fbits(df.eps)])
+        skip_in_norm = true
+      } else {
+        let _c4 = mg.xg_add(df.k_conv_post, view_of([df.tmp, df.dyn, ly.mlp_base, df.x]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
+      }
     } else {
       df.q8_mm(df.xn, ly.q, df.q_buf, b, aq, h)
       df.q8_mm(df.xn, ly.k, df.kb, b, kv, h)

@@ -79,6 +79,7 @@ static uint64_t slot4_ev[MTL4_RING];
 static int slot4_cur;
 static int arg4_cur;
 static int res4_dirty;
+static int mtl4_spin;
 static uint64_t flying4_ev[64];
 static int flying4_head, flying4_tail;
 static int tmpl_need_barrier;
@@ -145,7 +146,9 @@ static int ready(void) {
           param_ptr4 = (char *)param_ring4.contents;
           param_gpu4 = param_ring4.gpuAddress;
           mtl4_on = 1;
-          fprintf(stderr, "xometal: Metal 4 compute queue enabled (MTL4CommandQueue + MTL4ArgumentTable)\n");
+          const char *sp = getenv("XO_METAL_SPIN");
+          mtl4_spin = (sp && sp[0] == '1') ? 1 : 0;
+          fprintf(stderr, "xometal: Metal 4 compute queue enabled (MTL4CommandQueue + MTL4ArgumentTable%s)\n", mtl4_spin ? " + spin" : "");
         }
       }
     }
@@ -1467,7 +1470,14 @@ int64_t xg_commit(void) {
         [queue4 commit:cbs count:1];
         uint64_t v = ++ev4_val;
         [queue4 signalEvent:ev4 value:v];
-        [ev4 waitUntilSignaledValue:v timeoutMS:60000];
+        if (mtl4_spin) {
+          for (int sp = 0; sp < 8000 && ev4.signaledValue < v; sp++) {
+            __builtin_arm_yield();
+          }
+        }
+        if (ev4.signaledValue < v) {
+          [ev4 waitUntilSignaledValue:v timeoutMS:60000];
+        }
         slot4_ev[slot4_cur] = v;
         slot4_cur = (slot4_cur + 1) & (MTL4_RING - 1);
         enc4 = nil;
