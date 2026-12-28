@@ -219,6 +219,195 @@ kernel void m5_wide_write_read_norm(device float *streams [[buffer(0)]],
   }
 }
 
+// Fused (upd + sho) + WideResidual write + immediate next layer single read & RMSNorm.
+// p: D, S, eps_bits, max_forget_bits
+kernel void m5_wide_write_add_read_norm(device float *streams [[buffer(0)]],
+                                        device const float *upd [[buffer(1)]],
+                                        device const float *sho [[buffer(2)]],
+                                        device const ushort *write_logit [[buffer(3)]],
+                                        device const ushort *ret_logit [[buffer(4)]],
+                                        device const ushort *read_logit [[buffer(5)]],
+                                        device const ushort *norm_w [[buffer(6)]],
+                                        device float *out [[buffer(7)]],
+                                        constant uint *p [[buffer(30)]],
+                                        uint2 gt [[thread_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]],
+                                        uint li [[thread_index_in_simdgroup]]) {
+  threadgroup float sh[4];
+  uint D = p[0], S = p[1];
+  float eps = as_type<float>(p[2]);
+  float max_f = as_type<float>(p[3]);
+  uint tok = gt.y;
+  float w0 = 2.0f / (1.0f + exp(-m5_bf(write_logit[0])));
+  float r0 = 1.0f - max_f / (1.0f + exp(m5_bf(ret_logit[0])));
+  float f0 = 1.0f / (1.0f + exp(-m5_bf(read_logit[0])));
+  float w1 = S > 1u ? 2.0f / (1.0f + exp(-m5_bf(write_logit[1]))) : 0.0f;
+  float r1 = S > 1u ? 1.0f - max_f / (1.0f + exp(m5_bf(ret_logit[1]))) : 0.0f;
+  float f1 = S > 1u ? 1.0f / (1.0f + exp(-m5_bf(read_logit[1]))) : 0.0f;
+  float w2 = S > 2u ? 2.0f / (1.0f + exp(-m5_bf(write_logit[2]))) : 0.0f;
+  float r2 = S > 2u ? 1.0f - max_f / (1.0f + exp(m5_bf(ret_logit[2]))) : 0.0f;
+  float f2 = S > 2u ? 1.0f / (1.0f + exp(-m5_bf(read_logit[2]))) : 0.0f;
+  device float *base = streams + ulong(tok) * S * D;
+  const device float *up = upd + ulong(tok) * D;
+  const device float *sh_in = sho + ulong(tok) * D;
+  device float *dst = out + ulong(tok) * D;
+  float ss = 0.0f;
+  for (uint i = tid; i < D; i += 128u) {
+    float u = up[i] + sh_in[i];
+    float s0 = base[i] * r0 + u * w0;
+    base[i] = s0;
+    float v = s0 * f0;
+    if (S > 1u) {
+      float s1 = base[D + i] * r1 + u * w1;
+      base[D + i] = s1;
+      v += s1 * f1;
+    }
+    if (S > 2u) {
+      float s2 = base[2u * D + i] * r2 + u * w2;
+      base[2u * D + i] = s2;
+      v += s2 * f2;
+    }
+    dst[i] = v;
+    ss += v * v;
+  }
+  ss = simd_sum(ss);
+  if (li == 0u) sh[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv = rsqrt((sh[0] + sh[1] + sh[2] + sh[3]) / float(D) + eps);
+  for (uint i = tid; i < D; i += 128u) {
+    dst[i] = dst[i] * inv * m5_bf(norm_w[i]);
+  }
+}
+
+// Fused WideResidual write + immediate next MoE layer dual read & RMSNorm (attn + shortcut).
+// p: D, S, eps_bits, max_forget_bits
+kernel void m5_wide_write_read_norm2(device float *streams [[buffer(0)]],
+                                     device const float *upd [[buffer(1)]],
+                                     device const ushort *write_logit [[buffer(2)]],
+                                     device const ushort *ret_logit [[buffer(3)]],
+                                     device const ushort *r1 [[buffer(4)]],
+                                     device const ushort *n1 [[buffer(5)]],
+                                     device float *o1 [[buffer(6)]],
+                                     device const ushort *r2 [[buffer(7)]],
+                                     device const ushort *n2 [[buffer(8)]],
+                                     device float *o2 [[buffer(9)]],
+                                     constant uint *p [[buffer(30)]],
+                                     uint2 gt [[thread_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint li [[thread_index_in_simdgroup]]) {
+  threadgroup float sh1[4], sh2[4];
+  uint D = p[0], S = p[1];
+  float eps = as_type<float>(p[2]);
+  float max_f = as_type<float>(p[3]);
+  uint tok = gt.y;
+  float w0 = 2.0f / (1.0f + exp(-m5_bf(write_logit[0])));
+  float rt0 = 1.0f - max_f / (1.0f + exp(m5_bf(ret_logit[0])));
+  float a0 = 1.0f / (1.0f + exp(-m5_bf(r1[0])));
+  float b0 = 1.0f / (1.0f + exp(-m5_bf(r2[0])));
+  float w1 = S > 1u ? 2.0f / (1.0f + exp(-m5_bf(write_logit[1]))) : 0.0f;
+  float rt1 = S > 1u ? 1.0f - max_f / (1.0f + exp(m5_bf(ret_logit[1]))) : 0.0f;
+  float a1 = S > 1u ? 1.0f / (1.0f + exp(-m5_bf(r1[1]))) : 0.0f;
+  float b1 = S > 1u ? 1.0f / (1.0f + exp(-m5_bf(r2[1]))) : 0.0f;
+  float w2 = S > 2u ? 2.0f / (1.0f + exp(-m5_bf(write_logit[2]))) : 0.0f;
+  float rt2 = S > 2u ? 1.0f - max_f / (1.0f + exp(m5_bf(ret_logit[2]))) : 0.0f;
+  float a2 = S > 2u ? 1.0f / (1.0f + exp(-m5_bf(r1[2]))) : 0.0f;
+  float b2 = S > 2u ? 1.0f / (1.0f + exp(-m5_bf(r2[2]))) : 0.0f;
+  device float *base = streams + ulong(tok) * S * D;
+  const device float *up = upd + ulong(tok) * D;
+  device float *d1 = o1 + ulong(tok) * D;
+  device float *d2 = o2 + ulong(tok) * D;
+  float ss1 = 0.0f, ss2 = 0.0f;
+  for (uint i = tid; i < D; i += 128u) {
+    float u = up[i];
+    float s0 = base[i] * rt0 + u * w0;
+    base[i] = s0;
+    float s1 = 0.0f;
+    if (S > 1u) { s1 = base[D + i] * rt1 + u * w1; base[D + i] = s1; }
+    float s2 = 0.0f;
+    if (S > 2u) { s2 = base[2u * D + i] * rt2 + u * w2; base[2u * D + i] = s2; }
+    float v1 = s0 * a0 + s1 * a1 + s2 * a2;
+    float v2 = s0 * b0 + s1 * b1 + s2 * b2;
+    d1[i] = v1; d2[i] = v2;
+    ss1 += v1 * v1; ss2 += v2 * v2;
+  }
+  ss1 = simd_sum(ss1); ss2 = simd_sum(ss2);
+  if (li == 0u) { sh1[sg] = ss1; sh2[sg] = ss2; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv1 = rsqrt((sh1[0] + sh1[1] + sh1[2] + sh1[3]) / float(D) + eps);
+  float inv2 = rsqrt((sh2[0] + sh2[1] + sh2[2] + sh2[3]) / float(D) + eps);
+  for (uint i = tid; i < D; i += 128u) {
+    d1[i] = d1[i] * inv1 * m5_bf(n1[i]);
+    d2[i] = d2[i] * inv2 * m5_bf(n2[i]);
+  }
+}
+
+// Fused (upd + sho) + WideResidual write + immediate next MoE layer dual read & RMSNorm.
+// p: D, S, eps_bits, max_forget_bits
+kernel void m5_wide_write_add_read_norm2(device float *streams [[buffer(0)]],
+                                         device const float *upd [[buffer(1)]],
+                                         device const float *sho [[buffer(2)]],
+                                         device const ushort *write_logit [[buffer(3)]],
+                                         device const ushort *ret_logit [[buffer(4)]],
+                                         device const ushort *r1 [[buffer(5)]],
+                                         device const ushort *n1 [[buffer(6)]],
+                                         device float *o1 [[buffer(7)]],
+                                         device const ushort *r2 [[buffer(8)]],
+                                         device const ushort *n2 [[buffer(9)]],
+                                         device float *o2 [[buffer(10)]],
+                                         constant uint *p [[buffer(30)]],
+                                         uint2 gt [[thread_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]],
+                                         uint li [[thread_index_in_simdgroup]]) {
+  threadgroup float sh1[4], sh2[4];
+  uint D = p[0], S = p[1];
+  float eps = as_type<float>(p[2]);
+  float max_f = as_type<float>(p[3]);
+  uint tok = gt.y;
+  float w0 = 2.0f / (1.0f + exp(-m5_bf(write_logit[0])));
+  float rt0 = 1.0f - max_f / (1.0f + exp(m5_bf(ret_logit[0])));
+  float a0 = 1.0f / (1.0f + exp(-m5_bf(r1[0])));
+  float b0 = 1.0f / (1.0f + exp(-m5_bf(r2[0])));
+  float w1 = S > 1u ? 2.0f / (1.0f + exp(-m5_bf(write_logit[1]))) : 0.0f;
+  float rt1 = S > 1u ? 1.0f - max_f / (1.0f + exp(m5_bf(ret_logit[1]))) : 0.0f;
+  float a1 = S > 1u ? 1.0f / (1.0f + exp(-m5_bf(r1[1]))) : 0.0f;
+  float b1 = S > 1u ? 1.0f / (1.0f + exp(-m5_bf(r2[1]))) : 0.0f;
+  float w2 = S > 2u ? 2.0f / (1.0f + exp(-m5_bf(write_logit[2]))) : 0.0f;
+  float rt2 = S > 2u ? 1.0f - max_f / (1.0f + exp(m5_bf(ret_logit[2]))) : 0.0f;
+  float a2 = S > 2u ? 1.0f / (1.0f + exp(-m5_bf(r1[2]))) : 0.0f;
+  float b2 = S > 2u ? 1.0f / (1.0f + exp(-m5_bf(r2[2]))) : 0.0f;
+  device float *base = streams + ulong(tok) * S * D;
+  const device float *up = upd + ulong(tok) * D;
+  const device float *sh_in = sho + ulong(tok) * D;
+  device float *d1 = o1 + ulong(tok) * D;
+  device float *d2 = o2 + ulong(tok) * D;
+  float ss1 = 0.0f, ss2 = 0.0f;
+  for (uint i = tid; i < D; i += 128u) {
+    float u = up[i] + sh_in[i];
+    float s0 = base[i] * rt0 + u * w0;
+    base[i] = s0;
+    float s1 = 0.0f;
+    if (S > 1u) { s1 = base[D + i] * rt1 + u * w1; base[D + i] = s1; }
+    float s2 = 0.0f;
+    if (S > 2u) { s2 = base[2u * D + i] * rt2 + u * w2; base[2u * D + i] = s2; }
+    float v1 = s0 * a0 + s1 * a1 + s2 * a2;
+    float v2 = s0 * b0 + s1 * b1 + s2 * b2;
+    d1[i] = v1; d2[i] = v2;
+    ss1 += v1 * v1; ss2 += v2 * v2;
+  }
+  ss1 = simd_sum(ss1); ss2 = simd_sum(ss2);
+  if (li == 0u) { sh1[sg] = ss1; sh2[sg] = ss2; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv1 = rsqrt((sh1[0] + sh1[1] + sh1[2] + sh1[3]) / float(D) + eps);
+  float inv2 = rsqrt((sh2[0] + sh2[1] + sh2[2] + sh2[3]) / float(D) + eps);
+  for (uint i = tid; i < D; i += 128u) {
+    d1[i] = d1[i] * inv1 * m5_bf(n1[i]);
+    d2[i] = d2[i] * inv2 * m5_bf(n2[i]);
+  }
+}
+
 // Fused (upd + sho) + WideResidual write for 28 MoE layers (eliminates 28 k_add dispatches!).
 // p: D, S, n_tok, max_forget_bits
 kernel void m5_wide_write_add(device float *streams [[buffer(0)]], device const float *upd [[buffer(1)]],
@@ -476,6 +665,92 @@ kernel void m5_qkvg_f16_b(device const float *x [[buffer(0)]],
   }
 }
 
+// 2-row-per-simdgroup (8 rows/TG) fused QKVG for n_tok = 3 or 4: halves x4 loads & TG count!
+// Grid: gx = 128, gy = (qd + kd + vd + od + 7) / 8, tg = 128. p: K, q_dim, k_dim, v_dim, o_dim, n_tok
+kernel void m5_qkvg_f16_b2(device const float *x [[buffer(0)]],
+                           device const uchar *wq [[buffer(1)]], device const half *sq [[buffer(2)]], device const half *bq [[buffer(3)]],
+                           device const uchar *wk [[buffer(4)]], device const half *sk [[buffer(5)]], device const half *bk [[buffer(6)]],
+                           device const uchar *wv [[buffer(7)]], device const half *sv [[buffer(8)]], device const half *bv [[buffer(9)]],
+                           device const uchar *wg [[buffer(10)]], device const half *sg_ [[buffer(11)]], device const half *bg [[buffer(12)]],
+                           device float *oq [[buffer(13)]], device float *ok [[buffer(14)]],
+                           device float *ov [[buffer(15)]], device float *og [[buffer(16)]],
+                           constant uint *p [[buffer(30)]],
+                           uint2 gt [[thread_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint li [[thread_index_in_simdgroup]]) {
+  uint K = p[0], qd = p[1], kd = p[2], vd = p[3], od = p[4], n_tok = p[5];
+  uint tot = qd + kd + vd + od;
+  uint gr0 = gt.y * 8u + sg * 2u;
+  if (gr0 >= tot) return;
+  const device uchar *w; const device half *s; const device half *b; device float *out;
+  uint row0, N;
+  if (gr0 < qd) { w = wq; s = sq; b = bq; out = oq; row0 = gr0; N = qd; }
+  else if (gr0 < qd + kd) { w = wk; s = sk; b = bk; out = ok; row0 = gr0 - qd; N = kd; }
+  else if (gr0 < qd + kd + vd) { w = wv; s = sv; b = bv; out = ov; row0 = gr0 - qd - kd; N = vd; }
+  else { w = wg; s = sg_; b = bg; out = og; row0 = gr0 - qd - kd - vd; N = od; }
+  uint row1 = row0 + 1u;
+  uint ngrp = K >> 6;
+  uint k4 = K >> 2;
+  const device uint4 *w16_0 = (const device uint4 *)(w + ulong(row0) * K);
+  const device uint4 *w16_1 = (const device uint4 *)(w + ulong(row1) * K);
+  const device half *sr0 = s + ulong(row0) * ngrp, *br0 = b + ulong(row0) * ngrp;
+  const device half *sr1 = s + ulong(row1) * ngrp, *br1 = b + ulong(row1) * ngrp;
+  const device float4 *x4 = (const device float4 *)x;
+  uint g_sub8 = li >> 2;
+  uint l4 = li & 3u;
+  if (n_tok == 3u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint idx = (g << 2) + l4;
+      uint4 qw0 = w16_0[idx], qw1 = w16_1[idx];
+      float sc0 = float(sr0[g]), bi0 = float(br0[g]);
+      float sc1 = float(sr1[g]), bi1 = float(br1[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      #define M5_2R3(COMP, OFF) { \
+        float4 vx0 = x4[base4 + OFF], vx1 = x4[k4 + base4 + OFF], vx2 = x4[2ul * k4 + base4 + OFF]; \
+        float4 wf0 = float4(as_type<uchar4>(qw0.COMP)) * sc0 + bi0; \
+        a0 += dot(wf0, vx0); a1 += dot(wf0, vx1); a2 += dot(wf0, vx2); \
+        float4 wf1 = float4(as_type<uchar4>(qw1.COMP)) * sc1 + bi1; \
+        b0 += dot(wf1, vx0); b1 += dot(wf1, vx1); b2 += dot(wf1, vx2); \
+      }
+      M5_2R3(x, 0u); M5_2R3(y, 1u); M5_2R3(z, 2u); M5_2R3(w, 3u);
+      #undef M5_2R3
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2);
+    b0 = simd_sum(b0); b1 = simd_sum(b1); b2 = simd_sum(b2);
+    if (li == 0u) {
+      out[row0] = a0; out[ulong(N) + row0] = a1; out[2ul * N + row0] = a2;
+      out[row1] = b0; out[ulong(N) + row1] = b1; out[2ul * N + row1] = b2;
+    }
+    return;
+  }
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+  for (uint g = g_sub8; g < ngrp; g += 8u) {
+    uint idx = (g << 2) + l4;
+    uint4 qw0 = w16_0[idx], qw1 = w16_1[idx];
+    float sc0 = float(sr0[g]), bi0 = float(br0[g]);
+    float sc1 = float(sr1[g]), bi1 = float(br1[g]);
+    uint base4 = (g << 4) + (l4 << 2);
+    #define M5_2R4(COMP, OFF) { \
+      float4 vx0 = x4[base4 + OFF], vx1 = x4[k4 + base4 + OFF], vx2 = x4[2ul * k4 + base4 + OFF], vx3 = x4[3ul * k4 + base4 + OFF]; \
+      float4 wf0 = float4(as_type<uchar4>(qw0.COMP)) * sc0 + bi0; \
+      a0 += dot(wf0, vx0); a1 += dot(wf0, vx1); a2 += dot(wf0, vx2); a3 += dot(wf0, vx3); \
+      float4 wf1 = float4(as_type<uchar4>(qw1.COMP)) * sc1 + bi1; \
+      b0 += dot(wf1, vx0); b1 += dot(wf1, vx1); b2 += dot(wf1, vx2); b3 += dot(wf1, vx3); \
+    }
+    M5_2R4(x, 0u); M5_2R4(y, 1u); M5_2R4(z, 2u); M5_2R4(w, 3u);
+    #undef M5_2R4
+  }
+  a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+  b0 = simd_sum(b0); b1 = simd_sum(b1); b2 = simd_sum(b2); b3 = simd_sum(b3);
+  if (li == 0u) {
+    out[row0] = a0; out[ulong(N) + row0] = a1; out[2ul * N + row0] = a2; out[3ul * N + row0] = a3;
+    out[row1] = b0; out[ulong(N) + row1] = b1; out[2ul * N + row1] = b2; out[3ul * N + row1] = b3;
+  }
+}
+
 // Batched 8-bit affine (F16 scales/biases, gs=64) matmul for small verify batches (n_tok <= 15):
 // Reads each weight row ONCE (vectorized uchar4, 2 groups/iter) and reuses across all n_tok
 // tokens in PURE REGISTERS (no dynamically indexed local array -> zero stack spill!).
@@ -666,6 +941,80 @@ kernel void m5_lin8_f16_b(device const uchar *w [[buffer(0)]], device const half
   }
 }
 
+// 2-row-per-simdgroup (8 rows/TG) Q8 batched matmul for n_tok = 3 or 4: halves x4 loads & TG count!
+// Grid: gx = 128, gy = (N + 7) / 8, tg = 128. p: K, N, n_tok
+kernel void m5_lin8_f16_b2(device const uchar *w [[buffer(0)]], device const half *s [[buffer(1)]],
+                           device const half *b [[buffer(2)]], device const float *x [[buffer(3)]],
+                           device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
+                           uint2 gt [[thread_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint li [[thread_index_in_simdgroup]]) {
+  uint K = p[0], N = p[1], n_tok = p[2];
+  uint row0 = gt.y * 8u + sg * 2u;
+  if (row0 >= N) return;
+  uint row1 = row0 + 1u;
+  uint ngrp = K >> 6;
+  uint k4 = K >> 2;
+  const device uint4 *w16_0 = (const device uint4 *)(w + ulong(row0) * K);
+  const device uint4 *w16_1 = (const device uint4 *)(w + ulong(row1) * K);
+  const device half *sr0 = s + ulong(row0) * ngrp, *br0 = b + ulong(row0) * ngrp;
+  const device half *sr1 = s + ulong(row1) * ngrp, *br1 = b + ulong(row1) * ngrp;
+  const device float4 *x4 = (const device float4 *)x;
+  uint g_sub8 = li >> 2;
+  uint l4 = li & 3u;
+  if (n_tok == 3u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint idx = (g << 2) + l4;
+      uint4 qw0 = w16_0[idx], qw1 = w16_1[idx];
+      float sc0 = float(sr0[g]), bi0 = float(br0[g]);
+      float sc1 = float(sr1[g]), bi1 = float(br1[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      #define M5_L2R3(COMP, OFF) { \
+        float4 vx0 = x4[base4 + OFF], vx1 = x4[k4 + base4 + OFF], vx2 = x4[2ul * k4 + base4 + OFF]; \
+        float4 wf0 = float4(as_type<uchar4>(qw0.COMP)) * sc0 + bi0; \
+        a0 += dot(wf0, vx0); a1 += dot(wf0, vx1); a2 += dot(wf0, vx2); \
+        float4 wf1 = float4(as_type<uchar4>(qw1.COMP)) * sc1 + bi1; \
+        b0 += dot(wf1, vx0); b1 += dot(wf1, vx1); b2 += dot(wf1, vx2); \
+      }
+      M5_L2R3(x, 0u); M5_L2R3(y, 1u); M5_L2R3(z, 2u); M5_L2R3(w, 3u);
+      #undef M5_L2R3
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2);
+    b0 = simd_sum(b0); b1 = simd_sum(b1); b2 = simd_sum(b2);
+    if (li == 0u) {
+      out[row0] = a0; out[ulong(N) + row0] = a1; out[2ul * N + row0] = a2;
+      out[row1] = b0; out[ulong(N) + row1] = b1; out[2ul * N + row1] = b2;
+    }
+    return;
+  }
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+  for (uint g = g_sub8; g < ngrp; g += 8u) {
+    uint idx = (g << 2) + l4;
+    uint4 qw0 = w16_0[idx], qw1 = w16_1[idx];
+    float sc0 = float(sr0[g]), bi0 = float(br0[g]);
+    float sc1 = float(sr1[g]), bi1 = float(br1[g]);
+    uint base4 = (g << 4) + (l4 << 2);
+    #define M5_L2R4(COMP, OFF) { \
+      float4 vx0 = x4[base4 + OFF], vx1 = x4[k4 + base4 + OFF], vx2 = x4[2ul * k4 + base4 + OFF], vx3 = x4[3ul * k4 + base4 + OFF]; \
+      float4 wf0 = float4(as_type<uchar4>(qw0.COMP)) * sc0 + bi0; \
+      a0 += dot(wf0, vx0); a1 += dot(wf0, vx1); a2 += dot(wf0, vx2); a3 += dot(wf0, vx3); \
+      float4 wf1 = float4(as_type<uchar4>(qw1.COMP)) * sc1 + bi1; \
+      b0 += dot(wf1, vx0); b1 += dot(wf1, vx1); b2 += dot(wf1, vx2); b3 += dot(wf1, vx3); \
+    }
+    M5_L2R4(x, 0u); M5_L2R4(y, 1u); M5_L2R4(z, 2u); M5_L2R4(w, 3u);
+    #undef M5_L2R4
+  }
+  a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+  b0 = simd_sum(b0); b1 = simd_sum(b1); b2 = simd_sum(b2); b3 = simd_sum(b3);
+  if (li == 0u) {
+    out[row0] = a0; out[ulong(N) + row0] = a1; out[2ul * N + row0] = a2; out[3ul * N + row0] = a3;
+    out[row1] = b0; out[ulong(N) + row1] = b1; out[2ul * N + row1] = b2; out[3ul * N + row1] = b3;
+  }
+}
+
 // Dequantize 8-bit affine (F16 scales/biases, gs=64) -> FP16 [N, K] for Metal 4 TensorOps qwmmhh.
 // 1 thread processes 4 elements. p: K, N
 kernel void m5_deq8_f16_h(device const uchar *w [[buffer(0)]], device const half *s [[buffer(1)]],
@@ -806,6 +1155,121 @@ kernel void m5_bflin_b(device const ushort *w [[buffer(0)]], device const float 
   a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
   if (li == 0u) {
     out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3;
+  }
+}
+
+// Fused 2-matrix BF16 batched matmul (w_decay + w_beta on GDP layers, -32 dispatches/pass!).
+// 4 rows/TG, gy = (N1 + N2 + 3) / 4. p: K, N1, N2, n_tok
+kernel void m5_bflin2_b(device const ushort *w1 [[buffer(0)]], device const ushort *w2 [[buffer(1)]],
+                        device const float *x [[buffer(2)]], device float *out1 [[buffer(3)]],
+                        device float *out2 [[buffer(4)]], constant uint *p [[buffer(30)]],
+                        uint2 gt [[thread_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]],
+                        uint li [[thread_index_in_simdgroup]]) {
+  uint K = p[0], N1 = p[1], N2 = p[2], n_tok = p[3];
+  uint r = gt.y * 4u + sg;
+  if (r >= N1 + N2) return;
+  const device ushort *w = (r < N1) ? w1 : w2;
+  device float *out = (r < N1) ? out1 : out2;
+  uint row = (r < N1) ? r : (r - N1);
+  uint N = (r < N1) ? N1 : N2;
+  uint k4 = K >> 2;
+  const device ushort4 *w4 = (const device ushort4 *)(w + ulong(row) * K);
+  const device float4 *x4 = (const device float4 *)x;
+  if (n_tok == 1u) {
+    float a0 = 0.0f;
+    for (uint i = li; i < k4; i += 32u) {
+      ushort4 bw = w4[i];
+      float4 wf = float4(m5_bf(bw.x), m5_bf(bw.y), m5_bf(bw.z), m5_bf(bw.w));
+      a0 += dot(wf, x4[i]);
+    }
+    a0 = simd_sum(a0);
+    if (li == 0u) out[row] = a0;
+    return;
+  }
+  if (n_tok == 3u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    for (uint i = li; i < k4; i += 32u) {
+      ushort4 bw = w4[i];
+      float4 wf = float4(m5_bf(bw.x), m5_bf(bw.y), m5_bf(bw.z), m5_bf(bw.w));
+      a0 += dot(wf, x4[i]);
+      a1 += dot(wf, x4[k4 + i]);
+      a2 += dot(wf, x4[2ul * k4 + i]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2);
+    if (li == 0u) { out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; }
+    return;
+  }
+  if (n_tok == 4u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint i = li; i < k4; i += 32u) {
+      ushort4 bw = w4[i];
+      float4 wf = float4(m5_bf(bw.x), m5_bf(bw.y), m5_bf(bw.z), m5_bf(bw.w));
+      a0 += dot(wf, x4[i]);
+      a1 += dot(wf, x4[k4 + i]);
+      a2 += dot(wf, x4[2ul * k4 + i]);
+      a3 += dot(wf, x4[3ul * k4 + i]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+    if (li == 0u) {
+      out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3;
+    }
+    return;
+  }
+  if (n_tok == 5u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    for (uint i = li; i < k4; i += 32u) {
+      ushort4 bw = w4[i];
+      float4 wf = float4(m5_bf(bw.x), m5_bf(bw.y), m5_bf(bw.z), m5_bf(bw.w));
+      a0 += dot(wf, x4[i]);
+      a1 += dot(wf, x4[k4 + i]);
+      a2 += dot(wf, x4[2ul * k4 + i]);
+      a3 += dot(wf, x4[3ul * k4 + i]);
+      a4 += dot(wf, x4[4ul * k4 + i]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3); a4 = simd_sum(a4);
+    if (li == 0u) {
+      out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3; out[4ul * N + row] = a4;
+    }
+    return;
+  }
+  if (n_tok == 6u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f;
+    for (uint i = li; i < k4; i += 32u) {
+      ushort4 bw = w4[i];
+      float4 wf = float4(m5_bf(bw.x), m5_bf(bw.y), m5_bf(bw.z), m5_bf(bw.w));
+      a0 += dot(wf, x4[i]);
+      a1 += dot(wf, x4[k4 + i]);
+      a2 += dot(wf, x4[2ul * k4 + i]);
+      a3 += dot(wf, x4[3ul * k4 + i]);
+      a4 += dot(wf, x4[4ul * k4 + i]);
+      a5 += dot(wf, x4[5ul * k4 + i]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3); a4 = simd_sum(a4); a5 = simd_sum(a5);
+    if (li == 0u) {
+      out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2;
+      out[3ul * N + row] = a3; out[4ul * N + row] = a4; out[5ul * N + row] = a5;
+    }
+    return;
+  }
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  for (uint i = li; i < k4; i += 32u) {
+    ushort4 bw = w4[i];
+    float4 wf = float4(m5_bf(bw.x), m5_bf(bw.y), m5_bf(bw.z), m5_bf(bw.w));
+    a0 += dot(wf, x4[i]);
+    a1 += dot(wf, x4[k4 + i]);
+    a2 += dot(wf, x4[2ul * k4 + i]);
+    a3 += dot(wf, x4[3ul * k4 + i]);
+    a4 += dot(wf, x4[4ul * k4 + i]);
+    a5 += dot(wf, x4[5ul * k4 + i]);
+    a6 += dot(wf, x4[6ul * k4 + i]);
+    a7 += dot(wf, x4[7ul * k4 + i]);
+  }
+  a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+  a4 = simd_sum(a4); a5 = simd_sum(a5); a6 = simd_sum(a6); a7 = simd_sum(a7);
+  if (li == 0u) {
+    out[row] = a0; out[ulong(N) + row] = a1; out[2ul * N + row] = a2; out[3ul * N + row] = a3;
+    out[4ul * N + row] = a4; out[5ul * N + row] = a5; out[6ul * N + row] = a6; out[7ul * N + row] = a7;
   }
 }
 
@@ -1634,6 +2098,71 @@ kernel void m5_gdp_conv_silu_snap(device const float *x [[buffer(0)]], device fl
   st[2u * C + c] = s2;
 }
 
+// Fused Q+K+V causal conv1d + SiLU into contiguous GDP state slab (`-64` dispatches/pass!).
+// Grid: gx = qC + kC + vC. p: [qC, kC, vC, T, st_off]
+kernel void m5_gdp_conv3(device const float *xq [[buffer(0)]], device const float *xk [[buffer(1)]],
+                         device const float *xv [[buffer(2)]], device float *state [[buffer(3)]],
+                         device const ushort *wq [[buffer(4)]], device const ushort *wk [[buffer(5)]],
+                         device const ushort *wv [[buffer(6)]], device float *oq [[buffer(7)]],
+                         device float *ok [[buffer(8)]], device float *ov [[buffer(9)]],
+                         constant uint *p [[buffer(30)]], uint g [[thread_position_in_grid]]) {
+  uint qC = p[0], kC = p[1], vC = p[2], T = p[3], st_off = p[4];
+  if (g >= qC + kC + vC) return;
+  const device float *x; device float *st; const device ushort *w; device float *out;
+  uint C, c;
+  if (g < qC) {
+    x = xq; st = state + st_off; w = wq; out = oq; C = qC; c = g;
+  } else if (g < qC + kC) {
+    x = xk; st = state + st_off + 3u * qC; w = wk; out = ok; C = kC; c = g - qC;
+  } else {
+    x = xv; st = state + st_off + 3u * (qC + kC); w = wv; out = ov; C = vC; c = g - qC - kC;
+  }
+  float s0 = st[c], s1 = st[C + c], s2 = st[2u * C + c];
+  float w0 = m5_bf(w[c * 4u + 0u]), w1 = m5_bf(w[c * 4u + 1u]),
+        w2 = m5_bf(w[c * 4u + 2u]), w3 = m5_bf(w[c * 4u + 3u]);
+  for (uint t = 0u; t < T; ++t) {
+    float xt = x[ulong(t) * C + c];
+    out[ulong(t) * C + c] = m5_silu(s0 * w0 + s1 * w1 + s2 * w2 + xt * w3);
+    s0 = s1; s1 = s2; s2 = xt;
+  }
+  st[c] = s0; st[C + c] = s1; st[2u * C + c] = s2;
+}
+
+// Fused Q+K+V causal conv1d + SiLU + snapshot into single contiguous vsnap slab (`[slot, total_gdp_floats]`)!
+// Grid: gx = qC + kC + vC. p: [qC, kC, vC, T, st_off, slot_stride]
+kernel void m5_gdp_conv3_snap(device const float *xq [[buffer(0)]], device const float *xk [[buffer(1)]],
+                              device const float *xv [[buffer(2)]], device float *state [[buffer(3)]],
+                              device const ushort *wq [[buffer(4)]], device const ushort *wk [[buffer(5)]],
+                              device const ushort *wv [[buffer(6)]], device float *oq [[buffer(7)]],
+                              device float *ok [[buffer(8)]], device float *ov [[buffer(9)]],
+                              device float *vsnap [[buffer(10)]],
+                              constant uint *p [[buffer(30)]], uint g [[thread_position_in_grid]]) {
+  uint qC = p[0], kC = p[1], vC = p[2], T = p[3], st_off = p[4], slot_stride = p[5];
+  if (g >= qC + kC + vC) return;
+  const device float *x; const device ushort *w; device float *out;
+  uint C, c, sub_off;
+  if (g < qC) {
+    x = xq; w = wq; out = oq; C = qC; c = g; sub_off = 0u;
+  } else if (g < qC + kC) {
+    x = xk; w = wk; out = ok; C = kC; c = g - qC; sub_off = 3u * qC;
+  } else {
+    x = xv; w = wv; out = ov; C = vC; c = g - qC - kC; sub_off = 3u * (qC + kC);
+  }
+  ulong base_off = ulong(st_off) + sub_off;
+  device float *st = state + base_off;
+  float s0 = st[c], s1 = st[C + c], s2 = st[2u * C + c];
+  float w0 = m5_bf(w[c * 4u + 0u]), w1 = m5_bf(w[c * 4u + 1u]),
+        w2 = m5_bf(w[c * 4u + 2u]), w3 = m5_bf(w[c * 4u + 3u]);
+  for (uint t = 0u; t < T; ++t) {
+    float xt = x[ulong(t) * C + c];
+    out[ulong(t) * C + c] = m5_silu(s0 * w0 + s1 * w1 + s2 * w2 + xt * w3);
+    s0 = s1; s1 = s2; s2 = xt;
+    device float *sn = vsnap + ulong(t) * slot_stride + base_off;
+    sn[c] = s0; sn[C + c] = s1; sn[2u * C + c] = s2;
+  }
+  st[c] = s0; st[C + c] = s1; st[2u * C + c] = s2;
+}
+
 // Snapshot-recording GDP Householder SSM for zero-replay speculative verify (T <= 8):
 // saves post-step SSM state `snap[t, H, vd, kd]` for each t in 0..T-1.
 // p: H, kd, vd, nh, T, has_lb, lb_bits
@@ -1646,13 +2175,14 @@ kernel void m5_gdp_ssm_snap(device const float *q_c [[buffer(0)]], device const 
                             uint2 gt [[thread_position_in_grid]], uint li [[thread_index_in_simdgroup]]) {
   uint H = p[0], kd = p[1], vd = p[2], nh = p[3], T = p[4], has_lb = p[5];
   float lb = as_type<float>(p[6]);
+  uint slot_stride = p[7], snap_off = p[8];
   uint hv = gt.y;
   uint h = hv / vd;
   uint v = hv % vd;
   if (h >= H) return;
   uint k_off = li * 4u;
   ulong elem_off = (ulong(h) * vd + v) * kd + k_off;
-  ulong stride = ulong(H) * vd * kd;
+  ulong stride = (slot_stride != 0u) ? ulong(slot_stride) : (ulong(H) * vd * kd);
   device float *sp = S + elem_off;
   float4 sv = float4(sp[0], sp[1], sp[2], sp[3]);
   float neg_exp_A = -exp(m5_bf(A_log[h]));
@@ -1683,7 +2213,7 @@ kernel void m5_gdp_ssm_snap(device const float *q_c [[buffer(0)]], device const 
     float ot = simd_sum(dot(sv, qu)) * q_scale;
     if (li == 0u) out[(ulong(t) * H + h) * vd + v] = ot;
 
-    device float *snp = snap + ulong(t) * stride + elem_off;
+    device float *snp = snap + ulong(t) * stride + ulong(snap_off) + elem_off;
     snp[0] = sv.x; snp[1] = sv.y; snp[2] = sv.z; snp[3] = sv.w;
   }
 

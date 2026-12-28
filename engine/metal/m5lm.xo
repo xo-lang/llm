@@ -11,6 +11,7 @@ const M5_BACK = 8
 const M5_GEN_MARK_STRIDE = 256
 
 struct M5StateCopy {
+  slab: Int = 0
   q_st: List[Int]
   k_st: List[Int]
   v_st: List[Int]
@@ -121,11 +122,13 @@ fn m5_free_list(hs: List[Int]) {
 
 fn m5_slot_free(sl: M5Slot) {
   if !sl.has_snap { return }
+  if sl.gdp.slab != 0 { mg.xg_free(sl.gdp.slab) }
   m5_free_list(sl.gdp.q_st)
   m5_free_list(sl.gdp.k_st)
   m5_free_list(sl.gdp.v_st)
   m5_free_list(sl.gdp.ssm)
   if sl.has_mark_gdp {
+    if sl.mark_gdp.slab != 0 { mg.xg_free(sl.mark_gdp.slab) }
     m5_free_list(sl.mark_gdp.q_st)
     m5_free_list(sl.mark_gdp.k_st)
     m5_free_list(sl.mark_gdp.v_st)
@@ -140,6 +143,10 @@ fn m5_slot_free(sl: M5Slot) {
 }
 
 fn m5_alloc_state_copy(m: M5) -> M5StateCopy ! Str {
+  if m.b_gdp_state != 0 && m.gdp_total_floats > 0 {
+    let slab = m5_alloc_f(m.gdp_total_floats)?
+    return Ok(M5StateCopy{slab: slab, q_st: [], k_st: [], v_st: [], ssm: []})
+  }
   let q_dim = m.lin_h * m.lin_kd
   let k_dim = m.lin_h * m.lin_nh * m.lin_kd
   let v_dim = m.lin_h * m.lin_nh * m.lin_vd
@@ -162,6 +169,11 @@ fn m5_alloc_state_copy(m: M5) -> M5StateCopy ! Str {
 }
 
 fn m5_copy_states(m: M5, sc: M5StateCopy, save: Bool) {
+  if m.b_gdp_state != 0 && sc.slab != 0 && m.gdp_total_floats > 0 {
+    let nb = m.gdp_total_floats * 4
+    if save { mg.xg_copy(sc.slab, m.b_gdp_state, nb) } else { mg.xg_copy(m.b_gdp_state, sc.slab, nb) }
+    return
+  }
   let q_bytes = (m.lin_conv_k - 1) * m.lin_h * m.lin_kd * 4
   let k_bytes = (m.lin_conv_k - 1) * m.lin_h * m.lin_nh * m.lin_kd * 4
   let v_bytes = (m.lin_conv_k - 1) * m.lin_h * m.lin_nh * m.lin_vd * 4
@@ -184,6 +196,10 @@ fn m5_copy_states(m: M5, sc: M5StateCopy, save: Bool) {
 }
 
 fn m5_copy_state_copy(m: M5, dst: M5StateCopy, src: M5StateCopy) {
+  if dst.slab != 0 && src.slab != 0 && m.gdp_total_floats > 0 {
+    mg.xg_copy(dst.slab, src.slab, m.gdp_total_floats * 4)
+    return
+  }
   let q_bytes = (m.lin_conv_k - 1) * m.lin_h * m.lin_kd * 4
   let k_bytes = (m.lin_conv_k - 1) * m.lin_h * m.lin_nh * m.lin_kd * 4
   let v_bytes = (m.lin_conv_k - 1) * m.lin_h * m.lin_nh * m.lin_vd * 4
@@ -230,7 +246,7 @@ fn m5_capture_slot(m: M5, held: List[Int], mark: Int, saved: M5StateCopy) -> M5S
   var has_mark_gdp = false
   var slot_mark = -1
   var mark_gdp = m5_empty_state_copy()
-  if mark >= 0 && mark <= n_pos && saved.ssm.len() == m.layers.len() {
+  if mark >= 0 && mark <= n_pos && (saved.slab != 0 || saved.ssm.len() == m.layers.len()) {
     mark_gdp = m5_alloc_state_copy(m)?
     m5_copy_state_copy(m, mark_gdp, saved)
     has_mark_gdp = true
@@ -480,6 +496,9 @@ fn load_m5lm_opts(
   }
   m.nax_verify = Int.parse(os.env.get("XO_M5_NAX_VERIFY") ?? "") ?? 0
   m.dsa_nax = (os.env.get("XO_M5_DSA_NAX") ?? "0") == "1"
+  m.fuse_inter = (os.env.get("XO_M5_FUSE_INTER") ?? "0") == "1"
+  m.lin8_2row = (os.env.get("XO_M5_LIN8_2ROW") ?? "1") != "0"
+  m.engram_async = (os.env.get("XO_M5_ENGRAM_ASYNC") ?? "0") == "1"
   if m.nax_verify > 0 || m.dsa_nax {
     os.stdio.println("mistral5: Metal 4 NAX verify mode=${m.nax_verify}, dsa_nax=${m.dsa_nax}")
   }
@@ -507,8 +526,9 @@ fn load_m5lm_opts(
     let td0 = os.clock.now()
     let df2_q4 = (os.env.get("XO_M5_DF2_Q4") ?? "0") == "1"
     let df2_mix = (os.env.get("XO_M5_DF2_MIX") ?? "0") == "1"
+    let df2_fc_q4 = (os.env.get("XO_M5_DF2_FC_Q4") ?? "0") == "1"
     let df2_blk = Int.parse(os.env.get("XO_M5_DF2_BLOCK") ?? "") ?? 8
-    var df2 = load_m5_dflash2(os.fs, m, df2_path, sl_n, df2_q4, df2_blk, df2_mix)?
+    var df2 = load_m5_dflash2(os.fs, m, df2_path, sl_n, df2_q4, df2_blk, df2_mix, df2_fc_q4)?
     let df2_adapt_path = os.env.get("XO_M5_DF2_ADAPTER") ?? ""
     if df2_adapt_path != "" {
       df2 = load_m5_df2_adapter(os.fs, df2, df2_adapt_path, m.hidden)?
@@ -876,9 +896,16 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
       if dk > rem - 1 { dk = rem - 1 }
       let rk_pend = r.pend_snap
       r.pend_snap = 0
+      var prepped_t0: List[Int] = []
+      if r.m.engram_async && !r.m.engram.is_empty() {
+        prepped_t0 = m5_engram_start_anchor(r.m.engram, toks[0])
+      }
       var df2 = r.m.dflash2[0]
       let drafts = df2.draft_block(r.m, toks[0], start, dk, rk_pend)
       r.m.dflash2[0] = df2
+      if !prepped_t0.is_empty() {
+        let _ = mg.xg_fread_join()
+      }
       r.maybe_mark_gen(start)
       if !drafts.is_empty() {
         if mtp_on {
@@ -886,7 +913,7 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
         }
         var batch: List[Int] = [toks[0]]
         for dtok in drafts { batch.push(dtok) }
-        let (acc, def_rk) = r.m.verify_accept_deferred(batch, start)
+        let (acc, def_rk) = r.m.verify_accept_deferred(batch, start, 0, prepped_t0)
         if acc.is_empty() {
           let empty: List[Int] = []
           return empty

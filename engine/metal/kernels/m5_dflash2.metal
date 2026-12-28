@@ -279,6 +279,54 @@ kernel void m5_df2_head_sl(device const float *x [[buffer(0)]], device const uch
   uint g_sub8 = li >> 2;
   uint l4 = li & 3u;
 
+  if (tn == 2u) {
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint4 qw = w16[(g << 2) + l4];
+      float sc = float(sr[g]), bi = float(br[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      uchar4 b0 = as_type<uchar4>(qw.x), b1 = as_type<uchar4>(qw.y),
+             b2 = as_type<uchar4>(qw.z), b3 = as_type<uchar4>(qw.w);
+      float4 wf0 = float4(b0) * sc + bi, wf1 = float4(b1) * sc + bi,
+             wf2 = float4(b2) * sc + bi, wf3 = float4(b3) * sc + bi;
+      ulong o0 = ulong(t0 + 0u) * h4 + base4;
+      ulong o1 = ulong(t0 + 1u) * h4 + base4;
+      a0 += dot(wf0, x4[o0]) + dot(wf1, x4[o0 + 1u]) + dot(wf2, x4[o0 + 2u]) + dot(wf3, x4[o0 + 3u]);
+      a1 += dot(wf0, x4[o1]) + dot(wf1, x4[o1 + 1u]) + dot(wf2, x4[o1 + 2u]) + dot(wf3, x4[o1 + 3u]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1);
+    if (li == 0u) {
+      out[ulong(t0 + 0u) * n_rows + r] = a0;
+      out[ulong(t0 + 1u) * n_rows + r] = a1;
+    }
+    return;
+  }
+  if (tn == 3u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    for (uint g = g_sub8; g < ngrp; g += 8u) {
+      uint4 qw = w16[(g << 2) + l4];
+      float sc = float(sr[g]), bi = float(br[g]);
+      uint base4 = (g << 4) + (l4 << 2);
+      uchar4 b0 = as_type<uchar4>(qw.x), b1 = as_type<uchar4>(qw.y),
+             b2 = as_type<uchar4>(qw.z), b3 = as_type<uchar4>(qw.w);
+      float4 wf0 = float4(b0) * sc + bi, wf1 = float4(b1) * sc + bi,
+             wf2 = float4(b2) * sc + bi, wf3 = float4(b3) * sc + bi;
+      ulong o0 = ulong(t0 + 0u) * h4 + base4;
+      ulong o1 = ulong(t0 + 1u) * h4 + base4;
+      ulong o2 = ulong(t0 + 2u) * h4 + base4;
+      a0 += dot(wf0, x4[o0]) + dot(wf1, x4[o0 + 1u]) + dot(wf2, x4[o0 + 2u]) + dot(wf3, x4[o0 + 3u]);
+      a1 += dot(wf0, x4[o1]) + dot(wf1, x4[o1 + 1u]) + dot(wf2, x4[o1 + 2u]) + dot(wf3, x4[o1 + 3u]);
+      a2 += dot(wf0, x4[o2]) + dot(wf1, x4[o2 + 1u]) + dot(wf2, x4[o2 + 2u]) + dot(wf3, x4[o2 + 3u]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2);
+    if (li == 0u) {
+      out[ulong(t0 + 0u) * n_rows + r] = a0;
+      out[ulong(t0 + 1u) * n_rows + r] = a1;
+      out[ulong(t0 + 2u) * n_rows + r] = a2;
+    }
+    return;
+  }
+
   float acc[8];
   for (uint j = 0; j < 8u; j++) acc[j] = 0.0f;
 

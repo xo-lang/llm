@@ -473,9 +473,47 @@ fn (el: EngramLookup) advance_suffix(m5_ids: List[Int], initial_suffix: Str) -> 
   suffix
 }
 
+// Start async NVMe pread for anchor token (t=0) so I/O overlaps with GPU DFlash-2 draft_block!
+// Returns flat [ads.len() * ENGRAM_COLS] prepped row IDs (or [] if nothing queued).
+fn m5_engram_start_anchor(ads: List[M5EngramAdapter], anchor_tok: Int) -> List[Int] uses ffi {
+  if ads.is_empty() { return [] }
+  let el0 = ads[0].lookup
+  let init_suf = ads[0].suffix_text
+  let piece = el0.m5_tok.decode([anchor_tok])
+  if piece.ends_with("\u{FFFD}") { return [] }
+  let full_str = "${init_suf}${piece}"
+  if full_str.is_empty() { return [] }
+  let ds_ids = el0.ds_tok.encode(full_str)
+  if ds_ids.is_empty() { return [] }
+  var prepped: List[Int] = []
+  var queued = 0
+  for ai in 0..ads.len() {
+    let el = ads[ai].lookup
+    if !el.has_table {
+      for _ in 0..ENGRAM_COLS { prepped.push(-1) }
+      continue
+    }
+    let rows = el.hash_tail(ds_ids)
+    if rows.len() != ENGRAM_COLS {
+      for _ in 0..ENGRAM_COLS { prepped.push(-1) }
+      continue
+    }
+    for (ci, row_id) in rows.indexed() {
+      prepped.push(row_id)
+      mg.xg_fread_add(ads[ai].b_raw, ci * ENGRAM_ROW_BYTES, el.layer1.bin_path, ENGRAM_DATA_OFFSET + row_id * ENGRAM_ROW_BYTES, ENGRAM_ROW_BYTES)
+      queued += 1
+    }
+  }
+  if queued == 0 { return [] }
+  let _ = mg.xg_fread_start()
+  prepped
+}
+
 // Shared multi-layer Engram prep: decodes M5 tokens and runs DeepSeek BPE ONCE,
 // then queues ALL layers (e.g. L1 + L14 = 48 NVMe preads/tok) into ONE single xg_fread_run()!
-fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_suffix: Bool) -> List[M5EngramAdapter] uses ffi {
+// When `prepped_t0` is non-empty (from `m5_engram_start_anchor`), skips re-reading slot 0 whenever
+// its hashed row IDs match (100% bit-exact!).
+fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_suffix: Bool, prepped_t0: List[Int] = []) -> List[M5EngramAdapter] uses ffi {
   if ads_in.is_empty() { return ads_in }
   var ads = ads_in
   let t_len = m5_ids.len()
@@ -560,9 +598,19 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
             let rows = el.hash_tail(ds_prefix)
             if rows.len() != ENGRAM_COLS { continue }
             filled[ai * t_len + t] = true
-            for (ci, row_id) in rows.indexed() {
-              mg.xg_fread_add(ads[ai].b_raw, (t * ENGRAM_COLS + ci) * ENGRAM_ROW_BYTES, el.layer1.bin_path, ENGRAM_DATA_OFFSET + row_id * ENGRAM_ROW_BYTES, ENGRAM_ROW_BYTES)
-              queued += 1
+            var already_read = false
+            if t == 0 && prepped_t0.len() == ads.len() * ENGRAM_COLS {
+              already_read = true
+              let base_p = ai * ENGRAM_COLS
+              for ci in 0..ENGRAM_COLS {
+                if prepped_t0[base_p + ci] != rows[ci] { already_read = false; break }
+              }
+            }
+            if !already_read {
+              for (ci, row_id) in rows.indexed() {
+                mg.xg_fread_add(ads[ai].b_raw, (t * ENGRAM_COLS + ci) * ENGRAM_ROW_BYTES, el.layer1.bin_path, ENGRAM_DATA_OFFSET + row_id * ENGRAM_ROW_BYTES, ENGRAM_ROW_BYTES)
+                queued += 1
+              }
             }
           }
         }
