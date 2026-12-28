@@ -1,0 +1,59 @@
+// Tests for typed BufferSlice[T] automatic xg_ranges dispatch under XO_METAL_CONC=7 (#2621).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+test "BufferSlice[T]: xg_add_ranges supplies automatic byte ranges under XO_METAL_CONC=7" {
+  let inc = mk_kernel(touch_src(), "inc") ?? e => fault(e)
+  let part = 256 * 4
+  let big = mg.xg_alloc(4 * part)
+  let src = mg.xg_alloc(part)
+  expect(big != 0 && src != 0) == true
+  mg.xg_zero(big)
+  mg.xg_zero(src)
+
+  // Four aliases pointing to disjoint 256-float regions of `big`, wrapped in BufferSlice[Float32]
+  var aliases: List[Int] = []
+  var slices: List[BufferSlice[Float32]] = []
+  for i in 0..4 {
+    let a = mg.xg_alias()
+    mg.xg_point_at(a, big, i * part)
+    aliases.push(a)
+    slices.push(buf_slice[Float32](a, 0, part))
+  }
+  let src_slice = buf_slice[Float32](src, 0, part)
+
+  mg.xg_batch_chunk(0)
+  mg.xg_conc_set(7)
+  let b0 = mg.xg_auto_barriers()
+  mg.xg_begin()
+  for s in slices {
+    expect(xg_add_ranges(inc, [s.as_range(), src_slice.as_range()], 256, 1, 0, [])) == 0
+  }
+  expect(mg.xg_commit() >= 0) == true
+  // Disjoint slices of `big` -> 0 barriers under conc=7
+  expect(mg.xg_auto_barriers() - b0) == 0
+  for i in 0..4 {
+    expect(Int(mg.xg_read_at(big, i * part, 4).view[Float32]()[0])) == 1
+  }
+
+  // Now read slice 0 and write slice 1 -> 1 barrier (RAW on slice 0)
+  let b1 = mg.xg_auto_barriers()
+  mg.xg_begin()
+  expect(xg_add_ranges(inc, [slices[0].as_range(), src_slice.as_range()], 256, 1, 0, [])) == 0
+  expect(xg_add_ranges(inc, [slices[1].as_range(), slices[0].as_range()], 256, 1, 0, [])) == 0
+  expect(mg.xg_commit() >= 0) == true
+  expect(mg.xg_auto_barriers() - b1) == 1
+  expect(Int(mg.xg_read_at(big, part, 4).view[Float32]()[0])) == 2
+
+  // Sub-slice arithmetic check
+  let sub = slices[0].sub(16, 64)
+  expect(sub.offset) == 16
+  expect(sub.byte_len) == 64
+  expect(sub.end()) == 80
+
+  mg.xg_conc_set(0)
+  mg.xg_batch_chunk(32)
+  for a in aliases { mg.xg_free(a) }
+  mg.xg_free(big)
+  mg.xg_free(src)
+}
