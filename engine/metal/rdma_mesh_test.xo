@@ -1,0 +1,107 @@
+// Tests for Thunderbolt 5 RDMA zero-copy MTLBuffer transport & asymmetric sharding (#2626).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+test "TB5 RDMA: zero-copy MTLBuffer registration, p2p send/recv, one-sided RDMA WRITE, and allreduce_sum_f32" {
+  // Query hardware availability (safe on any host, 0 when no TB5 RDMA peer is configured)
+  let _avail = mg.xg_rdma_available()
+
+  // Initialize 3-node loopback transport over real shared MTLBuffers
+  expect(mg.xg_rdma_loopback_init(3)) == 0
+  defer { mg.xg_rdma_close() }
+
+  let b0 = mg.xg_alloc(16 * 4)
+  let b1 = mg.xg_alloc(16 * 4)
+  let b2 = mg.xg_alloc(16 * 4)
+  expect(b0 != 0 && b1 != 0 && b2 != 0) == true
+  defer {
+    mg.xg_free(b0)
+    mg.xg_free(b1)
+    mg.xg_free(b2)
+  }
+
+  // Write distinct F32 vectors into b0, b1, b2
+  var v0: List[Float32] = []
+  var v1: List[Float32] = []
+  var v2: List[Float32] = []
+  for i in 0..16 {
+    v0.push(Float32(Float(i + 1)))
+    v1.push(Float32(Float(i + 1) * 2.0))
+    v2.push(Float32(Float(i + 1) * 3.0))
+  }
+  mg.xg_write_at(b0, 0, view_of(v0).as_bytes())
+  mg.xg_write_at(b1, 0, view_of(v1).as_bytes())
+  mg.xg_write_at(b2, 0, view_of(v2).as_bytes())
+
+  // 1. P2P send/recv round-trip into a fresh MTLBuffer
+  let b_dst = mg.xg_alloc(16 * 4)
+  defer { mg.xg_free(b_dst) }
+  rdma_p2p_roundtrip(b0, b_dst, 16 * 4)?
+  let got_p2p = mg.xg_read(b_dst).view[Float32]()
+  for i in 0..16 {
+    expect(got_p2p[i]) == v0[i]
+  }
+
+  // 2. Register all 3 MTLBuffers and run one-sided RDMA WRITE + 3-rank allreduce_sum_f32
+  let mr0 = mg.xg_rdma_reg_buf(b0)
+  let mr1 = mg.xg_rdma_reg_buf(b1)
+  let mr2 = mg.xg_rdma_reg_buf(b2)
+  let mr_d = mg.xg_rdma_reg_buf(b_dst)
+  expect(mr0 > 0 && mr1 > 0 && mr2 > 0 && mr_d > 0) == true
+  expect(mg.xg_rdma_mr_rkey(mr_d) != 0) == true
+  expect(mg.xg_rdma_mr_addr(mr_d) != 0) == true
+
+  expect(mg.xg_rdma_write(0, mr1, 0, mg.xg_rdma_mr_addr(mr_d), mg.xg_rdma_mr_rkey(mr_d), 16 * 4)) == 0
+  let got_wr = mg.xg_read(b_dst).view[Float32]()
+  expect(got_wr[0]) == Float32(2.0)
+  expect(got_wr[15]) == Float32(32.0)
+
+  // All-reduce SUM across all 3 ranks: v0 + v1 + v2 = 6 * (i + 1)
+  expect(mg.xg_rdma_allreduce_sum_f32(view_of([mr0, mr1, mr2]), 0, 16)) == 0
+  for bh in [b0, b1, b2] {
+    let r = mg.xg_read(bh).view[Float32]()
+    for i in 0..16 {
+      expect(r[i]) == Float32(Float(i + 1) * 6.0)
+    }
+  }
+}
+
+test "TB5 RDMA: symmetric 2-node TP and asymmetric 3-node M5 Ultra + M5 Pro + M4 Pro PP/EP sharding" {
+  // 1. Symmetric 2-node TP across M4 Pro (273 GB/s) + M5 Pro (307 GB/s)
+  let pair = [
+    MacNode{name: "M5 Pro", rank: 0, vram_gb: 64.0, bw_gbps: 307.0},
+    MacNode{name: "M4 Pro", rank: 1, vram_gb: 48.0, bw_gbps: 273.0},
+  ]
+  let tp = plan_symmetric_tp(pair, 32)?
+  expect(tp.len()) == 2
+  expect(tp[0].head_start) == 0
+  expect(tp[0].head_end) == 16
+  expect(tp[1].head_start) == 16
+  expect(tp[1].head_end) == 32
+
+  // 2. Asymmetric 3-node PP for a 400B+ frontier MoE (80 layers @ 3.2 GB/layer = 256 GB)
+  //    across M5 Ultra (192 GB, 1200 GB/s) + M5 Pro (64 GB, 307 GB/s) + M4 Pro (48 GB, 273 GB/s)
+  let mesh3 = [
+    MacNode{name: "M5 Ultra", rank: 0, vram_gb: 192.0, bw_gbps: 1200.0},
+    MacNode{name: "M5 Pro", rank: 1, vram_gb: 64.0, bw_gbps: 307.0},
+    MacNode{name: "M4 Pro", rank: 2, vram_gb: 48.0, bw_gbps: 273.0},
+  ]
+  let pp = plan_asymmetric_pp(mesh3, 80, 3.2, 8.0)?
+  expect(pp.len()) == 3
+  expect(pp[0].layer_start) == 0
+  expect(pp[2].layer_end) == 80
+  // M5 Ultra carries the majority of layers, overflowing remaining layers onto M5 Pro & M4 Pro
+  let l0 = pp[0].layer_end - pp[0].layer_start
+  let l1 = pp[1].layer_end - pp[1].layer_start
+  let l2 = pp[2].layer_end - pp[2].layer_start
+  expect(l0 > l1 && l1 >= l2 && l0 + l1 + l2 == 80) == true
+  expect(Float(l0) * 3.2 <= 184.0) == true
+  expect(Float(l1) * 3.2 <= 56.0) == true
+  expect(Float(l2) * 3.2 <= 40.0) == true
+
+  // 3. Asymmetric EP across the same 3-node TB5 mesh (128 experts @ 2.0 GB/expert = 256 GB)
+  let ep = plan_asymmetric_ep(mesh3, 128, 2.0, 8.0)?
+  expect(ep.expert_owner.len()) == 128
+  expect(ep.counts_per_rank[0] > ep.counts_per_rank[1]) == true
+  expect(ep.counts_per_rank[0] + ep.counts_per_rank[1] + ep.counts_per_rank[2]) == 128
+}

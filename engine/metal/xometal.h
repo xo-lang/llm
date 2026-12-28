@@ -209,4 +209,22 @@ int64_t xg_tmpl_patch_grid(int64_t tmpl, int64_t step, int64_t gx, int64_t gy);
 int64_t xg_tmpl_replay(int64_t tmpl);
 void xg_tmpl_free(int64_t tmpl);
 
+// Thunderbolt 5 RDMA zero-copy transport over shared MTLBuffer unified memory
+// (task #2626, macOS 26.2+ librdma / ibverbs with in-process loopback fallback).
+int64_t xg_rdma_available(void);
+int64_t xg_rdma_init(const char *dev_name);
+int64_t xg_rdma_loopback_init(int64_t world_size);
+int64_t xg_rdma_reg_buf(int64_t mtl_buf);
+void xg_rdma_dereg_buf(int64_t mr);
+int64_t xg_rdma_mr_rkey(int64_t mr);
+int64_t xg_rdma_mr_addr(int64_t mr);
+int64_t xg_rdma_qp_create(int64_t peer_id);
+int64_t xg_rdma_qp_num(int64_t peer_id);
+int64_t xg_rdma_qp_connect(int64_t peer_id, int64_t remote_qpn, int64_t remote_lid, const char *remote_gid_hex, int64_t psn);
+int64_t xg_rdma_send(int64_t peer_id, int64_t mr, int64_t offset, int64_t len);
+int64_t xg_rdma_recv(int64_t peer_id, int64_t mr, int64_t offset, int64_t len);
+int64_t xg_rdma_write(int64_t peer_id, int64_t local_mr, int64_t local_off, int64_t remote_addr, int64_t remote_rkey, int64_t len);
+int64_t xg_rdma_allreduce_sum_f32(const int64_t *mrs, int64_t n_ranks, int64_t offset, int64_t count);
+void xg_rdma_close(void);
+
 #endif
