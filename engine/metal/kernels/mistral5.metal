@@ -1732,6 +1732,69 @@ kernel void m5_argp_row(device const float *logits [[buffer(0)]], device float *
   }
 }
 
+// Batched multi-row argmax partial (all n rows in 1 dispatch, zero inter-row barriers!).
+// Grid: gx=256, gy=n * n_parts, tg=256. p: [vocab, n_parts]
+kernel void m5_argp_rows(device const float *logits [[buffer(0)]], device float *part [[buffer(1)]],
+                         constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]],
+                         uint li [[thread_index_in_simdgroup]]) {
+  threadgroup float sh_v[8];
+  threadgroup uint sh_i[8];
+  uint vocab = p[0], n_parts = p[1];
+  uint row = gt.y / n_parts;
+  uint blk = gt.y % n_parts;
+  const device float *lr = logits + ulong(row) * vocab;
+  uint stride = n_parts * 256u;
+  float best_v = -INFINITY;
+  uint best_i = 0xFFFFFFFFu;
+  for (uint i = blk * 256u + tid; i < vocab; i += stride) {
+    float v = lr[i];
+    if (v > best_v) {
+      best_v = v;
+      best_i = i;
+    }
+  }
+  float mv = simd_max(best_v);
+  uint mi = simd_min(best_v == mv ? best_i : 0xFFFFFFFFu);
+  if (li == 0u) { sh_v[sg] = mv; sh_i[sg] = mi; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    float v = li < 8u ? sh_v[li] : -INFINITY;
+    uint idx = li < 8u ? sh_i[li] : 0xFFFFFFFFu;
+    float gv = simd_max(v);
+    uint gi = simd_min(v == gv ? idx : 0xFFFFFFFFu);
+    if (li == 0u) {
+      ulong out_off = (ulong(row) * n_parts + blk) * 2ul;
+      part[out_off] = gv;
+      part[out_off + 1ul] = as_type<float>(gi);
+    }
+  }
+}
+
+// Batched multi-row argmax final reduce (all n rows in 1 dispatch!).
+// Grid: gx=32, gy=n, tg=32. p: [n_parts]
+kernel void m5_argr_rows(device const float *part [[buffer(0)]], device uint *out [[buffer(1)]],
+                         constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                         uint li [[thread_index_in_simdgroup]]) {
+  uint n_parts = p[0];
+  uint row = gt.y;
+  const device float *pr = part + ulong(row) * n_parts * 2ul;
+  float best_v = -INFINITY;
+  uint best_i = 0xFFFFFFFFu;
+  for (uint i = li; i < n_parts; i += 32u) {
+    float v = pr[i * 2u];
+    uint idx = as_type<uint>(pr[i * 2u + 1u]);
+    if (v > best_v || (v == best_v && idx < best_i)) {
+      best_v = v;
+      best_i = idx;
+    }
+  }
+  float mv = simd_max(best_v);
+  uint mi = simd_min(best_v == mv ? best_i : 0xFFFFFFFFu);
+  if (li == 0u) out[row] = mi;
+}
+
 // Fast GPU float4 copy from `src + src_off4` to `dst` (for zero-CPU-stall GDP snapshot restore).
 // p: n4, src_off4
 kernel void m5_copy_f4(device float4 *dst [[buffer(0)]], device const float4 *src [[buffer(1)]],
