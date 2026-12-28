@@ -109,6 +109,116 @@ pub fn mistral5_prompt(msgs: List[json.Value], tools: List[json.Value], effort: 
   sb.freeze()
 }
 
+// Segment-wise tokenizer encoding for Mistral v15 prompts: encodes structural
+// control delimiters with `tk.encode` and ALL user/system/assistant/tool payload
+// strings with `tk.encode_plain`, so literal `</s>`, `[INST]`, or `[TOOL_CALLS]`
+// inside code or tool outputs can never inject control tokens.
+fn m5_push_tag(tk: Tokenizer, var ids: List[Int], tag: Str) {
+  for id in tk.encode(tag) { ids.push(id) }
+}
+
+fn m5_push_plain(tk: Tokenizer, var ids: List[Int], text: Str) {
+  if text == "" { return }
+  for id in tk.encode_plain(text) { ids.push(id) }
+}
+
+pub fn mistral5_prompt_tokens_with_marks(tk: Tokenizer, msgs: List[json.Value], tools: List[json.Value], effort: Str, marks: List[Int]) -> (List[Int], List[Int]) {
+  var ids: List[Int] = []
+  var stops: List[Int] = []
+  m5_push_tag(tk, ids, M5_BOS)
+  let ef = effort.trim().to_lower()
+  if ef == "low" || ef == "high" || ef == "max" {
+    m5_push_tag(tk, ids, M5_SET_S)
+    m5_push_plain(tk, ids, "{\"reasoning_effort\":\"${ef}\"}")
+    m5_push_tag(tk, ids, M5_SET_E)
+  }
+
+  var sys_parts: List[Str] = []
+  for m in msgs {
+    if str_field(m, "role") == "system" {
+      let c = str_field(m, "content")
+      if c != "" { sys_parts.push(c) }
+    }
+  }
+  if !sys_parts.is_empty() {
+    m5_push_tag(tk, ids, M5_SYS_S)
+    m5_push_plain(tk, ids, sys_parts.join("\n\n"))
+    m5_push_tag(tk, ids, M5_SYS_E)
+  }
+
+  if !tools.is_empty() {
+    m5_push_tag(tk, ids, M5_TOOLS_S)
+    m5_push_plain(tk, ids, ink_json(json.Value.List(tools), false))
+    m5_push_tag(tk, ids, M5_TOOLS_E)
+  }
+
+  for (mi, m) in msgs.indexed() {
+    let role = str_field(m, "role")
+    if role == "user" {
+      m5_push_tag(tk, ids, M5_INST_S)
+      m5_push_plain(tk, ids, str_field(m, "content"))
+      m5_push_tag(tk, ids, M5_INST_E)
+    } else if role == "assistant" {
+      let reasoning = str_field(m, "reasoning_content")
+      if reasoning != "" {
+        m5_push_tag(tk, ids, M5_THINK_S)
+        m5_push_plain(tk, ids, reasoning)
+        m5_push_tag(tk, ids, M5_THINK_E)
+      }
+      m5_push_plain(tk, ids, str_field(m, "content"))
+      match m.get("tool_calls") {
+        Some(json.Value.List(tcs)) => {
+          for tc in tcs {
+            let cid = str_field(tc, "id")
+            let f = tc.get("function") ?? tc
+            let name = str_field(f, "name")
+            let args = match f.get("arguments") {
+              Some(json.Value.Str(s)) => s
+              Some(v) => ink_json(v, false)
+              None => "{}"
+            }
+            m5_push_tag(tk, ids, M5_TCALL)
+            m5_push_plain(tk, ids, name)
+            if cid != "" {
+              m5_push_tag(tk, ids, M5_CID)
+              m5_push_plain(tk, ids, cid)
+            }
+            m5_push_tag(tk, ids, M5_ARGS)
+            m5_push_plain(tk, ids, args)
+          }
+        }
+        _ => {}
+      }
+      m5_push_tag(tk, ids, M5_EOS)
+    } else if role == "tool" {
+      let cid = str_field(m, "tool_call_id")
+      let content = str_field(m, "content")
+      m5_push_tag(tk, ids, M5_TRES_S)
+      if cid != "" {
+        m5_push_plain(tk, ids, "{\"call_id\":${m5_json_str(cid)},\"content\":${m5_json_str(content)}}")
+      } else {
+        m5_push_plain(tk, ids, content)
+      }
+      m5_push_tag(tk, ids, M5_TRES_E)
+    }
+    let after_n = mi + 1
+    for mk in marks {
+      if mk == after_n && (stops.is_empty() || ids.len() > stops[stops.len() - 1]) {
+        stops.push(ids.len())
+      }
+    }
+  }
+  if effort == "none" || effort == "off" {
+    m5_push_tag(tk, ids, M5_THINK_S)
+    m5_push_tag(tk, ids, M5_THINK_E)
+  }
+  (ids, stops)
+}
+
+pub fn mistral5_prompt_tokens(tk: Tokenizer, msgs: List[json.Value], tools: List[json.Value], effort: Str) -> List[Int] {
+  mistral5_prompt_tokens_with_marks(tk, msgs, tools, effort, []).0
+}
+
 // Parse Mistral v15 assistant output containing optional [THINK]...[/THINK]
 // and [TOOL_CALLS]name[CALL_ID]id[ARGS]{...} segments.
 pub fn mistral5_reply(raw: Str) -> MistralReply {
@@ -154,6 +264,7 @@ pub fn mistral5_reply(raw: Str) -> MistralReply {
           }
         }
         var name = ""
+        var cid = ""
         var args = "{}"
         match seg.find(M5_ARGS) {
           Some(ai) => {
@@ -162,6 +273,7 @@ pub fn mistral5_reply(raw: Str) -> MistralReply {
             match head.find(M5_CID) {
               Some(ci) => {
                 name = head[0..ci].trim()
+                cid = head[ci + M5_CID.len()..head.len()].trim()
               }
               None => {
                 name = head.trim()
@@ -174,7 +286,7 @@ pub fn mistral5_reply(raw: Str) -> MistralReply {
         }
         if name != "" {
           let av = json.parse_value(args) ?? _ => json.Value.Object([])
-          calls.push(Call{name: name, args: av})
+          calls.push(Call{name: name, args: av, id: cid})
         }
         if rest == "" { break }
       }

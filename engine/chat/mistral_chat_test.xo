@@ -66,3 +66,207 @@ test "mistral5_train_spans supervises assistant turns for both effort=none and r
   expect(sp_think[2].0) == "[THINK]Add 2 and 2[/THINK]4</s>"
   expect(sp_think[2].1) == true
 }
+
+test "mistral5_view_live splits [THINK]...[/THINK] cleanly across arbitrary chunk boundaries" {
+  expect(format_live("mistral5")) == true
+  let chunks = ["[", "THI", "NK]", "Let me ", "check.", "[/", "THI", "NK]", "Hello! ", "What would you like to work on?"]
+  var bs = block_stream("m1")
+  var raw = ""
+  var all_ev: List[Str] = []
+  for ch in chunks {
+    raw = raw + ch
+    let v = format_view_effort("mistral5", raw, false, "high")
+    for e in bs.update(v) {
+      all_ev.push(e)
+    }
+  }
+  for e in bs.finish(format_view_effort("mistral5", raw, true, "high")) {
+    all_ev.push(e)
+  }
+  let joined = all_ev.join("\n")
+  // Must emit thinking block + thinking_delta, then text block + text_delta, with zero raw markers!
+  expect(joined.contains("\"type\":\"thinking\"")) == true
+  expect(joined.contains("\"type\":\"thinking_delta\"")) == true
+  expect(joined.contains("\"type\":\"text\"")) == true
+  expect(joined.contains("\"type\":\"text_delta\"")) == true
+  expect(joined.contains("Let me ")) == true
+  expect(joined.contains("Hello! ")) == true
+  expect(!joined.contains("[THINK]")) == true
+  expect(!joined.contains("[/THINK]")) == true
+}
+
+test "mistral5_view_live handles empty [THINK][/THINK] without leaking markers or empty thinking block" {
+  let chunks = ["[THI", "NK][/", "THINK]", "Hello!"]
+  var bs = block_stream("m2")
+  var raw = ""
+  var all_ev: List[Str] = []
+  for ch in chunks {
+    raw = raw + ch
+    for e in bs.update(format_view_effort("mistral5", raw, false, "")) {
+      all_ev.push(e)
+    }
+  }
+  for e in bs.finish(format_view_effort("mistral5", raw, true, "")) {
+    all_ev.push(e)
+  }
+  let joined = all_ev.join("\n")
+  expect(!joined.contains("\"type\":\"thinking\"")) == true
+  expect(joined.contains("\"type\":\"text_delta\"")) == true
+  expect(joined.contains("Hello!")) == true
+  expect(!joined.contains("[THINK]")) == true
+  expect(!joined.contains("[/THINK]")) == true
+}
+
+test "mistral5_view_live with [THINK]...[/THINK] and [TOOL_CALLS] never leaks tool markup into text" {
+  let chunks = [
+    "[THINK]Need to read file[/THINK]",
+    "Checking now.",
+    "[TOOL_", "CALLS]Read[CALL_ID]c1[ARGS]{\"file_path\":\"a.xo\"}",
+  ]
+  var bs = block_stream("m3")
+  var raw = ""
+  var all_ev: List[Str] = []
+  for ch in chunks {
+    raw = raw + ch
+    for e in bs.update(format_view_effort("mistral5", raw, false, "high")) {
+      all_ev.push(e)
+    }
+  }
+  let final_v = format_view_effort("mistral5", raw, true, "high")
+  for e in bs.finish(final_v) {
+    all_ev.push(e)
+  }
+  let joined = all_ev.join("\n")
+  expect(final_v.thinking) == "Need to read file"
+  expect(final_v.text) == "Checking now."
+  expect(final_v.calls.len()) == 1
+  expect(final_v.calls[0].name) == "Read"
+  expect(joined.contains("\"type\":\"thinking_delta\"")) == true
+  expect(joined.contains("\"type\":\"text_delta\"")) == true
+  expect(joined.contains("\"type\":\"tool_use\"")) == true
+  expect(!joined.contains("[THINK]")) == true
+  expect(!joined.contains("[/THINK]")) == true
+  expect(!joined.contains("[TOOL_CALLS]")) == true
+}
+
+test "mistral5 OpenAI streaming and non-streaming separate reasoning_content and content" {
+  let chunks = ["[TH", "INK]step 1", "[/TH", "INK]Final answer."]
+  var st = OpenAIStreamState{raw: "", sent_thinking: 0, sent_text: 0}
+  var evs: List[Str] = []
+  for ch in chunks {
+    for e in st.push("c1", 42, "mistral5-nano", "mistral5", "high", ch) {
+      evs.push(e)
+    }
+  }
+  let g = Gen{text: "[THINK]step 1[/THINK]Final answer.", prompt_tokens: 5, cached_tokens: 0, kept_tokens: 0, tokens: 6, finish: "stop", prefill_us: 0, how: "", emitted: true, err: ""}
+  for e in st.flush("c1", 42, "mistral5-nano", "mistral5", "high", g) {
+    evs.push(e)
+  }
+  let joined = evs.join("\n")
+  expect(joined.contains("\"reasoning_content\":\"step 1\"")) == true
+  expect(joined.contains("\"content\":\"Final answer.\"")) == true
+  expect(!joined.contains("[THINK]")) == true
+  expect(!joined.contains("[/THINK]")) == true
+
+  // Non-streaming OpenAI response + strip_thinking
+  let resp = encode_openai_chat_resp("c1", 42, "mistral5-nano", "mistral5", g)
+  expect(resp.contains("\"reasoning_content\":\"step 1\"")) == true
+  expect(resp.contains("\"content\":\"Final answer.\"")) == true
+  expect(!resp.contains("[THINK]")) == true
+  expect(strip_thinking("[THINK]hidden[/THINK]visible")) == "visible"
+  expect(strip_thinking("[THINK][/THINK]only")) == "only"
+}
+
+// Multi-slot prefix cache simulation: Request A (long prefix P1) -> Request B (unrelated
+// 150-tok side title request) -> Request C (P1 + continuation) must hit cache for P1 with
+// 0 evictions and cache_read_input_tokens == len(P1).
+struct StubMultiEngine {
+  freed: Mutex[List[Int]]
+}
+
+fn (e: StubMultiEngine) read(ids: List[Int], cache: Cache) -> (Int, Cache) { (0, cache) }
+fn (e: StubMultiEngine) step(ids: List[Int], cache: Cache) -> (Int, Cache) { (0, cache) }
+fn (e: StubMultiEngine) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) { (true, cache) }
+fn (e: StubMultiEngine) snapshot(ids: List[Int], cache: Cache, part: Int) -> Bytes { b"" }
+fn (e: StubMultiEngine) key() -> Int { 0 }
+fn (e: StubMultiEngine) load(fs: Fs, path: Str) -> (List[Int], Cache) { ([], empty_cache()) }
+fn (e: StubMultiEngine) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cache]) { ([], []) }
+fn (e: StubMultiEngine) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) { ([], cache) }
+fn (e: StubMultiEngine) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) { ([], []) }
+fn (e: StubMultiEngine) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[Bool], opts: List[SampleOpts]) -> (List[Int], List[Cache]) { ([], []) }
+fn (e: StubMultiEngine) sample_last(opts: SampleOpts) -> Int { 0 }
+fn (e: StubMultiEngine) truncate(cache: Cache, k: Int) -> Cache { Cache{keys: cache.keys, values: [], len: k} }
+fn (e: StubMultiEngine) fork(cache: Cache, k: Int) -> Cache { empty_cache() }
+fn (e: StubMultiEngine) mark(cache: Cache) {}
+fn (e: StubMultiEngine) resume(ids: List[Int], marks: List[Int], cache: Cache) -> (Cache, Int) { (cache, cache.len) }
+fn (e: StubMultiEngine) free(cache: Cache) {
+  if !cache.keys.is_empty() {
+    e.freed.with(fn(var xs) { xs.push(cache.keys[0]) })
+  }
+}
+fn (e: StubMultiEngine) is_eos(tok: Int) -> Bool { tok == 2 }
+fn (e: StubMultiEngine) is_gemma() -> Bool { false }
+fn (e: StubMultiEngine) last_error() -> Str { "" }
+fn (e: StubMultiEngine) stats() -> Str { "" }
+fn (e: StubMultiEngine) id() -> Str { "mistral5-nano" }
+fn (e: StubMultiEngine) room() -> Int { 65536 }
+fn (e: StubMultiEngine) set_lora(fs: Fs, dir: Str) -> Str ! Str { Ok("") }
+
+test "mistral5 multi-slot store keeps main conversation across side title requests" {
+  let eng = StubMultiEngine{freed: Mutex.new([])}
+  var store = Store{sessions: [], max: 4, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0}
+
+  // Request A: 500-token main conversation P1 -> stored in slot 1
+  var p1: List[Int] = []
+  for i in 0..500 { p1.push(1000 + i) }
+  put_session(eng, store, p1, Cache{keys: [1], values: [], len: 500})
+  expect(store.sessions.len()) == 1
+
+  // Request B: unrelated 150-token title summary -> stored in slot 2, 0 evicted!
+  var title: List[Int] = []
+  for i in 0..150 { title.push(9000 + i) }
+  let (cb, pb, hb) = take_session(eng, store, title)
+  expect(pb) == 0
+  expect(hb) == "new"
+  expect(cb.keys.is_empty()) == true
+  put_session(eng, store, title, Cache{keys: [2], values: [], len: 150})
+  expect(store.sessions.len()) == 2
+  expect(eng.freed.with_read(fn(xs) { xs.len() })) == 0
+
+  // Request C: P1 + 50 new tokens -> hits slot 1 with full 500-token prefix cache!
+  var p1_cont: List[Int] = []
+  for id in p1 { p1_cont.push(id) }
+  for i in 0..50 { p1_cont.push(5000 + i) }
+  let (cc, pc, hc) = take_session(eng, store, p1_cont)
+  expect(pc) == 500
+  expect(hc) == "extend"
+  expect(cc.keys.len()) == 1
+  expect(cc.keys[0]) == 1
+  put_session(eng, store, p1_cont, Cache{keys: [1], values: [], len: 550})
+  expect(eng.freed.with_read(fn(xs) { xs.len() })) == 0
+
+  // Flood 4 more unrelated short title requests -> victim() must evict short side requests, NEVER slot 1!
+  for k in 0..4 {
+    var sh_req: List[Int] = []
+    for i in 0..120 { sh_req.push(20000 + k * 500 + i) }
+    put_session(eng, store, sh_req, Cache{keys: [10 + k], values: [], len: 120})
+  }
+  let (cc2, pc2, _hc2) = take_session(eng, store, p1_cont)
+  expect(pc2) == 549
+  expect(cc2.keys[0]) == 1
+  let freed_slots = eng.freed.with_read(fn(xs) { xs })
+  expect(!freed_slots.contains(1)) == true
+}
+
+test "mistral5_reply preserves CALL_ID into Call.id and view_json" {
+  let raw = "[THINK]plan[/THINK]Reading.[TOOL_CALLS]read_file[CALL_ID]call_abc_123[ARGS]{\"path\":\"a.xo\"}[TOOL_CALLS]grep[CALL_ID]call_def_456[ARGS]{\"q\":\"foo\"}</s>"
+  let r = mistral5_reply(raw)
+  expect(r.calls.len()) == 2
+  expect(r.calls[0].name) == "read_file"
+  expect(r.calls[0].id) == "call_abc_123"
+  expect(r.calls[1].name) == "grep"
+  expect(r.calls[1].id) == "call_def_456"
+  let vj = view_json("req9", InkReply{thinking: r.thinking, text: r.text, calls: r.calls})
+  expect(vj.contains("\"id\":\"call_abc_123\"")) == true
+  expect(vj.contains("\"id\":\"call_def_456\"")) == true
+}

@@ -273,6 +273,8 @@ static void flush_archives(void) {
 static NSString *archive_dir_path(void) {
   const char *env = getenv("XO_METAL_ARCHIVE");
   if (env && !strcmp(env, "0")) return nil;
+  const char *sv = getenv("MTL_SHADER_VALIDATION");
+  if (sv && sv[0] == '1') return nil;
   const char *dir = getenv("XO_METAL_ARCHIVE_DIR");
   NSString *base = nil;
   if (dir && dir[0]) {
@@ -2184,6 +2186,7 @@ typedef struct {
   int64_t bufs[30];
   __unsafe_unretained id<MTLBuffer> mbufs[30];
   NSUInteger moffs[30];
+  uint64_t mgpus[30];
   uint8_t is_alias[30];
   int buf_count;
   uint8_t has_alias;
@@ -2266,7 +2269,7 @@ void xg_tmpl_begin(void) {
     NSMutableArray *ret = [NSMutableArray array];
     t->retained = (__bridge_retained void *)ret;
     t->conc_recorded = (int)xg_conc();
-    t->chunk_recorded = batch_chunk;
+    t->chunk_recorded = mtl4_on ? 0 : batch_chunk;
     tmpl_rec = t;
     tmpl_rec_runs = 0;
     tmpl_rec_bad = 0;
@@ -2347,6 +2350,7 @@ static int64_t tmpl_record_add(int64_t kernel, const int64_t *bufs, int64_t buf_
         if (!is_al) [ret addObject:b];
         s->mbufs[i] = b;
         s->moffs[i] = offs[@(h)].unsignedIntegerValue + alias_at[@(a)].unsignedIntegerValue;
+        s->mgpus[i] = b.gpuAddress + s->moffs[i];
         if (t->conc_recorded == 7 && i < 30 && (((kacc >> 32) >> i) & 1)) {
           if (run_n < 30) {
             run_u[run_n].b = (uintptr_t)(__bridge void *)b;
@@ -2610,6 +2614,7 @@ int64_t xg_tmpl_replay(int64_t tmpl) {
           }
           s->mbufs[j] = rc_buf[a];
           s->moffs[j] = rc_off[a];
+          s->mgpus[j] = rc_buf[a].gpuAddress + rc_off[a];
         }
         if (s->is_indirect && s->indirect_is_alias) {
           int64_t a = s->indirect_buf;
@@ -2629,7 +2634,7 @@ int64_t xg_tmpl_replay(int64_t tmpl) {
       [lock unlock];
     }
 
-    int use_conc7_precomp = (conc_on == 7 && t->conc_recorded == 7 && t->chunk_recorded == batch_chunk && batch_runs == 0);
+    int use_conc7_precomp = (conc_on == 7 && t->conc_recorded == 7 && t->chunk_recorded == (mtl4_on ? 0 : batch_chunk) && batch_runs == 0);
     __unsafe_unretained id<MTLComputePipelineState> prev_pipe = nil;
 
     if (enc4) {
@@ -2644,8 +2649,8 @@ int64_t xg_tmpl_replay(int64_t tmpl) {
             prev_pipe = s->pipe;
           }
           for (int j = 0; j < s->buf_count; j++) {
-            if (s->mbufs[j]) {
-              [a4 setAddress:(s->mbufs[j].gpuAddress + s->moffs[j]) atIndex:(NSUInteger)j];
+            if (s->mgpus[j]) {
+              [a4 setAddress:s->mgpus[j] atIndex:(NSUInteger)j];
             }
           }
           if (s->param_count > 0) {

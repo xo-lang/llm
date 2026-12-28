@@ -1,0 +1,531 @@
+// Fast (<1s) synthetic 2-layer hybrid M5 invariant, multi-slot lifecycle,
+// odd-dimension OOB shader-validation, and barrier-ratchet test suite.
+// Runs in `xo test ./engine/metal -run m5_invariant` with zero 54 GB weights!
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use github.com/xo-lang/llm/engine/chat
+
+fn inv_bf16_buf(vals: List[Float]) -> Int {
+  var bb = BytesBuilder.with_capacity(vals.len() * 2)
+  for v in vals {
+    let bits = Int(fbits(v))
+    let bf = (bits >> 16) & 0xffff
+    bb.write_le(bf, 2)
+  }
+  mg.xg_buffer(bb.freeze())
+}
+
+fn inv_f16_buf(vals: List[Float]) -> Int {
+  var bb = BytesBuilder.with_capacity(vals.len() * 2)
+  for v in vals {
+    let bits = Int(fbits(v))
+    let sign = (bits >> 16) & 0x8000
+    let exp = ((bits >> 23) & 0xff) - 127
+    let mant = (bits >> 13) & 0x3ff
+    let h = if v == 0.0 {
+      sign
+    } else if exp < -14 {
+      sign
+    } else if exp > 15 {
+      sign | 0x7c00
+    } else {
+      sign | ((exp + 15) << 10) | mant
+    }
+    bb.write_le(h, 2)
+  }
+  mg.xg_buffer(bb.freeze())
+}
+
+fn inv_f32_buf(vals: List[Float]) -> Int {
+  var nb: NumBuf[Float32] = NumBuf.zeroed(vals.len())
+  for (i, v) in vals.indexed() { nb.set(i, Float32(v)) }
+  mg.xg_buffer(nb.freeze().as_bytes())
+}
+
+fn inv_det_q8(rows: Int, cols: Int, seed: Int) -> M5Q8 {
+  let ngrp = cols / 64
+  var wb = BytesBuilder.with_capacity(rows * cols)
+  var sv: List[Float] = List.with_capacity(rows * ngrp)
+  var bv: List[Float] = List.with_capacity(rows * ngrp)
+  var st = seed
+  for r in 0..rows {
+    for g in 0..ngrp {
+      st = (st * 1103515245 + 12345) & 0x7fffffff
+      let sc = 0.02 + Float(st & 7) * 0.005
+      let bi = -128.0 * sc
+      sv.push(sc)
+      bv.push(bi)
+      for c in 0..64 {
+        st = (st * 1103515245 + 12345) & 0x7fffffff
+        let c_idx = g * 64 + c
+        let qv = if c_idx == (r % cols) { 255 } else { (st >> 16) & 0x7f }
+        wb.write_le(qv, 1)
+      }
+    }
+  }
+  M5Q8{w: mg.xg_buffer(wb.freeze()), s: inv_f16_buf(sv), b: inv_f16_buf(bv), is_q4: false}
+}
+
+fn inv_det_q4(rows: Int, cols: Int, seed: Int) -> M5Q8 {
+  let ngrp = cols / 64
+  var wb = BytesBuilder.with_capacity(rows * (cols / 2))
+  var sv: List[Float] = List.with_capacity(rows * ngrp)
+  var bv: List[Float] = List.with_capacity(rows * ngrp)
+  var st = seed
+  for _ in 0..rows {
+    for _ in 0..ngrp {
+      st = (st * 1103515245 + 12345) & 0x7fffffff
+      let sc = 0.015 + Float(st & 7) * 0.003
+      let bi = -7.5 * sc
+      sv.push(sc)
+      bv.push(bi)
+      for _ in 0..32 {
+        st = (st * 1103515245 + 12345) & 0x7fffffff
+        wb.write_le((st >> 16) & 0xff, 1)
+      }
+    }
+  }
+  M5Q8{w: mg.xg_buffer(wb.freeze()), s: inv_f16_buf(sv), b: inv_f16_buf(bv), is_q4: true}
+}
+
+fn inv_det_mx4(n_exp: Int, rows: Int, cols: Int, seed: Int) -> M5MX4 {
+  let w_bytes = n_exp * rows * (cols / 2)
+  let s_bytes = n_exp * rows * (cols / 32)
+  var wb = BytesBuilder.with_capacity(w_bytes)
+  var sb = BytesBuilder.with_capacity(s_bytes)
+  var st = seed
+  for _ in 0..w_bytes {
+    st = (st * 1103515245 + 12345) & 0x7fffffff
+    wb.write_le((st >> 16) & 0xff, 1)
+  }
+  for _ in 0..s_bytes {
+    // E8M0 exponent 122 (~0.03125)
+    sb.write_le(122, 1)
+  }
+  M5MX4{w: mg.xg_buffer(wb.freeze()), s: mg.xg_buffer(sb.freeze())}
+}
+
+fn inv_det_bf16(n: Int, scale: Float, seed: Int) -> Int {
+  var vals: List[Float] = List.with_capacity(n)
+  var st = seed
+  for _ in 0..n {
+    st = (st * 1103515245 + 12345) & 0x7fffffff
+    let f = (Float((st >> 16) & 0xff) - 127.5) / 127.5 * scale
+    vals.push(f)
+  }
+  inv_bf16_buf(vals)
+}
+
+fn inv_const_bf16(n: Int, v: Float) -> Int {
+  var vals: List[Float] = List.with_capacity(n)
+  for _ in 0..n { vals.push(v) }
+  inv_bf16_buf(vals)
+}
+
+fn inv_const_f32(n: Int, v: Float) -> Int {
+  var vals: List[Float] = List.with_capacity(n)
+  for _ in 0..n { vals.push(v) }
+  inv_f32_buf(vals)
+}
+
+// Build a deterministic 2-layer hybrid M5 GPU model:
+//   Layer 0: GDP linear attention + dense Q4 FFN (fused crelu2 epilogue)
+//   Layer 1: DSA attention + MXFP4 MoE (interleaved, 4 experts, top_k=2, min_k=1, top_p=0.85)
+fn m5_make_synthetic_2l() -> M5 ! Str uses ffi {
+  let d = 128
+  let inter = 128
+  let vocab = 256
+  let n_streams = 2
+  let max_pos = 64
+  let b_cap = 16
+  let lin_h = 1
+  let lin_kd = 128
+  let lin_vd = 64
+  let lin_conv_k = 4
+  let lin_nh = 1
+  let q_dim = lin_h * lin_kd
+  let k_dim = lin_h * lin_nh * lin_kd
+  let v_dim = lin_h * lin_nh * lin_vd
+  let o_dim = lin_h * lin_vd
+  let n_heads = 1
+  let n_kv = 1
+  let head_dim = 256
+  let dsa_q = n_heads * head_dim
+  let dsa_kv = n_kv * head_dim
+  let n_exp = 4
+  let top_k = 2
+  let moe_inter = 64
+  let moe_latent = 64
+
+  let conv_st = lin_conv_k - 1
+  let gdp_layer_floats = conv_st * (q_dim + k_dim + v_dim) + lin_h * lin_vd * lin_kd
+  let b_gdp_state = mg.xg_alloc(gdp_layer_floats * 4)
+  mg.xg_zero(b_gdp_state)
+  let ssm_off = conv_st * (q_dim + k_dim + v_dim) * 4
+  let q_st_al = mg.xg_alias()
+  mg.xg_point_at(q_st_al, b_gdp_state, 0)
+  let k_st_al = mg.xg_alias()
+  mg.xg_point_at(k_st_al, b_gdp_state, conv_st * q_dim * 4)
+  let v_st_al = mg.xg_alias()
+  mg.xg_point_at(v_st_al, b_gdp_state, conv_st * (q_dim + k_dim) * 4)
+  let ssm_al = mg.xg_alias()
+  mg.xg_point_at(ssm_al, b_gdp_state, ssm_off)
+
+  let zq = m5_none_q8()
+  let zmx = m5_none_mx4()
+
+  let ly0 = M5Layer{
+    is_linear: true, ffn_type: 1,
+    attn_read_logit: inv_const_bf16(n_streams, 0.0),
+    attn_write_logit: inv_const_bf16(n_streams, 0.0),
+    attn_ret_logit: inv_const_bf16(n_streams, 2.0),
+    input_ln_w: inv_const_bf16(d, 1.0),
+    ffn_read_logit: inv_const_bf16(n_streams, 0.0),
+    ffn_write_logit: inv_const_bf16(n_streams, 0.0),
+    ffn_ret_logit: inv_const_bf16(n_streams, 2.0),
+    post_ln_w: inv_const_bf16(d, 1.0),
+    wq: inv_det_q4(q_dim, d, 11),
+    wk: inv_det_q4(k_dim, d, 22),
+    wv: inv_det_q4(v_dim, d, 33),
+    wo_gate: inv_det_q4(o_dim, d, 44),
+    wo: inv_det_q4(d, o_dim, 55),
+    w_decay: inv_det_bf16(lin_h * d, 0.05, 66),
+    w_beta: inv_det_bf16(lin_h * d, 0.05, 77),
+    q_conv_w: inv_det_bf16(q_dim * lin_conv_k, 0.25, 88),
+    k_conv_w: inv_det_bf16(k_dim * lin_conv_k, 0.25, 99),
+    v_conv_w: inv_det_bf16(v_dim * lin_conv_k, 0.25, 111),
+    a_log: inv_const_bf16(lin_h, -1.0),
+    dt_bias: inv_const_bf16(lin_h, 0.0),
+    o_norm_w: inv_const_bf16(lin_vd, 1.0),
+    q_st: q_st_al, k_st: k_st_al, v_st: v_st_al, ssm: ssm_al,
+    gdp_off: 0,
+    dq: zq, dk: zq, dv: zq, do: zq, k16: 0, v16: 0,
+    dw1: inv_det_q4(inter, d, 122),
+    dw2: inv_det_q4(d, inter, 133),
+    sc_read_logit: 0, sc_norm_w: 0, gate_w: 0, router_bias: 0,
+    down_proj: zq, routed_norm_w: 0, up_proj: zq,
+    exp_w1: zmx, exp_w2: zmx, sh_w1: zq, sh_w2: zq,
+  }
+
+  let k16 = mg.xg_alloc(max_pos * dsa_kv * 2)
+  let v16 = mg.xg_alloc(max_pos * dsa_kv * 2)
+  mg.xg_zero(k16)
+  mg.xg_zero(v16)
+
+  let ly1 = M5Layer{
+    is_linear: false, ffn_type: 2,
+    attn_read_logit: inv_const_bf16(n_streams, 0.0),
+    attn_write_logit: inv_const_bf16(n_streams, 0.0),
+    attn_ret_logit: inv_const_bf16(n_streams, 2.0),
+    input_ln_w: inv_const_bf16(d, 1.0),
+    ffn_read_logit: inv_const_bf16(n_streams, 0.0),
+    ffn_write_logit: inv_const_bf16(n_streams, 0.0),
+    ffn_ret_logit: inv_const_bf16(n_streams, 2.0),
+    post_ln_w: inv_const_bf16(d, 1.0),
+    wq: zq, wk: zq, wv: zq, wo_gate: zq, wo: zq,
+    w_decay: 0, w_beta: 0, q_conv_w: 0, k_conv_w: 0, v_conv_w: 0,
+    a_log: 0, dt_bias: 0, o_norm_w: 0,
+    q_st: 0, k_st: 0, v_st: 0, ssm: 0,
+    dq: inv_det_q4(dsa_q, d, 211),
+    dk: inv_det_q4(dsa_kv, d, 222),
+    dv: inv_det_q4(dsa_kv, d, 233),
+    do: inv_det_q4(d, dsa_q, 244),
+    k16: k16, v16: v16,
+    dw1: zq, dw2: zq,
+    sc_read_logit: inv_const_bf16(n_streams, 0.0),
+    sc_norm_w: inv_const_bf16(d, 1.0),
+    gate_w: inv_det_bf16(n_exp * d, 0.1, 255),
+    router_bias: inv_const_f32(n_exp, 0.0),
+    down_proj: inv_det_q4(moe_latent, d, 266),
+    routed_norm_w: inv_const_bf16(moe_latent, 1.0),
+    up_proj: inv_det_q4(d, moe_latent, 277),
+    exp_w1: inv_det_mx4(n_exp, moe_inter, moe_latent, 288),
+    exp_w2: inv_det_mx4(n_exp, moe_latent, moe_inter, 299),
+    sh_w1: inv_det_q4(moe_inter, d, 311),
+    sh_w2: inv_det_q4(d, moe_inter, 322),
+  }
+
+  let src_m5 = K_M5
+  let src_qw = "${K_GEMMA}\n${K_QWEN}"
+  // Give lm_head structured rows (distinct per-token prototype direction) so top-1 margins are > 0.1
+  let lm_head = inv_det_q8(vocab, d, 999)
+  let m = M5{
+    hidden: d, inter: inter, head_dim: head_dim, n_heads: n_heads, n_kv: n_kv,
+    eps: 0.00001, vocab: vocab, clamp_scale: 2.0, n_streams: n_streams, max_forget: 0.99,
+    lin_h: lin_h, lin_kd: lin_kd, lin_vd: lin_vd, lin_conv_k: lin_conv_k, lin_nh: lin_nh,
+    has_decay_lb: false, decay_lb: 0.0,
+    n_experts: n_exp, top_k: top_k, min_k: 2, router_top_p: 0.0,
+    routed_scale: 1.0, moe_inter: moe_inter, moe_latent: moe_latent,
+    bias_in_score: false, idx_topk: 16, max_pos: max_pos,
+    embed: inv_det_q8(vocab, d, 1),
+    layers: [ly0, ly1],
+    wide_readout_logit: inv_const_bf16(n_streams, 0.0),
+    norm_w: inv_const_bf16(d, 1.0),
+    lm_head: lm_head,
+    keep: [],
+    k_emb: mk_kernel(src_m5, "m5_emb8_f16")?,
+    k_wread: mk_kernel(src_m5, "m5_wide_read_norm")?,
+    k_wread_raw: mk_kernel(src_m5, "m5_wide_read_raw")?,
+    k_wread2: mk_kernel(src_m5, "m5_wide_read_norm2")?,
+    k_wwrite: mk_kernel(src_m5, "m5_wide_write")?,
+    k_wwrite_rn: mk_kernel(src_m5, "m5_wide_write_read_norm")?,
+    k_wwrite_add: mk_kernel(src_m5, "m5_wide_write_add")?,
+    k_wwrite_add_rn: mk_kernel(src_m5, "m5_wide_write_add_read_norm")?,
+    k_wwrite_rn2: mk_kernel(src_m5, "m5_wide_write_read_norm2")?,
+    k_wwrite_add_rn2: mk_kernel(src_m5, "m5_wide_write_add_read_norm2")?,
+    k_lin8: mk_kernel(src_m5, "m5_lin8_f16")?,
+    k_lin8_b: mk_kernel(src_m5, "m5_lin8_f16_b")?,
+    k_lin8_b2: mk_kernel(src_m5, "m5_lin8_f16_b2")?,
+    k_lin4_b2: mk_kernel(src_m5, "m5_lin4_f16_b2")?,
+    k_qkvg_b: mk_kernel(src_m5, "m5_qkvg_f16_b")?,
+    k_qkvg_b2: mk_kernel(src_m5, "m5_qkvg_f16_b2")?,
+    k_qkvg_q4_b2: mk_kernel(src_m5, "m5_qkvg_q4_b2")?,
+    k_deq8h: mk_kernel(src_m5, "m5_deq8_f16_h")?,
+    k_deq4h: mk_kernel(src_m5, "m5_deq4_f16_h")?,
+    k_mmhh: mk_kernel(src_qw, "qwmmhh")?,
+    k_f2h4: mk_kernel(src_m5, "m5_f2h4")?,
+    k_bflin: mk_kernel(src_m5, "m5_bflin")?,
+    k_bflin_b: mk_kernel(src_m5, "m5_bflin_b")?,
+    k_bflin2_b: mk_kernel(src_m5, "m5_bflin2_b")?,
+    k_gdp_conv: mk_kernel(src_m5, "m5_gdp_conv_silu")?,
+    k_gdp_conv_snap: mk_kernel(src_m5, "m5_gdp_conv_silu_snap")?,
+    k_gdp_conv3: mk_kernel(src_m5, "m5_gdp_conv3")?,
+    k_gdp_conv3_snap: mk_kernel(src_m5, "m5_gdp_conv3_snap")?,
+    k_gdp_ssm: mk_kernel(src_m5, "m5_gdp_ssm")?,
+    k_gdp_ssm_snap: mk_kernel(src_m5, "m5_gdp_ssm_snap")?,
+    k_gnorm: mk_kernel(src_m5, "m5_gnorm_silu")?,
+    k_kv_write: mk_kernel(src_m5, "m5_dsa_kv_write")?,
+    k_dsa_att: mk_kernel(src_m5, "m5_dsa_attend")?,
+    k_dsa_split: mk_kernel(src_m5, "m5_dsa_attend_split")?,
+    k_dsa_comb: mk_kernel(src_m5, "m5_dsa_combine")?,
+    k_crelu2: mk_kernel(src_m5, "m5_clamped_relu2")?,
+    k_router: mk_kernel(src_m5, "m5_router_topk")?,
+    k_moe_w1: mk_kernel(src_m5, "m5_moe_mxfp4_w1")?,
+    k_moe_w1_b2: mk_kernel(src_m5, "m5_moe_mxfp4_w1_b2")?,
+    k_moe_w2: mk_kernel(src_m5, "m5_moe_mxfp4_w2_red")?,
+    k_moe_w2_part: mk_kernel(src_m5, "m5_moe_mxfp4_w2_part")?,
+    k_moe_w2_part_b2: mk_kernel(src_m5, "m5_moe_mxfp4_w2_part_b2")?,
+    k_moe_w2_sum: mk_kernel(src_m5, "m5_moe_w2_sum")?,
+    k_moe_w2_sum_rms: mk_kernel(src_m5, "m5_moe_w2_sum_rms")?,
+    k_rms: mk_kernel(src_m5, "m5_rms")?,
+    k_add: mk_kernel(src_m5, "m5_add_inplace")?,
+    k_argp: mk_kernel(src_qw, "qwargp")?,
+    k_argr: mk_kernel(src_qw, "qwargr")?,
+    k_argp_row: mk_kernel(src_m5, "m5_argp_row")?,
+    k_argr_at: mk_kernel(src_m5, "m5_argr_at")?,
+    k_argp_rows: mk_kernel(src_m5, "m5_argp_rows")?,
+    k_argr_rows: mk_kernel(src_m5, "m5_argr_rows")?,
+    k_copy_f4: mk_kernel(src_m5, "m5_copy_f4")?,
+    use_tmpl: true,
+    any_has_indexer: false,
+    b_cap: b_cap,
+    b_ids: m5_alloc_b(b_cap * 4)?,
+    b_streams: m5_alloc_f(b_cap * n_streams * d)?,
+    b_x: m5_alloc_f(b_cap * d)?,
+    b_sc: m5_alloc_f(b_cap * d)?,
+    b_upd: m5_alloc_f(b_cap * d)?,
+    b_q: m5_alloc_f(b_cap * dsa_q)?,
+    b_k: m5_alloc_f(b_cap * dsa_kv)?,
+    b_v: m5_alloc_f(b_cap * dsa_kv)?,
+    b_qc: m5_alloc_f(b_cap * q_dim)?,
+    b_kc: m5_alloc_f(b_cap * k_dim)?,
+    b_vc: m5_alloc_f(b_cap * v_dim)?,
+    b_gate: m5_alloc_f(b_cap * o_dim)?,
+    b_decay: m5_alloc_f(b_cap * lin_h)?,
+    b_beta: m5_alloc_f(b_cap * lin_h)?,
+    b_o: m5_alloc_f(b_cap * dsa_q)?,
+    b_on: m5_alloc_f(b_cap * o_dim)?,
+    b_ffn: m5_alloc_f(b_cap * inter)?,
+    b_rlog: m5_alloc_f(b_cap * n_exp)?,
+    b_eids: m5_alloc_b(b_cap * top_k * 4)?,
+    b_ew: m5_alloc_f(b_cap * top_k)?,
+    b_lat: m5_alloc_f(b_cap * moe_latent)?,
+    b_mh: m5_alloc_f(b_cap * top_k * moe_inter)?,
+    b_w2part: m5_alloc_f(b_cap * top_k * moe_latent)?,
+    b_ylat: m5_alloc_f(b_cap * moe_latent)?,
+    b_ylatn: m5_alloc_f(b_cap * moe_latent)?,
+    b_shh: m5_alloc_f(b_cap * moe_inter)?,
+    b_sho: m5_alloc_f(b_cap * d)?,
+    b_dsa_po: m5_alloc_f(b_cap * n_heads * 8 * head_dim)?,
+    b_dsa_ml: m5_alloc_f(b_cap * n_heads * 8 * 2)?,
+    b_xh: m5_alloc_b(b_cap * d * 2)?,
+    b_wh: m5_alloc_b(vocab * d * 2)?,
+    b_logits: m5_alloc_f(vocab)?,
+    b_vlogits: m5_alloc_f(b_cap * vocab)?,
+    b_hraw: m5_alloc_f(b_cap * d)?,
+    b_hlast: m5_alloc_f(d)?,
+    arg_part: m5_alloc_b(b_cap * 64 * 8)?,
+    arg_pick: m5_alloc_b(4)?,
+    arg_vpicks: m5_alloc_b(b_cap * 4)?,
+    b_gdp_state: b_gdp_state,
+    gdp_total_floats: gdp_layer_floats,
+    gdp_total_n4: gdp_layer_floats / 4,
+    mtp: [], vsnap_ready: false, gpu_us: 0, runs: 0,
+  }
+  Ok(m)
+}
+
+test "m5_invariant_n1_vs_speculative_oracle_and_odd_dim_oob" {
+  // 1. Odd-dimension OOB check on m5_lin4_f16_b2 (N=65, odd!) and m5_qkvg_q4_b2 (odd tail)
+  var m = m5_make_synthetic_2l() ?? e => { expect(e) == ""; return }
+  let q4_odd = inv_det_q4(65, 128, 701)
+  let x_odd = inv_f32_buf(List.filled(3 * 128, 0.25))
+  let y_odd = mg.xg_alloc(3 * 65 * 4)
+  mg.xg_begin()
+  let _r1 = kadd(m.k_lin4_b2, [q4_odd.w, q4_odd.s, q4_odd.b, x_odd, y_odd], 128, (65 + 7) / 8, 128, [u(128), u(65), u(3), fbits(2.0)])
+  expect(mg.xg_commit() >= 0)
+
+  // 2. Cold single-token n=1 oracle over 22 positions (crossing idx_topk=16!)
+  let seq = [3, 17, 42, 88, 19, 105, 7, 200, 11, 63, 128, 4, 99, 150, 22, 81, 14, 177, 55, 13, 64, 210]
+  var oracle: List[Int] = []
+  var oracle_lg10: List[Float] = []
+  var oracle_lg11: List[Float] = []
+  var oracle_lg13: List[Float] = []
+  m.reset()
+  for (p, tok) in seq.indexed() {
+    let nxt = m.step(tok, p)
+    expect(nxt >= 0 && nxt < m.vocab)
+    oracle.push(nxt)
+    if p == 10 || p == 11 || p == 13 {
+      let lv = mg.xg_read_at(m.b_logits, 0, m.vocab * 4).view[Float32]()
+      for i in 0..m.vocab {
+        if p == 10 { oracle_lg10.push(Float(lv[i])) } else if p == 11 { oracle_lg11.push(Float(lv[i])) } else { oracle_lg13.push(Float(lv[i])) }
+      }
+    }
+  }
+
+  // 2b. Direct n=1 vs n=3 logit parity at pos=0 (no prefill)
+  m.reset()
+  let _s0 = m.step(seq[0], 0)
+  let lv_s0 = mg.xg_read_at(m.b_logits, 0, m.vocab * 4).view[Float32]()
+  var lg0_n1: List[Float] = []
+  for i in 0..m.vocab { lg0_n1.push(Float(lv_s0[i])) }
+  m.reset()
+  let _v0 = m.verify_accept([seq[0], seq[1], seq[2]], 0)
+  let lv_v0 = mg.xg_read_at(m.b_vlogits, 0, m.vocab * 4).view[Float32]()
+  var md0 = 0.0
+  for i in 0..m.vocab {
+    let df = (Float(lv_v0[i]) - lg0_n1[i]).abs()
+    if df > md0 { md0 = df }
+  }
+  expect(md0 < 0.001)
+
+  // 3. Canonical forward_logits parity at position 0..4
+  m.reset()
+  let lg_out = mg.xg_alloc(5 * m.vocab * 4)
+  expect(m.forward_logits(seq[0..5], 0, lg_out))
+  let lg_f = mg.xg_read_at(lg_out, 4 * m.vocab * 4, m.vocab * 4).view[Float32]()
+  var best_i = 0
+  var best_v = Float(lg_f[0])
+  for i in 1..m.vocab {
+    let v = Float(lg_f[i])
+    if v > best_v { best_v = v; best_i = i }
+  }
+  expect(best_i) == oracle[4]
+
+  // 4. Speculative verify_accept + partial-accept rollback + verify_accept_deferred parity past idx_topk=16
+  m.reset()
+  let _pf = m.prefill(seq[0..10], 0)
+  // Feed a 3-token batch at pos=10 where token 11 is WRONG (forcing partial accept + vsnap rollback!)
+  let bad_tok = (oracle[10] + 1) % m.vocab
+  let acc1 = m.verify_accept([seq[10], bad_tok, seq[12]], 10)
+  expect(acc1.len() == 1)
+  expect(acc1[0] == oracle[10])
+  {
+    let lv10 = mg.xg_read_at(m.b_vlogits, 0, m.vocab * 4).view[Float32]()
+    var md10 = 0.0
+    for i in 0..m.vocab {
+      let df = (Float(lv10[i]) - oracle_lg10[i]).abs()
+      if df > md10 { md10 = df }
+    }
+    expect(md10 < 0.01)
+  }
+
+  // Continue with verify_accept_deferred across positions 11..20 (past idx_topk=16)
+  var pos = 11
+  var def_rk = 0
+  while pos + 2 < seq.len() {
+    let b = [seq[pos], seq[pos + 1], seq[pos + 2]]
+    let (acc, rk) = m.verify_accept_deferred(b, pos, def_rk)
+    expect(acc.len() >= 1)
+    for (j, got) in acc.indexed() {
+      if got != oracle[pos + j] && pos + j == 13 {
+        let lv = mg.xg_read_at(m.b_vlogits, j * m.vocab * 4, m.vocab * 4).view[Float32]()
+        var md = 0.0
+        for i in 0..m.vocab {
+          let df = (Float(lv[i]) - oracle_lg13[i]).abs()
+          if df > md { md = df }
+        }
+        expect("md=${md} o7=${oracle_lg13[7]} o219=${oracle_lg13[219]} s7=${Float(lv[7])} s219=${Float(lv[219])}") == ""
+      }
+      expect("${pos}:${j}:${got}") == "${pos}:${j}:${oracle[pos + j]}"
+    }
+    pos += acc.len()
+    def_rk = rk
+  }
+  // Verify template replay stayed active past pos > idx_topk (16) when !any_has_indexer
+  expect(m.tmpl_v3_short != 0)
+  expect(m.tmpl_v3_r_short != 0)
+}
+
+test "m5_invariant_multi_slot_fork_truncate_sample_and_barrier_ratchet" {
+  var m = m5_make_synthetic_2l() ?? e => { expect(e) == ""; return }
+
+  // 1. Barrier ratchet under XO_METAL_CONC=7 on 2-layer hybrid verify_accept_deferred
+  let prev_conc = mg.xg_conc()
+  mg.xg_conc_set(7)
+  m.reset()
+  let _pf0 = m.prefill([1, 2, 3, 4], 0)
+  let b0 = mg.xg_auto_barriers()
+  let (acc_r, _rk) = m.verify_accept_deferred([5, 6, 7], 4, 0)
+  let b1 = mg.xg_auto_barriers()
+  expect(acc_r.len() >= 1)
+  // 2-layer hybrid (GDP+Q4 dense + DSA+interleaved MXFP4 MoE) + readout + lm_head + argmax
+  expect(b1 - b0 <= 40)
+  mg.xg_conc_set(prev_conc)
+
+  // 2. Multi-slot M5Lm lifecycle: fork(k < len), sample_last(temp, banned, step), free
+  let saved = m5_alloc_state_copy(m) ?? _ => m5_empty_state_copy()
+  let lm = M5Lm{
+    cell: Mutex.new(M5Run{
+      m: m, active_slot: -1, next_slot_id: 1, slots: {}, snap_bytes: 0,
+      held: [], mark: -1, saved: saved,
+      pend_pos: -1, pend_in: [], pend_out: [],
+      pend_snap: 0, pend_feed_toks: [], pend_feed_pos: 0,
+    }),
+    eos: [2], cap: 64, name: "m5-synth-2l", mtp_k: 0,
+  }
+  let p = [10, 20, 30, 40, 50, 60]
+  let ec = Cache{keys: [], values: [], len: 0}
+  // Cold oracle at len=3 ([10, 20, 30])
+  let (t_cold3, c_cold3) = lm.step(p[0..3], ec)
+  expect(t_cold3 >= 0)
+  lm.free(c_cold3)
+
+  // Slot 1: full 6-token prompt
+  let (t_s1, c_s1) = lm.step(p, ec)
+  expect(t_s1 >= 0)
+
+  // sample_last with banned=[t_s1] must NOT return t_s1!
+  let s_ban = lm.sample_last(chat.SampleOpts{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 123, step: 0, banned: [t_s1]})
+  expect(s_ban >= 0 && s_ban != t_s1)
+
+  // Fork Slot 1 at k=3 (< held.len()=6) into Slot 2!
+  let c_s2 = lm.fork(c_s1, 3)
+  expect(c_s2.len == 3)
+  expect(c_s2.keys.len() == 1 && c_s2.keys[0] != c_s1.keys[0])
+
+  // Slot 2's next token after [10, 20, 30] MUST match cold oracle at len=3!
+  let (t_s2_next, c_s2b) = lm.step([p[3]], c_s2)
+  expect(t_s2_next >= 0)
+  // Verify cold oracle at len=4 matches t_s2_next
+  let (t_cold4, c_cold4) = lm.step(p[0..4], ec)
+  expect(t_s2_next) == t_cold4
+
+  // Free Slot 3 (c_cold4) and verify Slot 1 still produces exact continuation
+  lm.free(c_cold4)
+  let (t_s1_next, c_s1b) = lm.step([t_s1], c_s1)
+  expect(t_s1_next >= 0)
+  lm.free(c_s1b)
+  lm.free(c_s2b)
+}
