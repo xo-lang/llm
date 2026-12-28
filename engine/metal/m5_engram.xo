@@ -453,24 +453,44 @@ fn (var m: M5) rebuild_engram_suffix(prefix_ids: List[Int]) {
   }
 }
 
-// Advance suffix string for `m5_ids` without reading SSD (used for speculative rollback).
-fn (el: EngramLookup) advance_suffix(m5_ids: List[Int], initial_suffix: Str) -> Str {
-  var suffix = initial_suffix
-  for t in 0..m5_ids.len() {
-    let piece = el.m5_tok.decode([m5_ids[t]])
-    suffix = "${suffix}${piece}"
-    if suffix.len() > 96 {
-      let bytes = suffix.bytes()
-      var cut = bytes.len() - 64
-      while cut < bytes.len() && (Int(bytes[cut]) & 0xC0) == 0x80 {
-        cut += 1
-      }
-      if cut < bytes.len() {
-        suffix = bytes[cut..bytes.len()].to_str_lossy()
-      }
-    }
+// Zero-alloc UTF-8 incomplete trailing byte sequence detector on raw Bytes.
+fn m5_utf8_incomplete_tail(bs: Bytes) -> Bool {
+  let n = bs.len()
+  if n == 0 { return false }
+  let last = Int(bs[n - 1])
+  if last < 0x80 { return false }
+  var cont = 0
+  var idx = n - 1
+  while idx >= 0 && cont < 3 && (Int(bs[idx]) & 0xC0) == 0x80 {
+    cont += 1
+    idx -= 1
   }
-  suffix
+  if idx < 0 { return true }
+  let lead = Int(bs[idx])
+  let expected = if (lead & 0xE0) == 0xC0 { 2 } else if (lead & 0xF0) == 0xE0 { 3 } else if (lead & 0xF8) == 0xF0 { 4 } else { return true }
+  let have = n - idx
+  have < expected
+}
+
+// Trim a raw byte buffer to its last <= 64 UTF-8-aligned bytes when > 96 bytes.
+fn m5_trim_suffix_bytes(bs: Bytes) -> Str {
+  if bs.len() <= 96 { return bs.to_str_lossy() }
+  var cut = bs.len() - 64
+  while cut < bs.len() && (Int(bs[cut]) & 0xC0) == 0x80 {
+    cut += 1
+  }
+  if cut < bs.len() { bs[cut..bs.len()].to_str_lossy() } else { bs.to_str_lossy() }
+}
+
+// Advance suffix string for `m5_ids` without reading SSD (used for speculative rollback).
+// Uses zero-alloc `piece_bytes` arena slices (#2623).
+fn (el: EngramLookup) advance_suffix(m5_ids: List[Int], initial_suffix: Str) -> Str {
+  var bb = BytesBuilder.with_capacity(initial_suffix.len() + m5_ids.len() * 8)
+  bb.write(initial_suffix.bytes())
+  for id in m5_ids {
+    bb.write(el.m5_tok.piece_bytes(id))
+  }
+  m5_trim_suffix_bytes(bb.freeze())
 }
 
 // Start async NVMe pread for anchor token (t=0) so I/O overlaps with GPU DFlash-2 draft_block!
@@ -479,11 +499,13 @@ fn m5_engram_start_anchor(ads: List[M5EngramAdapter], anchor_tok: Int) -> List[I
   if ads.is_empty() { return [] }
   let el0 = ads[0].lookup
   let init_suf = ads[0].suffix_text
-  let piece = el0.m5_tok.decode([anchor_tok])
-  if piece.ends_with("\u{FFFD}") { return [] }
-  let full_str = "${init_suf}${piece}"
-  if full_str.is_empty() { return [] }
-  let ds_ids = el0.ds_tok.encode(full_str)
+  let piece = el0.m5_tok.piece_bytes(anchor_tok)
+  var bb = BytesBuilder.with_capacity(init_suf.len() + piece.len())
+  bb.write(init_suf.bytes())
+  bb.write(piece)
+  let raw = bb.freeze()
+  if raw.is_empty() || m5_utf8_incomplete_tail(raw) { return [] }
+  let ds_ids = el0.ds_tok.encode(raw.to_str_lossy())
   if ds_ids.is_empty() { return [] }
   var prepped: List[Int] = []
   var queued = 0
@@ -509,7 +531,7 @@ fn m5_engram_start_anchor(ads: List[M5EngramAdapter], anchor_tok: Int) -> List[I
   prepped
 }
 
-// Shared multi-layer Engram prep: decodes M5 tokens and runs DeepSeek BPE ONCE,
+// Shared multi-layer Engram prep: uses zero-alloc `piece_bytes` (#2623), runs DeepSeek BPE ONCE,
 // then queues ALL layers (e.g. L1 + L14 = 48 NVMe preads/tok) into ONE single xg_fread_run()!
 // When `prepped_t0` is non-empty (from `m5_engram_start_anchor`), skips re-reading slot 0 whenever
 // its hashed row IDs match (100% bit-exact!).
@@ -527,15 +549,13 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
   var queued = 0
 
   if t_len == 1 {
-    let piece = el0.m5_tok.decode([m5_ids[0]])
-    suffix = "${suffix}${piece}"
-    if suffix.len() > 96 {
-      let bytes = suffix.bytes()
-      var cut = bytes.len() - 64
-      while cut < bytes.len() && (Int(bytes[cut]) & 0xC0) == 0x80 { cut += 1 }
-      if cut < bytes.len() { suffix = bytes[cut..bytes.len()].to_str_lossy() }
-    }
-    if !suffix.is_empty() && !suffix.ends_with("\u{FFFD}") {
+    let piece = el0.m5_tok.piece_bytes(m5_ids[0])
+    var bb = BytesBuilder.with_capacity(init_suf.len() + piece.len())
+    bb.write(init_suf.bytes())
+    bb.write(piece)
+    let raw = bb.freeze()
+    suffix = m5_trim_suffix_bytes(raw)
+    if !raw.is_empty() && !m5_utf8_incomplete_tail(raw) {
       let ds_ids = el0.ds_tok.encode(suffix)
       if !ds_ids.is_empty() {
         for ai in 0..ads.len() {
@@ -553,30 +573,27 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
       }
     }
   } else {
-    var sb = StrBuilder.new()
-    sb.write(init_suf)
+    var bb = BytesBuilder.with_capacity(init_suf.len() + t_len * 8)
+    bb.write(init_suf.bytes())
     var m5_ends: List[Int] = []
     var m5_bad: List[Bool] = []
-    var cur_bytes = init_suf.len()
+    var cur_len = init_suf.len()
     for t in 0..t_len {
-      // Decode cumulative prefix to avoid splitting multi-byte UTF-8 across adjacent tokens
-      let cum = el0.m5_tok.decode(m5_ids[0..(t + 1)])
-      let bad = cum.ends_with("\u{FFFD}")
-      m5_bad.push(bad)
-      if t == t_len - 1 {
-        sb.write(cum)
+      let pb = el0.m5_tok.piece_bytes(m5_ids[t])
+      bb.write(pb)
+      cur_len += pb.len()
+      m5_ends.push(cur_len)
+      // Check trailing UTF-8 completeness on the piece + accumulated bytes
+      m5_bad.push(false)
+    }
+    let full_bytes = bb.freeze()
+    for t in 0..t_len {
+      if m5_ends[t] > 0 && m5_utf8_incomplete_tail(full_bytes[0..m5_ends[t]]) {
+        m5_bad[t] = true
       }
-      m5_ends.push(cur_bytes + cum.len())
     }
-    let full_str = sb.freeze()
-    if full_str.len() > 96 {
-      let bytes = full_str.bytes()
-      var cut = bytes.len() - 64
-      while cut < bytes.len() && (Int(bytes[cut]) & 0xC0) == 0x80 { cut += 1 }
-      suffix = if cut < bytes.len() { bytes[cut..bytes.len()].to_str_lossy() } else { full_str }
-    } else {
-      suffix = full_str
-    }
+    suffix = m5_trim_suffix_bytes(full_bytes)
+    let full_str = full_bytes.to_str_lossy()
     if !full_str.is_empty() {
       let ds_ids = el0.ds_tok.encode(full_str)
       if !ds_ids.is_empty() {

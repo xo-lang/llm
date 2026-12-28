@@ -200,6 +200,7 @@ void xg_swap_remove(const char *path);
 // Between xg_tmpl_begin() and xg_tmpl_end(), xg_add / xg_ranges /
 // xg_free_next record into the template rather than encoding a batch.
 void xg_tmpl_begin(void);
+int64_t xg_tmpl_rec_len(void);
 int64_t xg_tmpl_end(void);
 int64_t xg_tmpl_len(int64_t tmpl);
 int64_t xg_tmpl_bind_param(int64_t tmpl, int64_t step, int64_t word_idx, int64_t tag);

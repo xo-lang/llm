@@ -2157,6 +2157,10 @@ static int64_t tmpl_record_add_indirect(int64_t kernel, const int64_t *bufs, int
   }
 }
 
+int64_t xg_tmpl_rec_len(void) {
+  return tmpl_rec ? tmpl_rec->len : -1;
+}
+
 int64_t xg_tmpl_end(void) {
   @autoreleasepool {
     xg_tmpl *t = tmpl_rec;

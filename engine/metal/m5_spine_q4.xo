@@ -1,0 +1,357 @@
+// Pure-Xo GPU imatrix calibration + MSE-clipped 4-bit spine quantization & zero-copy
+// sidecar loader for Mistral 5 Nano (`xo-atlus-95b-a3b`, #2620).
+//
+// Usage:
+//   xollm m5-quant-spine --model MODEL_DIR --out spine_q4.safetensors [--lora ADAPTER] [--tier a|ab]
+//
+// Tiers:
+//   a  (Tier A, ~2.56 GB -> 1.28 GB): wq, wk, wv, wo_gate, dq, dk, dv, sh_w1, dw1
+//   ab (Tier A+B, ~3.42 GB -> 1.71 GB): Tier A + wo, do, sh_w2, dw2
+// Keeps lm_head, latent down/up_proj, and router/decay/beta in Q8/BF16.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/safetensors
+use github.com/xo-lang/llm/engine/chat
+
+// Diverse non-benchmark calibration prompts (code, systems, math, prose, tool-use;
+// strictly disjoint from atlus-h2h!).
+fn m5_cal_prompts() -> List[Str] {
+  [
+    "Write a concise overview of B-tree vs LSM-tree storage engines, including write amplification, compaction strategies, and point lookup latency.",
+    "Explain how TCP congestion control evolves from Reno to CUBIC and BBR, focusing on pacing gain and bottleneck bandwidth estimation.",
+    "Implement a thread-safe bounded ring buffer in C with atomic acquire-release memory ordering and explain why relaxed ordering fails.",
+    "Derive the closed-form solution for the linear recurrence a_n = 5 a_{n-1} - 6 a_{n-2} with a_0 = 2, a_1 = 5.",
+    "Describe the difference between row-major and column-major memory layouts when tiling a 64x64 matrix multiplication for L1 cache locality.",
+    "Write a SQL query using window functions to compute a 7-day rolling median and cumulative sum of daily revenue per region.",
+    "Explain how Raft achieves leader election safety and log matching under network partitions, including the role of term numbers.",
+    "Given a weighted undirected graph with negative edge weights but no negative cycles, compare Bellman-Ford and Johnson's algorithm.",
+    "Summarize the key architectural differences between microkernel and monolithic operating systems, with examples of IPC overhead.",
+    "Show how to compute the singular value decomposition of a 2x2 matrix [[3, 1], [1, 3]] step by step.",
+    "Explain how automatic differentiation in reverse mode computes vector-Jacobian products and why checkpointing trades compute for memory.",
+    "Write a short Rust function that parses a CSV line with quoted fields and escaped double quotes without regular expressions.",
+    "Explain the CAP theorem and PACELC framework with concrete trade-offs made by Spanner, Cassandra, and DynamoDB.",
+    "Prove by induction that the sum of the first n odd integers equals n^2, and generalize to arithmetic progressions.",
+    "Describe how modern branch predictors combine global history (TAGE) with loop counters and return address stacks.",
+    "Write a Go HTTP middleware that implements a token-bucket rate limiter per client IP with periodic cleanup of stale entries.",
+    "Explain how virtual memory page tables work on 64-bit ARMv8 with 16 KB pages, TLB shootdowns, and huge pages.",
+    "Compare Huffman coding and Asymmetric Numeral Systems (rANS) for entropy coding floating-point exponents in neural network weights.",
+    "Describe how a compiler performs SSA construction using dominance frontiers and dead-code elimination.",
+    "Explain Bayes' theorem with a concrete medical screening example where base-rate neglect leads to counterintuitive posterior probabilities.",
+  ]
+}
+
+struct M5Q4Out {
+  name: Str
+  w_bytes: Bytes
+  s_bytes: Bytes
+  b_bytes: Bytes
+  d_out: Int
+  d_in: Int
+}
+
+fn m5_quant_one_gpu(m: M5, q: M5Q8, imp_buf: Int, d_out: Int, d_in: Int, name: Str) -> M5Q4Out ! Str {
+  let n_groups = (d_out * d_in) / 64
+  let gpr = d_in / 64
+  let w_len = d_out * (d_in / 2)
+  let sb_len = n_groups * 2
+  let dst_w = mg.xg_alloc(w_len)
+  let dst_s = mg.xg_alloc(sb_len)
+  let dst_b = mg.xg_alloc(sb_len)
+  if dst_w == 0 || dst_s == 0 || dst_b == 0 {
+    return Err("m5_quant_one_gpu: alloc failed for ${name}")
+  }
+  defer {
+    mg.xg_free(dst_w)
+    mg.xg_free(dst_s)
+    mg.xg_free(dst_b)
+  }
+  let use_imp = if imp_buf != 0 { u(1) } else { u(0) }
+  let ib = if imp_buf != 0 { imp_buf } else { m.b_x }
+  mg.xg_begin()
+  let _r = kadd(m.k_q8_to_q4_im, [q.w, q.s, q.b, ib, dst_w, dst_s, dst_b], 128, (n_groups + 3) / 4, 128, [u(n_groups), u(gpr), use_imp])
+  if mg.xg_commit() < 0 {
+    return Err("m5_quant_one_gpu: commit failed for ${name}")
+  }
+  let wb = mg.xg_read_at(dst_w, 0, w_len)
+  let sb = mg.xg_read_at(dst_s, 0, sb_len)
+  let bb = mg.xg_read_at(dst_b, 0, sb_len)
+  Ok(M5Q4Out{name: name, w_bytes: wb, s_bytes: sb, b_bytes: bb, d_out: d_out, d_in: d_in})
+}
+
+fn m5_write_spine_q4_sf(fs: Fs, out_path: Str, items: List[M5Q4Out]) -> () ! Str {
+  var hdr = StrBuilder.new()
+  hdr.write("{")
+  var off = 0
+  var payloads: List[Bytes] = []
+  var first = true
+  for it in items {
+    let n_grp = it.d_in / 64
+    let entries = [
+      ("${it.name}.weight", "U8", [it.d_out, it.d_in / 2], it.w_bytes),
+      ("${it.name}.scales", "F16", [it.d_out, n_grp], it.s_bytes),
+      ("${it.name}.biases", "F16", [it.d_out, n_grp], it.b_bytes),
+    ]
+    for (tname, dtype, shape, data) in entries {
+      if !first { hdr.write(",") }
+      first = false
+      let end = off + data.len()
+      hdr.write("\"${tname}\":{\"dtype\":\"${dtype}\",\"shape\":[${shape[0]},${shape[1]}],\"data_offsets\":[${off},${end}]}")
+      payloads.push(data)
+      off = end
+    }
+  }
+  hdr.write("}")
+  let hbytes = hdr.freeze().bytes()
+  var out = BytesBuilder.with_capacity(8 + hbytes.len() + off)
+  out.write_le(hbytes.len(), 8)
+  out.write(hbytes)
+  for p in payloads { out.write(p) }
+  fs.write(out_path, out.freeze()) ?? e => return Err("write ${out_path}: ${e}")
+  Ok(())
+}
+
+// Run one calibration forward pass over `ids`, accumulating per-layer input-channel E[x_j^2]
+// into `imp_in` (pre-attn/qkvg), `imp_o` (pre-wo/do), `imp_ffn` (pre-sh_w1/dw1), `imp_ffn2` (pre-sh_w2/dw2).
+fn m5_cal_forward_accum(
+  m: M5,
+  ids: List[Int],
+  imp_in: List[Int],
+  imp_o: List[Int],
+  imp_ffn: List[Int],
+  imp_ffn2: List[Int],
+) -> Bool {
+  let n = ids.len()
+  if n == 0 || n > m.b_cap { return false }
+  var idb = BytesBuilder.with_capacity(n * 4)
+  for id in ids { idb.write_le(id, 4) }
+  mg.xg_write_at(m.b_ids, 0, idb.freeze())
+
+  let d = m.hidden
+  let s = m.n_streams
+  let eps = fbits(m.eps)
+  let mf = fbits(m.max_forget)
+  let cs = fbits(m.clamp_scale)
+  let q_dim = m.lin_h * m.lin_kd
+  let k_dim = m.lin_h * m.lin_nh * m.lin_kd
+  let v_dim = m.lin_h * m.lin_nh * m.lin_vd
+  let o_dim = m.lin_h * m.lin_vd
+  let dsa_q = m.n_heads * m.head_dim
+  let dsa_kv = m.n_kv * m.head_dim
+
+  mg.xg_begin()
+  run_plain(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, m.b_ids, m.b_streams], n * d, [u(d), u(n), u(s)])
+  for li in 0..m.layers.len() {
+    let ly = m.layers[li]
+    if ly.ffn_type == 2 && m.k_wread2 != 0 {
+      let _rn2 = kadd(m.k_wread2, [m.b_streams, ly.attn_read_logit, ly.input_ln_w, m.b_x, ly.sc_read_logit, ly.sc_norm_w, m.b_sc], 128, n, 128, [u(d), u(s), eps])
+    } else {
+      let _rn = kadd(m.k_wread, [m.b_streams, ly.attn_read_logit, ly.input_ln_w, m.b_x], 128, n, 128, [u(d), u(s), eps])
+    }
+    run_plain(m.k_imatrix_accum, [m.b_x, imp_in[li]], d, [u(d), u(n)])
+
+    if ly.is_linear {
+      m.lin8(ly.wq, m.b_x, m.b_q, n, q_dim, d)
+      m.lin8(ly.wk, m.b_x, m.b_k, n, k_dim, d)
+      m.lin8(ly.wv, m.b_x, m.b_v, n, v_dim, d)
+      m.lin8(ly.wo_gate, m.b_x, m.b_gate, n, o_dim, d)
+      let _wd = kadd(m.k_bflin, [ly.w_decay, m.b_x, m.b_decay], 128, n * ((m.lin_h + 3) / 4), 128, [u(d), u(m.lin_h), u(n)])
+      let _wb = kadd(m.k_bflin, [ly.w_beta, m.b_x, m.b_beta], 128, n * ((m.lin_h * m.lin_nh + 3) / 4), 128, [u(d), u(m.lin_h * m.lin_nh), u(n)])
+      let conv_tot = q_dim + k_dim + v_dim
+      run_plain(m.k_gdp_conv3, [m.b_q, m.b_k, m.b_v, m.b_gdp_state, ly.q_conv_w, ly.k_conv_w, ly.v_conv_w, m.b_qc, m.b_kc, m.b_vc], conv_tot, [u(q_dim), u(k_dim), u(v_dim), u(n), u(ly.gdp_off)])
+      let _ssm = kadd(m.k_gdp_ssm, [m.b_qc, m.b_kc, m.b_vc, m.b_decay, m.b_beta, ly.a_log, ly.dt_bias, ly.ssm, m.b_o], 32, m.lin_h * m.lin_vd, 32, [u(m.lin_h), u(m.lin_kd), u(m.lin_vd), u(m.lin_nh), u(n), u(if m.has_decay_lb { 1 } else { 0 }), fbits(m.decay_lb)])
+      let _gn = kadd(m.k_gnorm, [m.b_o, m.b_gate, ly.o_norm_w, m.b_on], 32, n * m.lin_h, 32, [u(m.lin_h), u(m.lin_vd), eps])
+      run_plain(m.k_imatrix_accum, [m.b_on, imp_o[li]], o_dim, [u(o_dim), u(n)])
+      m.lin8(ly.wo, m.b_on, m.b_upd, n, d, o_dim)
+    } else {
+      m.lin8(ly.dq, m.b_x, m.b_q, n, dsa_q, d)
+      m.lin8(ly.dk, m.b_x, m.b_k, n, dsa_kv, d)
+      m.lin8(ly.dv, m.b_x, m.b_v, n, dsa_kv, d)
+      run_plain(m.k_kv_write, [m.b_k, m.b_v, ly.k16, ly.v16], n * dsa_kv, [u(m.head_dim), u(0), u(n)])
+      let _att = kadd(m.k_dsa_att, [m.b_q, ly.k16, ly.v16, m.b_o], 32, n * m.n_heads, 32, [u(m.n_heads), u(m.head_dim), u(0), fbits(1.0 / Float(m.head_dim).sqrt())])
+      run_plain(m.k_imatrix_accum, [m.b_o, imp_o[li]], dsa_q, [u(dsa_q), u(n)])
+      m.lin8(ly.do, m.b_o, m.b_upd, n, d, dsa_q)
+    }
+
+    if ly.ffn_type == 1 {
+      let _wr = kadd(m.k_wwrite_rn, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit, ly.ffn_read_logit, ly.post_ln_w, m.b_x], 128, n, 128, [u(d), u(s), eps, mf])
+      run_plain(m.k_imatrix_accum, [m.b_x, imp_ffn[li]], d, [u(d), u(n)])
+      m.lin8(ly.dw1, m.b_x, m.b_ffn, n, m.inter, d)
+      run_plain(m.k_crelu2, [m.b_ffn], n * m.inter, [u(n * m.inter), cs])
+      run_plain(m.k_imatrix_accum, [m.b_ffn, imp_ffn2[li]], m.inter, [u(m.inter), u(n)])
+      m.lin8(ly.dw2, m.b_ffn, m.b_upd, n, d, m.inter)
+      run_plain(m.k_wwrite, [m.b_streams, m.b_upd, ly.ffn_write_logit, ly.ffn_ret_logit], n * d, [u(d), u(s), u(n), mf])
+    } else if ly.ffn_type == 2 {
+      let _wr = kadd(m.k_wwrite_rn, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit, ly.ffn_read_logit, ly.post_ln_w, m.b_x], 128, n, 128, [u(d), u(s), eps, mf])
+      run_plain(m.k_imatrix_accum, [m.b_x, imp_ffn[li]], d, [u(d), u(n)])
+      m.lin8(ly.sh_w1, m.b_x, m.b_shh, n, m.moe_inter, d)
+      run_plain(m.k_crelu2, [m.b_shh], n * m.moe_inter, [u(n * m.moe_inter), cs])
+      run_plain(m.k_imatrix_accum, [m.b_shh, imp_ffn2[li]], m.moe_inter, [u(m.moe_inter), u(n)])
+      m.lin8(ly.sh_w2, m.b_shh, m.b_sho, n, d, m.moe_inter)
+      let _rg = kadd(m.k_bflin, [ly.gate_w, m.b_sc, m.b_rlog], 128, n * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(n)])
+      let _rk = kadd(m.k_router, [m.b_rlog, ly.router_bias, m.b_eids, m.b_ew], 32, n, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale), u(m.min_k), fbits(m.router_top_p)])
+      m.lin8(ly.down_proj, m.b_sc, m.b_lat, n, m.moe_latent, d)
+      let _mw1 = kadd(m.k_moe_w1, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 3) / 4), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+      let _mw2p = kadd(m.k_moe_w2_part, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+      run_plain(m.k_moe_w2_sum, [m.b_w2part, m.b_ew, m.b_ylat], n * m.moe_latent, [u(m.moe_latent), u(m.top_k), u(n)])
+      let _rn2 = kadd(m.k_rms, [m.b_ylat, ly.routed_norm_w, m.b_ylatn], 128, n, 128, [u(m.moe_latent), eps])
+      m.lin8(ly.up_proj, m.b_ylatn, m.b_upd, n, d, m.moe_latent)
+      run_plain(m.k_wwrite_add, [m.b_streams, m.b_upd, m.b_sho, ly.ffn_write_logit, ly.ffn_ret_logit], n * d, [u(d), u(s), u(n), mf])
+    } else {
+      run_plain(m.k_wwrite, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit], n * d, [u(d), u(s), u(n), mf])
+    }
+  }
+  mg.xg_commit() >= 0
+}
+
+fn m5_quant_spine_cli(os: Os, args: List[Str]) -> () ! Str {
+  var model_dir = ""
+  var out_path = ""
+  var lora_path = ""
+  var tier = "a"
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--model" && i + 1 < args.len() { model_dir = args[i + 1]; i += 2; continue }
+    if a == "--out" && i + 1 < args.len() { out_path = args[i + 1]; i += 2; continue }
+    if a == "--lora" && i + 1 < args.len() { lora_path = args[i + 1]; i += 2; continue }
+    if a == "--tier" && i + 1 < args.len() { tier = args[i + 1]; i += 2; continue }
+    i += 1
+  }
+  if model_dir == "" || out_path == "" {
+    return Err("usage: xollm m5-quant-spine --model DIR --out FILE.safetensors [--lora ADAPTER] [--tier a|ab]")
+  }
+  let t0 = os.clock.now()
+  let tok = chat.load_tokenizer(os.fs, model_dir)?
+  var m = load_m5(os.fs, model_dir, 512)?
+  if lora_path != "" {
+    let (folded, sc) = m5_apply_lora(os.fs, m, lora_path, 0.0)?
+    os.stdio.println("m5-quant-spine: folded ${folded} LoRA tensors (scale=${sc})")
+  }
+
+  let d = m.hidden
+  let o_dim = m.lin_h * m.lin_vd
+  let dsa_q = m.n_heads * m.head_dim
+  let dsa_kv = m.n_kv * m.head_dim
+  let q_dim = m.lin_h * m.lin_kd
+  let k_dim = m.lin_h * m.lin_nh * m.lin_kd
+  let v_dim = m.lin_h * m.lin_nh * m.lin_vd
+
+  var imp_in: List[Int] = []
+  var imp_o: List[Int] = []
+  var imp_ffn: List[Int] = []
+  var imp_ffn2: List[Int] = []
+  for ly in m.layers {
+    let b0 = m5_alloc_f(d)?; mg.xg_zero(b0); imp_in.push(b0)
+    let b1 = m5_alloc_f(if ly.is_linear { o_dim } else { dsa_q })?; mg.xg_zero(b1); imp_o.push(b1)
+    let b2 = m5_alloc_f(d)?; mg.xg_zero(b2); imp_ffn.push(b2)
+    let f2d = if ly.ffn_type == 1 { m.inter } else if ly.ffn_type == 2 { m.moe_inter } else { 1 }
+    let b3 = m5_alloc_f(f2d)?; mg.xg_zero(b3); imp_ffn2.push(b3)
+  }
+
+  let prompts = m5_cal_prompts()
+  var cal_toks = 0
+  for pr in prompts {
+    let ids = tok.encode(pr)
+    if ids.is_empty() { continue }
+    let n = if ids.len() > 128 { 128 } else { ids.len() }
+    m.reset()
+    if !m5_cal_forward_accum(m, ids[0..n], imp_in, imp_o, imp_ffn, imp_ffn2) {
+      return Err("m5-quant-spine: calibration forward failed")
+    }
+    cal_toks += n
+  }
+  os.stdio.println("m5-quant-spine: calibrated imatrix on ${prompts.len()} prompts (${cal_toks} toks) in ${os.clock.since(t0).millis()}ms")
+
+  let tq = os.clock.now()
+  let do_b = tier == "ab"
+  var outs: List[M5Q4Out] = []
+  var total_q4_bytes = 0
+  for (li, ly) in m.layers.indexed() {
+    let p = "layers.${li}"
+    if ly.is_linear {
+      let q_w = m5_quant_one_gpu(m, ly.wq, imp_in[li], q_dim, d, "${p}.wq")?; total_q4_bytes += q_w.w_bytes.len(); outs.push(q_w)
+      let k_w = m5_quant_one_gpu(m, ly.wk, imp_in[li], k_dim, d, "${p}.wk")?; total_q4_bytes += k_w.w_bytes.len(); outs.push(k_w)
+      let v_w = m5_quant_one_gpu(m, ly.wv, imp_in[li], v_dim, d, "${p}.wv")?; total_q4_bytes += v_w.w_bytes.len(); outs.push(v_w)
+      let g_w = m5_quant_one_gpu(m, ly.wo_gate, imp_in[li], o_dim, d, "${p}.wo_gate")?; total_q4_bytes += g_w.w_bytes.len(); outs.push(g_w)
+      if do_b {
+        let o_w = m5_quant_one_gpu(m, ly.wo, imp_o[li], d, o_dim, "${p}.wo")?; total_q4_bytes += o_w.w_bytes.len(); outs.push(o_w)
+      }
+    } else {
+      let dq_w = m5_quant_one_gpu(m, ly.dq, imp_in[li], dsa_q, d, "${p}.dq")?; total_q4_bytes += dq_w.w_bytes.len(); outs.push(dq_w)
+      let dk_w = m5_quant_one_gpu(m, ly.dk, imp_in[li], dsa_kv, d, "${p}.dk")?; total_q4_bytes += dk_w.w_bytes.len(); outs.push(dk_w)
+      let dv_w = m5_quant_one_gpu(m, ly.dv, imp_in[li], dsa_kv, d, "${p}.dv")?; total_q4_bytes += dv_w.w_bytes.len(); outs.push(dv_w)
+      if do_b {
+        let do_w = m5_quant_one_gpu(m, ly.do, imp_o[li], d, dsa_q, "${p}.do")?; total_q4_bytes += do_w.w_bytes.len(); outs.push(do_w)
+      }
+    }
+    if ly.ffn_type == 1 {
+      let w1 = m5_quant_one_gpu(m, ly.dw1, imp_ffn[li], m.inter, d, "${p}.dw1")?; total_q4_bytes += w1.w_bytes.len(); outs.push(w1)
+      if do_b {
+        let w2 = m5_quant_one_gpu(m, ly.dw2, imp_ffn2[li], d, m.inter, "${p}.dw2")?; total_q4_bytes += w2.w_bytes.len(); outs.push(w2)
+      }
+    } else if ly.ffn_type == 2 {
+      let w1 = m5_quant_one_gpu(m, ly.sh_w1, imp_ffn[li], m.moe_inter, d, "${p}.sh_w1")?; total_q4_bytes += w1.w_bytes.len(); outs.push(w1)
+      if do_b {
+        let w2 = m5_quant_one_gpu(m, ly.sh_w2, imp_ffn2[li], d, m.moe_inter, "${p}.sh_w2")?; total_q4_bytes += w2.w_bytes.len(); outs.push(w2)
+      }
+    }
+  }
+  os.stdio.println("m5-quant-spine: quantized ${outs.len()} tensors (${total_q4_bytes / 1048576} MB Q4, tier=${tier}) on GPU in ${os.clock.since(tq).millis()}ms")
+  m5_write_spine_q4_sf(os.fs, out_path, outs)?
+  os.stdio.println("m5-quant-spine: wrote ${out_path} in ${os.clock.since(t0).millis()}ms total")
+  Ok(())
+}
+
+fn m5_load_q4_opt(sf: safetensors.File, fh: File, data_start: Int, name: Str, cur: M5Q8) -> (M5Q8, Int) ! Str {
+  let wt = match sf.get("${name}.weight") {
+    Some(t) => t
+    None => return Ok((cur, 0))
+  }
+  let st = sf.get("${name}.scales") ?? return Err("m5_load_spine_q4: missing ${name}.scales")
+  let bt = sf.get("${name}.biases") ?? return Err("m5_load_spine_q4: missing ${name}.biases")
+  let wb = (fh.read_at(data_start + wt.offset, wt.size) ?? e => return Err("read ${name}.weight: ${e}")) ?? return Err("short ${name}.weight")
+  let sb = (fh.read_at(data_start + st.offset, st.size) ?? e => return Err("read ${name}.scales: ${e}")) ?? return Err("short ${name}.scales")
+  let bb = (fh.read_at(data_start + bt.offset, bt.size) ?? e => return Err("read ${name}.biases: ${e}")) ?? return Err("short ${name}.biases")
+  let hw = mg.xg_buffer(wb)
+  let hs = mg.xg_buffer(sb)
+  let hb = mg.xg_buffer(bb)
+  if hw == 0 || hs == 0 || hb == 0 {
+    return Err("m5_load_spine_q4: xg_buffer failed for ${name}")
+  }
+  Ok((M5Q8{w: hw, s: hs, b: hb, is_q4: true}, 1))
+}
+
+fn m5_load_spine_q4(fs: Fs, m_in: M5, path: Str) -> (M5, Int) ! Str {
+  let sf = safetensors.load(fs, path) ?? e => return Err("m5_load_spine_q4 load ${path}: ${e}")
+  let fh = fs.open(path) ?? e => return Err("m5_load_spine_q4 open ${path}: ${e}")
+  defer { fh.close().ignore_err("read-only close") }
+  let hdr8 = (fh.read_at(0, 8) ?? e => return Err("m5_load_spine_q4 hdr: ${e}")) ?? return Err("m5_load_spine_q4 short hdr")
+  let data_start = 8 + le64(hdr8, 0)
+  var m = m_in
+  var loaded = 0
+  for li in 0..m.layers.len() {
+    var ly = m.layers[li]
+    let p = "layers.${li}"
+    if ly.is_linear {
+      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.wq", ly.wq)?; ly.wq = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.wk", ly.wk)?; ly.wk = q2; loaded += c2
+      let (q3, c3) = m5_load_q4_opt(sf, fh, data_start, "${p}.wv", ly.wv)?; ly.wv = q3; loaded += c3
+      let (q4, c4) = m5_load_q4_opt(sf, fh, data_start, "${p}.wo_gate", ly.wo_gate)?; ly.wo_gate = q4; loaded += c4
+      let (q5, c5) = m5_load_q4_opt(sf, fh, data_start, "${p}.wo", ly.wo)?; ly.wo = q5; loaded += c5
+    } else {
+      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.dq", ly.dq)?; ly.dq = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.dk", ly.dk)?; ly.dk = q2; loaded += c2
+      let (q3, c3) = m5_load_q4_opt(sf, fh, data_start, "${p}.dv", ly.dv)?; ly.dv = q3; loaded += c3
+      let (q4, c4) = m5_load_q4_opt(sf, fh, data_start, "${p}.do", ly.do)?; ly.do = q4; loaded += c4
+    }
+    if ly.ffn_type == 1 {
+      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.dw1", ly.dw1)?; ly.dw1 = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.dw2", ly.dw2)?; ly.dw2 = q2; loaded += c2
+    } else if ly.ffn_type == 2 {
+      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.sh_w1", ly.sh_w1)?; ly.sh_w1 = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.sh_w2", ly.sh_w2)?; ly.sh_w2 = q2; loaded += c2
+    }
+    m.layers[li] = ly
+  }
+  Ok((m, loaded))
+}
