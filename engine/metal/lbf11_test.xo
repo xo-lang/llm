@@ -1,0 +1,61 @@
+// Tests for LBF11 / DFloat11 lossless ~11-bit BF16 codec & Metal SRAM-LUT GEMM (#2624).
+
+use std/float16
+
+test "LBF11: bit-exact CPU & Metal GPU decode and fused SRAM-LUT GEMM parity (~11 bits/weight)" {
+  let d_out = 64
+  let d_in = 512
+  // Realistic Gaussian-like LLM BF16 weights (concentrated exponents around 2^-6..2^-1)
+  // plus extreme outlier exponents to exercise the 0xFF escape path.
+  var bf16: List[UInt16] = List.with_capacity(d_out * d_in)
+  var seed = 2624
+  for i in 0..(d_out * d_in) {
+    var s = 0.0
+    for _ in 0..4 {
+      seed = (seed * 1103515245 + 12345) % 2147483648
+      s += Float(seed % 2001 - 1000) / 1000.0
+    }
+    var v = s * 0.08
+    if i == 17 { v = 65504.0 }
+    if i == 99 { v = -0.0 }
+    if i == 200 { v = 1.0e-30 }
+    bf16.push(float16.bf16_bits(v))
+  }
+
+  let comp = lbf11_encode_bf16(bf16, d_out, d_in, 256)?
+  // Verify ~11-bit lossless compression (~31% smaller than 16-bit BF16)
+  expect(comp.bits_per_weight() < 11.8) == true
+
+  // 1. CPU bit-exact decode parity
+  let dec_cpu = lbf11_decode_cpu(comp)
+  expect(dec_cpu.len()) == bf16.len()
+  for i in 0..bf16.len() {
+    expect(dec_cpu[i]) == bf16[i]
+  }
+
+  // 2. Metal GPU SRAM-LUT bit-exact decode parity
+  let dec_gpu = lbf11_decode_gpu(comp)?
+  expect(dec_gpu.len()) == bf16.len()
+  for i in 0..bf16.len() {
+    expect(dec_gpu[i]) == bf16[i]
+  }
+
+  // 3. Fused Metal SRAM-LUT GEMM parity against exact BF16 CPU matmul (T=2)
+  let t_len = 2
+  var x: List[Float32] = List.with_capacity(t_len * d_in)
+  for i in 0..(t_len * d_in) {
+    x.push(Float32(Float((i * 13) % 101 - 50) / 50.0))
+  }
+  let y_gpu = lbf11_gemm_gpu(x, t_len, comp)?
+  expect(y_gpu.len()) == t_len * d_out
+  for t in 0..t_len {
+    for o in 0..d_out {
+      var ref_sum = 0.0
+      for k in 0..d_in {
+        ref_sum += Float(x[t * d_in + k]) * Float(float16.bf16_value(bf16[o * d_in + k]))
+      }
+      let diff = (Float(y_gpu[t * d_out + o]) - ref_sum).abs()
+      expect(diff <= 1.0e-4 * ref_sum.abs() + 1.0e-4) == true
+    }
+  }
+}

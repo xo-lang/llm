@@ -1,0 +1,279 @@
+// LBF11 / DFloat11 lossless ~11-bit BF16 exponent codec & Metal SRAM-LUT
+// on-the-fly decode + GEMV/GEMM host wrapper (task #2624).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+const K_LBF11: Str = embed("kernels/lbf11.metal")
+
+/// Losslessly compressed BF16 weight matrix (~11 bits/weight, 100% bit-exact BF16 parity).
+pub struct Lbf11Compressed {
+  pub sign_mant: Bytes
+  pub exp_bits: Bytes
+  pub lut: List[UInt16]
+  pub block_bit_offs: List[UInt32]
+  pub d_out: Int
+  pub d_in: Int
+  pub block_size: Int
+}
+
+/// Average compressed bits per BF16 weight (including sign_mant, exp_bits, LUT, and block index).
+pub fn (c: Lbf11Compressed) bits_per_weight() -> Float {
+  let n = c.d_out * c.d_in
+  if n <= 0 { return 0.0 }
+  let total_bytes = c.sign_mant.len() + c.exp_bits.len() + c.lut.len() * 2 + c.block_bit_offs.len() * 4
+  Float(total_bytes * 8) / Float(n)
+}
+
+/// Compresses a `[d_out, d_in]` BF16 weight matrix (`List[UInt16]`) using canonical
+/// length-limited Huffman coding (max fast-path length 8 bits + 0xFF escape) on
+/// the 8-bit exponents while preserving sign + 7-bit mantissa verbatim.
+pub fn lbf11_encode_bf16(bf16: List[UInt16], d_out: Int, d_in: Int, block_size: Int = 64) -> Lbf11Compressed ! Str {
+  let n = d_out * d_in
+  if d_out <= 0 || d_in <= 0 || bf16.len() != n {
+    return Err("lbf11: shape mismatch (${bf16.len()} != ${d_out} * ${d_in})")
+  }
+  if block_size <= 0 || d_in % block_size != 0 {
+    return Err("lbf11: block_size (${block_size}) must divide d_in (${d_in})")
+  }
+
+  // 1. Histogram of 8-bit exponents
+  var freq: List[Int] = List.filled(256, 0)
+  for w in bf16 {
+    let e = (Int(w) >> 7) & 0xFF
+    freq[e] += 1
+  }
+
+  // 2. Sort active exponent symbols by descending frequency
+  var syms: List[(Int, Int)] = []
+  for e in 0..256 {
+    if freq[e] > 0 {
+      syms.push((e, freq[e]))
+    }
+  }
+  syms = syms.sort_by(fn(p) { -p.1 })
+
+  // 3. Assign canonical code lengths (1..8 bits) respecting Kraft budget <= 255/256
+  //    (reserving 0xFF = 1/256 as the 8-bit escape prefix for any rare exponent).
+  var code_len: List[Int] = List.filled(256, 0)
+  var code_val: List[Int] = List.filled(256, 0)
+
+  if syms.len() == 1 {
+    code_len[syms[0].0] = 1
+  } else if !syms.is_empty() {
+    // Assign greedy length-limited Huffman lengths in 1..8 using frequency ratios,
+    // then adjust so total Kraft weight <= 255 (out of 256).
+    var total_f = Float(n)
+    var active: List[(Int, Int)] = [] // (sym, len)
+    var kraft = 0
+    for (sym, cnt) in syms {
+      let p = Float(cnt) / total_f
+      var l = Int((-p.log2()).ceil())
+      if l < 1 { l = 1 }
+      if l > 8 { l = 8 }
+      let w = 1 << (8 - l)
+      if kraft + w <= 255 {
+        active.push((sym, l))
+        kraft += w
+      } else if kraft + 1 <= 255 {
+        // Fit at length 8 if room remains; otherwise falls back to 0xFF escape
+        var fit_l = 8
+        while fit_l > l && kraft + (1 << (8 - (fit_l - 1))) <= 255 {
+          fit_l -= 1
+        }
+        active.push((sym, fit_l))
+        kraft += 1 << (8 - fit_l)
+      }
+    }
+    // Re-sort active by (length asc, sym asc) for canonical prefix codes
+    active = active.sort_by(fn(p) { p.1 * 512 + p.0 })
+    for (sym, l) in active {
+      code_len[sym] = l
+    }
+  }
+
+  // 4. Build canonical codes and 256-entry direct SRAM LUT: (nbits << 8) | exp
+  var lut: List[UInt16] = List.filled(256, UInt16(0))
+  var next_code = 0
+  var prev_len = 0
+  for l in 1..9 {
+    for e in 0..256 {
+      if code_len[e] == l {
+        if prev_len > 0 {
+          next_code = (next_code + 1) << (l - prev_len)
+        }
+        prev_len = l
+        code_val[e] = next_code
+        // Fill all 2^(8-l) 8-bit suffixes in LUT
+        let shift = 8 - l
+        let base = next_code << shift
+        let span = 1 << shift
+        let entry = UInt16((l << 8) | e)
+        for s in 0..span {
+          lut[base + s] = entry
+        }
+      }
+    }
+  }
+  // Ensure 0xFF stays 0 (escape)
+  lut[255] = UInt16(0)
+
+  // 5. Encode sign_mant (verbatim 1 byte/weight) and exp_bits (MSB-first bitstream)
+  var sm_b = BytesBuilder.with_capacity(n)
+  var exp_b = BytesBuilder.with_capacity(n / 2 + 16)
+  let n_blocks = n / block_size
+  var block_offs: List[UInt32] = List.with_capacity(n_blocks)
+
+  var bit_buf = 0
+  var bit_cnt = 0
+  var total_bits = 0
+
+  for i in 0..n {
+    if i % block_size == 0 {
+      block_offs.push(UInt32(total_bits))
+    }
+    let w = Int(bf16[i])
+    let sm = ((w >> 8) & 0x80) | (w & 0x7F)
+    sm_b.write_byte(UInt8(sm))
+
+    let e = (w >> 7) & 0xFF
+    let l = code_len[e]
+    if l > 0 {
+      bit_buf = (bit_buf << l) | code_val[e]
+      bit_cnt += l
+      total_bits += l
+    } else {
+      // Escape 0xFF + literal 8-bit exponent
+      bit_buf = (bit_buf << 16) | (0xFF << 8) | e
+      bit_cnt += 16
+      total_bits += 16
+    }
+    while bit_cnt >= 8 {
+      bit_cnt -= 8
+      exp_b.write_byte(UInt8((bit_buf >> bit_cnt) & 0xFF))
+      bit_buf = bit_buf & ((1 << bit_cnt) - 1)
+    }
+  }
+  if bit_cnt > 0 {
+    exp_b.write_byte(UInt8((bit_buf << (8 - bit_cnt)) & 0xFF))
+  }
+  // 4 zero padding bytes so GPU 16-bit peek never reads out of bounds
+  for _ in 0..4 {
+    exp_b.write_byte(UInt8(0))
+  }
+
+  Ok(Lbf11Compressed{
+    sign_mant: sm_b.freeze(),
+    exp_bits: exp_b.freeze(),
+    lut: lut,
+    block_bit_offs: block_offs,
+    d_out: d_out,
+    d_in: d_in,
+    block_size: block_size,
+  })
+}
+
+/// CPU bit-exact decode of `Lbf11Compressed` back to `List[UInt16]` BF16 values.
+pub fn lbf11_decode_cpu(c: Lbf11Compressed) -> List[UInt16] {
+  let n = c.d_out * c.d_in
+  var out: List[UInt16] = List.with_capacity(n)
+  let n_blocks = c.block_bit_offs.len()
+  for b in 0..n_blocks {
+    let start = b * c.block_size
+    let end = if start + c.block_size < n { start + c.block_size } else { n }
+    var bit_pos = Int(c.block_bit_offs[b])
+    for idx in start..end {
+      let bi = bit_pos >> 3
+      let sh = bit_pos & 7
+      let w = (Int(c.exp_bits[bi]) << 8) | Int(c.exp_bits[bi + 1])
+      let peek = (w >> (8 - sh)) & 0xFF
+      let entry = Int(c.lut[peek])
+      var exp = 0
+      if entry != 0 {
+        bit_pos += entry >> 8
+        exp = entry & 0xFF
+      } else {
+        bit_pos += 8
+        let bi2 = bit_pos >> 3
+        let sh2 = bit_pos & 7
+        let w2 = (Int(c.exp_bits[bi2]) << 8) | Int(c.exp_bits[bi2 + 1])
+        exp = (w2 >> (8 - sh2)) & 0xFF
+        bit_pos += 8
+      }
+      let sm = Int(c.sign_mant[idx])
+      let bf = ((sm & 0x80) << 8) | (exp << 7) | (sm & 0x7F)
+      out.push(UInt16(bf))
+    }
+  }
+  out
+}
+
+/// Runs the Metal SRAM-LUT on-the-fly decode kernel (`lbf11_decode_bf16`) and returns `List[UInt16]`.
+pub fn lbf11_decode_gpu(c: Lbf11Compressed) -> List[UInt16] ! Str uses ffi {
+  let kern = mg.xg_kernel(K_LBF11, "lbf11_decode_bf16")
+  if kern == 0 {
+    return Err("lbf11_decode_gpu: kernel compile failed: ${mg.xg_last_error()}")
+  }
+  let n = c.d_out * c.d_in
+  let b_sm = mg.xg_buffer(c.sign_mant)
+  let b_eb = mg.xg_buffer(c.exp_bits)
+  let b_lut = mg.xg_buffer(view_of(c.lut).as_bytes())
+  let b_off = mg.xg_buffer(view_of(c.block_bit_offs).as_bytes())
+  let b_out = mg.xg_alloc(n * 2)
+  defer {
+    for h in [b_sm, b_eb, b_lut, b_off, b_out] {
+      if h != 0 { mg.xg_free(h) }
+    }
+  }
+  if b_sm == 0 || b_eb == 0 || b_lut == 0 || b_off == 0 || b_out == 0 {
+    return Err("lbf11_decode_gpu: buffer alloc failed: ${mg.xg_last_error()}")
+  }
+  let n_blocks = c.block_bit_offs.len()
+  let params: List[UInt32] = [UInt32(n), UInt32(c.block_size), UInt32(n_blocks)]
+  mg.xg_begin()
+  let _r = mg.xg_add(kern, view_of([b_sm, b_eb, b_lut, b_off, b_out]), n_blocks, 1, 0, view_of(params))
+  if mg.xg_commit() < 0 {
+    return Err("lbf11_decode_gpu: commit failed: ${mg.xg_last_error()}")
+  }
+  let raw = mg.xg_read(b_out)
+  let vw = raw.view[UInt16]()
+  var out: List[UInt16] = List.with_capacity(n)
+  for i in 0..n { out.push(vw[i]) }
+  Ok(out)
+}
+
+/// Runs the fused Metal SRAM-LUT GEMV/GEMM kernel (`lbf11_gemm_f32`):
+/// `Y[t, o] = sum_k X[t, k] * bf16(W[o, k])` with zero materialized BF16 weight buffer!
+pub fn lbf11_gemm_gpu(x: List[Float32], t_len: Int, c: Lbf11Compressed) -> List[Float32] ! Str uses ffi {
+  if t_len <= 0 || x.len() != t_len * c.d_in {
+    return Err("lbf11_gemm_gpu: x shape mismatch")
+  }
+  let kern = mg.xg_kernel(K_LBF11, "lbf11_gemm_f32")
+  if kern == 0 {
+    return Err("lbf11_gemm_gpu: kernel compile failed: ${mg.xg_last_error()}")
+  }
+  let b_x = mg.xg_buffer(view_of(x).as_bytes())
+  let b_sm = mg.xg_buffer(c.sign_mant)
+  let b_eb = mg.xg_buffer(c.exp_bits)
+  let b_lut = mg.xg_buffer(view_of(c.lut).as_bytes())
+  let b_off = mg.xg_buffer(view_of(c.block_bit_offs).as_bytes())
+  let b_out = mg.xg_alloc(t_len * c.d_out * 4)
+  defer {
+    for h in [b_x, b_sm, b_eb, b_lut, b_off, b_out] {
+      if h != 0 { mg.xg_free(h) }
+    }
+  }
+  if b_x == 0 || b_sm == 0 || b_eb == 0 || b_lut == 0 || b_off == 0 || b_out == 0 {
+    return Err("lbf11_gemm_gpu: buffer alloc failed: ${mg.xg_last_error()}")
+  }
+  let params: List[UInt32] = [UInt32(t_len), UInt32(c.d_out), UInt32(c.d_in), UInt32(c.block_size)]
+  mg.xg_begin()
+  let _r = mg.xg_add(kern, view_of([b_x, b_sm, b_eb, b_lut, b_off, b_out]), c.d_out * 32, t_len, 32, view_of(params))
+  if mg.xg_commit() < 0 {
+    return Err("lbf11_gemm_gpu: commit failed: ${mg.xg_last_error()}")
+  }
+  let raw = mg.xg_read(b_out)
+  let vw = raw.view[Float32]()
+  var out: List[Float32] = List.with_capacity(t_len * c.d_out)
+  for i in 0..(t_len * c.d_out) { out.push(vw[i]) }
+  Ok(out)
+}
