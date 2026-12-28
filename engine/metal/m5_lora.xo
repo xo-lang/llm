@@ -16,6 +16,14 @@ struct M5LoraTarget {
   gs: Int
 }
 
+struct M5LoraMx4Target {
+  mx: M5MX4
+  d_out: Int
+  d_in: Int
+  n_exp: Int
+  eid: Int // >= 0 for single expert slice, -1 for full [E, ...] 3D LoRA
+}
+
 fn m5_lora_to_f32(raw: Bytes, dtype: Str, rows: Int, cols: Int, transpose: Bool) -> Bytes ! Str {
   let n = rows * cols
   var out: NumBuf[Float32] = NumBuf.zeroed(n)
@@ -136,6 +144,85 @@ fn m5_lora_find_q8(m: M5, base: Str) -> Option[M5LoraTarget] {
     return Some(M5LoraTarget{q: ly.sh_w2, d_out: m.hidden, d_in: m.moe_inter, gs: gs})
   }
   None
+}
+
+// Match MXFP4 routed expert LoRA keys:
+//   layers.L.mlp.experts_w1.<eid>  or  layers.L.mlp.experts_w1 (3D [E, ...])
+//   layers.L.mlp.experts_w2.<eid>  or  layers.L.mlp.experts_w2 (3D [E, ...])
+fn m5_lora_find_mx4(m: M5, base: Str) -> Option[M5LoraMx4Target] {
+  if !base.starts_with("layers.") { return None }
+  let rest = base.trim_prefix("layers.")
+  let parts = rest.split(".")
+  if parts.len() < 3 { return None }
+  let li = Int.parse(parts[0]) ?? return None
+  if li < 0 || li >= m.layers.len() { return None }
+  let ly = m.layers[li]
+  if ly.ffn_type != 2 { return None }
+  let sub = "${parts[1]}.${parts[2]}"
+  let eid = if parts.len() >= 4 { Int.parse(parts[3]) ?? -1 } else { -1 }
+  if eid >= m.n_experts { return None }
+  if sub == "mlp.experts_w1" {
+    return Some(M5LoraMx4Target{mx: ly.exp_w1, d_out: m.moe_inter, d_in: m.moe_latent, n_exp: m.n_experts, eid: eid})
+  }
+  if sub == "mlp.experts_w2" {
+    return Some(M5LoraMx4Target{mx: ly.exp_w2, d_out: m.moe_latent, d_in: m.moe_inter, n_exp: m.n_experts, eid: eid})
+  }
+  None
+}
+
+// Fold a single expert's LoRA into an MXFP4 [E, D_out, D_in] GPU buffer in place using `fuse_mxfp4` (#2620).
+fn m5_fold_one_mx4_expert(
+  k_fuse_mx4: Int,
+  mx: M5MX4,
+  eid: Int,
+  d_out: Int,
+  d_in: Int,
+  a_raw: Bytes,
+  a_dtype: Str,
+  a_shape: List[Int],
+  b_raw: Bytes,
+  b_dtype: Str,
+  b_shape: List[Int],
+  scale: Float,
+) -> () ! Str uses ffi {
+  if a_shape.len() != 2 || b_shape.len() != 2 {
+    return Err("m5_lora: expected 2D MXFP4 expert LoRA tensors, got ${a_shape} and ${b_shape}")
+  }
+  var r = 0
+  var a_trans = false
+  if a_shape[0] == d_in { r = a_shape[1]; a_trans = false } else if a_shape[1] == d_in { r = a_shape[0]; a_trans = true } else {
+    return Err("m5_lora: mx4 lora_a shape ${a_shape} != D_in=${d_in}")
+  }
+  var b_trans = false
+  if b_shape[0] == r && b_shape[1] == d_out { b_trans = false } else if b_shape[0] == d_out && b_shape[1] == r { b_trans = true } else {
+    return Err("m5_lora: mx4 lora_b shape ${b_shape} != (R=${r}, D_out=${d_out})")
+  }
+  let a_f32 = m5_lora_to_f32(a_raw, a_dtype, a_shape[0], a_shape[1], a_trans)?
+  let b_f32 = m5_lora_to_f32(b_raw, b_dtype, b_shape[0], b_shape[1], b_trans)?
+  let ba = mg.xg_buffer(a_f32)
+  let blb = mg.xg_buffer(b_f32)
+  let aw = mg.xg_alias()
+  let as_ = mg.xg_alias()
+  defer {
+    if ba != 0 { mg.xg_free(ba) }
+    if blb != 0 { mg.xg_free(blb) }
+    if aw != 0 { mg.xg_free(aw) }
+    if as_ != 0 { mg.xg_free(as_) }
+  }
+  if ba == 0 || blb == 0 || aw == 0 || as_ == 0 {
+    return Err("m5_lora: mx4 buffer/alias alloc failed")
+  }
+  let w_stride = d_out * (d_in / 2)
+  let s_stride = d_out * (d_in / 32)
+  mg.xg_point_at(aw, mx.w, eid * w_stride)
+  mg.xg_point_at(as_, mx.s, eid * s_stride)
+  let n_groups = d_in / 32
+  mg.xg_begin()
+  let _r = mg.xg_add(k_fuse_mx4, view_of([aw, as_, ba, blb]), d_out * n_groups * 32, 1, 32, view_of([u(d_out), u(d_in), u(r), fbits(scale)]))
+  if mg.xg_commit() < 0 {
+    return Err("m5_lora: fuse_mxfp4 commit failed: ${mg.xg_last_error()}")
+  }
+  Ok(())
 }
 
 fn m5_json_f(v: Option[json.Value]) -> Float {
@@ -280,6 +367,11 @@ fn m5_apply_lora(fs: Fs, m: M5, path: Str, scale_override: Float) -> (Int, Float
   }
 
   let k_fuse = mk_kernel(K_FUSE_LORA, "fuse_affine_q")?
+  let k_fuse_mx4 = mk_kernel(K_FUSE_LORA, "fuse_mxfp4")?
+  defer {
+    mg.xg_free(k_fuse)
+    mg.xg_free(k_fuse_mx4)
+  }
   var folded = 0
   var skipped = 0
   for base in bases {
@@ -297,28 +389,30 @@ fn m5_apply_lora(fs: Fs, m: M5, path: Str, scale_override: Float) -> (Int, Float
           skipped += 1
           continue
         }
-        let a_raw = f.mapped(fs, ta) ?? e => {
-          mg.xg_free(k_fuse)
-          return Err("m5_lora read ${ta.name}: ${e}")
-        }
-        let b_raw = f.mapped(fs, tb) ?? e => {
-          mg.xg_free(k_fuse)
-          return Err("m5_lora read ${tb.name}: ${e}")
-        }
-        match m5_fold_one_q8(k_fuse, tgt, a_raw, ta.dtype, ta.shape, b_raw, tb.dtype, tb.shape, scale) {
-          Ok(_) => { folded += 1 }
-          Err(e) => {
-            mg.xg_free(k_fuse)
-            return Err("m5_lora ${base}: ${e}")
+        let a_raw = f.mapped(fs, ta) ?? e => return Err("m5_lora read ${ta.name}: ${e}")
+        let b_raw = f.mapped(fs, tb) ?? e => return Err("m5_lora read ${tb.name}: ${e}")
+        m5_fold_one_q8(k_fuse, tgt, a_raw, ta.dtype, ta.shape, b_raw, tb.dtype, tb.shape, scale) ?? e => return Err("m5_lora ${base}: ${e}")
+        folded += 1
+      }
+      None => {
+        match m5_lora_find_mx4(m, base) {
+          Some(mtgt) => {
+            if mtgt.mx.w == 0 || mtgt.mx.s == 0 || mtgt.eid < 0 {
+              skipped += 1
+              continue
+            }
+            let a_raw = f.mapped(fs, ta) ?? e => return Err("m5_lora read ${ta.name}: ${e}")
+            let b_raw = f.mapped(fs, tb) ?? e => return Err("m5_lora read ${tb.name}: ${e}")
+            m5_fold_one_mx4_expert(k_fuse_mx4, mtgt.mx, mtgt.eid, mtgt.d_out, mtgt.d_in, a_raw, ta.dtype, ta.shape, b_raw, tb.dtype, tb.shape, scale) ?? e => return Err("m5_lora ${base}: ${e}")
+            folded += 1
           }
+          None => { skipped += 1 }
         }
       }
-      None => { skipped += 1 }
     }
   }
-  mg.xg_free(k_fuse)
   if folded == 0 {
-    return Err("m5_lora: 0 matching spine tensors folded from ${st_path} (skipped=${skipped})")
+    return Err("m5_lora: 0 matching spine/expert tensors folded from ${st_path} (skipped=${skipped})")
   }
   Ok((folded, scale))
 }
