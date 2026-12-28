@@ -9,6 +9,7 @@ use std/json
 use std/safetensors
 
 const K_M5: Str = embed("kernels/mistral5.metal")
+const K_M5_NAX: Str = embed("kernels/m5_nax.metal")
 
 struct M5Q8 {
   w: Int
@@ -142,6 +143,11 @@ struct M5 {
   k_lin8: Int
   k_lin8_b: Int
   k_qkvg_b: Int
+  k_lin8_nax4: Int = 0
+  k_qkvg_nax4: Int = 0
+  k_dsa_nax_v: Int = 0
+  nax_verify: Int = 0
+  dsa_nax: Bool = false
   k_deq8h: Int
   k_mmhh: Int
   k_f2h4: Int
@@ -625,6 +631,11 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int) -> M5 ! Str {
     k_lin8: mk_kernel(src_m5, "m5_lin8_f16")?,
     k_lin8_b: mk_kernel(src_m5, "m5_lin8_f16_b")?,
     k_qkvg_b: mk_kernel(src_m5, "m5_qkvg_f16_b")?,
+    k_lin8_nax4: mk_kernel(K_M5_NAX, "m5_lin8_nax4")?,
+    k_qkvg_nax4: mk_kernel(K_M5_NAX, "m5_qkvg_nax4")?,
+    k_dsa_nax_v: mk_kernel(K_M5_NAX, "m5_dsa_nax_verify")?,
+    nax_verify: 0,
+    dsa_nax: false,
     k_deq8h: mk_kernel(src_m5, "m5_deq8_f16_h")?,
     k_mmhh: mk_kernel(src_qw, "qwmmhh")?,
     k_f2h4: mk_kernel(src_m5, "m5_f2h4")?,
@@ -734,6 +745,8 @@ fn (m: M5) lin8(q: M5Q8, x: Int, out: Int, n_tok: Int, out_dim: Int, in_dim: Int
     run_plain(m.k_f2h4, [x, m.b_xh], (n_tok * in_dim) / 4, none)
     run_plain(m.k_deq8h, [q.w, q.s, q.b, m.b_wh], (out_dim * in_dim) / 4, [u(in_dim), u(out_dim)])
     let _mm = kadd(m.k_mmhh, [m.b_xh, m.b_wh, out], 128 * ((out_dim + 63) / 64), (n_tok + 31) / 32, 128, [u(n_tok), u(out_dim), u(in_dim), u(0), u(0), u(0)])
+  } else if m.nax_verify >= 1 && m.k_lin8_nax4 != 0 && n_tok <= 8 && out_dim >= 3072 && out_dim % 32 == 0 && in_dim % 64 == 0 {
+    let _r = kadd(m.k_lin8_nax4, [x, q.w, q.s, q.b, out], 256 * (out_dim / 32), 1, 256, [u(n_tok), u(out_dim), u(in_dim)])
   } else {
     let _r = kadd(m.k_lin8_b, [q.w, q.s, q.b, x, out], 128, (out_dim + 3) / 4, 128, [u(in_dim), u(out_dim), u(n_tok)])
   }
@@ -851,7 +864,11 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) {
     if ly.is_linear {
       if n == 1 || n == 3 || n == 4 || n == 5 || n == 6 || n == 8 {
         let tot_qkvg = q_dim + k_dim + v_dim + o_dim
-        let _qkvg = kadd(m.k_qkvg_b, [m.b_x, ly.wq.w, ly.wq.s, ly.wq.b, ly.wk.w, ly.wk.s, ly.wk.b, ly.wv.w, ly.wv.s, ly.wv.b, ly.wo_gate.w, ly.wo_gate.s, ly.wo_gate.b, m.b_q, m.b_k, m.b_v, m.b_gate], 128, (tot_qkvg + 3) / 4, 128, [u(d), u(q_dim), u(k_dim), u(v_dim), u(o_dim), u(n)])
+        if m.nax_verify >= 2 && m.k_qkvg_nax4 != 0 && n >= 2 && n <= 8 {
+          let _qkvg = kadd(m.k_qkvg_nax4, [m.b_x, ly.wq.w, ly.wq.s, ly.wq.b, ly.wk.w, ly.wk.s, ly.wk.b, ly.wv.w, ly.wv.s, ly.wv.b, ly.wo_gate.w, ly.wo_gate.s, ly.wo_gate.b, m.b_q, m.b_k, m.b_v, m.b_gate], 256 * (tot_qkvg / 32), 1, 256, [u(d), u(q_dim), u(k_dim), u(v_dim), u(o_dim), u(n)])
+        } else {
+          let _qkvg = kadd(m.k_qkvg_b, [m.b_x, ly.wq.w, ly.wq.s, ly.wq.b, ly.wk.w, ly.wk.s, ly.wk.b, ly.wv.w, ly.wv.s, ly.wv.b, ly.wo_gate.w, ly.wo_gate.s, ly.wo_gate.b, m.b_q, m.b_k, m.b_v, m.b_gate], 128, (tot_qkvg + 3) / 4, 128, [u(d), u(q_dim), u(k_dim), u(v_dim), u(o_dim), u(n)])
+        }
       } else {
         m.lin8(ly.wq, m.b_x, m.b_q, n, q_dim, d)
         m.lin8(ly.wk, m.b_x, m.b_k, n, k_dim, d)
@@ -921,6 +938,8 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) {
         } else {
           let _att = kadd(m.k_dsa_att_sp, [m.b_q, ly.k16, ly.v16, m.b_idx_sel, m.b_o], 32, n * m.n_heads, 32, [u(m.n_heads), u(m.head_dim), u(p0), u(m.idx_topk), fbits(1.0 / Float(m.head_dim).sqrt())])
         }
+      } else if m.dsa_nax && n >= 2 && n <= 8 && m.n_heads == 16 && m.n_kv == 1 && m.head_dim == 256 && p0 + n + 128 <= m.max_pos {
+        let _att = kadd(m.k_dsa_nax_v, [m.b_q, ly.k16, ly.v16, m.b_o], 128, (n + 1) / 2, 128, [u(n), u(p0), fbits(1.0 / Float(m.head_dim).sqrt())])
       } else if n <= 8 && p0 >= 256 {
         let splits = 8
         let _as = kadd(m.k_dsa_split, [m.b_q, ly.k16, ly.v16, m.b_dsa_po, m.b_dsa_ml], 32, n * m.n_heads * splits, 32, [u(m.n_heads), u(m.head_dim), u(p0), u(splits), fbits(1.0 / Float(m.head_dim).sqrt())])

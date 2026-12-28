@@ -58,6 +58,7 @@ struct M5Lm {
   name: Str
   mtp_k: Int
   suffix_max: Int = 8
+  use_qos: Bool = false
 }
 
 fn (var r: M5Run) clear_pend() {
@@ -464,6 +465,11 @@ fn load_m5lm_opts(
   if m.top_k < 10 || m.router_top_p > 0.0 {
     os.stdio.println("mistral5: adaptive MoE routing top_k=${m.top_k}, min_k=${m.min_k}, top_p=${m.router_top_p}")
   }
+  m.nax_verify = Int.parse(os.env.get("XO_M5_NAX_VERIFY") ?? "") ?? 0
+  m.dsa_nax = (os.env.get("XO_M5_DSA_NAX") ?? "0") == "1"
+  if m.nax_verify > 0 || m.dsa_nax {
+    os.stdio.println("mistral5: Metal 4 NAX verify mode=${m.nax_verify}, dsa_nax=${m.dsa_nax}")
+  }
   let saved = m5_alloc_state_copy(m)?
 
   let lora_path = if lora_flag != "" { lora_flag } else { os.env.get("XO_M5_LORA") ?? "" }
@@ -530,15 +536,19 @@ fn load_m5lm_opts(
     let te0 = os.clock.now()
     let eg_rank = Int.parse(os.env.get("XO_M5_ENGRAM_RANK") ?? "") ?? 512
     var egs: List[M5EngramAdapter] = []
-    let eg1 = init_m5_engram_adapter(os.fs, engram_dir, dir, m.hidden, eg_rank, m.b_cap, 1, 0)?
+    var eg1 = init_m5_engram_adapter(os.fs, engram_dir, dir, m.hidden, eg_rank, m.b_cap, 1, 0)?
     if engram_adapter != "" {
       load_m5_engram_weights(os.fs, eg1, engram_adapter)?
+      eg1.pack_fp16(m)
     }
     egs.push(eg1)
     if (os.fs.exists("${engram_dir}/engram-l14-r0of1.bin").ok() ?? false) && engram_adapter != "" {
-      let eg14 = init_m5_engram_adapter(os.fs, engram_dir, dir, m.hidden, eg_rank, m.b_cap, 14, 1)?
+      var eg14 = init_m5_engram_adapter(os.fs, engram_dir, dir, m.hidden, eg_rank, m.b_cap, 14, 1)?
       match load_m5_engram_weights(os.fs, eg14, engram_adapter) {
-        Ok(_) => egs.push(eg14)
+        Ok(_) => {
+          eg14.pack_fp16(m)
+          egs.push(eg14)
+        }
         Err(_) => {}
       }
     }
@@ -553,6 +563,22 @@ fn load_m5lm_opts(
   m.reset()
   let cap = m.max_pos
   let suffix_max = Int.parse(os.env.get("XO_M5_SUFFIX_MAX") ?? "") ?? M5_VSPEC
+  match os.env.get("XO_METAL_CHUNK") {
+    Some(cv) => {
+      match Int.parse(cv) {
+        Some(cn) => mg.xg_batch_chunk(cn)
+        None => {}
+      }
+    }
+    None => {}
+  }
+  if (os.env.get("XO_METAL_SPIN") ?? "0") == "1" {
+    mg.xg_batch_spin(1)
+  }
+  let use_qos = (os.env.get("XO_METAL_QOS") ?? "0") == "1"
+  if use_qos {
+    mg.xg_qos(1)
+  }
   Ok(M5Lm{
     cell: Mutex.new(M5Run{
       m: m, active_slot: -1, next_slot_id: 1, slots: {}, snap_bytes: 0,
@@ -565,6 +591,7 @@ fn load_m5lm_opts(
     name: "mistral5-nano",
     mtp_k: mtp_k,
     suffix_max: suffix_max,
+    use_qos: use_qos,
   })
 }
 
@@ -766,6 +793,7 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
     let mtp_on = !r.m.mtp.is_empty() && n.mtp_k > 0
     let df2_on = !r.m.dflash2.is_empty()
     let rem = r.m.max_pos - start
+    if n.use_qos { mg.xg_qos(1) }
 
     // 1. Tier 1: SuffixIndex n-gram match (>= 2 guesses -> toks.len() >= 3), capped/disabled by suffix_max when df2_on
     let allow_suffix = if df2_on { n.suffix_max >= 3 } else { n.suffix_max > 0 }

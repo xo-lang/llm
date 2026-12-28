@@ -62,6 +62,11 @@ struct M5EngramAdapter {
   w_down: M5EngramParam // [rank, e_dim]
   w_k: M5EngramParam    // [hidden, rank]
   w_v: M5EngramParam    // [hidden, rank] (zero-initialized -> exact identity at step 0)
+  // Pre-packed persistent FP16 weights for zero-reconversion NAX qwmmhh serving
+  w_down_h: Int = 0
+  w_k_h: Int = 0
+  w_v_h: Int = 0
+  use_fp16: Bool = false
   // Kernels
   k_dequant: Int
   k_gate_fwd: Int
@@ -390,6 +395,10 @@ fn init_m5_engram_adapter(fs: Fs, engram_dir: Str, model_dir: Str, hidden: Int, 
     w_down: w_down,
     w_k: w_k,
     w_v: w_v,
+    w_down_h: m5_alloc_b(w_down.n * 2)?,
+    w_k_h: m5_alloc_b(w_k.n * 2)?,
+    w_v_h: m5_alloc_b(w_v.n * 2)?,
+    use_fp16: false,
     k_dequant: mk_kernel(K_ENGRAM, "engram_dequant_fp8")?,
     k_gate_fwd: mk_kernel(K_ENGRAM, "engram_gate_fwd")?,
     k_gate_bwd: mk_kernel(K_ENGRAM, "engram_gate_bwd")?,
@@ -586,10 +595,31 @@ fn (ad: M5EngramAdapter) mm_bwd(m: M5, x: Int, w: Int, dy: Int, dx: Int, dw: Int
 fn (ad: M5EngramAdapter) encode_fwd(m: M5, streams: Int, t_len: Int) uses ffi {
   let n_rows = t_len * ENGRAM_COLS
   run_plain(ad.k_dequant, [ad.b_raw, ad.b_e], n_rows * ENGRAM_HEAD_DIM, [u(n_rows)])
-  ad.mm_fwd(m, ad.b_e, ad.w_down.w, ad.b_u, t_len, ad.rank, ad.e_dim)
-  ad.mm_fwd(m, ad.b_u, ad.w_k.w, ad.b_k, t_len, ad.hidden, ad.rank)
-  ad.mm_fwd(m, ad.b_u, ad.w_v.w, ad.b_v, t_len, ad.hidden, ad.rank)
+  if ad.use_fp16 && ad.w_down_h != 0 {
+    let none: List[UInt32] = []
+    run_plain(m.k_f2h4, [ad.b_e, ad.b_xh], (t_len * ad.e_dim) / 4, none)
+    let _md = kadd(m.k_mmhh, [ad.b_xh, ad.w_down_h, ad.b_u], 128 * ((ad.rank + 63) / 64), (t_len + 31) / 32, 128, [u(t_len), u(ad.rank), u(ad.e_dim), u(0), u(0), u(0)])
+    run_plain(m.k_f2h4, [ad.b_u, ad.b_xh], (t_len * ad.rank) / 4, none)
+    let _mk = kadd(m.k_mmhh, [ad.b_xh, ad.w_k_h, ad.b_k], 128 * ((ad.hidden + 63) / 64), (t_len + 31) / 32, 128, [u(t_len), u(ad.hidden), u(ad.rank), u(0), u(0), u(0)])
+    let _mv = kadd(m.k_mmhh, [ad.b_xh, ad.w_v_h, ad.b_v], 128 * ((ad.hidden + 63) / 64), (t_len + 31) / 32, 128, [u(t_len), u(ad.hidden), u(ad.rank), u(0), u(0), u(0)])
+  } else {
+    ad.mm_fwd(m, ad.b_e, ad.w_down.w, ad.b_u, t_len, ad.rank, ad.e_dim)
+    ad.mm_fwd(m, ad.b_u, ad.w_k.w, ad.b_k, t_len, ad.hidden, ad.rank)
+    ad.mm_fwd(m, ad.b_u, ad.w_v.w, ad.b_v, t_len, ad.hidden, ad.rank)
+  }
   let _g = kadd(ad.k_gate_fwd, [streams, ad.b_k, ad.b_v, ad.b_h_save, ad.b_stats], 128, t_len, 128, [u(t_len), u(m.n_streams), u(ad.hidden), fbits(m.eps)])
+}
+
+fn (var ad: M5EngramAdapter) pack_fp16(m: M5) uses ffi {
+  if ad.w_down_h == 0 { return }
+  let none: List[UInt32] = []
+  mg.xg_begin()
+  run_plain(m.k_f2h4, [ad.w_down.w, ad.w_down_h], ad.w_down.n / 4, none)
+  run_plain(m.k_f2h4, [ad.w_k.w, ad.w_k_h], ad.w_k.n / 4, none)
+  run_plain(m.k_f2h4, [ad.w_v.w, ad.w_v_h], ad.w_v.n / 4, none)
+  if mg.xg_commit() >= 0 {
+    ad.use_fp16 = true
+  }
 }
 
 // Backward: accumulate exact gradients into w_v.g, w_k.g, w_down.g from upstream `d_streams`.
