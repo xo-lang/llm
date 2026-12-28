@@ -245,3 +245,84 @@ test "xometal alias offsets, async prof resolution, grid validation, and fread c
   mg.xg_free(big)
   mg.xg_free(src)
 }
+
+test "xg_tmpl: recorded command template replay, dynamic param/tag/grid patching, aliases, and conc=7" {
+  let src = touch_src()
+  let touch0 = mk_kernel(src, "touch0") ?? e => fault(e)
+  let inc = mk_kernel(src, "inc") ?? e => fault(e)
+  let a = mg.xg_alloc(256 * 4)
+  let b = mg.xg_alloc(256 * 4)
+  let c = mg.xg_alloc(256 * 4)
+  let al = mg.xg_alias()
+  expect(a != 0 && b != 0 && c != 0 && al != 0) == true
+  mg.xg_point(al, b)
+  mg.xg_zero(a)
+  mg.xg_zero(b)
+  mg.xg_zero(c)
+
+  // Record a 3-step template under conc=7:
+  //   step 0: touch0(a, p0=10)       -> a[g] = 10 + g
+  //   step 1: inc(al, a)             -> al[g] = a[g] + 1 = 11 + g (barrier needed: RAW on a)
+  //   step 2: touch0(c, p0=10)       -> c[g] = 10 + g (independent of step 1: no barrier)
+  mg.xg_batch_chunk(0)
+  mg.xg_conc_set(7)
+  mg.xg_tmpl_begin()
+  let p_init: List[UInt32] = [UInt32(10)]
+  let none: List[UInt32] = []
+  expect(mg.xg_add(touch0, view_of([a]), 64, 1, 0, view_of(p_init))) == 0
+  expect(mg.xg_add(inc, view_of([al, a]), 64, 1, 0, view_of(none))) == 0
+  expect(mg.xg_add(touch0, view_of([c]), 64, 1, 0, view_of(p_init))) == 0
+  let tmpl = mg.xg_tmpl_end()
+  expect(tmpl > 0) == true
+  expect(mg.xg_tmpl_len(tmpl)) == 3
+
+  // Bind tag 1 to word 0 of steps 0 and 2 (dynamic p0)
+  expect(mg.xg_tmpl_bind_param(tmpl, 0, 0, 1)) == 0
+  expect(mg.xg_tmpl_bind_param(tmpl, 2, 0, 1)) == 0
+
+  // Replay 1: initial p0=10, al -> b
+  let b0 = mg.xg_auto_barriers()
+  mg.xg_begin()
+  expect(mg.xg_tmpl_replay(tmpl)) == 0
+  expect(mg.xg_commit() >= 0) == true
+  // Only 1 barrier (between step 0 and step 1); step 2 is independent
+  expect(mg.xg_auto_barriers() - b0) == 1
+  expect(Int(mg.xg_read_at(a, 0, 4).view[Float32]()[0])) == 10
+  expect(Int(mg.xg_read_at(b, 0, 4).view[Float32]()[0])) == 11
+  expect(Int(mg.xg_read_at(b, 4 * 5, 4).view[Float32]()[0])) == 16
+  expect(Int(mg.xg_read_at(c, 0, 4).view[Float32]()[0])) == 10
+
+  // Replay 2: patch tag 1 -> 100, patch grid of step 2 -> 128, re-point alias al -> c? No, new buffer d!
+  let d = mg.xg_alloc(256 * 4)
+  expect(d != 0) == true
+  mg.xg_zero(d)
+  mg.xg_point(al, d)
+  expect(mg.xg_tmpl_set_tag(tmpl, 1, 100)) == 0
+  expect(mg.xg_tmpl_patch_grid(tmpl, 2, 128, 1)) == 0
+  mg.xg_begin()
+  expect(mg.xg_tmpl_replay(tmpl)) == 0
+  expect(mg.xg_commit() >= 0) == true
+  expect(Int(mg.xg_read_at(a, 0, 4).view[Float32]()[0])) == 100
+  expect(Int(mg.xg_read_at(d, 0, 4).view[Float32]()[0])) == 101
+  expect(Int(mg.xg_read_at(c, 4 * 100, 4).view[Float32]()[0])) == 200
+
+  // Direct single-step patch
+  expect(mg.xg_tmpl_patch_u32(tmpl, 0, 0, 42)) == 0
+  mg.xg_begin()
+  expect(mg.xg_tmpl_replay(tmpl)) == 0
+  expect(mg.xg_commit() >= 0) == true
+  expect(Int(mg.xg_read_at(a, 0, 4).view[Float32]()[0])) == 42
+  expect(Int(mg.xg_read_at(d, 0, 4).view[Float32]()[0])) == 43
+  expect(Int(mg.xg_read_at(c, 0, 4).view[Float32]()[0])) == 100
+
+  // Replay outside a batch fails cleanly
+  expect(mg.xg_tmpl_replay(tmpl) < 0) == true
+  mg.xg_tmpl_free(tmpl)
+  mg.xg_conc_set(0)
+  mg.xg_batch_chunk(32)
+  mg.xg_free(al)
+  mg.xg_free(a)
+  mg.xg_free(b)
+  mg.xg_free(c)
+  mg.xg_free(d)
+}

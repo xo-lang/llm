@@ -784,8 +784,17 @@ static void prof_resolve_range(uint64_t from, uint64_t to) {
   }
 }
 
+static void prof_resolve_range(uint64_t from, uint64_t to);
+static int64_t tmpl_record_add(int64_t kernel, const int64_t *bufs, int64_t buf_count,
+                               int64_t gx, int64_t gy, int64_t group_width,
+                               const uint32_t *params, int64_t count);
+static int tmpl_recording(void);
+
 int64_t xg_add(int64_t kernel, const int64_t *bufs, int64_t buf_count,
                int64_t gx, int64_t gy, int64_t group_width, const uint32_t *params, int64_t count) {
+  if (tmpl_recording()) {
+    return tmpl_record_add(kernel, bufs, buf_count, gx, gy, group_width, params, count);
+  }
   @autoreleasepool {
   if (!batch_enc) { fail(@"xg_add outside a batch"); return -1; }
   if (gx <= 0 || gy <= 0) { fail(@"invalid grid dimensions"); batch_bad = 1; return -1; }
@@ -1677,4 +1686,378 @@ void xg_swap_remove(const char *path) {
   if (path && *path) {
     unlink(path);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Recorded command template (task #2618): pre-bound dispatch table replay
+
+typedef struct {
+  int64_t kernel;
+  __unsafe_unretained id<MTLComputePipelineState> pipe;
+  int64_t bufs[30];
+  __unsafe_unretained id<MTLBuffer> mbufs[30];
+  NSUInteger moffs[30];
+  uint8_t is_alias[30];
+  int buf_count;
+  uint8_t has_alias;
+  int64_t gx, gy, group_width, group_rows;
+  NSUInteger tg_w, tg_h;
+  uint32_t params[32];
+  int param_count;
+  uint8_t conc7_barrier;
+  uint8_t conc1_free;
+} xg_tmpl_step;
+
+typedef struct {
+  int64_t step;
+  int32_t word_idx;
+  int64_t tag;
+} xg_tmpl_binding;
+
+typedef struct {
+  xg_tmpl_step *steps;
+  int64_t len, cap;
+  xg_tmpl_binding *binds;
+  int64_t bind_len, bind_cap;
+  int conc_recorded;
+  int has_any_alias;
+  int64_t chunk_recorded;
+  void *retained; // CF-retained NSMutableArray holding pipes & static buffers
+} xg_tmpl;
+
+#define TMPL_MAX 256
+static xg_tmpl *tmpl_table[TMPL_MAX];
+static xg_tmpl *tmpl_rec;
+static int64_t tmpl_rec_runs;
+static int tmpl_rec_bad;
+
+static int tmpl_recording(void) { return tmpl_rec != NULL; }
+
+static xg_tmpl *tmpl_get(int64_t h) {
+  if (h < 1 || h >= TMPL_MAX) return NULL;
+  return tmpl_table[h];
+}
+
+static void tmpl_compute_tg(xg_tmpl_step *s) {
+  id<MTLComputePipelineState> p = s->pipe;
+  NSUInteger w = p.threadExecutionWidth;
+  NSUInteger h = p.maxTotalThreadsPerThreadgroup / w;
+  if (s->gy == 1) { w = p.maxTotalThreadsPerThreadgroup; h = 1; }
+  if (s->group_width > 0) { w = (NSUInteger)s->group_width; h = (NSUInteger)s->group_rows; }
+  if (w > (NSUInteger)s->gx) w = (NSUInteger)s->gx;
+  if (h > (NSUInteger)s->gy) h = (NSUInteger)s->gy;
+  s->tg_w = w;
+  s->tg_h = h;
+}
+
+static void tmpl_destroy(xg_tmpl *t) {
+  if (!t) return;
+  if (t->retained) {
+    CFRelease(t->retained);
+    t->retained = NULL;
+  }
+  free(t->steps);
+  free(t->binds);
+  free(t);
+}
+
+void xg_tmpl_begin(void) {
+  @autoreleasepool {
+    if (!ready()) return;
+    if (tmpl_rec) {
+      tmpl_destroy(tmpl_rec);
+      tmpl_rec = NULL;
+    }
+    xg_tmpl *t = (xg_tmpl *)calloc(1, sizeof(xg_tmpl));
+    if (!t) { fail(@"xg_tmpl_begin: out of memory"); return; }
+    NSMutableArray *ret = [NSMutableArray array];
+    t->retained = (__bridge_retained void *)ret;
+    t->conc_recorded = (int)xg_conc();
+    t->chunk_recorded = batch_chunk;
+    tmpl_rec = t;
+    tmpl_rec_runs = 0;
+    tmpl_rec_bad = 0;
+    auto_nw = 0;
+    auto_nr = 0;
+    free_next = 0;
+    hint_n = 0;
+  }
+}
+
+static int64_t tmpl_record_add(int64_t kernel, const int64_t *bufs, int64_t buf_count,
+                               int64_t gx, int64_t gy, int64_t group_width,
+                               const uint32_t *params, int64_t count) {
+  @autoreleasepool {
+    xg_tmpl *t = tmpl_rec;
+    if (!t) { fail(@"xg_add: no open template"); return -1; }
+    if (gx <= 0 || gy <= 0) { fail(@"invalid grid dimensions"); tmpl_rec_bad = 1; return -1; }
+    id<MTLComputePipelineState> p = get(kernel);
+    if (!p || buf_count < 0 || buf_count > 29 || count < 0 || count > 32) {
+      fail(@"no such kernel, or invalid buffer/param count");
+      tmpl_rec_bad = 1;
+      return -1;
+    }
+    if (t->len == t->cap) {
+      int64_t ncap = t->cap ? t->cap * 2 : 128;
+      xg_tmpl_step *ns = (xg_tmpl_step *)realloc(t->steps, (size_t)ncap * sizeof(xg_tmpl_step));
+      if (!ns) { fail(@"xg_tmpl: out of memory"); tmpl_rec_bad = 1; return -1; }
+      t->steps = ns;
+      t->cap = ncap;
+    }
+    xg_tmpl_step *s = &t->steps[t->len];
+    memset(s, 0, sizeof(*s));
+    s->kernel = kernel;
+    s->pipe = p;
+    NSMutableArray *ret = (__bridge NSMutableArray *)t->retained;
+    [ret addObject:p];
+    s->gx = gx;
+    s->gy = gy;
+    s->group_width = group_width;
+    s->group_rows = group_rows;
+    tmpl_compute_tg(s);
+    s->buf_count = (int)buf_count;
+    s->param_count = (int)count;
+    if (count > 0 && params) memcpy(s->params, params, (size_t)count * sizeof(uint32_t));
+
+    uint64_t kacc = ~0ull;
+    auto_use run_u[30];
+    int run_n = 0;
+    if (t->conc_recorded == 7) {
+      NSNumber *ka = kaccess[@(kernel)];
+      kacc = ka ? ka.unsignedLongLongValue : ~0ull;
+    }
+    [lock lock];
+    for (int64_t i = 0; i < buf_count; i++) {
+      int64_t a = bufs[i];
+      s->bufs[i] = a;
+      if (a <= 0) {
+        s->mbufs[i] = nil;
+        s->moffs[i] = 0;
+        s->is_alias[i] = 0;
+        continue;
+      }
+      BOOL is_al = (aliases[@(a)] != nil);
+      s->is_alias[i] = is_al ? 1 : 0;
+      if (is_al) {
+        s->has_alias = 1;
+        t->has_any_alias = 1;
+      }
+      int64_t h = target(a);
+      id<MTLBuffer> b = objs[@(h)];
+      if (!b && !is_al) {
+        [lock unlock];
+        fail(@"no such buffer");
+        tmpl_rec_bad = 1;
+        return -1;
+      }
+      if (b) {
+        if (!is_al) [ret addObject:b];
+        s->mbufs[i] = b;
+        s->moffs[i] = offs[@(h)].unsignedIntegerValue + alias_at[@(a)].unsignedIntegerValue;
+        if (t->conc_recorded == 7 && i < 30 && (((kacc >> 32) >> i) & 1)) {
+          if (run_n < 30) {
+            run_u[run_n].b = (uintptr_t)(__bridge void *)b;
+            run_u[run_n].w = (kacc >> i) & 1;
+            run_u[run_n].idx = (int)i;
+            run_u[run_n].lo = 0;
+            run_u[run_n].hi = NSUIntegerMax;
+            if (i < hint_n && hint_lo[i] >= 0 && hint_hi[i] > hint_lo[i]) {
+              run_u[run_n].lo = s->moffs[i] + (NSUInteger)hint_lo[i];
+              run_u[run_n].hi = s->moffs[i] + (NSUInteger)hint_hi[i];
+            }
+            run_n++;
+          }
+        }
+      }
+    }
+    [lock unlock];
+
+    if (t->conc_recorded == 7) {
+      s->conc7_barrier = auto_judge(run_u, run_n, kernel) ? 1 : 0;
+    }
+    s->conc1_free = free_next ? 1 : 0;
+    free_next = 0;
+    hint_n = 0;
+    t->len++;
+    tmpl_rec_runs++;
+    if (t->chunk_recorded > 0 && (tmpl_rec_runs % t->chunk_recorded == 0 || tmpl_rec_runs == 4)) {
+      auto_nw = 0;
+      auto_nr = 0;
+    }
+    return 0;
+  }
+}
+
+int64_t xg_tmpl_end(void) {
+  @autoreleasepool {
+    xg_tmpl *t = tmpl_rec;
+    tmpl_rec = NULL;
+    auto_nw = 0;
+    auto_nr = 0;
+    if (!t) { fail(@"xg_tmpl_end outside xg_tmpl_begin"); return 0; }
+    if (tmpl_rec_bad) { tmpl_destroy(t); return 0; }
+    for (int64_t h = 1; h < TMPL_MAX; h++) {
+      if (!tmpl_table[h]) {
+        tmpl_table[h] = t;
+        return h;
+      }
+    }
+    tmpl_destroy(t);
+    fail(@"xg_tmpl_end: too many live templates");
+    return 0;
+  }
+}
+
+int64_t xg_tmpl_len(int64_t tmpl) {
+  xg_tmpl *t = tmpl_get(tmpl);
+  return t ? t->len : 0;
+}
+
+int64_t xg_tmpl_bind_param(int64_t tmpl, int64_t step, int64_t word_idx, int64_t tag) {
+  xg_tmpl *t = tmpl_get(tmpl);
+  if (!t || step < 0 || step >= t->len || word_idx < 0 || word_idx >= 32) {
+    fail(@"xg_tmpl_bind_param: invalid template, step, or word index");
+    return -1;
+  }
+  if (t->bind_len == t->bind_cap) {
+    int64_t ncap = t->bind_cap ? t->bind_cap * 2 : 64;
+    xg_tmpl_binding *nb = (xg_tmpl_binding *)realloc(t->binds, (size_t)ncap * sizeof(xg_tmpl_binding));
+    if (!nb) { fail(@"xg_tmpl_bind_param: out of memory"); return -1; }
+    t->binds = nb;
+    t->bind_cap = ncap;
+  }
+  t->binds[t->bind_len++] = (xg_tmpl_binding){step, (int32_t)word_idx, tag};
+  if (word_idx >= t->steps[step].param_count) t->steps[step].param_count = (int)word_idx + 1;
+  return 0;
+}
+
+int64_t xg_tmpl_set_tag(int64_t tmpl, int64_t tag, int64_t val) {
+  xg_tmpl *t = tmpl_get(tmpl);
+  if (!t) { fail(@"xg_tmpl_set_tag: invalid template"); return -1; }
+  uint32_t v = (uint32_t)val;
+  int64_t n = t->bind_len;
+  xg_tmpl_binding *bs = t->binds;
+  xg_tmpl_step *ss = t->steps;
+  for (int64_t i = 0; i < n; i++) {
+    if (bs[i].tag == tag) ss[bs[i].step].params[bs[i].word_idx] = v;
+  }
+  return 0;
+}
+
+int64_t xg_tmpl_patch_u32(int64_t tmpl, int64_t step, int64_t word_idx, int64_t val) {
+  xg_tmpl *t = tmpl_get(tmpl);
+  if (!t || step < 0 || step >= t->len || word_idx < 0 || word_idx >= 32) {
+    fail(@"xg_tmpl_patch_u32: invalid template, step, or word index");
+    return -1;
+  }
+  t->steps[step].params[word_idx] = (uint32_t)val;
+  if (word_idx >= t->steps[step].param_count) t->steps[step].param_count = (int)word_idx + 1;
+  return 0;
+}
+
+int64_t xg_tmpl_patch_grid(int64_t tmpl, int64_t step, int64_t gx, int64_t gy) {
+  xg_tmpl *t = tmpl_get(tmpl);
+  if (!t || step < 0 || step >= t->len || gx <= 0 || gy <= 0) {
+    fail(@"xg_tmpl_patch_grid: invalid template, step, or grid");
+    return -1;
+  }
+  xg_tmpl_step *s = &t->steps[step];
+  s->gx = gx;
+  s->gy = gy;
+  tmpl_compute_tg(s);
+  return 0;
+}
+
+int64_t xg_tmpl_replay(int64_t tmpl) {
+  @autoreleasepool {
+    if (!batch_enc) { fail(@"xg_tmpl_replay outside a batch"); return -1; }
+    xg_tmpl *t = tmpl_get(tmpl);
+    if (!t) { fail(@"xg_tmpl_replay: invalid template"); batch_bad = 1; return -1; }
+    int64_t len = t->len;
+    xg_tmpl_step *steps = t->steps;
+
+    // Refresh any alias bindings once under a single lock acquisition.
+    if (t->has_any_alias) {
+      [lock lock];
+      for (int64_t i = 0; i < len; i++) {
+        xg_tmpl_step *s = &steps[i];
+        if (!s->has_alias) continue;
+        for (int j = 0; j < s->buf_count; j++) {
+          if (!s->is_alias[j]) continue;
+          int64_t a = s->bufs[j];
+          rc_room(a);
+          if (!rc_ok[a]) {
+            int64_t h = target(a);
+            id<MTLBuffer> b = objs[@(h)];
+            if (!b) { [lock unlock]; fail(@"xg_tmpl_replay: unbound alias"); batch_bad = 1; return -1; }
+            rc_buf[a] = b;
+            rc_off[a] = offs[@(h)].unsignedIntegerValue + alias_at[@(a)].unsignedIntegerValue;
+            rc_ok[a] = 1;
+          }
+          s->mbufs[j] = rc_buf[a];
+          s->moffs[j] = rc_off[a];
+        }
+      }
+      [lock unlock];
+    }
+
+    int use_conc7_precomp = (conc_on == 7 && t->conc_recorded == 7 && t->chunk_recorded == batch_chunk && batch_runs == 0);
+    __unsafe_unretained id<MTLComputePipelineState> prev_pipe = nil;
+
+    for (int64_t i = 0; i < len; i++) {
+      xg_tmpl_step *s = &steps[i];
+      if (prof_on) {
+        uint64_t pslot = prof_head % PROF_MAX;
+        if ((prof_head - prof_tail) < PROF_MAX && prof_buf((NSUInteger)(pslot / PROF_PER))) {
+          [batch_enc endEncoding];
+          MTLComputePassDescriptor *pd = [MTLComputePassDescriptor computePassDescriptor];
+          pd.sampleBufferAttachments[0].sampleBuffer = prof_sb[pslot / PROF_PER];
+          pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * (pslot % PROF_PER);
+          pd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * (pslot % PROF_PER) + 1;
+          batch_enc = [batch_cb computeCommandEncoderWithDescriptor:pd];
+          prev_pipe = nil;
+          prof_k[pslot] = s->kernel;
+          prof_head++;
+        }
+      }
+      if (s->pipe != prev_pipe) {
+        [batch_enc setComputePipelineState:s->pipe];
+        prev_pipe = s->pipe;
+      }
+      if (s->buf_count > 0) {
+        [batch_enc setBuffers:s->mbufs offsets:s->moffs withRange:NSMakeRange(0, (NSUInteger)s->buf_count)];
+      }
+      if (s->param_count > 0) {
+        [batch_enc setBytes:s->params length:(NSUInteger)s->param_count * sizeof(uint32_t) atIndex:30];
+      }
+      if (conc_on == 7) {
+        if (use_conc7_precomp ? s->conc7_barrier : 1) {
+          [batch_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+          auto_barriers++;
+        }
+        if (auto_runs++ == 0) atexit(auto_report);
+      } else if (conc_on > 0 && !s->conc1_free) {
+        [batch_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      }
+      [batch_enc dispatchThreads:MTLSizeMake((NSUInteger)s->gx, (NSUInteger)s->gy, 1)
+           threadsPerThreadgroup:MTLSizeMake(s->tg_w, s->tg_h, 1)];
+      batch_runs++;
+      if (batch_chunk > 0 && (batch_runs % batch_chunk == 0 || batch_runs == 4)) {
+        [batch_enc endEncoding];
+        [batch_cb commit];
+        [batch_sent addObject:batch_cb];
+        batch_cb = [queue commandBuffer];
+        batch_enc = new_enc(batch_cb);
+        prev_pipe = nil;
+      }
+    }
+    return 0;
+  }
+}
+
+void xg_tmpl_free(int64_t tmpl) {
+  if (tmpl < 1 || tmpl >= TMPL_MAX) return;
+  xg_tmpl *t = tmpl_table[tmpl];
+  tmpl_table[tmpl] = NULL;
+  tmpl_destroy(t);
 }

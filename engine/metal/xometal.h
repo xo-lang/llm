@@ -184,4 +184,21 @@ int64_t xg_swap_size(const char *path);
 int64_t xg_swap_read(const char *path, int64_t buffer, int64_t n);
 void xg_swap_remove(const char *path);
 
+// Recorded command template (task #2618): binds static pipelines, weight
+// buffers, threadgroup shapes, and XO_METAL_CONC=7 barriers once, then
+// replays into an open xg_begin() batch with minimal CPU overhead by
+// patching only dynamic parameter words (e.g. n_tok, p0) or grid sizes.
+//
+// Between xg_tmpl_begin() and xg_tmpl_end(), xg_add / xg_ranges /
+// xg_free_next record into the template rather than encoding a batch.
+void xg_tmpl_begin(void);
+int64_t xg_tmpl_end(void);
+int64_t xg_tmpl_len(int64_t tmpl);
+int64_t xg_tmpl_bind_param(int64_t tmpl, int64_t step, int64_t word_idx, int64_t tag);
+int64_t xg_tmpl_set_tag(int64_t tmpl, int64_t tag, int64_t val);
+int64_t xg_tmpl_patch_u32(int64_t tmpl, int64_t step, int64_t word_idx, int64_t val);
+int64_t xg_tmpl_patch_grid(int64_t tmpl, int64_t step, int64_t gx, int64_t gy);
+int64_t xg_tmpl_replay(int64_t tmpl);
+void xg_tmpl_free(int64_t tmpl);
+
 #endif
