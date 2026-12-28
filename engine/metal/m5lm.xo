@@ -44,6 +44,8 @@ struct M5Run {
   held: List[Int]
   mark: Int
   saved: M5StateCopy
+  turn_mark: Int = -1
+  turn_saved: M5StateCopy = M5StateCopy{slab: 0, q_st: [], k_st: [], v_st: [], ssm: []}
   pend_pos: Int
   pend_in: List[Int]
   pend_out: List[Int]
@@ -451,16 +453,11 @@ fn load_m5lm_opts(
 ) -> M5Lm ! Str {
   let env_ctx = Int.parse(os.env.get("XO_M5_CTX") ?? "") ?? (Int.parse(os.env.get("XO_M5_POS") ?? "") ?? 65536)
   let mp = if ctx_flag > 0 { ctx_flag } else { env_ctx }
-  var m = load_m5(os.fs, dir, if mp < 64 { 64 } else { mp })?
-  match os.env.get("XO_M5_DSA_TOPK") {
-    Some(sv) => {
-      match Int.parse(sv) {
-        Some(tk) => { m.idx_topk = tk }
-        None => {}
-      }
-    }
-    None => {}
+  let idx_topk_ov = match os.env.get("XO_M5_DSA_TOPK") {
+    Some(sv) => Int.parse(sv) ?? -1
+    None => -1
   }
+  var m = load_m5(os.fs, dir, if mp < 64 { 64 } else { mp }, idx_topk_ov)?
   match os.env.get("XO_M5_TOPK") {
     Some(sv) => {
       match Int.parse(sv) {
@@ -523,7 +520,7 @@ fn load_m5lm_opts(
   let spine_q4 = os.env.get("XO_M5_SPINE_Q4") ?? ""
   if spine_q4 != "" {
     let tq0 = os.clock.now()
-    let (m2, nq4) = m5_load_spine_q4(os.fs, m, spine_q4)?
+    let (m2, nq4) = m5_load_spine_q4(os.fs, m, spine_q4, lora_path)?
     m = m2
     os.stdio.println("mistral5: loaded ${nq4} Q4 spine tensors from ${spine_q4} in ${os.clock.since(tq0).millis()}ms")
   }
@@ -584,14 +581,14 @@ fn load_m5lm_opts(
     let te0 = os.clock.now()
     let eg_rank = Int.parse(os.env.get("XO_M5_ENGRAM_RANK") ?? "") ?? 512
     var egs: List[M5EngramAdapter] = []
-    var eg1 = init_m5_engram_adapter(os.fs, engram_dir, dir, m.hidden, eg_rank, m.b_cap, 1, 0)?
+    var eg1 = init_m5_engram_adapter(os.fs, engram_dir, dir, m.hidden, eg_rank, m.b_cap, 1, 0, false)?
     if engram_adapter != "" {
       load_m5_engram_weights(os.fs, eg1, engram_adapter)?
       eg1.pack_fp16(m)
     }
     egs.push(eg1)
     if (os.fs.exists("${engram_dir}/engram-l14-r0of1.bin").ok() ?? false) && engram_adapter != "" {
-      var eg14 = init_m5_engram_adapter(os.fs, engram_dir, dir, m.hidden, eg_rank, m.b_cap, 14, 1)?
+      var eg14 = init_m5_engram_adapter(os.fs, engram_dir, dir, m.hidden, eg_rank, m.b_cap, 14, 1, false, [eg1.lookup])?
       match load_m5_engram_weights(os.fs, eg14, engram_adapter) {
         Ok(_) => {
           eg14.pack_fp16(m)
@@ -627,10 +624,12 @@ fn load_m5lm_opts(
   if use_qos {
     mg.xg_qos(1)
   }
+  let turn_saved = m5_alloc_state_copy(m)?
   Ok(M5Lm{
     cell: Mutex.new(M5Run{
       m: m, active_slot: -1, next_slot_id: 1, slots: {}, snap_bytes: 0,
       held: [], mark: -1, saved: saved,
+      turn_mark: -1, turn_saved: turn_saved,
       pend_pos: -1, pend_in: [], pend_out: [],
       pend_snap: 0, pend_feed_toks: [], pend_feed_pos: 0,
     }),
@@ -651,8 +650,10 @@ fn (var r: M5Run) maybe_mark_gen(pos: Int) {
   }
 }
 
-// Plan a rollback to `want_len`: restores `r.saved` if `r.mark` covers it, else
-// resets the model to 0. Returns `(ok, from_pos, replay_tokens)`.
+// Plan a rollback to `want_len`: picks the highest valid checkpoint <= want_len
+// between the rolling generation mark (`r.mark`/`r.saved`) and the pinned
+// turn-boundary mark (`r.turn_mark`/`r.turn_saved`), else resets to 0.
+// Returns `(ok, from_pos, replay_tokens)`.
 fn (var r: M5Run) reconcile_plan(want_len: Int) -> (Bool, Int, Int) {
   if want_len < 0 || want_len > r.held.len() { return (false, -1, 0) }
   r.clear_pend()
@@ -660,12 +661,19 @@ fn (var r: M5Run) reconcile_plan(want_len: Int) -> (Bool, Int, Int) {
   r.pend_snap = 0
   r.pend_feed_toks = []
   var from = 0
-  if r.mark >= 0 && r.mark <= want_len {
+  let use_gen = r.mark >= 0 && r.mark <= want_len
+  let use_turn = r.turn_mark >= 0 && r.turn_mark <= want_len && (r.turn_saved.slab != 0 || !r.turn_saved.ssm.is_empty())
+  if use_gen && (!use_turn || r.mark >= r.turn_mark) {
     m5_copy_states(r.m, r.saved, false)
     from = r.mark
+  } else if use_turn {
+    m5_copy_states(r.m, r.turn_saved, false)
+    from = r.turn_mark
+    r.mark = -1
   } else {
     r.m.reset()
     r.mark = -1
+    if r.turn_mark > want_len { r.turn_mark = -1 }
   }
   (true, from, want_len - from)
 }
@@ -674,10 +682,14 @@ fn (var r: M5Run) reconcile(want_len: Int) -> Bool {
   let (ok, from, replay) = r.reconcile_plan(want_len)
   if !ok { return false }
   if want_len == r.held.len() { return true }
-  // Clear any stale pending DFlash-2 taps before rollback replay!
+  // Clear stale pending DFlash-2 taps and rewind min_pos safely if stranded ahead of want_len!
   if !r.m.dflash2.is_empty() {
     var df = r.m.dflash2[0]
     df.pend_ingest_n = 0
+    if want_len < df.min_pos || replay > 0 {
+      df.reset()
+      df.min_pos = want_len
+    }
     r.m.dflash2[0] = df
   }
   let keep = r.held[0..want_len]
@@ -1117,8 +1129,13 @@ fn (n: M5Lm) mark(cache: Cache) {
   let sid = cache.keys[0]
   n.cell.with(fn(var r) {
     if r.active_slot == sid && cache.len == r.held.len() {
-      m5_copy_states(r.m, r.saved, true)
-      r.mark = cache.len
+      if r.turn_saved.slab != 0 || !r.turn_saved.ssm.is_empty() {
+        m5_copy_states(r.m, r.turn_saved, true)
+        r.turn_mark = cache.len
+      } else {
+        m5_copy_states(r.m, r.saved, true)
+        r.mark = cache.len
+      }
     }
   })
 }

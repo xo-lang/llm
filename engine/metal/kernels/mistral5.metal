@@ -2985,8 +2985,10 @@ kernel void m5_gdp_conv3_snap(device const float *xq [[buffer(0)]], device const
     float xt = x[ulong(t) * C + c];
     out[ulong(t) * C + c] = m5_silu(s0 * w0 + s1 * w1 + s2 * w2 + xt * w3);
     s0 = s1; s1 = s2; s2 = xt;
-    device float *sn = vsnap + ulong(t) * slot_stride + base_off;
-    sn[c] = s0; sn[C + c] = s1; sn[2u * C + c] = s2;
+    if (t + 1u < T) {
+      device float *sn = vsnap + ulong(t) * slot_stride + base_off;
+      sn[c] = s0; sn[C + c] = s1; sn[2u * C + c] = s2;
+    }
   }
   st[c] = s0; st[C + c] = s1; st[2u * C + c] = s2;
 }
@@ -3041,8 +3043,10 @@ kernel void m5_gdp_ssm_snap(device const float *q_c [[buffer(0)]], device const 
     float ot = simd_sum(dot(sv, qu)) * q_scale;
     if (li == 0u) out[(ulong(t) * H + h) * vd + v] = ot;
 
-    device float *snp = snap + ulong(t) * stride + ulong(snap_off) + elem_off;
-    snp[0] = sv.x; snp[1] = sv.y; snp[2] = sv.z; snp[3] = sv.w;
+    if (t + 1u < T) {
+      device float *snp = snap + ulong(t) * stride + ulong(snap_off) + elem_off;
+      snp[0] = sv.x; snp[1] = sv.y; snp[2] = sv.z; snp[3] = sv.w;
+    }
   }
 
   sp[0] = sv.x; sp[1] = sv.y; sp[2] = sv.z; sp[3] = sv.w;
@@ -3309,13 +3313,16 @@ kernel void m5_dsa_idx_score(device const float *iq [[buffer(0)]], device const 
 // p: p0, q0, topk, stride
 kernel void m5_dsa_idx_topk(device const ushort *scores [[buffer(0)]], device uint *sel [[buffer(1)]],
                             constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
-                            uint tid [[thread_index_in_threadgroup]]) {
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint li [[thread_index_in_simdgroup]]) {
   threadgroup atomic_uint hist[256];
   threadgroup uint tg_thresh16;
   threadgroup uint tg_above_hi;
   threadgroup uint tg_thresh_hi;
-  threadgroup atomic_uint tg_strict;
-  threadgroup atomic_uint tg_eq;
+  threadgroup uint tg_above_all;
+  threadgroup uint sh_gt[8];
+  threadgroup uint sh_eq[8];
 
   uint p0 = p[0], q0 = p[1], topk = p[2], stride = p[3];
   uint q = gt.y;
@@ -3379,22 +3386,52 @@ kernel void m5_dsa_idx_topk(device const ushort *scores [[buffer(0)]], device ui
       cum += c;
     }
     tg_thresh16 = (thi << 8) | tlo;
-    atomic_store_explicit(&tg_strict, 0u, memory_order_relaxed);
-    atomic_store_explicit(&tg_eq, cum, memory_order_relaxed);
+    tg_above_all = cum;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Pass 3: scatter top-K indices into out[0..topk-1]
+  // Pass 3: deterministic ascending scatter over 256-key tiles (zero atomics, lowest-index tie-break!)
   uint th16 = tg_thresh16;
-  for (uint j = tid; j < lim; j += 256u) {
-    uint v = uint(sc[j]);
-    if (v > th16) {
-      uint pos = atomic_fetch_add_explicit(&tg_strict, 1u, memory_order_relaxed);
+  uint strict_base = 0u;
+  uint eq_base = tg_above_all;
+  for (uint base = 0u; base < lim; base += 256u) {
+    uint j = base + tid;
+    uint is_gt = 0u, is_eq = 0u;
+    if (j < lim) {
+      uint v = uint(sc[j]);
+      if (v > th16) is_gt = 1u;
+      else if (v == th16) is_eq = 1u;
+    }
+    uint gt_pre = simd_prefix_exclusive_sum(is_gt);
+    uint eq_pre = simd_prefix_exclusive_sum(is_eq);
+    uint gt_sg = simd_sum(is_gt);
+    uint eq_sg = simd_sum(is_eq);
+    if (li == 0u) {
+      sh_gt[sg] = gt_sg;
+      sh_eq[sg] = eq_sg;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint off_gt = 0u, off_eq = 0u;
+    for (uint s = 0u; s < sg; s++) {
+      off_gt += sh_gt[s];
+      off_eq += sh_eq[s];
+    }
+    uint tot_gt = off_gt + gt_sg;
+    uint tot_eq = off_eq + eq_sg;
+    for (uint s = sg + 1u; s < 8u; s++) {
+      tot_gt += sh_gt[s];
+      tot_eq += sh_eq[s];
+    }
+    if (is_gt != 0u) {
+      uint pos = strict_base + off_gt + gt_pre;
       if (pos < topk) out[pos] = j;
-    } else if (v == th16) {
-      uint pos = atomic_fetch_add_explicit(&tg_eq, 1u, memory_order_relaxed);
+    } else if (is_eq != 0u) {
+      uint pos = eq_base + off_eq + eq_pre;
       if (pos < topk) out[pos] = j;
     }
+    strict_base += tot_gt;
+    eq_base += tot_eq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 

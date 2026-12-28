@@ -365,3 +365,65 @@ test "m5_slot_mark_preserved_across_switch_and_reconcile (#2548)" {
   mg.xg_free(r.m.layers[0].v_st)
   mg.xg_free(r.m.layers[0].ssm)
 }
+
+/// @kernel_unchecked
+fn test_run_dsa_idx_topk(k_topk: Int, b_scores: Int, b_sel: Int, lim: Int, topk: Int, stride: Int) uses ffi {
+  let _r = kadd(k_topk, [b_scores, b_sel], 256, 1, 256, [u(lim - 1), u(0), u(topk), u(stride)])
+}
+
+test "m5_dsa_idx_topk_gpu_deterministic_and_lowest_index_ties" {
+  let k_topk = mk_kernel(K_M5, "m5_dsa_idx_topk") ?? e => { expect(e) == ""; return }
+  let lim = 512
+  let topk = 64
+  let stride = 512
+  // Construct 512 uint16 ord scores:
+  // - 20 strictly above threshold (value 50000) at indices 10, 30, ..., 390
+  // - 100 tied at threshold (value 30000) at indices 5, 10, 15, ... (skipping strict ones)
+  // - rest below threshold (value 10000)
+  var raw_list: List[UInt8] = []
+  var expected_gt: List[Int] = []
+  var expected_eq: List[Int] = []
+  for j in 0..lim {
+    let val = if j >= 10 && j <= 390 && (j % 20) == 10 {
+      expected_gt.push(j)
+      50000
+    } else if (j % 5) == 0 {
+      if expected_eq.len() < (topk - 20) { expected_eq.push(j) }
+      30000
+    } else {
+      10000
+    }
+    raw_list.push(UInt8(val & 0xFF))
+    raw_list.push(UInt8((val >> 8) & 0xFF))
+  }
+  expect(expected_gt.len() == 20)
+  expect(expected_eq.len() == 44)
+
+  let b_scores = mg.xg_buffer(Bytes.from_list(raw_list))
+  let b_sel1 = mg.xg_alloc(topk * 4)
+  let b_sel2 = mg.xg_alloc(topk * 4)
+  mg.xg_zero(b_sel1)
+  mg.xg_zero(b_sel2)
+
+  // Run twice and assert identical deterministic output + lowest-index tie-breaking
+  mg.xg_begin()
+  test_run_dsa_idx_topk(k_topk, b_scores, b_sel1, lim, topk, stride)
+  test_run_dsa_idx_topk(k_topk, b_scores, b_sel2, lim, topk, stride)
+  mg.xg_commit()
+
+  let r1 = mg.xg_read(b_sel1).view[UInt32]()
+  let r2 = mg.xg_read(b_sel2).view[UInt32]()
+  for i in 0..topk {
+    expect(Int(r1[i])) == Int(r2[i])
+  }
+  for i in 0..20 {
+    expect(Int(r1[i])) == expected_gt[i]
+  }
+  for i in 0..44 {
+    expect(Int(r1[20 + i])) == expected_eq[i]
+  }
+
+  mg.xg_free(b_scores)
+  mg.xg_free(b_sel1)
+  mg.xg_free(b_sel2)
+}

@@ -10,6 +10,7 @@
 // Keeps lm_head, latent down/up_proj, and router/decay/beta in Q8/BF16.
 
 use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
 use std/safetensors
 use github.com/xo-lang/llm/engine/chat
 
@@ -78,12 +79,23 @@ fn m5_quant_one_gpu(m: M5, q: M5Q8, imp_buf: Int, d_out: Int, d_in: Int, name: S
   Ok(M5Q4Out{name: name, w_bytes: wb, s_bytes: sb, b_bytes: bb, d_out: d_out, d_in: d_in})
 }
 
-fn m5_write_spine_q4_sf(fs: Fs, out_path: Str, items: List[M5Q4Out]) -> () ! Str {
+fn m5_lora_tag_of(path: Str) -> Str {
+  if path == "" { return "none" }
+  let parts = path.split("/")
+  if parts.is_empty() { return path }
+  let last = parts[parts.len() - 1]
+  if last == "adapters.safetensors" && parts.len() >= 2 {
+    return "${parts[parts.len() - 2]}/${last}"
+  }
+  last
+}
+
+fn m5_write_spine_q4_sf(fs: Fs, out_path: Str, items: List[M5Q4Out], tier: Str = "ab", lora_tag: Str = "none") -> () ! Str {
   var hdr = StrBuilder.new()
-  hdr.write("{")
+  hdr.write("{\"__metadata__\":{\"tier\":\"${tier}\",\"lora_tag\":\"${lora_tag}\"}")
   var off = 0
   var payloads: List[Bytes] = []
-  var first = true
+  var first = false
   for it in items {
     let n_grp = it.d_in / 64
     let entries = [
@@ -322,18 +334,23 @@ fn m5_quant_spine_cli(os: Os, args: List[Str]) -> () ! Str {
     }
   }
   os.stdio.println("m5-quant-spine: quantized ${outs.len()} tensors (${total_q4_bytes / 1048576} MB Q4, tier=${tier}) on GPU in ${os.clock.since(tq).millis()}ms")
-  m5_write_spine_q4_sf(os.fs, out_path, outs)?
+  m5_write_spine_q4_sf(os.fs, out_path, outs, tier, m5_lora_tag_of(lora_path))?
   os.stdio.println("m5-quant-spine: wrote ${out_path} in ${os.clock.since(t0).millis()}ms total")
   Ok(())
 }
 
-fn m5_load_q4_opt(sf: safetensors.File, fh: File, data_start: Int, name: Str, cur: M5Q8) -> (M5Q8, Int) ! Str {
+fn m5_load_q4_opt(sf: safetensors.File, fh: File, data_start: Int, name: Str, cur: M5Q8, d_out: Int, d_in: Int) -> (M5Q8, Int) ! Str {
   let wt = match sf.get("${name}.weight") {
     Some(t) => t
     None => return Ok((cur, 0))
   }
   let st = sf.get("${name}.scales") ?? return Err("m5_load_spine_q4: missing ${name}.scales")
   let bt = sf.get("${name}.biases") ?? return Err("m5_load_spine_q4: missing ${name}.biases")
+  let exp_w = d_out * (d_in / 2)
+  let exp_s = (d_out * d_in / 64) * 2
+  if wt.size != exp_w || st.size != exp_s || bt.size != exp_s {
+    return Err("m5_load_spine_q4: shape mismatch for ${name}: got w=${wt.size}/s=${st.size}/b=${bt.size}, want w=${exp_w}/s=${exp_s}/b=${exp_s}")
+  }
   let wb = (fh.read_at(data_start + wt.offset, wt.size) ?? e => return Err("read ${name}.weight: ${e}")) ?? return Err("short ${name}.weight")
   let sb = (fh.read_at(data_start + st.offset, st.size) ?? e => return Err("read ${name}.scales: ${e}")) ?? return Err("short ${name}.scales")
   let bb = (fh.read_at(data_start + bt.offset, bt.size) ?? e => return Err("read ${name}.biases: ${e}")) ?? return Err("short ${name}.biases")
@@ -349,38 +366,67 @@ fn m5_load_q4_opt(sf: safetensors.File, fh: File, data_start: Int, name: Str, cu
   Ok((M5Q8{w: hw, s: hs, b: hb, is_q4: true}, 1))
 }
 
-fn m5_load_spine_q4(fs: Fs, m_in: M5, path: Str) -> (M5, Int) ! Str {
+fn m5_load_spine_q4(fs: Fs, m_in: M5, path: Str, lora_path: Str = "") -> (M5, Int) ! Str {
   let sf = safetensors.load(fs, path) ?? e => return Err("m5_load_spine_q4 load ${path}: ${e}")
   let fh = fs.open(path) ?? e => return Err("m5_load_spine_q4 open ${path}: ${e}")
   defer { fh.close().ignore_err("read-only close") }
   let hdr8 = (fh.read_at(0, 8) ?? e => return Err("m5_load_spine_q4 hdr: ${e}")) ?? return Err("m5_load_spine_q4 short hdr")
-  let data_start = 8 + le64(hdr8, 0)
+  let hdr_len = le64(hdr8, 0)
+  let data_start = 8 + hdr_len
+  // Optional __metadata__.lora_tag check (backward-compatible when absent)
+  if lora_path != "" && hdr_len > 2 {
+    let hdr_b = (fh.read_at(8, hdr_len) ?? _ => None) ?? "".bytes()
+    if !hdr_b.is_empty() {
+      match json.parse_value(hdr_b.to_str_lossy()) {
+        Ok(hv) => {
+          match hv.get("__metadata__") {
+            Some(mv) => {
+              let file_tag = m5_jstr(mv, "lora_tag", "")
+              let want_tag = m5_lora_tag_of(lora_path)
+              if file_tag != "" && file_tag != want_tag {
+                return Err("m5_load_spine_q4: lora_tag mismatch in ${path}: file has '${file_tag}', expected '${want_tag}'")
+              }
+            }
+            None => {}
+          }
+        }
+        Err(_) => {}
+      }
+    }
+  }
   var m = m_in
+  let d = m.hidden
+  let q_dim = m.lin_h * m.lin_kd
+  let k_dim = m.lin_h * m.lin_nh * m.lin_kd
+  let v_dim = m.lin_h * m.lin_nh * m.lin_vd
+  let o_dim = m.lin_h * m.lin_vd
+  let dsa_q = m.n_heads * m.head_dim
+  let dsa_kv = m.n_kv * m.head_dim
   var loaded = 0
   for li in 0..m.layers.len() {
     var ly = m.layers[li]
     let p = "layers.${li}"
     if ly.is_linear {
-      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.wq", ly.wq)?; ly.wq = q1; loaded += c1
-      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.wk", ly.wk)?; ly.wk = q2; loaded += c2
-      let (q3, c3) = m5_load_q4_opt(sf, fh, data_start, "${p}.wv", ly.wv)?; ly.wv = q3; loaded += c3
-      let (q4, c4) = m5_load_q4_opt(sf, fh, data_start, "${p}.wo_gate", ly.wo_gate)?; ly.wo_gate = q4; loaded += c4
-      let (q5, c5) = m5_load_q4_opt(sf, fh, data_start, "${p}.wo", ly.wo)?; ly.wo = q5; loaded += c5
+      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.wq", ly.wq, q_dim, d)?; ly.wq = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.wk", ly.wk, k_dim, d)?; ly.wk = q2; loaded += c2
+      let (q3, c3) = m5_load_q4_opt(sf, fh, data_start, "${p}.wv", ly.wv, v_dim, d)?; ly.wv = q3; loaded += c3
+      let (q4, c4) = m5_load_q4_opt(sf, fh, data_start, "${p}.wo_gate", ly.wo_gate, o_dim, d)?; ly.wo_gate = q4; loaded += c4
+      let (q5, c5) = m5_load_q4_opt(sf, fh, data_start, "${p}.wo", ly.wo, d, o_dim)?; ly.wo = q5; loaded += c5
     } else {
-      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.dq", ly.dq)?; ly.dq = q1; loaded += c1
-      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.dk", ly.dk)?; ly.dk = q2; loaded += c2
-      let (q3, c3) = m5_load_q4_opt(sf, fh, data_start, "${p}.dv", ly.dv)?; ly.dv = q3; loaded += c3
-      let (q4, c4) = m5_load_q4_opt(sf, fh, data_start, "${p}.do", ly.do)?; ly.do = q4; loaded += c4
-      if ly.idx_wk.w != 0 {
-        let (q5, c5) = m5_load_q4_opt(sf, fh, data_start, "${p}.idx_wk", ly.idx_wk)?; ly.idx_wk = q5; loaded += c5
+      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.dq", ly.dq, dsa_q, d)?; ly.dq = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.dk", ly.dk, dsa_kv, d)?; ly.dk = q2; loaded += c2
+      let (q3, c3) = m5_load_q4_opt(sf, fh, data_start, "${p}.dv", ly.dv, dsa_kv, d)?; ly.dv = q3; loaded += c3
+      let (q4, c4) = m5_load_q4_opt(sf, fh, data_start, "${p}.do", ly.do, d, dsa_q)?; ly.do = q4; loaded += c4
+      if ly.idx_wk.w != 0 && m.idx_head_dim > 0 {
+        let (q5, c5) = m5_load_q4_opt(sf, fh, data_start, "${p}.idx_wk", ly.idx_wk, m.idx_head_dim, d)?; ly.idx_wk = q5; loaded += c5
       }
     }
     if ly.ffn_type == 1 {
-      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.dw1", ly.dw1)?; ly.dw1 = q1; loaded += c1
-      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.dw2", ly.dw2)?; ly.dw2 = q2; loaded += c2
+      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.dw1", ly.dw1, m.inter, d)?; ly.dw1 = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.dw2", ly.dw2, d, m.inter)?; ly.dw2 = q2; loaded += c2
     } else if ly.ffn_type == 2 {
-      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.sh_w1", ly.sh_w1)?; ly.sh_w1 = q1; loaded += c1
-      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.sh_w2", ly.sh_w2)?; ly.sh_w2 = q2; loaded += c2
+      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.sh_w1", ly.sh_w1, m.moe_inter, d)?; ly.sh_w1 = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.sh_w2", ly.sh_w2, d, m.moe_inter)?; ly.sh_w2 = q2; loaded += c2
     }
     m.layers[li] = ly
   }

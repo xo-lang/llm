@@ -93,8 +93,8 @@ struct M5EngramAdapter {
   s_gnorm: Int     // [1] FP32
   // CPU lookup state
   lookup: EngramLookup
-  // Rolling UTF-8 suffix for streaming decode
-  suffix_text: Str = ""
+  // Rolling raw UTF-8 suffix bytes for streaming decode (preserves split multi-byte UTF-8 across rounds!)
+  suffix_bytes: Bytes = "".bytes()
   last_alpha: Float = 0.0
 }
 
@@ -196,7 +196,7 @@ fn load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str, table_idx: Int = 
   let m5_tok = chat.load_tokenizer(fs, model_dir)?
   var ds_tok_lens: List[Int] = []
   for tid in 0..raw_vocab {
-    ds_tok_lens.push(ds_tok.decode([tid]).len())
+    ds_tok_lens.push(ds_tok.piece_bytes(tid).len())
   }
 
   let has_table = fs.exists(lcfg.bin_path).ok() ?? false
@@ -212,6 +212,45 @@ fn load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str, table_idx: Int = 
     ds_tok: ds_tok,
     m5_tok: m5_tok,
     ds_tok_lens: ds_tok_lens,
+    has_table: has_table,
+  })
+}
+
+fn load_engram_lookup_shared(fs: Fs, engram_dir: Str, base: EngramLookup, table_idx: Int) -> EngramLookup ! Str uses (fs.read) {
+  let raw_json = fs.read_text("${engram_dir}/engram-token-map.bin.json") ?? e => return Err("engram-token-map.bin.json: ${e}")
+  let cfg = json.parse_value(raw_json) ?? e => return Err("engram-token-map.bin.json parse: ${e}")
+  var lcfg = base.layer1
+  match cfg.get("layers") {
+    Some(json.Value.List(layers)) => {
+      if table_idx >= 0 && table_idx < layers.len() {
+        let lv = layers[table_idx]
+        let lid = muse_jint(lv, "layer_id", if table_idx == 0 { 1 } else { 14 })
+        lcfg = EngramLayerCfg{
+          layer_id: lid,
+          rows: muse_jint(lv, "rows", 0),
+          primes: engram_jint_list(lv, "primes"),
+          offsets: engram_jint_list(lv, "offsets"),
+          multipliers: engram_jint_list(lv, "multipliers"),
+          bin_path: "${engram_dir}/engram-l${lid}-r0of1.bin",
+        }
+      } else {
+        return Err("engram-token-map.bin.json: missing layer index ${table_idx}")
+      }
+    }
+    _ => return Err("engram-token-map.bin.json: missing layers")
+  }
+  let has_table = fs.exists(lcfg.bin_path).ok() ?? false
+  Ok(EngramLookup{
+    raw_vocab: base.raw_vocab,
+    compressed_vocab: base.compressed_vocab,
+    pad_id: base.pad_id,
+    order: base.order,
+    heads: base.heads,
+    layer1: lcfg,
+    token_map: base.token_map,
+    ds_tok: base.ds_tok,
+    m5_tok: base.m5_tok,
+    ds_tok_lens: base.ds_tok_lens,
     has_table: has_table,
   })
 }
@@ -354,16 +393,13 @@ fn (el: EngramLookup) pread_sequence_gpu(m5_ids: List[Int], initial_suffix: Str,
   suffix
 }
 
-fn engram_init_param(name: Str, shape: List[Int], zero_init: Bool, seed: Int) -> M5EngramParam ! Str uses ffi {
+fn engram_init_param(name: Str, shape: List[Int], zero_init: Bool, seed: Int, for_train: Bool = true) -> M5EngramParam ! Str uses ffi {
   var n = 1
   for d in shape { n *= d }
   let w = m5_alloc_f(n)?
-  let g = m5_alloc_f(n)?
-  let m = m5_alloc_f(n)?
-  let v = m5_alloc_f(n)?
-  mg.xg_zero(g)
-  mg.xg_zero(m)
-  mg.xg_zero(v)
+  let g = if for_train { let h = m5_alloc_f(n)?; mg.xg_zero(h); h } else { 0 }
+  let m = if for_train { let h = m5_alloc_f(n)?; mg.xg_zero(h); h } else { 0 }
+  let v = if for_train { let h = m5_alloc_f(n)?; mg.xg_zero(h); h } else { 0 }
   if zero_init {
     mg.xg_zero(w)
   } else {
@@ -381,14 +417,18 @@ fn engram_init_param(name: Str, shape: List[Int], zero_init: Bool, seed: Int) ->
   Ok(M5EngramParam{name: name, shape: shape, n: n, w: w, g: g, m: m, v: v})
 }
 
-fn init_m5_engram_adapter(fs: Fs, engram_dir: Str, model_dir: Str, hidden: Int, rank: Int, max_t: Int, layer_idx: Int = 1, table_idx: Int = 0) -> M5EngramAdapter ! Str uses (ffi, fs.read) {
-  let lookup = load_engram_lookup(fs, engram_dir, model_dir, table_idx)?
+fn init_m5_engram_adapter(fs: Fs, engram_dir: Str, model_dir: Str, hidden: Int, rank: Int, max_t: Int, layer_idx: Int = 1, table_idx: Int = 0, for_train: Bool = true, shared: List[EngramLookup] = []) -> M5EngramAdapter ! Str uses (ffi, fs.read) {
+  let lookup = if !shared.is_empty() {
+    load_engram_lookup_shared(fs, engram_dir, shared[0], table_idx)?
+  } else {
+    load_engram_lookup(fs, engram_dir, model_dir, table_idx)?
+  }
   let e_dim = ENGRAM_DIM
   let pfx = if layer_idx == 1 && table_idx == 0 { "engram" } else { "engram.l${layer_idx}" }
   let s_off = table_idx * 17
-  let w_down = engram_init_param("${pfx}.w_down", [rank, e_dim], false, 41 + s_off)?
-  let w_k = engram_init_param("${pfx}.w_k", [hidden, rank], false, 42 + s_off)?
-  let w_v = engram_init_param("${pfx}.w_v", [hidden, rank], true, 43 + s_off)?
+  let w_down = engram_init_param("${pfx}.w_down", [rank, e_dim], false, 41 + s_off, for_train)?
+  let w_k = engram_init_param("${pfx}.w_k", [hidden, rank], false, 42 + s_off, for_train)?
+  let w_v = engram_init_param("${pfx}.w_v", [hidden, rank], true, 43 + s_off, for_train)?
 
   let max_mat = if rank * e_dim > hidden * rank { rank * e_dim } else { hidden * rank }
   let xh_cap = if max_t * e_dim > max_mat { max_t * e_dim } else { max_mat }
@@ -420,16 +460,16 @@ fn init_m5_engram_adapter(fs: Fs, engram_dir: Str, model_dir: Str, hidden: Int, 
     b_v: m5_alloc_f(max_t * hidden)?,
     b_h_save: m5_alloc_f(max_t * hidden)?,
     b_stats: m5_alloc_f(max_t * 3)?,
-    b_dk: m5_alloc_f(max_t * hidden)?,
-    b_dv: m5_alloc_f(max_t * hidden)?,
-    b_du: m5_alloc_f(max_t * rank)?,
-    b_du_tmp: m5_alloc_f(max_t * rank)?,
+    b_dk: if for_train { m5_alloc_f(max_t * hidden)? } else { 0 },
+    b_dv: if for_train { m5_alloc_f(max_t * hidden)? } else { 0 },
+    b_du: if for_train { m5_alloc_f(max_t * rank)? } else { 0 },
+    b_du_tmp: if for_train { m5_alloc_f(max_t * rank)? } else { 0 },
     b_xh: m5_alloc_b(xh_cap * 2)?,
-    b_wh: m5_alloc_b(xh_cap * 2)?,
-    b_dw_tmp: m5_alloc_f(max_mat)?,
-    s_gnorm: m5_alloc_f(1)?,
+    b_wh: if for_train { m5_alloc_b(xh_cap * 2)? } else { 0 },
+    b_dw_tmp: if for_train { m5_alloc_f(max_mat)? } else { 0 },
+    s_gnorm: if for_train { m5_alloc_f(1)? } else { 0 },
     lookup: lookup,
-    suffix_text: "",
+    suffix_bytes: "".bytes(),
     last_alpha: 0.0,
   })
 }
@@ -439,18 +479,18 @@ fn (ad: M5EngramAdapter) all_params() -> List[M5EngramParam] {
 }
 
 fn (var ad: M5EngramAdapter) reset() {
-  ad.suffix_text = ""
+  ad.suffix_bytes = "".bytes()
 }
 
-// Reconstruct clean Engram suffix_text from the tail of `prefix_ids` (used on slot switch & reconcile rollback).
+// Reconstruct clean Engram suffix_bytes from the tail of `prefix_ids` (used on slot switch & reconcile rollback).
 fn (var m: M5) rebuild_engram_suffix(prefix_ids: List[Int]) {
   if m.engram.is_empty() { return }
   let start = if prefix_ids.len() > 32 { prefix_ids.len() - 32 } else { 0 }
   let tail = prefix_ids[start..prefix_ids.len()]
-  let suf = m.engram[0].lookup.advance_suffix(tail, "")
+  let suf = m.engram[0].lookup.advance_suffix(tail, "".bytes())
   for ai in 0..m.engram.len() {
     var ad = m.engram[ai]
-    ad.suffix_text = suf
+    ad.suffix_bytes = suf
     m.engram[ai] = ad
   }
 }
@@ -474,21 +514,21 @@ fn m5_utf8_incomplete_tail(bs: Bytes) -> Bool {
   have < expected
 }
 
-// Trim a raw byte buffer to its last <= 64 UTF-8-aligned bytes when > 96 bytes.
-fn m5_trim_suffix_bytes(bs: Bytes) -> Str {
-  if bs.len() <= 96 { return bs.to_str_lossy() }
+// Trim a raw byte buffer to its last <= 64 UTF-8-aligned bytes when > 96 bytes (raw Bytes, lossless!).
+fn m5_trim_suffix_bytes(bs: Bytes) -> Bytes {
+  if bs.len() <= 96 { return bs }
   var cut = bs.len() - 64
   while cut < bs.len() && (Int(bs[cut]) & 0xC0) == 0x80 {
     cut += 1
   }
-  if cut < bs.len() { bs[cut..bs.len()].to_str_lossy() } else { bs.to_str_lossy() }
+  if cut < bs.len() { bs[cut..bs.len()] } else { bs }
 }
 
-// Advance suffix string for `m5_ids` without reading SSD (used for speculative rollback).
-// Uses zero-alloc `piece_bytes` arena slices (#2623).
-fn (el: EngramLookup) advance_suffix(m5_ids: List[Int], initial_suffix: Str) -> Str {
+// Advance suffix bytes for `m5_ids` without reading SSD (used for speculative rollback).
+// Uses zero-alloc `piece_bytes` arena slices (#2623) and preserves incomplete UTF-8 tails across rounds!
+fn (el: EngramLookup) advance_suffix(m5_ids: List[Int], initial_suffix: Bytes) -> Bytes {
   var bb = BytesBuilder.with_capacity(initial_suffix.len() + m5_ids.len() * 8)
-  bb.write(initial_suffix.bytes())
+  bb.write(initial_suffix)
   for id in m5_ids {
     bb.write(el.m5_tok.piece_bytes(id))
   }
@@ -500,10 +540,10 @@ fn (el: EngramLookup) advance_suffix(m5_ids: List[Int], initial_suffix: Str) -> 
 fn m5_engram_start_anchor(ads: List[M5EngramAdapter], anchor_tok: Int) -> List[Int] uses ffi {
   if ads.is_empty() { return [] }
   let el0 = ads[0].lookup
-  let init_suf = ads[0].suffix_text
+  let init_suf = ads[0].suffix_bytes
   let piece = el0.m5_tok.piece_bytes(anchor_tok)
   var bb = BytesBuilder.with_capacity(init_suf.len() + piece.len())
-  bb.write(init_suf.bytes())
+  bb.write(init_suf)
   bb.write(piece)
   let raw = bb.freeze()
   if raw.is_empty() || m5_utf8_incomplete_tail(raw) { return [] }
@@ -542,7 +582,7 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
   var ads = ads_in
   let t_len = m5_ids.len()
   let el0 = ads[0].lookup
-  let init_suf = if reset_suffix { "" } else { ads[0].suffix_text }
+  let init_suf = if reset_suffix { "".bytes() } else { ads[0].suffix_bytes }
   let row_stride = ENGRAM_COLS * ENGRAM_ROW_BYTES
   var filled: List[Bool] = []
   for _ in 0..(ads.len() * t_len) { filled.push(false) }
@@ -553,12 +593,12 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
   if t_len == 1 {
     let piece = el0.m5_tok.piece_bytes(m5_ids[0])
     var bb = BytesBuilder.with_capacity(init_suf.len() + piece.len())
-    bb.write(init_suf.bytes())
+    bb.write(init_suf)
     bb.write(piece)
     let raw = bb.freeze()
     suffix = m5_trim_suffix_bytes(raw)
     if !raw.is_empty() && !m5_utf8_incomplete_tail(raw) {
-      let ds_ids = el0.ds_tok.encode(suffix)
+      let ds_ids = el0.ds_tok.encode(suffix.to_str_lossy())
       if !ds_ids.is_empty() {
         for ai in 0..ads.len() {
           let el = ads[ai].lookup
@@ -576,7 +616,7 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
     }
   } else {
     var bb = BytesBuilder.with_capacity(init_suf.len() + t_len * 8)
-    bb.write(init_suf.bytes())
+    bb.write(init_suf)
     var m5_ends: List[Int] = []
     var m5_bad: List[Bool] = []
     var cur_len = init_suf.len()
@@ -687,7 +727,7 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
   }
   for ai in 0..ads.len() {
     var ad = ads[ai]
-    ad.suffix_text = suffix
+    ad.suffix_bytes = suffix
     ads[ai] = ad
   }
   ads
@@ -695,8 +735,8 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
 
 // Fetch Engram rows for `m5_ids` causally from SSD via parallel pread into `ad.b_raw`.
 fn (var ad: M5EngramAdapter) prep_tokens(m5_ids: List[Int], reset_suffix: Bool) uses ffi {
-  let init_suf = if reset_suffix { "" } else { ad.suffix_text }
-  ad.suffix_text = ad.lookup.pread_sequence_gpu(m5_ids, init_suf, ad.b_raw)
+  let init_suf = if reset_suffix { "" } else { ad.suffix_bytes.to_str_lossy() }
+  ad.suffix_bytes = ad.lookup.pread_sequence_gpu(m5_ids, init_suf, ad.b_raw).bytes()
 }
 
 fn (ad: M5EngramAdapter) mm_fwd(m: M5, x: Int, w: Int, y: Int, r: Int, m_dim: Int, k_dim: Int) uses ffi {
