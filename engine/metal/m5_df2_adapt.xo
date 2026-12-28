@@ -1,0 +1,449 @@
+// Pure-Xo DFlash-2 Post-Norm Residual Adapter (`xollm train-m5-df2-adapt` + `XO_M5_DF2_ADAPTER`):
+// Aligns a frozen pre-trained DFlash-2 drafter (e.g. TensorFold/NemoChonk-Nano-95B-A7B-DFlash2)
+// to a LoRA + Engram + DTop-p adapted target model (`xo-atlus-95b-a3b`) by training a tiny
+// zero-initialized low-rank residual adapter `y = x + W_b @ (W_a @ x)` directly after `final_norm`
+// (before `lm_head`) to match the target model's exact greedy argmax tokens!
+//
+// Serve-time cost: ~0.004 ms/round (1.5 MB BF16 for rank=128). 100% lossless!
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use github.com/xo-lang/llm/engine/chat
+
+fn load_m5_df2_adapter(fs: Fs, df_in: M5DFlash2, path: Str, hidden: Int) -> M5DFlash2 ! Str uses (fs.read, ffi) {
+  let (sf, data_start) = muse_open_st(fs, path)?
+  let fh = fs.open(path) ?? e => return Err("open ${path}: ${e}")
+  let ta = sf.get("df2.adapt.wa") ?? return Err("${path}: missing df2.adapt.wa")
+  let tb = sf.get("df2.adapt.wb") ?? return Err("${path}: missing df2.adapt.wb")
+  if ta.shape.len() != 2 || ta.shape[1] != hidden {
+    return Err("${path}: bad wa shape")
+  }
+  let r = ta.shape[0]
+  let n = r * hidden
+  let wa = m5_alloc_b(n * 2)?
+  let wb = m5_alloc_b(n * 2)?
+  let d1 = if df_in.block_size > 1 { df_in.block_size - 1 } else { 1 }
+  let b_u = m5_alloc_f(d1 * r)?
+
+  for (t, dst) in [(ta, wa), (tb, wb)] {
+    let raw = (fh.read_at(data_start + t.offset, t.size) ?? e => return Err("read ${path}: ${e}")) ?? return Err("short read ${path}")
+    mg.xg_write_at(dst, 0, raw)
+  }
+  fh.close().ignore_err("close df2 adapter")
+
+  var df = df_in
+  df.adapt_r = r
+  df.adapt_wa = wa
+  df.adapt_wb = wb
+  df.b_adapt_u = b_u
+  Ok(df)
+}
+
+fn df2_extract_pairs(
+  var m: M5,
+  df: M5DFlash2,
+  k_argr_at: Int,
+  ids: List[Int],
+  max_rows: Int,
+  b_df2_fn: Int,
+  b_xh: Int,
+  b_wh: Int,
+  wh_cap: Int,
+  b_logits: Int,
+  b_picks: Int,
+) -> (Int, List[Int]) uses ffi {
+  let t_len = ids.len()
+  let b = df.block_size
+  let d1 = b - 1
+  if t_len < b + 8 || t_len > m.b_cap || d1 <= 0 { return (0, []) }
+  let d = m.hidden
+
+  // 1. Run adapted target model (`xo-atlus` v2) -> commits all T taps into df.layers[*].k_ring/v_ring[0..T-1]
+  m.reset()
+  for ai in 0..m.engram.len() {
+    var eg = m.engram[ai]
+    eg.reset()
+    m.engram[ai] = eg
+  }
+  let _ = m.forward(ids, 0, false)
+
+  // 2. Compute exact greedy argmax targets y_v2[0..T-1] from target model's b_x[0..T-1]
+  mg.xg_begin()
+  m5_train_lin8_fwd(m, m.lm_head, m.b_x, b_logits, b_xh, b_wh, wh_cap, t_len, m.vocab, d)
+  for row in 0..t_len {
+    let _ap = kadd(m.k_argp_row, [b_logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(64), u(row)])
+    let _ar = kadd(k_argr_at, [m.arg_part, b_picks], 32, 1, 32, [u(64), u(row)])
+  }
+  if mg.xg_commit() < 0 { return (0, []) }
+
+  let raw_p = mg.xg_read_at(b_picks, 0, t_len * 4).view[UInt32]()
+  var y_v2: List[Int] = []
+  for row in 0..t_len { y_v2.push(Int(raw_p[row])) }
+
+  // 3. Sweep anchor positions BACKWARDS from T - b down to 8 (stride d1):
+  //    Each block at `p` reads pristine target taps k_ring[0..p-1] and writes k_ring[p..p+b-1],
+  //    so descending `p` NEVER clobbers any future block's prefix!
+  var tgts: List[Int] = []
+  var out_rows = 0
+  var p = t_len - b
+  while p >= 8 && out_rows + d1 <= max_rows {
+    mg.xg_begin()
+    df.encode_backbone(m, ids[p], p)
+    if mg.xg_commit() < 0 { break }
+    mg.xg_copy_at(b_df2_fn, out_rows * d * 4, df.norm_d1, 0, d1 * d * 4)
+    for k in 0..d1 {
+      tgts.push(y_v2[p + k])
+    }
+    out_rows += d1
+    p -= d1
+  }
+  (out_rows, tgts)
+}
+
+fn df2_eval_top1(
+  m: M5,
+  k_argr_at: Int,
+  b_x: Int,
+  tgts: List[Int],
+  d1: Int,
+  wa: Int,
+  wb: Int,
+  use_adapt: Bool,
+  r: Int,
+  b_u: Int,
+  b_y: Int,
+  b_dy_tmp: Int,
+  b_xh: Int,
+  b_wh: Int,
+  wh_cap: Int,
+  b_logits: Int,
+  b_picks: Int,
+) -> (Int, Int, Int, Int) uses ffi {
+  let n = tgts.len()
+  if n == 0 { return (0, 0, 0, 0) }
+  let d = m.hidden
+  let none: List[UInt32] = []
+  if use_adapt {
+    mg.xg_copy(b_y, b_x, n * d * 4)
+  }
+  mg.xg_begin()
+  if use_adapt {
+    run_plain(m.k_f2h4, [b_x, b_xh], (n * d) / 4, none)
+    run_plain(m.k_f2h4, [wa, b_wh], (r * d) / 4, none)
+    let _m1 = kadd(m.k_mmhh, [b_xh, b_wh, b_u], 128 * ((r + 63) / 64), (n + 31) / 32, 128, [u(n), u(r), u(d), u(0), u(0), u(0)])
+    run_plain(m.k_f2h4, [b_u, b_xh], (n * r) / 4, none)
+    run_plain(m.k_f2h4, [wb, b_wh], (d * r) / 4, none)
+    let _m2 = kadd(m.k_mmhh, [b_xh, b_wh, b_dy_tmp], 128 * ((d + 63) / 64), (n + 31) / 32, 128, [u(n), u(d), u(r), u(0), u(0), u(0)])
+    run_plain(m.k_add, [b_y, b_dy_tmp], n * d, [u(n * d)])
+    m5_train_lin8_fwd(m, m.lm_head, b_y, b_logits, b_xh, b_wh, wh_cap, n, m.vocab, d)
+  } else {
+    m5_train_lin8_fwd(m, m.lm_head, b_x, b_logits, b_xh, b_wh, wh_cap, n, m.vocab, d)
+  }
+  for row in 0..n {
+    let _ap = kadd(m.k_argp_row, [b_logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(64), u(row)])
+    let _ar = kadd(k_argr_at, [m.arg_part, b_picks], 32, 1, 32, [u(64), u(row)])
+  }
+  if mg.xg_commit() < 0 { return (0, n, 0, 0) }
+
+  let raw_p = mg.xg_read_at(b_picks, 0, n * 4).view[UInt32]()
+  var hits = 0
+  var p1_h = 0
+  var p1_n = 0
+  for row in 0..n {
+    let ok = Int(raw_p[row]) == tgts[row]
+    if ok { hits += 1 }
+    if row % d1 == 0 {
+      p1_n += 1
+      if ok { p1_h += 1 }
+    }
+  }
+  (hits, n, p1_h, p1_n)
+}
+
+fn cmd_train_m5_df2_adapt(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.write, ffi, stdio, clock, env) {
+  let fs = os.fs
+  let io = os.stdio
+  let clock = os.clock
+
+  var model_dir = ""
+  var df2_dir = ""
+  var lora_path = ""
+  var engram_dir = ""
+  var engram_adapter = ""
+  var data_path = ""
+  var eval_path = ""
+  var out_path = ""
+  var rank = 128
+  var steps = 300
+  var lr = 0.001
+  var wd = 0.01
+  var max_len = 192
+  var block_size = 3
+  var df2_mix = true
+  var topk_ov = 6
+  var mink_ov = 2
+  var topp_ov = 0.55
+
+  var i = 1
+  while i < args.len() {
+    let a = args[i]
+    if a == "--model" && i + 1 < args.len() { model_dir = args[i + 1]; i += 2; continue }
+    if a == "--dflash2" && i + 1 < args.len() { df2_dir = args[i + 1]; i += 2; continue }
+    if a == "--lora" && i + 1 < args.len() { lora_path = args[i + 1]; i += 2; continue }
+    if a == "--engram" && i + 1 < args.len() { engram_dir = args[i + 1]; i += 2; continue }
+    if a == "--engram-adapter" && i + 1 < args.len() { engram_adapter = args[i + 1]; i += 2; continue }
+    if a == "--data" && i + 1 < args.len() { data_path = args[i + 1]; i += 2; continue }
+    if a == "--eval" && i + 1 < args.len() { eval_path = args[i + 1]; i += 2; continue }
+    if a == "--out" && i + 1 < args.len() { out_path = args[i + 1]; i += 2; continue }
+    if a == "--rank" && i + 1 < args.len() { rank = Int.parse(args[i + 1]) ?? rank; i += 2; continue }
+    if a == "--steps" && i + 1 < args.len() { steps = Int.parse(args[i + 1]) ?? steps; i += 2; continue }
+    if a == "--lr" && i + 1 < args.len() { lr = Float.parse(args[i + 1]) ?? lr; i += 2; continue }
+    if a == "--max-len" && i + 1 < args.len() { max_len = Int.parse(args[i + 1]) ?? max_len; i += 2; continue }
+    if a == "--block" && i + 1 < args.len() { block_size = Int.parse(args[i + 1]) ?? block_size; i += 2; continue }
+    if a == "--no-mix" { df2_mix = false; i += 1; continue }
+    if a == "--topk" && i + 1 < args.len() { topk_ov = Int.parse(args[i + 1]) ?? topk_ov; i += 2; continue }
+    if a == "--mink" && i + 1 < args.len() { mink_ov = Int.parse(args[i + 1]) ?? mink_ov; i += 2; continue }
+    if a == "--topp" && i + 1 < args.len() { topp_ov = Float.parse(args[i + 1]) ?? topp_ov; i += 2; continue }
+    i += 1
+  }
+  if model_dir == "" || df2_dir == "" || data_path == "" || out_path == "" {
+    return Err("usage: xollm train-m5-df2-adapt --model DIR --dflash2 DIR --data JSONL --out ADAPTER.safetensors [--lora PATH] [--engram DIR --engram-adapter PATH] [--eval JSONL] [--rank 128] [--steps 300] [--lr 0.001] [--block 3]")
+  }
+
+  let t0 = clock.now()
+  var m = load_m5(fs, model_dir, max_len + 64)?
+  if max_len > m.b_cap { max_len = m.b_cap }
+  if topk_ov > 0 && topk_ov <= m.top_k { m.top_k = topk_ov }
+  if mink_ov > 0 { m.min_k = mink_ov }
+  if topp_ov > 0.0 { m.router_top_p = topp_ov }
+  if lora_path != "" {
+    let (nf, _sc) = m5_apply_lora(fs, m, lora_path, 0.0)?
+    io.println("[train-m5-df2-adapt] folded ${nf} spine LoRA tensors from ${lora_path}")
+  }
+  if engram_dir != "" {
+    var egs: List[M5EngramAdapter] = []
+    let eg1 = init_m5_engram_adapter(fs, engram_dir, model_dir, m.hidden, 512, max_len + 64, 1, 0)?
+    if engram_adapter != "" { load_m5_engram_weights(fs, eg1, engram_adapter)? }
+    egs.push(eg1)
+    if fs.exists("${engram_dir}/engram-l14-r0of1.bin").ok() ?? false {
+      let eg14 = init_m5_engram_adapter(fs, engram_dir, model_dir, m.hidden, 512, max_len + 64, 14, 1)?
+      if engram_adapter != "" { load_m5_engram_weights(fs, eg14, engram_adapter)? }
+      egs.push(eg14)
+    }
+    m.engram = egs
+    io.println("[train-m5-df2-adapt] loaded ${egs.len()}-layer SSD Engram (${engram_adapter})")
+  }
+  let df = load_m5_dflash2(fs, m, df2_dir, 0, false, block_size, df2_mix)?
+  m.dflash2 = [df]
+  io.println("[train-m5-df2-adapt] loaded DFlash2 (${df2_dir}, block=${df.block_size}, mix=${df2_mix})")
+
+  let tok = chat.load_tokenizer(fs, model_dir)?
+  let inst_end_ids = tok.encode("[/INST]")
+  let inst_end_tok = if !inst_end_ids.is_empty() { inst_end_ids[inst_end_ids.len() - 1] } else { -1 }
+  let texts = muse_load_train_texts(fs, data_path)?
+  var seqs: List[List[Int]] = []
+  for txt in texts {
+    let ids = tok.encode(txt)
+    if ids.len() >= 24 {
+      var s0 = 0
+      if inst_end_tok >= 0 {
+        for j in 0..ids.len() {
+          if ids[j] == inst_end_tok { s0 = j; break }
+        }
+      }
+      if s0 + 24 > ids.len() { s0 = 0 }
+      let e0 = if s0 + max_len > ids.len() { ids.len() } else { s0 + max_len }
+      seqs.push(ids[s0..e0])
+    }
+  }
+  var eval_seqs: List[List[Int]] = []
+  if eval_path != "" {
+    for txt in muse_load_train_texts(fs, eval_path)? {
+      let ids = tok.encode(txt)
+      if ids.len() >= 24 {
+        var s0 = 0
+        if inst_end_tok >= 0 {
+          for j in 0..ids.len() {
+            if ids[j] == inst_end_tok { s0 = j; break }
+          }
+        }
+        if s0 + 24 > ids.len() { s0 = 0 }
+        let e0 = if s0 + max_len > ids.len() { ids.len() } else { s0 + max_len }
+        eval_seqs.push(ids[s0..e0])
+      }
+    }
+  }
+  if eval_seqs.is_empty() { eval_seqs.push(seqs[0]) }
+
+  let d = m.hidden
+  let v = m.vocab
+  let d1 = df.block_size - 1
+  let max_rows = max_len
+  let wa = engram_init_param("df2.adapt.wa", [rank, d], false, 81)?
+  let wb = engram_init_param("df2.adapt.wb", [d, rank], true, 82)?
+  let bks = load_train_bwd_kernels()?
+  let qks = load_train_q4_kernels()?
+  let mks = load_train_m5_kernels()?
+  let k_wce = mk_kernel(K_TRAIN_M5_DFLASH2, "tdf2_weighted_ce_bwd")?
+  let k_f32_t_f16 = mk_kernel(K_TRAIN_M5_DFLASH2, "tdf2_f32_t_f16")?
+  let k_argr_at = mk_kernel(K_M5, "m5_argr_at")?
+
+  let wh_cap = 8192 * d
+  let b_df2_fn = m5_alloc_f(max_rows * d)?
+  let b_u = m5_alloc_f(max_rows * rank)?
+  let b_y = m5_alloc_f(max_rows * d)?
+  let b_dy = m5_alloc_f(max_rows * d)?
+  let b_dy_tmp = m5_alloc_f(max_rows * d)?
+  let b_du = m5_alloc_f(max_rows * rank)?
+  let b_xh = m5_alloc_b(max_rows * v * 2)?
+  let b_wh = m5_alloc_b(wh_cap * 2)?
+  let b_logits = m5_alloc_f(max_rows * v)?
+  let b_dlogits = m5_alloc_f(max_rows * v)?
+  let b_picks = m5_alloc_f(max_rows)?
+  let b_tgts = m5_alloc_f(max_rows)?
+  let b_tw = m5_alloc_f(max_rows)?
+  let b_loss = m5_alloc_f(max_rows)?
+  let s_gnorm = m5_alloc_f(1)?
+
+  // Pre-evaluate baseline exact greedy top-1 match rate against xo-atlus v2
+  var base_h = 0
+  var base_n = 0
+  var base_p1_h = 0
+  var base_p1_n = 0
+  for eids in eval_seqs {
+    let (en, etgts) = df2_extract_pairs(m, df, k_argr_at, eids, max_rows, b_df2_fn, b_xh, b_wh, wh_cap, b_logits, b_picks)
+    if en > 0 {
+      let (hh, nn, p1h, p1n) = df2_eval_top1(m, k_argr_at, b_df2_fn, etgts, d1, wa.w, wb.w, false, rank, b_u, b_y, b_dy_tmp, b_xh, b_wh, wh_cap, b_logits, b_picks)
+      base_h += hh
+      base_n += nn
+      base_p1_h += p1h
+      base_p1_n += p1n
+    }
+  }
+  io.println("[train-m5-df2-adapt] baseline eval top-1 vs xo-atlus: ${base_h}/${base_n} (${Float(base_h) * 100.0 / Float(base_n)}%, p1=${Float(base_p1_h) * 100.0 / Float(base_p1_n)}%) | ${seqs.len()} seqs, rank=${rank}, ${steps} steps")
+
+  let none: List[UInt32] = []
+  let warmup = if steps / 10 > 3 { steps / 10 } else { 3 }
+  for step in 1..(steps + 1) {
+    let ts = clock.now()
+    let ids = seqs[(step - 1) % seqs.len()]
+    let (n, tgts) = df2_extract_pairs(m, df, k_argr_at, ids, max_rows, b_df2_fn, b_xh, b_wh, wh_cap, b_logits, b_picks)
+    if n < 16 { continue }
+
+    var tb = BytesBuilder.with_capacity(n * 4)
+    var wb_w = BytesBuilder.with_capacity(n * 4)
+    // Position-0 (p1) gets 1.5x weight since accepting pos 1 gates pos 2!
+    var wsum = 0.0
+    for idx in 0..n {
+      wsum += if idx % d1 == 0 { 1.5 } else { 1.0 }
+    }
+    for idx in 0..n {
+      tb.write_le(tgts[idx], 4)
+      let wi = (if idx % d1 == 0 { 1.5 } else { 1.0 }) / wsum
+      wb_w.write_le(Int(fbits(wi)), 4)
+    }
+    mg.xg_write_at(b_tgts, 0, tb.freeze())
+    mg.xg_write_at(b_tw, 0, wb_w.freeze())
+
+    mg.xg_copy(b_y, b_df2_fn, n * d * 4)
+    mg.xg_begin()
+    dispatch_vec_zero(qks, wa.g, wa.n)
+    dispatch_vec_zero(qks, wb.g, wb.n)
+
+    // Forward: u = x @ W_a^T, y = x + u @ W_b^T, logits = lm_head(y)
+    run_plain(m.k_f2h4, [b_df2_fn, b_xh], (n * d) / 4, none)
+    run_plain(m.k_f2h4, [wa.w, b_wh], (rank * d) / 4, none)
+    let _f1 = kadd(m.k_mmhh, [b_xh, b_wh, b_u], 128 * ((rank + 63) / 64), (n + 31) / 32, 128, [u(n), u(rank), u(d), u(0), u(0), u(0)])
+    run_plain(m.k_f2h4, [b_u, b_xh], (n * rank) / 4, none)
+    run_plain(m.k_f2h4, [wb.w, b_wh], (d * rank) / 4, none)
+    let _f2 = kadd(m.k_mmhh, [b_xh, b_wh, b_dy_tmp], 128 * ((d + 63) / 64), (n + 31) / 32, 128, [u(n), u(d), u(rank), u(0), u(0), u(0)])
+    run_plain(m.k_add, [b_y, b_dy_tmp], n * d, [u(n * d)])
+    m5_train_lin8_fwd(m, m.lm_head, b_y, b_logits, b_xh, b_wh, wh_cap, n, v, d)
+
+    // Weighted CE loss + d_logits -> d_y
+    let _ce = kadd(k_wce, [b_logits, b_tgts, b_tw, b_dlogits, b_loss], 256, n, 256, [u(n), u(v)])
+    m5_train_lin8_bwd_dx(m, mks, m.lm_head, b_dlogits, b_dy, b_dy_tmp, b_xh, b_wh, wh_cap, n, v, d, false)
+
+    // dW_b = d_y^T @ u  ([D, R])
+    run_plain(k_f32_t_f16, [b_dy, b_xh], n * d, [u(n), u(d)])
+    run_plain(k_f32_t_f16, [b_u, b_wh], n * rank, [u(n), u(rank)])
+    let _gb = kadd(m.k_mmhh, [b_xh, b_wh, wb.g], 128 * ((rank + 63) / 64), (d + 31) / 32, 128, [u(d), u(rank), u(n), u(0), u(0), u(0)])
+
+    // d_u = d_y @ W_b   ([n, R])
+    run_plain(m.k_f2h4, [b_dy, b_xh], (n * d) / 4, none)
+    run_plain(k_f32_t_f16, [wb.w, b_wh], d * rank, [u(d), u(rank)])
+    let _gu = kadd(m.k_mmhh, [b_xh, b_wh, b_du], 128 * ((rank + 63) / 64), (n + 31) / 32, 128, [u(n), u(rank), u(d), u(0), u(0), u(0)])
+
+    // dW_a = d_u^T @ x  ([R, D])
+    run_plain(k_f32_t_f16, [b_du, b_xh], n * rank, [u(n), u(rank)])
+    run_plain(k_f32_t_f16, [b_df2_fn, b_wh], n * d, [u(n), u(d)])
+    let _ga = kadd(m.k_mmhh, [b_xh, b_wh, wa.g], 128 * ((d + 63) / 64), (rank + 31) / 32, 128, [u(rank), u(d), u(n), u(0), u(0), u(0)])
+
+    dispatch_vec_zero(qks, s_gnorm, 1)
+    dispatch_vec_sq_sum_accum(bks, wa.g, s_gnorm, wa.n)
+    dispatch_vec_sq_sum_accum(bks, wb.g, s_gnorm, wb.n)
+    if mg.xg_commit() < 0 { return Err("df2 adapt step ${step}: ${mg.xg_last_error()}") }
+
+    let gnorm = gpu_read_f32(s_gnorm, 1)[0].sqrt()
+    let losses = gpu_read_f32(b_loss, n)
+    var lsum = 0.0
+    for lv in losses { lsum += lv }
+    let scale = if step <= warmup {
+      Float(step) / Float(warmup)
+    } else {
+      let prog = Float(step - warmup) / Float(if steps > warmup { steps - warmup } else { 1 })
+      0.1 + 0.9 * 0.5 * (1.0 + (prog * 3.1415926535).cos())
+    }
+    let clip = if gnorm > 1.0 { 1.0 / (gnorm + 1e-12) } else { 1.0 }
+    if !gnorm.is_nan() && !gnorm.is_inf() {
+      mg.xg_begin()
+      dispatch_adamw_zero(bks, wa.w, wa.g, wa.m, wa.v, wa.n, lr * scale, 0.9, 0.999, 1e-8, wd, step, clip)
+      dispatch_adamw_zero(bks, wb.w, wb.g, wb.m, wb.v, wb.n, lr * scale, 0.9, 0.999, 1e-8, wd, step, clip)
+      let _ = mg.xg_commit()
+    }
+    if step == 1 || step % 25 == 0 || step == steps {
+      io.println("[M5-DF2-ADAPT ${step}/${steps}] loss=${lsum} gnorm=${gnorm} lr=${lr * scale} dt=${clock.since(ts).millis()}ms")
+    }
+  }
+
+  // Post-training eval exact greedy top-1 match rate!
+  var post_h = 0
+  var post_n = 0
+  var post_p1_h = 0
+  var post_p1_n = 0
+  for eids in eval_seqs {
+    let (en, etgts) = df2_extract_pairs(m, df, k_argr_at, eids, max_rows, b_df2_fn, b_xh, b_wh, wh_cap, b_logits, b_picks)
+    if en > 0 {
+      let (hh, nn, p1h, p1n) = df2_eval_top1(m, k_argr_at, b_df2_fn, etgts, d1, wa.w, wb.w, true, rank, b_u, b_y, b_dy_tmp, b_xh, b_wh, wh_cap, b_logits, b_picks)
+      post_h += hh
+      post_n += nn
+      post_p1_h += p1h
+      post_p1_n += p1n
+    }
+  }
+  io.println("[train-m5-df2-adapt] adapted eval top-1 vs xo-atlus: ${post_h}/${post_n} (${Float(post_h) * 100.0 / Float(post_n)}%, delta=${Float(post_h - base_h) * 100.0 / Float(post_n)}%, p1=${Float(post_p1_h) * 100.0 / Float(post_p1_n)}%)")
+
+  // Save BF16 safetensors
+  let ps = [wa, wb]
+  var hdr_sb = StrBuilder.new()
+  hdr_sb.write("{")
+  var off = 0
+  var payloads: List[Bytes] = []
+  for (pi, p) in ps.indexed() {
+    let fvals = gpu_read_f32(p.w, p.n)
+    let raw = muse_f32_list_to_bf16_bytes(fvals)
+    let next_off = off + raw.len()
+    if pi > 0 { hdr_sb.write(",") }
+    hdr_sb.write("\"${p.name}\":{\"dtype\":\"BF16\",\"shape\":[${p.shape[0]},${p.shape[1]}],\"data_offsets\":[${off},${next_off}]}")
+    payloads.push(raw)
+    off = next_off
+  }
+  hdr_sb.write("}")
+  let hdr_bytes = hdr_sb.freeze().bytes()
+  var out_bb = BytesBuilder.with_capacity(8 + hdr_bytes.len() + off)
+  out_bb.write_le(hdr_bytes.len(), 8)
+  out_bb.write(hdr_bytes)
+  for pl in payloads { out_bb.write(pl) }
+  fs.write(out_path, out_bb.freeze()) ?? e => return Err("write ${out_path}: ${e}")
+  io.println("[train-m5-df2-adapt] saved ${out_path} in ${clock.since(t0).millis()}ms")
+  Ok(())
+}

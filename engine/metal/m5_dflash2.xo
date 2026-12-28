@@ -49,6 +49,7 @@ struct M5DF2Layer {
   k_ring: Int
   v_ring: Int
   no_rope: Bool = false
+  is_q4: Bool = false
 }
 
 struct M5DFlash2 {
@@ -92,6 +93,9 @@ struct M5DFlash2 {
   k_q8_mm: Int
   k_q8_qkv: Int = 0
   k_q8_swiglu: Int = 0
+  k_q4_mm: Int = 0
+  k_q4_qkv: Int = 0
+  k_q4_swiglu: Int = 0
   k_bf16_mm: Int = 0
   k_rms: Int
   k_conv_pre: Int = 0
@@ -153,6 +157,11 @@ struct M5DFlash2 {
   draft_rounds: Int
   draft_proposed: Int
   draft_accepted: Int
+  // Optional low-rank post-norm output residual adapter (XO_M5_DF2_ADAPTER)
+  adapt_r: Int = 0
+  adapt_wa: Int = 0
+  adapt_wb: Int = 0
+  b_adapt_u: Int = 0
 }
 
 fn m5_df2_build_shortlist(vocab: Int, base_req: Int) -> (List[Int], List[Int]) {
@@ -203,7 +212,7 @@ fn m5_df2_load_bf16(sf: safetensors.File, spath: Str, data_start: Int, name: Str
   Ok(h)
 }
 
-fn load_m5_dflash2(fs: Fs, m: M5, dir: Str, shortlist_req: Int, use_q4: Bool = false, block_req: Int = 8) -> M5DFlash2 ! Str {
+fn load_m5_dflash2(fs: Fs, m: M5, dir: Str, shortlist_req: Int, use_q4: Bool = false, block_req: Int = 8, mix_q4: Bool = false) -> M5DFlash2 ! Str {
   let cfg_raw = fs.read_text("${dir}/config.json") ?? e => return Err("m5_dflash2 config.json: ${e}")
   let root = json.parse_value(cfg_raw) ?? e => return Err("m5_dflash2 config.json: ${e}")
   let dfc = match root.get("dflash_config") {
@@ -300,6 +309,7 @@ fn load_m5_dflash2(fs: Fs, m: M5, dir: Str, shortlist_req: Int, use_q4: Bool = f
   let blk_cap = if block_req < 2 { 2 } else if block_req > 8 { 8 } else { block_req }
   let block_size = if cfg_block > blk_cap { blk_cap } else { cfg_block }
   let q4_on = has_conv && use_q4
+  let mix_on = has_conv && mix_q4 && !use_q4
 
   let src = K_M5_DFLASH2
   let k_bf16_q8 = if has_conv {
@@ -307,6 +317,7 @@ fn load_m5_dflash2(fs: Fs, m: M5, dir: Str, shortlist_req: Int, use_q4: Bool = f
   } else {
     mk_kernel(src, "m5_df2_bf16_to_q8")?
   }
+  let k_bf16_q4 = if mix_on { mk_kernel(K_Q4_DFLASH2, "df2_quantize_bf16_to_q4")? } else { k_bf16_q8 }
 
   let fc_bf = m5_df2_load_bf16(sf, spath, data_start, "fc.weight")?
   let fc = m5_df2_quantize_bf16(k_bf16_q8, fc_bf, hidden, n_taps * hidden, has_conv, q4_on)?
@@ -357,13 +368,15 @@ fn load_m5_dflash2(fs: Fs, m: M5, dir: Str, shortlist_req: Int, use_q4: Bool = f
     let u_bf = m5_df2_load_bf16(sf, spath, data_start, "${p}.mlp.up_proj.weight")?
     let d_bf = m5_df2_load_bf16(sf, spath, data_start, "${p}.mlp.down_proj.weight")?
 
-    let q_q8 = m5_df2_quantize_bf16(k_bf16_q8, q_bf, aq, hidden, has_conv, q4_on)?
-    let k_q8 = m5_df2_quantize_bf16(k_bf16_q8, k_bf, kv, hidden, has_conv, q4_on)?
-    let v_q8 = m5_df2_quantize_bf16(k_bf16_q8, v_bf, kv, hidden, has_conv, q4_on)?
-    let o_q8 = m5_df2_quantize_bf16(k_bf16_q8, o_bf, hidden, aq, has_conv, q4_on)?
-    let g_q8 = m5_df2_quantize_bf16(k_bf16_q8, g_bf, inter, hidden, has_conv, q4_on)?
-    let u_q8 = m5_df2_quantize_bf16(k_bf16_q8, u_bf, inter, hidden, has_conv, q4_on)?
-    let d_q8 = m5_df2_quantize_bf16(k_bf16_q8, d_bf, hidden, inter, has_conv, q4_on)?
+    let ly_q4 = q4_on || (mix_on && l < n_layers - 1)
+    let k_q = if ly_q4 { k_bf16_q4 } else { k_bf16_q8 }
+    let q_q8 = m5_df2_quantize_bf16(k_q, q_bf, aq, hidden, has_conv, ly_q4)?
+    let k_q8 = m5_df2_quantize_bf16(k_q, k_bf, kv, hidden, has_conv, ly_q4)?
+    let v_q8 = m5_df2_quantize_bf16(k_q, v_bf, kv, hidden, has_conv, ly_q4)?
+    let o_q8 = m5_df2_quantize_bf16(k_q, o_bf, hidden, aq, has_conv, ly_q4)?
+    let g_q8 = m5_df2_quantize_bf16(k_q, g_bf, inter, hidden, has_conv, ly_q4)?
+    let u_q8 = m5_df2_quantize_bf16(k_q, u_bf, inter, hidden, has_conv, ly_q4)?
+    let d_q8 = m5_df2_quantize_bf16(k_q, d_bf, hidden, inter, has_conv, ly_q4)?
 
     var attn_base = 0
     var attn_proj = M5DF2Q8{w: 0, s: 0, b: 0}
@@ -372,11 +385,11 @@ fn load_m5_dflash2(fs: Fs, m: M5, dir: Str, shortlist_req: Int, use_q4: Bool = f
     if has_conv {
       attn_base = m5_df2_load_bf16(sf, spath, data_start, "${p}.attention_conv.base_kernel")?
       let ap_bf = m5_df2_load_bf16(sf, spath, data_start, "${p}.attention_conv.kernel_projection.weight")?
-      attn_proj = m5_df2_quantize_bf16(k_bf16_q8, ap_bf, dyn_cols, hidden, true, q4_on)?
+      attn_proj = m5_df2_quantize_bf16(k_q, ap_bf, dyn_cols, hidden, true, ly_q4)?
       mlp_base = m5_df2_load_bf16(sf, spath, data_start, "${p}.mlp_conv.base_kernel")?
       let mp_bf = m5_df2_load_bf16(sf, spath, data_start, "${p}.mlp_conv.kernel_projection.weight")?
-      mlp_proj = m5_df2_quantize_bf16(k_bf16_q8, mp_bf, dyn_cols, hidden, true, q4_on)?
-      qbytes += 2 * dyn_cols * hidden
+      mlp_proj = m5_df2_quantize_bf16(k_q, mp_bf, dyn_cols, hidden, true, ly_q4)?
+      qbytes += (if ly_q4 { dyn_cols * hidden } else { 2 * dyn_cols * hidden })
     }
 
     var is_no_rope = false
@@ -386,14 +399,15 @@ fn load_m5_dflash2(fs: Fs, m: M5, dir: Str, shortlist_req: Int, use_q4: Bool = f
 
     let kr = m5_alloc_b(cap * kv * 2)?
     let vr = m5_alloc_b(cap * kv * 2)?
-    qbytes += (aq + kv + kv + aq) * hidden + 3 * inter * hidden
+    let ly_b = (aq + kv + kv + aq) * hidden + 3 * inter * hidden
+    qbytes += (if ly_q4 { ly_b / 2 } else { ly_b })
     layers.push(M5DF2Layer{
       in_norm: in_norm, attn_base: attn_base, attn_proj: attn_proj,
       q: q_q8, k: k_q8, v: v_q8, o: o_q8,
       q_norm: q_norm, k_norm: k_norm, post_norm: post_norm,
       mlp_base: mlp_base, mlp_proj: mlp_proj,
       gate: g_q8, up: u_q8, down: d_q8, k_ring: kr, v_ring: vr,
-      no_rope: is_no_rope,
+      no_rope: is_no_rope, is_q4: ly_q4,
     })
   }
 
@@ -429,6 +443,9 @@ fn load_m5_dflash2(fs: Fs, m: M5, dir: Str, shortlist_req: Int, use_q4: Bool = f
   let k_q8_mm = if has_conv { mk_kernel(K_Q4_DFLASH2, if q4_on { "df2_q4_mm_f32" } else { "df2_q8_mm_f32" })? } else { mk_kernel(src, "m5_df2_q8_mm")? }
   let k_q8_qkv = if has_conv { mk_kernel(K_Q4_DFLASH2, if q4_on { "df2_q4_qkv_f32" } else { "df2_q8_qkv_f32" })? } else { 0 }
   let k_q8_swiglu = if has_conv { mk_kernel(K_Q4_DFLASH2, if q4_on { "df2_q4_swiglu_f32" } else { "df2_q8_swiglu_f32" })? } else { 0 }
+  let k_q4_mm = if mix_on { mk_kernel(K_Q4_DFLASH2, "df2_q4_mm_f32")? } else { k_q8_mm }
+  let k_q4_qkv = if mix_on { mk_kernel(K_Q4_DFLASH2, "df2_q4_qkv_f32")? } else { k_q8_qkv }
+  let k_q4_swiglu = if mix_on { mk_kernel(K_Q4_DFLASH2, "df2_q4_swiglu_f32")? } else { k_q8_swiglu }
   let k_bf16_mm = if has_selector { mk_kernel(K_Q4_DFLASH2, "df2_bf16_mm_f32")? } else { 0 }
   let k_rms = if has_conv { mk_kernel(K_Q4_DFLASH2, "df2_rms_norm")? } else { mk_kernel(src, "m5_df2_rms")? }
   let k_conv_pre = if has_conv {
@@ -464,6 +481,9 @@ fn load_m5_dflash2(fs: Fs, m: M5, dir: Str, shortlist_req: Int, use_q4: Bool = f
     k_q8_mm: k_q8_mm,
     k_q8_qkv: k_q8_qkv,
     k_q8_swiglu: k_q8_swiglu,
+    k_q4_mm: k_q4_mm,
+    k_q4_qkv: k_q4_qkv,
+    k_q4_swiglu: k_q4_swiglu,
     k_bf16_mm: k_bf16_mm,
     k_rms: k_rms,
     k_conv_pre: k_conv_pre,
@@ -572,9 +592,10 @@ fn (df: M5DFlash2) record_tap_in_batch(src_buf: Int, n_rows: Int, tap_idx: Int) 
 }
 
 /// @kernel_unchecked
-fn (df: M5DFlash2) q8_mm(x: Int, w: M5DF2Q8, y: Int, t: Int, m: Int, k: Int) {
+fn (df: M5DFlash2) q8_mm(x: Int, w: M5DF2Q8, y: Int, t: Int, m: Int, k: Int, is_q4: Bool = false) {
   let nt_blks = (t + 7) / 8
-  let _r = kadd(df.k_q8_mm, [x, w.w, w.s, w.b, y], 128 * nt_blks, (m + 3) / 4, 128, [u(t), u(m), u(k)])
+  let kern = if is_q4 { df.k_q4_mm } else { df.k_q8_mm }
+  let _r = kadd(kern, [x, w.w, w.s, w.b, y], 128 * nt_blks, (m + 3) / 4, 128, [u(t), u(m), u(k)])
 }
 
 /// @kernel_unchecked
@@ -596,8 +617,9 @@ fn (df: M5DFlash2) commit_taps_in_batch(n_rows: Int, pos0: Int) {
     let ly = df.layers[l]
     let ly_theta = if ly.no_rope { 0.0 } else { df.theta }
     if df.has_conv {
+      let kqkv = if ly.is_q4 { df.k_q4_qkv } else { df.k_q8_qkv }
       let _kv = kadd(
-        df.k_q8_qkv,
+        kqkv,
         [df.act, ly.k.w, ly.k.s, ly.k.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb],
         128 * nt_blks,
         (2 * kv + 3) / 4,
@@ -619,35 +641,20 @@ fn (df: M5DFlash2) commit_taps(n_rows: Int, pos0: Int) -> Bool {
   mg.xg_commit() >= 0
 }
 
-// Draft up to `max_k` (<= block_size - 1) tokens in ONE Metal command buffer!
+// Run DFlash 2 embed + N layers + final RMSNorm -> df.norm_d1 inside an active xg_begin() batch.
 /// @kernel_unchecked
-fn (var df: M5DFlash2) draft_block(m: M5, anchor_tok: Int, pos: Int, max_k: Int, restore_kept: Int = 0) -> List[Int] {
+fn (df: M5DFlash2) encode_backbone(m: M5, anchor_tok: Int, pos: Int) {
   let d1 = df.block_size - 1
-  if max_k <= 0 || d1 <= 0 { return [] }
-  df.note_token(anchor_tok)
-  df.sync_shortlist()
-
   let b = df.block_size
   let h = df.hidden
   let aq = df.n_head * df.head_dim
   let kv = df.n_kv * df.head_dim
   let use_me_u = if df.use_mask_emb { u(1) } else { u(0) }
   let min_p = if df.min_pos < pos { df.min_pos } else { pos }
-  let n_rows = if df.use_shortlist { df.shortlist_n } else { df.vocab }
-  let use_sl_u = if df.use_shortlist { u(1) } else { u(0) }
   let causal_u = if df.is_causal { u(1) } else { u(0) }
   let dyn_cols = 2 * df.conv_k * (h / df.conv_group)
   let nt_b = (b + 7) / 8
 
-  mg.xg_begin()
-  // Fuse deferred vsnap restore + tap ingest directly into this same command buffer (2 GPU syncs/round!)
-  if restore_kept > 0 {
-    m.encode_restore_vsnap(restore_kept)
-  }
-  if df.pend_ingest_n > 0 {
-    df.commit_taps_in_batch(df.pend_ingest_n, df.pend_ingest_pos)
-    df.pend_ingest_n = 0
-  }
   // 1. Embed [anchor_tok, mask_id, ..., mask_id] (or mask_emb + pos_emb for legacy 2L)
   run_plain(df.k_embed_blk, [m.embed.w, m.embed.s, m.embed.b, df.mask_emb, df.pos_emb, df.x], b * h, [u(b), u(h), u(anchor_tok), u(df.mask_id), use_me_u])
 
@@ -657,10 +664,12 @@ fn (var df: M5DFlash2) draft_block(m: M5, anchor_tok: Int, pos: Int, max_k: Int,
     let ly_theta = if ly.no_rope { 0.0 } else { df.theta }
     df.rms_norm(df.x, ly.in_norm, df.xn, b)
     if df.has_conv {
-      df.q8_mm(df.xn, ly.attn_proj, df.dyn, b, dyn_cols, h)
+      let kqkv = if ly.is_q4 { df.k_q4_qkv } else { df.k_q8_qkv }
+      let ksw = if ly.is_q4 { df.k_q4_swiglu } else { df.k_q8_swiglu }
+      df.q8_mm(df.xn, ly.attn_proj, df.dyn, b, dyn_cols, h, ly.is_q4)
       let _c1 = mg.xg_add(df.k_conv_pre, view_of([df.xn, df.dyn, ly.attn_base, df.conv_out]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
       let _qkv = kadd(
-        df.k_q8_qkv,
+        kqkv,
         [df.conv_out, ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb],
         128 * nt_b,
         (aq + 2 * kv + 3) / 4,
@@ -674,14 +683,14 @@ fn (var df: M5DFlash2) draft_block(m: M5, anchor_tok: Int, pos: Int, max_k: Int,
       } else {
         let _ga = kadd(df.k_gqa, [df.q_buf, ly.k_ring, ly.v_ring, df.att_out], df.n_head * 32, b, 32, [u(b), u(df.n_head), u(df.n_kv), u(df.head_dim), u(pos), u(min_p), u(df.window), u(df.cap), causal_u])
       }
-      df.q8_mm(df.att_out, ly.o, df.tmp, b, h, aq)
+      df.q8_mm(df.att_out, ly.o, df.tmp, b, h, aq, ly.is_q4)
       let _c2 = mg.xg_add(df.k_conv_post, view_of([df.tmp, df.dyn, ly.attn_base, df.x]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
 
       df.rms_norm(df.x, ly.post_norm, df.xn, b)
-      df.q8_mm(df.xn, ly.mlp_proj, df.dyn, b, dyn_cols, h)
+      df.q8_mm(df.xn, ly.mlp_proj, df.dyn, b, dyn_cols, h, ly.is_q4)
       let _c3 = mg.xg_add(df.k_conv_pre, view_of([df.xn, df.dyn, ly.mlp_base, df.conv_out]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
-      let _sw = kadd(df.k_q8_swiglu, [df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out], 128 * nt_b, (df.inter + 3) / 4, 128, [u(b), u(df.inter), u(h)])
-      df.q8_mm(df.sw_out, ly.down, df.tmp, b, h, df.inter)
+      let _sw = kadd(ksw, [df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out], 128 * nt_b, (df.inter + 3) / 4, 128, [u(b), u(df.inter), u(h)])
+      df.q8_mm(df.sw_out, ly.down, df.tmp, b, h, df.inter, ly.is_q4)
       let _c4 = mg.xg_add(df.k_conv_post, view_of([df.tmp, df.dyn, ly.mlp_base, df.x]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
     } else {
       df.q8_mm(df.xn, ly.q, df.q_buf, b, aq, h)
@@ -701,9 +710,42 @@ fn (var df: M5DFlash2) draft_block(m: M5, anchor_tok: Int, pos: Int, max_k: Int,
     }
   }
 
-  // 3. Final RMSNorm on rows 1..d1 + shortlisted M5 lm_head + CandidateSelector (or argmax)
+  // 3. Final RMSNorm on rows 1..d1
   df.rms_norm(df.x_d1, df.final_norm, df.norm_d1, d1)
-  let _hm = kadd(df.k_head_sl, [df.norm_d1, m.lm_head.w, m.lm_head.s, m.lm_head.b, df.shortlist_buf, df.logits], 128 * ((d1 + 7) / 8), (n_rows + 3) / 4, 128, [u(d1), u(h), u(n_rows), use_sl_u])
+}
+
+// Draft up to `max_k` (<= block_size - 1) tokens in ONE Metal command buffer!
+/// @kernel_unchecked
+fn (var df: M5DFlash2) draft_block(m: M5, anchor_tok: Int, pos: Int, max_k: Int, restore_kept: Int = 0) -> List[Int] {
+  let d1 = df.block_size - 1
+  if max_k <= 0 || d1 <= 0 { return [] }
+  df.note_token(anchor_tok)
+  df.sync_shortlist()
+
+  let h = df.hidden
+  let n_rows = if df.use_shortlist { df.shortlist_n } else { df.vocab }
+  let use_sl_u = if df.use_shortlist { u(1) } else { u(0) }
+
+  mg.xg_begin()
+  // Fuse deferred vsnap restore + tap ingest directly into this same command buffer (2 GPU syncs/round!)
+  if restore_kept > 0 {
+    m.encode_restore_vsnap(restore_kept)
+  }
+  if df.pend_ingest_n > 0 {
+    df.commit_taps_in_batch(df.pend_ingest_n, df.pend_ingest_pos)
+    df.pend_ingest_n = 0
+  }
+  df.encode_backbone(m, anchor_tok, pos)
+
+  // Optional low-rank post-norm residual adapter: head_in = norm_d1 + W_b @ (W_a @ norm_d1)
+  var head_in = df.norm_d1
+  if df.adapt_r > 0 && df.adapt_wa != 0 && df.adapt_wb != 0 {
+    let _aa = kadd(df.k_bf16_mm, [df.norm_d1, df.adapt_wa, df.b_adapt_u], df.adapt_r * 32, (d1 + 7) / 8, 32, [u(d1), u(df.adapt_r), u(h)])
+    let _ab = kadd(df.k_bf16_mm, [df.b_adapt_u, df.adapt_wb, df.tmp], h * 32, (d1 + 7) / 8, 32, [u(d1), u(h), u(df.adapt_r)])
+    run_plain(m.k_add, [df.tmp, df.norm_d1], d1 * h, [u(d1 * h)])
+    head_in = df.tmp
+  }
+  let _hm = kadd(df.k_head_sl, [head_in, m.lm_head.w, m.lm_head.s, m.lm_head.b, df.shortlist_buf, df.logits], 128 * ((d1 + 7) / 8), (n_rows + 3) / 4, 128, [u(d1), u(h), u(n_rows), use_sl_u])
   if df.has_selector {
     let _tc = kadd(df.k_topk_chunk, [df.logits, df.shortlist_buf, df.chunk_out], DF2_TOPK_CHUNKS * 256, d1, 256, [u(d1), u(n_rows), u(DF2_TOPK_CHUNKS), u(df.top_k), use_sl_u])
     let _tm = kadd(df.k_topk_merge, [df.chunk_out, df.top_ids, df.top_lps], 256, d1, 256, [u(d1), u(DF2_TOPK_CHUNKS), u(df.top_k)])
