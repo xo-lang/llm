@@ -55,6 +55,54 @@ static NSMutableDictionary<NSNumber *, NSNumber *> *prof_cnt;
 static NSMutableArray<NSArray<NSNumber *> *> *flying_prof;
 static char prof_text[32768];
 
+// Metal 4 host compute encoding (XO_METAL_MTL4=1, macOS 26+):
+// Zero per-batch command buffer allocation (MTL4CommandAllocator), explicit
+// residency set (zero per-dispatch retain/hazard tracking), raw GPU-address
+// MTL4ArgumentTable binding, and lightweight MTL4VisibilityOptionDevice barriers.
+#define MTL4_RING 4
+#define MTL4_ARGS 16
+#define MTL4_PARAM_SLOT (2 * 1024 * 1024)
+static int mtl4_on;
+API_AVAILABLE(macos(26.0)) static id<MTL4CommandQueue> queue4;
+API_AVAILABLE(macos(26.0)) static id<MTL4CommandAllocator> alloc4[MTL4_RING];
+API_AVAILABLE(macos(26.0)) static id<MTL4CommandBuffer> cb4[MTL4_RING];
+API_AVAILABLE(macos(26.0)) static id<MTL4ComputeCommandEncoder> enc4;
+API_AVAILABLE(macos(26.0)) static id<MTL4ArgumentTable> arg4_ring[MTL4_ARGS];
+API_AVAILABLE(macos(26.0)) static id<MTLResidencySet> res4;
+static id<MTLSharedEvent> ev4;
+static id<MTLBuffer> param_ring4;
+static char *param_ptr4;
+static uint64_t param_gpu4;
+static size_t param_off4;
+static uint64_t ev4_val;
+static uint64_t slot4_ev[MTL4_RING];
+static int slot4_cur;
+static int arg4_cur;
+static int res4_dirty;
+static uint64_t flying4_ev[64];
+static int flying4_head, flying4_tail;
+static int tmpl_need_barrier;
+
+static void mtl4_res_add(id o) {
+  if (!mtl4_on) return;
+  if (@available(macOS 26.0, *)) {
+    if (res4 && [o conformsToProtocol:@protocol(MTLAllocation)]) {
+      [res4 addAllocation:(id<MTLAllocation>)o];
+      res4_dirty = 1;
+    }
+  }
+}
+
+static void mtl4_res_remove(id o) {
+  if (!mtl4_on) return;
+  if (@available(macOS 26.0, *)) {
+    if (res4 && [o conformsToProtocol:@protocol(MTLAllocation)]) {
+      [res4 removeAllocation:(id<MTLAllocation>)o];
+      res4_dirty = 1;
+    }
+  }
+}
+
 static void fail(NSString *s) { strlcpy(err, s.UTF8String ?: "error", sizeof err); }
 
 static int ready(void) {
@@ -67,6 +115,40 @@ static int ready(void) {
     aliases = [NSMutableDictionary new];
     alias_at = [NSMutableDictionary new];
     lock = [NSLock new];
+    const char *m4 = getenv("XO_METAL_MTL4");
+    if (dev && m4 && m4[0] == '1') {
+      if (@available(macOS 26.0, *)) {
+        NSError *e = nil;
+        queue4 = [dev newMTL4CommandQueue];
+        MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+        atd.maxBufferBindCount = 31;
+        int ok4 = 1;
+        for (int i = 0; i < MTL4_ARGS; i++) {
+          arg4_ring[i] = [dev newArgumentTableWithDescriptor:atd error:&e];
+          if (!arg4_ring[i]) ok4 = 0;
+        }
+        MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+        rsd.initialCapacity = 4096;
+        res4 = [dev newResidencySetWithDescriptor:rsd error:&e];
+        ev4 = [dev newSharedEvent];
+        param_ring4 = [dev newBufferWithLength:(NSUInteger)(MTL4_RING * MTL4_PARAM_SLOT) options:MTLResourceStorageModeShared];
+        ok4 = ok4 && (queue4 && res4 && ev4 && param_ring4);
+        for (int i = 0; i < MTL4_RING && ok4; i++) {
+          alloc4[i] = [dev newCommandAllocator];
+          cb4[i] = [dev newCommandBuffer];
+          if (!alloc4[i] || !cb4[i]) ok4 = 0;
+        }
+        if (ok4) {
+          [res4 addAllocation:param_ring4];
+          [res4 commit];
+          [queue4 addResidencySet:res4];
+          param_ptr4 = (char *)param_ring4.contents;
+          param_gpu4 = param_ring4.gpuAddress;
+          mtl4_on = 1;
+          fprintf(stderr, "xometal: Metal 4 compute queue enabled (MTL4CommandQueue + MTL4ArgumentTable)\n");
+        }
+      }
+    }
   });
   if (!dev) fail(@"no Metal device");
   return dev != nil;
@@ -106,6 +188,7 @@ static int64_t keep(id o) {
   [lock lock];
   int64_t h = next_id++;
   objs[@(h)] = o;
+  mtl4_res_add(o);
   [lock unlock];
   return h;
 }
@@ -735,12 +818,28 @@ void xg_begin(void) {
   @autoreleasepool {
     if (!ready()) return;
     batch_t0 = mach_absolute_time();
-    batch_cb = [queue commandBuffer];
-    batch_enc = new_enc(batch_cb);
     free_next = 0;
     batch_bad = 0;
     batch_runs = 0;
+    tmpl_need_barrier = 0;
     batch_prof0 = prof_head;
+    if (mtl4_on && !prof_on) {
+      if (@available(macOS 26.0, *)) {
+        if (slot4_ev[slot4_cur] > 0 && ev4.signaledValue < slot4_ev[slot4_cur]) {
+          [ev4 waitUntilSignaledValue:slot4_ev[slot4_cur] timeoutMS:60000];
+        }
+        [alloc4[slot4_cur] reset];
+        [cb4[slot4_cur] beginCommandBufferWithAllocator:alloc4[slot4_cur]];
+        enc4 = [cb4[slot4_cur] computeCommandEncoder];
+        arg4_cur = 0;
+        param_off4 = (size_t)slot4_cur * MTL4_PARAM_SLOT;
+        if (conc_on < 0) { const char *e = getenv("XO_METAL_CONC"); conc_on = e && e[0] >= '1' && e[0] <= '7' ? e[0] - '0' : 0; }
+        auto_nw = 0; auto_nr = 0;
+        return;
+      }
+    }
+    batch_cb = [queue commandBuffer];
+    batch_enc = new_enc(batch_cb);
     batch_sent = [NSMutableArray array];
   }
 }
@@ -799,10 +898,90 @@ int64_t xg_add(int64_t kernel, const int64_t *bufs, int64_t buf_count,
     return tmpl_record_add(kernel, bufs, buf_count, gx, gy, group_width, params, count);
   }
   @autoreleasepool {
-  if (!batch_enc) { fail(@"xg_add outside a batch"); return -1; }
+  if (!batch_enc && !enc4) { fail(@"xg_add outside a batch"); return -1; }
   if (gx <= 0 || gy <= 0) { fail(@"invalid grid dimensions"); batch_bad = 1; return -1; }
   id<MTLComputePipelineState> p = get(kernel);
   if (!p || buf_count > 29) { fail(@"no such kernel, or more than 29 buffers"); batch_bad = 1; return -1; }
+  if (enc4) {
+    if (@available(macOS 26.0, *)) {
+      id<MTL4ArgumentTable> a4 = arg4_ring[arg4_cur];
+      arg4_cur = (arg4_cur + 1) & (MTL4_ARGS - 1);
+      [enc4 setComputePipelineState:p];
+      uint64_t kacc = ~0ull;
+      auto_use run_u[30];
+      int run_n = 0;
+      if (conc_on == 7) {
+        static int64_t kc_key4[256];
+        static uint64_t kc_val4[256];
+        int s = (int)(kernel & 255);
+        if (kc_key4[s] != kernel) {
+          NSNumber *ka = kaccess[@(kernel)];
+          kc_val4[s] = ka ? ka.unsignedLongLongValue : ~0ull;
+          kc_key4[s] = kernel;
+        }
+        kacc = kc_val4[s];
+      }
+      [lock lock];
+      for (int64_t i = 0; i < buf_count; i++) {
+        int64_t a = bufs[i];
+        if (a <= 0) continue;
+        rc_room(a);
+        if (!rc_ok[a]) {
+          int64_t h = target(a);
+          id<MTLBuffer> b = objs[@(h)];
+          if (!b) { [lock unlock]; fail(@"no such buffer"); batch_bad = 1; return -1; }
+          rc_buf[a] = b;
+          rc_off[a] = offs[@(h)].unsignedIntegerValue + alias_at[@(a)].unsignedIntegerValue;
+          rc_ok[a] = 1;
+        }
+        [a4 setAddress:(rc_buf[a].gpuAddress + rc_off[a]) atIndex:(NSUInteger)i];
+        if (conc_on == 7 && i < 30 && ((kacc >> 32) >> i) & 1) {
+          if (run_n < 30) {
+            run_u[run_n].b = (uintptr_t)(__bridge void *)rc_buf[a]; run_u[run_n].w = (kacc >> i) & 1; run_u[run_n].idx = (int)i;
+            run_u[run_n].lo = 0; run_u[run_n].hi = NSUIntegerMax;
+            if (i < hint_n && hint_lo[i] >= 0 && hint_hi[i] > hint_lo[i]) {
+              run_u[run_n].lo = rc_off[a] + (NSUInteger)hint_lo[i];
+              run_u[run_n].hi = rc_off[a] + (NSUInteger)hint_hi[i];
+            }
+            run_n++;
+          }
+        }
+      }
+      [lock unlock];
+      if (count > 0) {
+        size_t nb = (size_t)count * sizeof(uint32_t);
+        size_t step = (nb + 63) & ~(size_t)63;
+        size_t slot_end = ((size_t)slot4_cur + 1) * MTL4_PARAM_SLOT;
+        if (param_off4 + step > slot_end) { fail(@"mtl4 param ring overflow"); batch_bad = 1; return -1; }
+        memcpy(param_ptr4 + param_off4, params, nb);
+        [a4 setAddress:(param_gpu4 + param_off4) atIndex:30];
+        param_off4 += step;
+      }
+      [enc4 setArgumentTable:a4];
+      NSUInteger w = p.threadExecutionWidth;
+      NSUInteger h = p.maxTotalThreadsPerThreadgroup / w;
+      if (gy == 1) { w = p.maxTotalThreadsPerThreadgroup; h = 1; }
+      if (group_width > 0) { w = (NSUInteger)group_width; h = (NSUInteger)group_rows; }
+      if (w > (NSUInteger)gx) w = (NSUInteger)gx;
+      if (h > (NSUInteger)gy) h = (NSUInteger)gy;
+      if (conc_on == 7) {
+        int need = auto_judge(run_u, run_n, kernel);
+        if (tmpl_need_barrier || need) {
+          [enc4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+          auto_barriers++;
+          tmpl_need_barrier = 0;
+        }
+        if (auto_runs++ == 0) atexit(auto_report);
+      } else if (batch_runs > 0 && (conc_on == 0 || !free_next)) {
+        [enc4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+      }
+      free_next = 0;
+      hint_n = 0;
+      [enc4 dispatchThreads:MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, 1) threadsPerThreadgroup:MTLSizeMake(w, h, 1)];
+      batch_runs++;
+      return 0;
+    }
+  }
   uint64_t pslot = prof_head % PROF_MAX;
   if (prof_on && (prof_head - prof_tail) < PROF_MAX && prof_buf((NSUInteger)(pslot / PROF_PER))) {
     [batch_enc endEncoding];
@@ -909,7 +1088,7 @@ int64_t xg_add_indirect(int64_t kernel, const int64_t *bufs, int64_t buf_count,
     return tmpl_record_add_indirect(kernel, bufs, buf_count, indirect_buf, indirect_off, group_width, params, count);
   }
   @autoreleasepool {
-  if (!batch_enc) { fail(@"xg_add_indirect outside a batch"); return -1; }
+  if (!batch_enc && !enc4) { fail(@"xg_add_indirect outside a batch"); return -1; }
   if (indirect_buf <= 0 || indirect_off < 0 || (indirect_off & 3) != 0) {
     fail(@"xg_add_indirect: invalid indirect buffer or offset (must be >= 0 and 4-byte aligned)");
     batch_bad = 1;
@@ -920,6 +1099,103 @@ int64_t xg_add_indirect(int64_t kernel, const int64_t *bufs, int64_t buf_count,
     fail(@"no such kernel, or more than 29 buffers");
     batch_bad = 1;
     return -1;
+  }
+  if (enc4) {
+    if (@available(macOS 26.0, *)) {
+      id<MTL4ArgumentTable> a4 = arg4_ring[arg4_cur];
+      arg4_cur = (arg4_cur + 1) & (MTL4_ARGS - 1);
+      [enc4 setComputePipelineState:p];
+      uint64_t kacc = ~0ull;
+      auto_use run_u[31];
+      int run_n = 0;
+      if (conc_on == 7) {
+        static int64_t kc_key4i[256];
+        static uint64_t kc_val4i[256];
+        int s = (int)(kernel & 255);
+        if (kc_key4i[s] != kernel) {
+          NSNumber *ka = kaccess[@(kernel)];
+          kc_val4i[s] = ka ? ka.unsignedLongLongValue : ~0ull;
+          kc_key4i[s] = kernel;
+        }
+        kacc = kc_val4i[s];
+      }
+      id<MTLBuffer> ibuf = nil;
+      NSUInteger ioff = 0;
+      [lock lock];
+      for (int64_t i = 0; i < buf_count; i++) {
+        int64_t a = bufs[i];
+        if (a <= 0) continue;
+        rc_room(a);
+        if (!rc_ok[a]) {
+          int64_t h = target(a);
+          id<MTLBuffer> b = objs[@(h)];
+          if (!b) { [lock unlock]; fail(@"no such buffer"); batch_bad = 1; return -1; }
+          rc_buf[a] = b;
+          rc_off[a] = offs[@(h)].unsignedIntegerValue + alias_at[@(a)].unsignedIntegerValue;
+          rc_ok[a] = 1;
+        }
+        [a4 setAddress:(rc_buf[a].gpuAddress + rc_off[a]) atIndex:(NSUInteger)i];
+        if (conc_on == 7 && i < 30 && ((kacc >> 32) >> i) & 1) {
+          if (run_n < 30) {
+            run_u[run_n].b = (uintptr_t)(__bridge void *)rc_buf[a];
+            run_u[run_n].w = (kacc >> i) & 1;
+            run_u[run_n].idx = (int)i;
+            run_u[run_n].lo = 0;
+            run_u[run_n].hi = NSUIntegerMax;
+            run_n++;
+          }
+        }
+      }
+      rc_room(indirect_buf);
+      if (!rc_ok[indirect_buf]) {
+        int64_t ih = target(indirect_buf);
+        id<MTLBuffer> ib = objs[@(ih)];
+        if (!ib) { [lock unlock]; fail(@"xg_add_indirect: no such indirect buffer"); batch_bad = 1; return -1; }
+        rc_buf[indirect_buf] = ib;
+        rc_off[indirect_buf] = offs[@(ih)].unsignedIntegerValue + alias_at[@(indirect_buf)].unsignedIntegerValue;
+        rc_ok[indirect_buf] = 1;
+      }
+      ibuf = rc_buf[indirect_buf];
+      ioff = rc_off[indirect_buf] + (NSUInteger)indirect_off;
+      [lock unlock];
+      if (conc_on == 7 && run_n < 31) {
+        run_u[run_n].b = (uintptr_t)(__bridge void *)ibuf;
+        run_u[run_n].w = 0; run_u[run_n].idx = 30;
+        run_u[run_n].lo = ioff; run_u[run_n].hi = ioff + 12;
+        run_n++;
+      }
+      if (count > 0) {
+        size_t nb = (size_t)count * sizeof(uint32_t);
+        size_t step = (nb + 63) & ~(size_t)63;
+        size_t slot_end = ((size_t)slot4_cur + 1) * MTL4_PARAM_SLOT;
+        if (param_off4 + step > slot_end) { fail(@"mtl4 param ring overflow"); batch_bad = 1; return -1; }
+        memcpy(param_ptr4 + param_off4, params, nb);
+        [a4 setAddress:(param_gpu4 + param_off4) atIndex:30];
+        param_off4 += step;
+      }
+      [enc4 setArgumentTable:a4];
+      NSUInteger w = group_width > 0 ? (NSUInteger)group_width : p.threadExecutionWidth;
+      NSUInteger h = group_width > 0 ? (NSUInteger)group_rows : 1;
+      if (w > p.maxTotalThreadsPerThreadgroup) w = p.maxTotalThreadsPerThreadgroup;
+      if (w * h > p.maxTotalThreadsPerThreadgroup) h = p.maxTotalThreadsPerThreadgroup / w;
+      if (h < 1) h = 1;
+      if (conc_on == 7) {
+        int need = auto_judge(run_u, run_n, kernel);
+        if (tmpl_need_barrier || need) {
+          [enc4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+          auto_barriers++;
+          tmpl_need_barrier = 0;
+        }
+        if (auto_runs++ == 0) atexit(auto_report);
+      } else if (batch_runs > 0 && (conc_on == 0 || !free_next)) {
+        [enc4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+      }
+      free_next = 0;
+      hint_n = 0;
+      [enc4 dispatchThreadgroupsWithIndirectBuffer:(ibuf.gpuAddress + ioff) threadsPerThreadgroup:MTLSizeMake(w, h, 1)];
+      batch_runs++;
+      return 0;
+    }
   }
   uint64_t pslot = prof_head % PROF_MAX;
   if (prof_on && (prof_head - prof_tail) < PROF_MAX && prof_buf((NSUInteger)(pslot / PROF_PER))) {
@@ -1079,6 +1355,23 @@ static NSMutableArray<NSArray<id<MTLCommandBuffer>> *> *flying;
 
 int64_t xg_commit_async(void) {
   @autoreleasepool {
+    if (enc4) {
+      if (@available(macOS 26.0, *)) {
+        [enc4 endEncoding];
+        [cb4[slot4_cur] endCommandBuffer];
+        if (res4_dirty) { [res4 commit]; res4_dirty = 0; }
+        id<MTL4CommandBuffer> cbs[1] = { cb4[slot4_cur] };
+        [queue4 commit:cbs count:1];
+        uint64_t v = ++ev4_val;
+        [queue4 signalEvent:ev4 value:v];
+        slot4_ev[slot4_cur] = v;
+        flying4_ev[flying4_tail & 63] = v;
+        flying4_tail++;
+        slot4_cur = (slot4_cur + 1) & (MTL4_RING - 1);
+        enc4 = nil;
+        return batch_bad ? -1 : 0;
+      }
+    }
     if (!batch_enc) { fail(@"xg_commit_async outside a batch"); return -1; }
     [batch_enc endEncoding];
     [batch_cb commit];
@@ -1098,6 +1391,16 @@ int64_t xg_commit_async(void) {
 // microseconds on the GPU, -1 on failure or when there is none.
 int64_t xg_wait(void) {
   @autoreleasepool {
+    if (mtl4_on && flying4_head < flying4_tail) {
+      uint64_t v = flying4_ev[flying4_head & 63];
+      flying4_head++;
+      uint64_t c0 = mach_absolute_time();
+      [ev4 waitUntilSignaledValue:v timeoutMS:60000];
+      mach_timebase_info_data_t tb;
+      mach_timebase_info(&tb);
+      last_gpu_us = (int64_t)((mach_absolute_time() - c0) * tb.numer / tb.denom / 1000);
+      return last_gpu_us;
+    }
     if (flying.count == 0) { fail(@"xg_wait with no batch in flight"); return -1; }
     NSArray<id<MTLCommandBuffer>> *parts = flying[0];
     [flying removeObjectAtIndex:0];
@@ -1150,6 +1453,33 @@ void xg_qos(int64_t cls) {
 int64_t xg_wait_us(void) { return wait_us_all; }
 int64_t xg_commit(void) {
   @autoreleasepool {
+    if (enc4) {
+      if (@available(macOS 26.0, *)) {
+        [enc4 endEncoding];
+        [cb4[slot4_cur] endCommandBuffer];
+        warm_inplace();
+        mach_timebase_info_data_t tb;
+        mach_timebase_info(&tb);
+        last_encode_us = (int64_t)((mach_absolute_time() - batch_t0) * tb.numer / tb.denom / 1000);
+        uint64_t c0 = mach_absolute_time();
+        if (res4_dirty) { [res4 commit]; res4_dirty = 0; }
+        id<MTL4CommandBuffer> cbs[1] = { cb4[slot4_cur] };
+        [queue4 commit:cbs count:1];
+        uint64_t v = ++ev4_val;
+        [queue4 signalEvent:ev4 value:v];
+        [ev4 waitUntilSignaledValue:v timeoutMS:60000];
+        slot4_ev[slot4_cur] = v;
+        slot4_cur = (slot4_cur + 1) & (MTL4_RING - 1);
+        enc4 = nil;
+        uint64_t c1 = mach_absolute_time();
+        int64_t wus = (int64_t)((c1 - c0) * tb.numer / tb.denom / 1000);
+        int64_t bus = (int64_t)((c1 - batch_t0) * tb.numer / tb.denom / 1000);
+        wait_us_all += wus;
+        batch_us_all += bus;
+        last_gpu_us = wus;
+        return batch_bad ? -1 : bus;
+      }
+    }
     if (!batch_enc) { fail(@"xg_commit outside a batch"); return -1; }
     [batch_enc endEncoding];
     warm_inplace();
@@ -1660,6 +1990,7 @@ void xg_free(int64_t handle) {
     [lock lock];
     id gone = objs[@(handle)];
     if (gone && inplace) [inplace removeObject:gone];
+    if (gone) mtl4_res_remove(gone);
     [objs removeObjectForKey:@(handle)];
     [offs removeObjectForKey:@(handle)];
     [aliases removeObjectForKey:@(handle)];
@@ -2243,7 +2574,7 @@ int64_t xg_tmpl_patch_grid(int64_t tmpl, int64_t step, int64_t gx, int64_t gy) {
 
 int64_t xg_tmpl_replay(int64_t tmpl) {
   @autoreleasepool {
-    if (!batch_enc) { fail(@"xg_tmpl_replay outside a batch"); return -1; }
+    if (!batch_enc && !enc4) { fail(@"xg_tmpl_replay outside a batch"); return -1; }
     xg_tmpl *t = tmpl_get(tmpl);
     if (!t) { fail(@"xg_tmpl_replay: invalid template"); batch_bad = 1; return -1; }
     int64_t len = t->len;
@@ -2290,6 +2621,54 @@ int64_t xg_tmpl_replay(int64_t tmpl) {
 
     int use_conc7_precomp = (conc_on == 7 && t->conc_recorded == 7 && t->chunk_recorded == batch_chunk && batch_runs == 0);
     __unsafe_unretained id<MTLComputePipelineState> prev_pipe = nil;
+
+    if (enc4) {
+      if (@available(macOS 26.0, *)) {
+        size_t slot_end = ((size_t)slot4_cur + 1) * MTL4_PARAM_SLOT;
+        for (int64_t i = 0; i < len; i++) {
+          xg_tmpl_step *s = &steps[i];
+          id<MTL4ArgumentTable> a4 = arg4_ring[arg4_cur];
+          arg4_cur = (arg4_cur + 1) & (MTL4_ARGS - 1);
+          if (s->pipe != prev_pipe) {
+            [enc4 setComputePipelineState:s->pipe];
+            prev_pipe = s->pipe;
+          }
+          for (int j = 0; j < s->buf_count; j++) {
+            if (s->mbufs[j]) {
+              [a4 setAddress:(s->mbufs[j].gpuAddress + s->moffs[j]) atIndex:(NSUInteger)j];
+            }
+          }
+          if (s->param_count > 0) {
+            size_t nb = (size_t)s->param_count * sizeof(uint32_t);
+            size_t step = (nb + 63) & ~(size_t)63;
+            if (param_off4 + step > slot_end) { fail(@"mtl4 param ring overflow"); batch_bad = 1; return -1; }
+            memcpy(param_ptr4 + param_off4, s->params, nb);
+            [a4 setAddress:(param_gpu4 + param_off4) atIndex:30];
+            param_off4 += step;
+          }
+          [enc4 setArgumentTable:a4];
+          if (conc_on == 7) {
+            if (use_conc7_precomp ? s->conc7_barrier : 1) {
+              [enc4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+              auto_barriers++;
+            }
+            if (auto_runs++ == 0) atexit(auto_report);
+          } else if (batch_runs > 0 && (conc_on == 0 || !s->conc1_free)) {
+            [enc4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+          }
+          if (s->is_indirect) {
+            [enc4 dispatchThreadgroupsWithIndirectBuffer:(s->indirect_mbuf.gpuAddress + s->indirect_moff)
+                                   threadsPerThreadgroup:MTLSizeMake(s->tg_w, s->tg_h, 1)];
+          } else {
+            [enc4 dispatchThreads:MTLSizeMake((NSUInteger)s->gx, (NSUInteger)s->gy, 1)
+                 threadsPerThreadgroup:MTLSizeMake(s->tg_w, s->tg_h, 1)];
+          }
+          batch_runs++;
+        }
+        tmpl_need_barrier = 1;
+        return 0;
+      }
+    }
 
     for (int64_t i = 0; i < len; i++) {
       xg_tmpl_step *s = &steps[i];
