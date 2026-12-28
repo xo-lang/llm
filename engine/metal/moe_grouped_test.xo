@@ -1,0 +1,83 @@
+// Tests for GPU token-grouped / expert-sorted MoE prefill with xg_add_indirect (#2625).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/quant
+
+test "moe_grouped: GPU token-grouped F32 and Q4 MoE prefill with empty experts and conc=7" {
+  let ks = load_moe_grouped_kernels()?
+  let t_len = 40
+  let k_top = 2
+  let n_exp = 8
+  let n_out = 32
+  let k_in = 64
+
+  var seed = 2625
+  var x: List[Float32] = []
+  for _ in 0..(t_len * k_in) {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    x.push(Float32(Float(seed % 201 - 100) / 100.0))
+  }
+  var w_exp: List[Float32] = []
+  for _ in 0..(n_exp * n_out * k_in) {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    w_exp.push(Float32(Float(seed % 201 - 100) / 100.0))
+  }
+  // Route only to experts {0, 1, 3, 5} so experts {2, 4, 6, 7} are empty (0 tokens -> 0 tiles launched!)
+  let active_set = [0, 1, 3, 5]
+  var top_ids: List[UInt32] = []
+  var top_w: List[Float32] = []
+  for t in 0..t_len {
+    let e0 = active_set[t % 4]
+    let e1 = active_set[(t + 1) % 4]
+    top_ids.push(UInt32(e0))
+    top_ids.push(UInt32(e1))
+    top_w.push(Float32(0.65))
+    top_w.push(Float32(0.35))
+  }
+
+  mg.xg_conc_set(7)
+  let (y_f32, active_tiles) = moe_grouped_prefill_f32(ks, x, w_exp, top_ids, top_w, t_len, k_top, n_exp, n_out, k_in)?
+  // 4 active experts * 20 tokens each -> ceil(20/16) = 2 tiles/expert -> 8 active M-tiles (0 for the 4 empty experts)
+  expect(active_tiles) == 8
+
+  // Verify exact parity vs CPU reference
+  for t in 0..t_len {
+    for n in 0..n_out {
+      var ref_v = 0.0
+      for s in 0..k_top {
+        let e = Int(top_ids[t * k_top + s])
+        let rw = Float(top_w[t * k_top + s])
+        var dot = 0.0
+        for k in 0..k_in {
+          dot += Float(x[t * k_in + k]) * Float(w_exp[(e * n_out + n) * k_in + k])
+        }
+        ref_v += rw * dot
+      }
+      let diff = (Float(y_f32[t * n_out + n]) - ref_v).abs()
+      expect(diff < 1.0e-3) == true
+    }
+  }
+
+  // Q4 affine grouped MoE prefill parity
+  let q4 = quant.quantize_affine(w_exp, n_exp * n_out, k_in, 4, 64)?
+  let dq4 = quant.dequantize_affine(q4.weight, q4.scales, q4.biases, n_exp * n_out, k_in, 4, 64)?
+  let (y_q4, active_q4) = moe_grouped_prefill_q4(ks, x, q4.weight, q4.scales, q4.biases, top_ids, top_w, t_len, k_top, n_exp, n_out, k_in, 64)?
+  expect(active_q4) == 8
+  for t in 0..t_len {
+    for n in 0..n_out {
+      var ref_v = 0.0
+      for s in 0..k_top {
+        let e = Int(top_ids[t * k_top + s])
+        let rw = Float(top_w[t * k_top + s])
+        var dot = 0.0
+        for k in 0..k_in {
+          dot += Float(x[t * k_in + k]) * Float(dq4[(e * n_out + n) * k_in + k])
+        }
+        ref_v += rw * dot
+      }
+      let diff = (Float(y_q4[t * n_out + n]) - ref_v).abs()
+      expect(diff < 1.0e-3) == true
+    }
+  }
+  mg.xg_conc_set(0)
+}

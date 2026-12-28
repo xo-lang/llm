@@ -1,0 +1,143 @@
+// GPU Token-Grouped / Expert-Sorted MoE Prefill host wrapper using xg_add_indirect (#2619, #2625).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+const K_MOE_GROUPED: Str = embed("kernels/moe_grouped.metal")
+
+/// Reusable kernel bundle for GPU token-grouped MoE prefill.
+pub struct MoeGroupedKernels {
+  pub sort_bin: Int
+  pub gather_x: Int
+  pub gemm_f32: Int
+  pub gemm_q4: Int
+  pub scatter_add: Int
+}
+
+pub fn load_moe_grouped_kernels() -> MoeGroupedKernels ! Str uses ffi {
+  let k_sb = mg.xg_kernel(K_MOE_GROUPED, "moe_sort_bin")
+  let k_gx = mg.xg_kernel(K_MOE_GROUPED, "moe_gather_x")
+  let k_f32 = mg.xg_kernel(K_MOE_GROUPED, "moe_grouped_gemm_f32")
+  let k_q4 = mg.xg_kernel(K_MOE_GROUPED, "moe_grouped_gemm_q4")
+  let k_sc = mg.xg_kernel(K_MOE_GROUPED, "moe_scatter_add")
+  if k_sb == 0 || k_gx == 0 || k_f32 == 0 || k_q4 == 0 || k_sc == 0 {
+    return Err("moe_grouped: kernel compile failed: ${mg.xg_last_error()}")
+  }
+  Ok(MoeGroupedKernels{sort_bin: k_sb, gather_x: k_gx, gemm_f32: k_f32, gemm_q4: k_q4, scatter_add: k_sc})
+}
+
+/// Runs GPU token-grouped dense F32 MoE prefill in one zero-CPU-sync batch using `xg_add_indirect`:
+///   `Y[t, n] = sum_{s=0..K-1} top_w[t, s] * dot(X[t, :], W[top_ids[t, s], n, :])`
+/// Returns `(Y [T, N], active_m_tiles)`.
+pub fn moe_grouped_prefill_f32(
+  ks: MoeGroupedKernels,
+  x: List[Float32],
+  w_experts: List[Float32],
+  top_ids: List[UInt32],
+  top_w: List[Float32],
+  t_len: Int,
+  k_top: Int,
+  n_exp: Int,
+  n_out: Int,
+  k_in: Int,
+) -> (List[Float32], Int) ! Str uses ffi {
+  let total = t_len * k_top
+  let tile_m = 16
+  let n_out_tiles = (n_out + 15) / 16
+  let max_tiles = total + n_exp
+
+  let b_x = mg.xg_buffer(view_of(x).as_bytes())
+  let b_w = mg.xg_buffer(view_of(w_experts).as_bytes())
+  let b_ids = mg.xg_buffer(view_of(top_ids).as_bytes())
+  let b_tw = mg.xg_buffer(view_of(top_w).as_bytes())
+  let b_eoff = mg.xg_alloc(n_exp * 4)
+  let b_ecnt = mg.xg_alloc(n_exp * 4)
+  let b_stok = mg.xg_alloc(total * 4)
+  let b_sslot = mg.xg_alloc(total * 4)
+  let b_sw = mg.xg_alloc(total * 4)
+  let b_meta = mg.xg_alloc(max_tiles * 3 * 4)
+  let b_ind = mg.xg_alloc(16)
+  let b_xs = mg.xg_alloc(total * k_in * 4)
+  let b_ys = mg.xg_alloc(total * n_out * 4)
+  let b_y = mg.xg_alloc(t_len * n_out * 4)
+  defer {
+    for h in [b_x, b_w, b_ids, b_tw, b_eoff, b_ecnt, b_stok, b_sslot, b_sw, b_meta, b_ind, b_xs, b_ys, b_y] {
+      if h != 0 { mg.xg_free(h) }
+    }
+  }
+
+  mg.xg_begin()
+  let _r0 = mg.xg_add(ks.sort_bin, view_of([b_ids, b_tw, b_eoff, b_ecnt, b_stok, b_sslot, b_sw, b_meta, b_ind]), 256, 1, 256, view_of([UInt32(t_len), UInt32(k_top), UInt32(n_exp), UInt32(tile_m), UInt32(n_out_tiles)]))
+  let _r1 = mg.xg_add(ks.gather_x, view_of([b_x, b_stok, b_xs]), k_in, total, 0, view_of([UInt32(total), UInt32(k_in)]))
+  let _r2 = mg.xg_add_indirect(ks.gemm_f32, view_of([b_xs, b_w, b_meta, b_ys]), b_ind, 0, 128, view_of([UInt32(n_out), UInt32(k_in)]))
+  let _r3 = mg.xg_add(ks.scatter_add, view_of([b_ys, b_stok, b_sw, b_y]), n_out, t_len, 0, view_of([UInt32(t_len), UInt32(total), UInt32(n_out)]))
+  if mg.xg_commit() < 0 {
+    return Err("moe_grouped_prefill_f32: commit failed: ${mg.xg_last_error()}")
+  }
+
+  let ind_raw = mg.xg_read_at(b_ind, 0, 12).view[UInt32]()
+  let active_tiles = Int(ind_raw[1])
+  let y_raw = mg.xg_read(b_y).view[Float32]()
+  var out: List[Float32] = List.with_capacity(t_len * n_out)
+  for i in 0..(t_len * n_out) { out.push(y_raw[i]) }
+  Ok((out, active_tiles))
+}
+
+/// Runs GPU token-grouped affine Q4 MoE prefill in one zero-CPU-sync batch using `xg_add_indirect`.
+pub fn moe_grouped_prefill_q4(
+  ks: MoeGroupedKernels,
+  x: List[Float32],
+  w_packed: Bytes,
+  scales: Bytes,
+  biases: Bytes,
+  top_ids: List[UInt32],
+  top_w: List[Float32],
+  t_len: Int,
+  k_top: Int,
+  n_exp: Int,
+  n_out: Int,
+  k_in: Int,
+  group_size: Int,
+) -> (List[Float32], Int) ! Str uses ffi {
+  let total = t_len * k_top
+  let tile_m = 16
+  let n_out_tiles = (n_out + 15) / 16
+  let max_tiles = total + n_exp
+
+  let b_x = mg.xg_buffer(view_of(x).as_bytes())
+  let b_w = mg.xg_buffer(w_packed)
+  let b_s = mg.xg_buffer(scales)
+  let b_b = mg.xg_buffer(biases)
+  let b_ids = mg.xg_buffer(view_of(top_ids).as_bytes())
+  let b_tw = mg.xg_buffer(view_of(top_w).as_bytes())
+  let b_eoff = mg.xg_alloc(n_exp * 4)
+  let b_ecnt = mg.xg_alloc(n_exp * 4)
+  let b_stok = mg.xg_alloc(total * 4)
+  let b_sslot = mg.xg_alloc(total * 4)
+  let b_sw = mg.xg_alloc(total * 4)
+  let b_meta = mg.xg_alloc(max_tiles * 3 * 4)
+  let b_ind = mg.xg_alloc(16)
+  let b_xs = mg.xg_alloc(total * k_in * 4)
+  let b_ys = mg.xg_alloc(total * n_out * 4)
+  let b_y = mg.xg_alloc(t_len * n_out * 4)
+  defer {
+    for h in [b_x, b_w, b_s, b_b, b_ids, b_tw, b_eoff, b_ecnt, b_stok, b_sslot, b_sw, b_meta, b_ind, b_xs, b_ys, b_y] {
+      if h != 0 { mg.xg_free(h) }
+    }
+  }
+
+  mg.xg_begin()
+  let _r0 = mg.xg_add(ks.sort_bin, view_of([b_ids, b_tw, b_eoff, b_ecnt, b_stok, b_sslot, b_sw, b_meta, b_ind]), 256, 1, 256, view_of([UInt32(t_len), UInt32(k_top), UInt32(n_exp), UInt32(tile_m), UInt32(n_out_tiles)]))
+  let _r1 = mg.xg_add(ks.gather_x, view_of([b_x, b_stok, b_xs]), k_in, total, 0, view_of([UInt32(total), UInt32(k_in)]))
+  let _r2 = mg.xg_add_indirect(ks.gemm_q4, view_of([b_xs, b_w, b_s, b_b, b_meta, b_ys]), b_ind, 0, 128, view_of([UInt32(n_out), UInt32(k_in), UInt32(group_size)]))
+  let _r3 = mg.xg_add(ks.scatter_add, view_of([b_ys, b_stok, b_sw, b_y]), n_out, t_len, 0, view_of([UInt32(t_len), UInt32(total), UInt32(n_out)]))
+  if mg.xg_commit() < 0 {
+    return Err("moe_grouped_prefill_q4: commit failed: ${mg.xg_last_error()}")
+  }
+
+  let ind_raw = mg.xg_read_at(b_ind, 0, 12).view[UInt32]()
+  let active_tiles = Int(ind_raw[1])
+  let y_raw = mg.xg_read(b_y).view[Float32]()
+  var out: List[Float32] = List.with_capacity(t_len * n_out)
+  for i in 0..(t_len * n_out) { out.push(y_raw[i]) }
+  Ok((out, active_tiles))
+}
