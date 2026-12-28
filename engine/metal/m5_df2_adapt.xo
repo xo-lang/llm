@@ -40,9 +40,10 @@ fn load_m5_df2_adapter(fs: Fs, df_in: M5DFlash2, path: Str, hidden: Int) -> M5DF
 
 fn df2_extract_pairs(
   var m: M5,
-  df: M5DFlash2,
+  var df: M5DFlash2,
   k_argr_at: Int,
-  ids: List[Int],
+  prompt_ids: List[Int],
+  comp_ids: List[Int],
   max_rows: Int,
   b_df2_fn: Int,
   b_xh: Int,
@@ -51,50 +52,63 @@ fn df2_extract_pairs(
   b_logits: Int,
   b_picks: Int,
 ) -> (Int, List[Int]) uses ffi {
-  let t_len = ids.len()
+  let p_len = prompt_ids.len()
+  let c_len = comp_ids.len()
   let b = df.block_size
   let d1 = b - 1
-  if t_len < b + 8 || t_len > m.b_cap || d1 <= 0 { return (0, []) }
+  if c_len < b + 4 || c_len > m.b_cap || p_len + c_len > m.max_pos || d1 <= 0 { return (0, []) }
   let d = m.hidden
 
-  // 1. Run adapted target model (`xo-atlus` v2) -> commits all T taps into df.layers[*].k_ring/v_ring[0..T-1]
+  // 1. Reset state and prefill FULL user prompt in b_cap chunks so GDP SSM, DSA KV,
+  //    Engram rolling n-grams, and df.layers[*].k_ring[0..p_len-1] hold true prompted context!
   m.reset()
+  df.reset()
   for ai in 0..m.engram.len() {
     var eg = m.engram[ai]
     eg.reset()
     m.engram[ai] = eg
   }
-  let _ = m.forward(ids, 0, false)
+  var p0 = 0
+  while p0 < p_len {
+    var ch = m.b_cap
+    if p0 + ch > p_len { ch = p_len - p0 }
+    let _ = m.forward(prompt_ids[p0..(p0 + ch)], p0, false)
+    p0 += ch
+  }
 
-  // 2. Compute exact greedy argmax targets y_v2[0..T-1] from target model's b_x[0..T-1]
+  // 2. Forward completion chunk at pos = p_len -> commits completion taps into k_ring[p_len..p_len+c_len-1]
+  let _ = m.forward(comp_ids, p_len, false)
+
+  // 3. Compute exact greedy argmax targets y_v2[0..c_len-1] from prompted target hidden states m.b_x
   mg.xg_begin()
-  m5_train_lin8_fwd(m, m.lm_head, m.b_x, b_logits, b_xh, b_wh, wh_cap, t_len, m.vocab, d)
-  for row in 0..t_len {
+  m5_train_lin8_fwd(m, m.lm_head, m.b_x, b_logits, b_xh, b_wh, wh_cap, c_len, m.vocab, d)
+  for row in 0..c_len {
     let _ap = kadd(m.k_argp_row, [b_logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(64), u(row)])
     let _ar = kadd(k_argr_at, [m.arg_part, b_picks], 32, 1, 32, [u(64), u(row)])
   }
   if mg.xg_commit() < 0 { return (0, []) }
 
-  let raw_p = mg.xg_read_at(b_picks, 0, t_len * 4).view[UInt32]()
+  let raw_p = mg.xg_read_at(b_picks, 0, c_len * 4).view[UInt32]()
   var y_v2: List[Int] = []
-  for row in 0..t_len { y_v2.push(Int(raw_p[row])) }
+  for row in 0..c_len { y_v2.push(Int(raw_p[row])) }
 
-  // 3. Sweep anchor positions BACKWARDS from T - b down to 8 (stride d1):
-  //    Each block at `p` reads pristine target taps k_ring[0..p-1] and writes k_ring[p..p+b-1],
-  //    so descending `p` NEVER clobbers any future block's prefix!
+  // 4. Sweep anchor offset j BACKWARDS over prompted completion positions (c_len - b down to 0, stride d1):
+  //    Each block at `pos = p_len + j` reads pristine prompted target taps k_ring[0..pos-1]
+  //    and writes k_ring[pos..pos+b-1], so descending j NEVER clobbers any future block's prefix!
   var tgts: List[Int] = []
   var out_rows = 0
-  var p = t_len - b
-  while p >= 8 && out_rows + d1 <= max_rows {
+  var j = c_len - b
+  while j >= 0 && out_rows + d1 <= max_rows {
+    let pos = p_len + j
     mg.xg_begin()
-    df.encode_backbone(m, ids[p], p)
+    df.encode_backbone(m, comp_ids[j], pos)
     if mg.xg_commit() < 0 { break }
     mg.xg_copy_at(b_df2_fn, out_rows * d * 4, df.norm_d1, 0, d1 * d * 4)
     for k in 0..d1 {
-      tgts.push(y_v2[p + k])
+      tgts.push(y_v2[j + k])
     }
     out_rows += d1
-    p -= d1
+    j -= d1
   }
   (out_rows, tgts)
 }
@@ -210,8 +224,10 @@ fn cmd_train_m5_df2_adapt(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs
   }
 
   let t0 = clock.now()
-  var m = load_m5(fs, model_dir, max_len + 64)?
-  if max_len > m.b_cap { max_len = m.b_cap }
+  let max_prompt = 192
+  var max_comp = 64
+  var m = load_m5(fs, model_dir, 512)?
+  if max_comp > m.b_cap { max_comp = m.b_cap }
   if topk_ov > 0 && topk_ov <= m.top_k { m.top_k = topk_ov }
   if mink_ov > 0 { m.min_k = mink_ov }
   if topp_ov > 0.0 { m.router_top_p = topp_ov }
@@ -221,18 +237,18 @@ fn cmd_train_m5_df2_adapt(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs
   }
   if engram_dir != "" {
     var egs: List[M5EngramAdapter] = []
-    let eg1 = init_m5_engram_adapter(fs, engram_dir, model_dir, m.hidden, 512, max_len + 64, 1, 0)?
+    let eg1 = init_m5_engram_adapter(fs, engram_dir, model_dir, m.hidden, 512, 512, 1, 0)?
     if engram_adapter != "" { load_m5_engram_weights(fs, eg1, engram_adapter)? }
     egs.push(eg1)
     if fs.exists("${engram_dir}/engram-l14-r0of1.bin").ok() ?? false {
-      let eg14 = init_m5_engram_adapter(fs, engram_dir, model_dir, m.hidden, 512, max_len + 64, 14, 1)?
+      let eg14 = init_m5_engram_adapter(fs, engram_dir, model_dir, m.hidden, 512, 512, 14, 1)?
       if engram_adapter != "" { load_m5_engram_weights(fs, eg14, engram_adapter)? }
       egs.push(eg14)
     }
     m.engram = egs
     io.println("[train-m5-df2-adapt] loaded ${egs.len()}-layer SSD Engram (${engram_adapter})")
   }
-  let df = load_m5_dflash2(fs, m, df2_dir, 0, false, block_size, df2_mix)?
+  var df = load_m5_dflash2(fs, m, df2_dir, 0, false, block_size, df2_mix)?
   m.dflash2 = [df]
   io.println("[train-m5-df2-adapt] loaded DFlash2 (${df2_dir}, block=${df.block_size}, mix=${df2_mix})")
 
@@ -240,35 +256,45 @@ fn cmd_train_m5_df2_adapt(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs
   let inst_end_ids = tok.encode("[/INST]")
   let inst_end_tok = if !inst_end_ids.is_empty() { inst_end_ids[inst_end_ids.len() - 1] } else { -1 }
   let texts = muse_load_train_texts(fs, data_path)?
-  var seqs: List[List[Int]] = []
+  var seqs: List[(List[Int], List[Int])] = []
   for txt in texts {
     let ids = tok.encode(txt)
     if ids.len() >= 24 {
-      var s0 = 0
+      var s0 = -1
       if inst_end_tok >= 0 {
         for j in 0..ids.len() {
           if ids[j] == inst_end_tok { s0 = j; break }
         }
       }
-      if s0 + 24 > ids.len() { s0 = 0 }
-      let e0 = if s0 + max_len > ids.len() { ids.len() } else { s0 + max_len }
-      seqs.push(ids[s0..e0])
+      if s0 >= 4 && s0 + 1 < ids.len() && s0 + 1 <= max_prompt {
+        let p_ids = ids[0..(s0 + 1)]
+        let c_end = if s0 + 1 + max_comp > ids.len() { ids.len() } else { s0 + 1 + max_comp }
+        let c_ids = ids[(s0 + 1)..c_end]
+        if c_ids.len() >= block_size + 4 {
+          seqs.push((p_ids, c_ids))
+        }
+      }
     }
   }
-  var eval_seqs: List[List[Int]] = []
+  var eval_seqs: List[(List[Int], List[Int])] = []
   if eval_path != "" {
     for txt in muse_load_train_texts(fs, eval_path)? {
       let ids = tok.encode(txt)
       if ids.len() >= 24 {
-        var s0 = 0
+        var s0 = -1
         if inst_end_tok >= 0 {
           for j in 0..ids.len() {
             if ids[j] == inst_end_tok { s0 = j; break }
           }
         }
-        if s0 + 24 > ids.len() { s0 = 0 }
-        let e0 = if s0 + max_len > ids.len() { ids.len() } else { s0 + max_len }
-        eval_seqs.push(ids[s0..e0])
+        if s0 >= 4 && s0 + 1 < ids.len() && s0 + 1 <= max_prompt {
+          let p_ids = ids[0..(s0 + 1)]
+          let c_end = if s0 + 1 + max_comp > ids.len() { ids.len() } else { s0 + 1 + max_comp }
+          let c_ids = ids[(s0 + 1)..c_end]
+          if c_ids.len() >= block_size + 4 {
+            eval_seqs.push((p_ids, c_ids))
+          }
+        }
       }
     }
   }
@@ -277,7 +303,7 @@ fn cmd_train_m5_df2_adapt(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs
   let d = m.hidden
   let v = m.vocab
   let d1 = df.block_size - 1
-  let max_rows = max_len
+  let max_rows = max_comp
   let wa = engram_init_param("df2.adapt.wa", [rank, d], false, 81)?
   let wb = engram_init_param("df2.adapt.wb", [d, rank], true, 82)?
   let bks = load_train_bwd_kernels()?
@@ -309,8 +335,8 @@ fn cmd_train_m5_df2_adapt(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs
   var base_n = 0
   var base_p1_h = 0
   var base_p1_n = 0
-  for eids in eval_seqs {
-    let (en, etgts) = df2_extract_pairs(m, df, k_argr_at, eids, max_rows, b_df2_fn, b_xh, b_wh, wh_cap, b_logits, b_picks)
+  for epair in eval_seqs {
+    let (en, etgts) = df2_extract_pairs(m, df, k_argr_at, epair.0, epair.1, max_rows, b_df2_fn, b_xh, b_wh, wh_cap, b_logits, b_picks)
     if en > 0 {
       let (hh, nn, p1h, p1n) = df2_eval_top1(m, k_argr_at, b_df2_fn, etgts, d1, wa.w, wb.w, false, rank, b_u, b_y, b_dy_tmp, b_xh, b_wh, wh_cap, b_logits, b_picks)
       base_h += hh
@@ -325,8 +351,8 @@ fn cmd_train_m5_df2_adapt(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs
   let warmup = if steps / 10 > 3 { steps / 10 } else { 3 }
   for step in 1..(steps + 1) {
     let ts = clock.now()
-    let ids = seqs[(step - 1) % seqs.len()]
-    let (n, tgts) = df2_extract_pairs(m, df, k_argr_at, ids, max_rows, b_df2_fn, b_xh, b_wh, wh_cap, b_logits, b_picks)
+    let pair = seqs[(step - 1) % seqs.len()]
+    let (n, tgts) = df2_extract_pairs(m, df, k_argr_at, pair.0, pair.1, max_rows, b_df2_fn, b_xh, b_wh, wh_cap, b_logits, b_picks)
     if n < 16 { continue }
 
     var tb = BytesBuilder.with_capacity(n * 4)
@@ -410,8 +436,8 @@ fn cmd_train_m5_df2_adapt(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs
   var post_n = 0
   var post_p1_h = 0
   var post_p1_n = 0
-  for eids in eval_seqs {
-    let (en, etgts) = df2_extract_pairs(m, df, k_argr_at, eids, max_rows, b_df2_fn, b_xh, b_wh, wh_cap, b_logits, b_picks)
+  for epair in eval_seqs {
+    let (en, etgts) = df2_extract_pairs(m, df, k_argr_at, epair.0, epair.1, max_rows, b_df2_fn, b_xh, b_wh, wh_cap, b_logits, b_picks)
     if en > 0 {
       let (hh, nn, p1h, p1n) = df2_eval_top1(m, k_argr_at, b_df2_fn, etgts, d1, wa.w, wb.w, true, rank, b_u, b_y, b_dy_tmp, b_xh, b_wh, wh_cap, b_logits, b_picks)
       post_h += hh

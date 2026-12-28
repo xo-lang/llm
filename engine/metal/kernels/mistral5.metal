@@ -111,6 +111,171 @@ kernel void m5_wide_write(device float *streams [[buffer(0)]], device const floa
   }
 }
 
+// Fused WideResidual dual read + RMSNorm for 28 MoE layers (reads streams ONCE for both b_x and b_sc).
+// p: D, S, eps_bits
+kernel void m5_wide_read_norm2(device const float *streams [[buffer(0)]],
+                               device const ushort *rl1 [[buffer(1)]],
+                               device const ushort *nw1 [[buffer(2)]],
+                               device float *out1 [[buffer(3)]],
+                               device const ushort *rl2 [[buffer(4)]],
+                               device const ushort *nw2 [[buffer(5)]],
+                               device float *out2 [[buffer(6)]],
+                               constant uint *p [[buffer(30)]],
+                               uint2 gt [[thread_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint li [[thread_index_in_simdgroup]]) {
+  threadgroup float sh1[4];
+  threadgroup float sh2[4];
+  uint D = p[0], S = p[1];
+  float eps = as_type<float>(p[2]);
+  uint tok = gt.y;
+  float f0 = 1.0f / (1.0f + exp(-m5_bf(rl1[0])));
+  float f1 = S > 1u ? 1.0f / (1.0f + exp(-m5_bf(rl1[1]))) : 0.0f;
+  float f2 = S > 2u ? 1.0f / (1.0f + exp(-m5_bf(rl1[2]))) : 0.0f;
+  float g0 = 1.0f / (1.0f + exp(-m5_bf(rl2[0])));
+  float g1 = S > 1u ? 1.0f / (1.0f + exp(-m5_bf(rl2[1]))) : 0.0f;
+  float g2 = S > 2u ? 1.0f / (1.0f + exp(-m5_bf(rl2[2]))) : 0.0f;
+  const device float *base = streams + ulong(tok) * S * D;
+  device float *dst1 = out1 + ulong(tok) * D;
+  device float *dst2 = out2 + ulong(tok) * D;
+  float ss1 = 0.0f, ss2 = 0.0f;
+  for (uint i = tid; i < D; i += 128u) {
+    float s0 = base[i];
+    float s1 = S > 1u ? base[D + i] : 0.0f;
+    float s2 = S > 2u ? base[2u * D + i] : 0.0f;
+    float v1 = s0 * f0 + s1 * f1 + s2 * f2;
+    float v2 = s0 * g0 + s1 * g1 + s2 * g2;
+    dst1[i] = v1; dst2[i] = v2;
+    ss1 += v1 * v1; ss2 += v2 * v2;
+  }
+  ss1 = simd_sum(ss1); ss2 = simd_sum(ss2);
+  if (li == 0u) { sh1[sg] = ss1; sh2[sg] = ss2; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv1 = rsqrt((sh1[0] + sh1[1] + sh1[2] + sh1[3]) / float(D) + eps);
+  float inv2 = rsqrt((sh2[0] + sh2[1] + sh2[2] + sh2[3]) / float(D) + eps);
+  for (uint i = tid; i < D; i += 128u) {
+    dst1[i] = dst1[i] * inv1 * m5_bf(nw1[i]);
+    dst2[i] = dst2[i] * inv2 * m5_bf(nw2[i]);
+  }
+}
+
+// Fused WideResidual write + immediate next sublayer read & RMSNorm (eliminates 32 dispatches + 32 stream reads!).
+// p: D, S, eps_bits, max_forget_bits
+kernel void m5_wide_write_read_norm(device float *streams [[buffer(0)]],
+                                    device const float *upd [[buffer(1)]],
+                                    device const ushort *write_logit [[buffer(2)]],
+                                    device const ushort *ret_logit [[buffer(3)]],
+                                    device const ushort *read_logit [[buffer(4)]],
+                                    device const ushort *norm_w [[buffer(5)]],
+                                    device float *out [[buffer(6)]],
+                                    constant uint *p [[buffer(30)]],
+                                    uint2 gt [[thread_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint li [[thread_index_in_simdgroup]]) {
+  threadgroup float sh[4];
+  uint D = p[0], S = p[1];
+  float eps = as_type<float>(p[2]);
+  float max_f = as_type<float>(p[3]);
+  uint tok = gt.y;
+  float w0 = 2.0f / (1.0f + exp(-m5_bf(write_logit[0])));
+  float r0 = 1.0f - max_f / (1.0f + exp(m5_bf(ret_logit[0])));
+  float f0 = 1.0f / (1.0f + exp(-m5_bf(read_logit[0])));
+  float w1 = S > 1u ? 2.0f / (1.0f + exp(-m5_bf(write_logit[1]))) : 0.0f;
+  float r1 = S > 1u ? 1.0f - max_f / (1.0f + exp(m5_bf(ret_logit[1]))) : 0.0f;
+  float f1 = S > 1u ? 1.0f / (1.0f + exp(-m5_bf(read_logit[1]))) : 0.0f;
+  float w2 = S > 2u ? 2.0f / (1.0f + exp(-m5_bf(write_logit[2]))) : 0.0f;
+  float r2 = S > 2u ? 1.0f - max_f / (1.0f + exp(m5_bf(ret_logit[2]))) : 0.0f;
+  float f2 = S > 2u ? 1.0f / (1.0f + exp(-m5_bf(read_logit[2]))) : 0.0f;
+  device float *base = streams + ulong(tok) * S * D;
+  const device float *up = upd + ulong(tok) * D;
+  device float *dst = out + ulong(tok) * D;
+  float ss = 0.0f;
+  for (uint i = tid; i < D; i += 128u) {
+    float u = up[i];
+    float s0 = base[i] * r0 + u * w0;
+    base[i] = s0;
+    float v = s0 * f0;
+    if (S > 1u) {
+      float s1 = base[D + i] * r1 + u * w1;
+      base[D + i] = s1;
+      v += s1 * f1;
+    }
+    if (S > 2u) {
+      float s2 = base[2u * D + i] * r2 + u * w2;
+      base[2u * D + i] = s2;
+      v += s2 * f2;
+    }
+    dst[i] = v;
+    ss += v * v;
+  }
+  ss = simd_sum(ss);
+  if (li == 0u) sh[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv = rsqrt((sh[0] + sh[1] + sh[2] + sh[3]) / float(D) + eps);
+  for (uint i = tid; i < D; i += 128u) {
+    dst[i] = dst[i] * inv * m5_bf(norm_w[i]);
+  }
+}
+
+// Fused (upd + sho) + WideResidual write for 28 MoE layers (eliminates 28 k_add dispatches!).
+// p: D, S, n_tok, max_forget_bits
+kernel void m5_wide_write_add(device float *streams [[buffer(0)]], device const float *upd [[buffer(1)]],
+                              device const float *sho [[buffer(2)]],
+                              device const ushort *write_logit [[buffer(3)]],
+                              device const ushort *ret_logit [[buffer(4)]],
+                              constant uint *p [[buffer(30)]], uint t [[thread_position_in_grid]]) {
+  uint D = p[0], S = p[1], n_tok = p[2];
+  if (t >= n_tok * D) return;
+  float max_f = as_type<float>(p[3]);
+  uint tok = t / D, col = t % D;
+  ulong idx = ulong(tok) * D + col;
+  float u = upd[idx] + sho[idx];
+  device float *base = streams + ulong(tok) * S * D + col;
+  for (uint s = 0; s < S; s++) {
+    float w = 2.0f / (1.0f + exp(-m5_bf(write_logit[s])));
+    float ret = 1.0f - max_f / (1.0f + exp(m5_bf(ret_logit[s])));
+    base[s * D] = base[s * D] * ret + u * w;
+  }
+}
+
+// Fused WideResidual readout + RMSNorm directly into DFlash2 taps[tok, tap_idx, :] (eliminates 5 copy_tap dispatches!).
+// p: D, S, eps_bits, n_taps, tap_idx
+kernel void m5_wide_read_norm_tap(device const float *streams [[buffer(0)]],
+                                  device const ushort *read_logit [[buffer(1)]],
+                                  device const ushort *norm_w [[buffer(2)]],
+                                  device float *taps [[buffer(3)]],
+                                  constant uint *p [[buffer(30)]],
+                                  uint2 gt [[thread_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint li [[thread_index_in_simdgroup]]) {
+  threadgroup float sh[4];
+  uint D = p[0], S = p[1];
+  float eps = as_type<float>(p[2]);
+  uint n_taps = p[3], tap_idx = p[4];
+  uint tok = gt.y;
+  float f0 = 1.0f / (1.0f + exp(-m5_bf(read_logit[0])));
+  float f1 = S > 1u ? 1.0f / (1.0f + exp(-m5_bf(read_logit[1]))) : 0.0f;
+  float f2 = S > 2u ? 1.0f / (1.0f + exp(-m5_bf(read_logit[2]))) : 0.0f;
+  const device float *base = streams + ulong(tok) * S * D;
+  device float *dst = taps + (ulong(tok) * n_taps + tap_idx) * D;
+  float ss = 0.0f;
+  for (uint i = tid; i < D; i += 128u) {
+    float v = base[i] * f0 + (S > 1u ? base[D + i] * f1 : 0.0f) + (S > 2u ? base[2u * D + i] * f2 : 0.0f);
+    dst[i] = v;
+    ss += v * v;
+  }
+  ss = simd_sum(ss);
+  if (li == 0u) sh[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv = rsqrt((sh[0] + sh[1] + sh[2] + sh[3]) / float(D) + eps);
+  for (uint i = tid; i < D; i += 128u) {
+    dst[i] = dst[i] * inv * m5_bf(norm_w[i]);
+  }
+}
+
 // 8-bit affine (F16 scales/biases, gs=64) matvec: 4 rows per 128-thread TG,
 // vectorized uchar4/float4 loads (16 threads/group -> 2 groups per iteration).
 // p: K, N
