@@ -55,6 +55,14 @@ void xg_begin(void);
 // 0 lets the shim pick.
 int64_t xg_add(int64_t kernel, const int64_t *bufs, int64_t buf_count,
                int64_t gx, int64_t gy, int64_t group_width, const uint32_t *params, int64_t count);
+// GPU-driven indirect dispatch (task #2619): dispatches threadgroups whose
+// (gx, gy, gz) counts are read by the GPU from 3 uint32s (12 bytes) at
+// indirect_off bytes into indirect_buf. Compatible with XO_METAL_CONC=7
+// (tracks indirect_buf [indirect_off, indirect_off + 12) as a read) and
+// with xg_tmpl_begin/xg_tmpl_end recorded templates.
+int64_t xg_add_indirect(int64_t kernel, const int64_t *bufs, int64_t buf_count,
+                        int64_t indirect_buf, int64_t indirect_off,
+                        int64_t group_width, const uint32_t *params, int64_t count);
 int64_t xg_commit(void);
 // The next xg_add runs without a barrier after the one before it
 // (XO_METAL_CONC=1 only).

@@ -326,3 +326,85 @@ test "xg_tmpl: recorded command template replay, dynamic param/tag/grid patching
   mg.xg_free(c)
   mg.xg_free(d)
 }
+
+test "xg_add_indirect: GPU-written threadgroup counts, conc=7 RAW barrier on indirect_buf, zero-group skip, and template replay" {
+  let ind_src = "#include <metal_stdlib>\nusing namespace metal;\n" +
+    "kernel void set_args(device uint *args [[buffer(0)]], constant uint *p [[buffer(30)]], uint g [[thread_position_in_grid]]) {\n" +
+    "  if (g == 0) { uint off = p[0]; args[off] = p[1]; args[off + 1] = p[2]; args[off + 2] = p[3]; }\n" +
+    "}\n" +
+    "kernel void fill_tg(device uint *out [[buffer(0)]], constant uint *p [[buffer(30)]], uint gid [[thread_position_in_grid]]) {\n" +
+    "  out[gid] = p[0] + gid;\n" +
+    "}\n"
+  let k_set = mk_kernel(ind_src, "set_args") ?? e => fault(e)
+  let k_fill = mk_kernel(ind_src, "fill_tg") ?? e => fault(e)
+  let ibuf = mg.xg_alloc(64)
+  let out = mg.xg_alloc(256 * 4)
+  expect(ibuf != 0 && out != 0) == true
+  mg.xg_zero(ibuf)
+  mg.xg_zero(out)
+
+  // 1. GPU kernel writes (3, 1, 1) to ibuf[0..12], then xg_add_indirect runs 3 * 32 = 96 threads in same batch under conc=7
+  mg.xg_batch_chunk(0)
+  mg.xg_conc_set(7)
+  let b0 = mg.xg_auto_barriers()
+  mg.xg_begin()
+  expect(mg.xg_add(k_set, view_of([ibuf]), 1, 1, 1, view_of([UInt32(0), UInt32(3), UInt32(1), UInt32(1)]))) == 0
+  expect(mg.xg_add_indirect(k_fill, view_of([out]), ibuf, 0, 32, view_of([UInt32(100)]))) == 0
+  expect(mg.xg_commit() >= 0) == true
+  // conc=7 must have inserted 1 barrier between k_set (writing ibuf) and k_fill (indirect read of ibuf[0..12])
+  expect(mg.xg_auto_barriers() - b0) == 1
+  expect(Int(mg.xg_read_at(out, 0, 4).view[UInt32]()[0])) == 100
+  expect(Int(mg.xg_read_at(out, 95 * 4, 4).view[UInt32]()[0])) == 195
+  // thread 96 was not launched
+  expect(Int(mg.xg_read_at(out, 96 * 4, 4).view[UInt32]()[0])) == 0
+
+  // 2. Zero threadgroups (gx = 0): kernel writes nothing
+  mg.xg_zero(out)
+  mg.xg_begin()
+  expect(mg.xg_add(k_set, view_of([ibuf]), 1, 1, 1, view_of([UInt32(0), UInt32(0), UInt32(1), UInt32(1)]))) == 0
+  expect(mg.xg_add_indirect(k_fill, view_of([out]), ibuf, 0, 32, view_of([UInt32(77)]))) == 0
+  expect(mg.xg_commit() >= 0) == true
+  expect(Int(mg.xg_read_at(out, 0, 4).view[UInt32]()[0])) == 0
+
+  // 3. Non-zero offset (16 bytes) + xg_ranges non-overlapping write to [0, 12) -> 0 barriers under conc=7
+  // First pre-populate ibuf[16..28] = (2, 1, 1)
+  mg.xg_begin()
+  expect(mg.xg_add(k_set, view_of([ibuf]), 1, 1, 1, view_of([UInt32(4), UInt32(2), UInt32(1), UInt32(1)]))) == 0
+  expect(mg.xg_commit() >= 0) == true
+  mg.xg_zero(out)
+  let b1 = mg.xg_auto_barriers()
+  mg.xg_begin()
+  mg.xg_ranges(view_of([0, 12]))
+  expect(mg.xg_add(k_set, view_of([ibuf]), 1, 1, 1, view_of([UInt32(0), UInt32(1), UInt32(1), UInt32(1)]))) == 0
+  expect(mg.xg_add_indirect(k_fill, view_of([out]), ibuf, 16, 32, view_of([UInt32(200)]))) == 0
+  expect(mg.xg_commit() >= 0) == true
+  expect(mg.xg_auto_barriers() - b1) == 0
+  expect(Int(mg.xg_read_at(out, 63 * 4, 4).view[UInt32]()[0])) == 263
+  expect(Int(mg.xg_read_at(out, 64 * 4, 4).view[UInt32]()[0])) == 0
+
+  // 4. xg_add_indirect inside a recorded template (xg_tmpl)
+  mg.xg_zero(out)
+  mg.xg_tmpl_begin()
+  expect(mg.xg_add(k_set, view_of([ibuf]), 1, 1, 1, view_of([UInt32(0), UInt32(4), UInt32(1), UInt32(1)]))) == 0
+  expect(mg.xg_add_indirect(k_fill, view_of([out]), ibuf, 0, 32, view_of([UInt32(50)]))) == 0
+  let tmpl = mg.xg_tmpl_end()
+  expect(tmpl > 0) == true
+  mg.xg_begin()
+  expect(mg.xg_tmpl_replay(tmpl)) == 0
+  expect(mg.xg_commit() >= 0) == true
+  expect(Int(mg.xg_read_at(out, 127 * 4, 4).view[UInt32]()[0])) == 177
+  expect(Int(mg.xg_read_at(out, 128 * 4, 4).view[UInt32]()[0])) == 0
+  mg.xg_tmpl_free(tmpl)
+
+  // 5. Validation errors: unaligned offset, negative offset, too-small buffer
+  mg.xg_begin()
+  expect(mg.xg_add_indirect(k_fill, view_of([out]), ibuf, 2, 32, view_of([UInt32(0)])) < 0) == true
+  expect(mg.xg_add_indirect(k_fill, view_of([out]), ibuf, -4, 32, view_of([UInt32(0)])) < 0) == true
+  expect(mg.xg_add_indirect(k_fill, view_of([out]), ibuf, 60, 32, view_of([UInt32(0)])) < 0) == true
+  let _ = mg.xg_commit()
+
+  mg.xg_conc_set(0)
+  mg.xg_batch_chunk(32)
+  mg.xg_free(ibuf)
+  mg.xg_free(out)
+}

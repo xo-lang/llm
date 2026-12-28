@@ -788,6 +788,9 @@ static void prof_resolve_range(uint64_t from, uint64_t to);
 static int64_t tmpl_record_add(int64_t kernel, const int64_t *bufs, int64_t buf_count,
                                int64_t gx, int64_t gy, int64_t group_width,
                                const uint32_t *params, int64_t count);
+static int64_t tmpl_record_add_indirect(int64_t kernel, const int64_t *bufs, int64_t buf_count,
+                                        int64_t indirect_buf, int64_t indirect_off,
+                                        int64_t group_width, const uint32_t *params, int64_t count);
 static int tmpl_recording(void);
 
 int64_t xg_add(int64_t kernel, const int64_t *bufs, int64_t buf_count,
@@ -888,6 +891,149 @@ int64_t xg_add(int64_t kernel, const int64_t *bufs, int64_t buf_count,
   [batch_enc dispatchThreads:MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, 1) threadsPerThreadgroup:MTLSizeMake(w, h, 1)];
   batch_runs++;
   // the first part goes after 4 runs, so the GPU starts at once
+  if (batch_chunk > 0 && (batch_runs % batch_chunk == 0 || batch_runs == 4)) {
+    [batch_enc endEncoding];
+    [batch_cb commit];
+    [batch_sent addObject:batch_cb];
+    batch_cb = [queue commandBuffer];
+    batch_enc = new_enc(batch_cb);
+  }
+  return 0;
+  }
+}
+
+int64_t xg_add_indirect(int64_t kernel, const int64_t *bufs, int64_t buf_count,
+                        int64_t indirect_buf, int64_t indirect_off,
+                        int64_t group_width, const uint32_t *params, int64_t count) {
+  if (tmpl_recording()) {
+    return tmpl_record_add_indirect(kernel, bufs, buf_count, indirect_buf, indirect_off, group_width, params, count);
+  }
+  @autoreleasepool {
+  if (!batch_enc) { fail(@"xg_add_indirect outside a batch"); return -1; }
+  if (indirect_buf <= 0 || indirect_off < 0 || (indirect_off & 3) != 0) {
+    fail(@"xg_add_indirect: invalid indirect buffer or offset (must be >= 0 and 4-byte aligned)");
+    batch_bad = 1;
+    return -1;
+  }
+  id<MTLComputePipelineState> p = get(kernel);
+  if (!p || buf_count < 0 || buf_count > 29) {
+    fail(@"no such kernel, or more than 29 buffers");
+    batch_bad = 1;
+    return -1;
+  }
+  uint64_t pslot = prof_head % PROF_MAX;
+  if (prof_on && (prof_head - prof_tail) < PROF_MAX && prof_buf((NSUInteger)(pslot / PROF_PER))) {
+    [batch_enc endEncoding];
+    MTLComputePassDescriptor *pd = [MTLComputePassDescriptor computePassDescriptor];
+    pd.sampleBufferAttachments[0].sampleBuffer = prof_sb[pslot / PROF_PER];
+    pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * (pslot % PROF_PER);
+    pd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * (pslot % PROF_PER) + 1;
+    batch_enc = [batch_cb computeCommandEncoderWithDescriptor:pd];
+    static int labels = -1;
+    if (labels < 0) labels = getenv("XO_METAL_LABELS") ? 1 : 0;
+    if (labels) { NSString *kn = knames[@(kernel)]; if (kn) batch_enc.label = kn; }
+    prof_k[pslot] = kernel;
+    prof_head++;
+  }
+  [batch_enc setComputePipelineState:p];
+  uint64_t kacc = ~0ull;
+  auto_use run_u[31];
+  int run_n = 0;
+  if (conc_on == 7) {
+    static int64_t kc_key[256];
+    static uint64_t kc_val[256];
+    int s = (int)(kernel & 255);
+    if (kc_key[s] != kernel) {
+      NSNumber *ka = kaccess[@(kernel)];
+      kc_val[s] = ka ? ka.unsignedLongLongValue : ~0ull;
+      kc_key[s] = kernel;
+    }
+    kacc = kc_val[s];
+  }
+  id<MTLBuffer> ibuf = nil;
+  NSUInteger ioff = 0;
+  [lock lock];
+  for (int64_t i = 0; i < buf_count; i++) {
+    int64_t a = bufs[i];
+    if (a <= 0) continue;
+    rc_room(a);
+    if (!rc_ok[a]) {
+      int64_t h = target(a);
+      id<MTLBuffer> b = objs[@(h)];
+      if (!b) { [lock unlock]; fail(@"no such buffer"); batch_bad = 1; return -1; }
+      rc_buf[a] = b;
+      rc_off[a] = offs[@(h)].unsignedIntegerValue + alias_at[@(a)].unsignedIntegerValue;
+      rc_ok[a] = 1;
+    }
+    [batch_enc setBuffer:rc_buf[a] offset:rc_off[a] atIndex:(NSUInteger)i];
+    if (conc_on == 7 && i < 30 && ((kacc >> 32) >> i) & 1) {
+      if (run_n < 30) {
+        run_u[run_n].b = (uintptr_t)(__bridge void *)rc_buf[a];
+        run_u[run_n].w = (kacc >> i) & 1;
+        run_u[run_n].idx = (int)i;
+        run_u[run_n].lo = 0;
+        run_u[run_n].hi = NSUIntegerMax;
+        if (i < hint_n && hint_lo[i] >= 0 && hint_hi[i] > hint_lo[i]) {
+          run_u[run_n].lo = rc_off[a] + (NSUInteger)hint_lo[i];
+          run_u[run_n].hi = rc_off[a] + (NSUInteger)hint_hi[i];
+        }
+        run_n++;
+      }
+    }
+  }
+  rc_room(indirect_buf);
+  if (!rc_ok[indirect_buf]) {
+    int64_t ih = target(indirect_buf);
+    id<MTLBuffer> ib = objs[@(ih)];
+    if (!ib) { [lock unlock]; fail(@"xg_add_indirect: no such indirect buffer"); batch_bad = 1; return -1; }
+    rc_buf[indirect_buf] = ib;
+    rc_off[indirect_buf] = offs[@(ih)].unsignedIntegerValue + alias_at[@(indirect_buf)].unsignedIntegerValue;
+    rc_ok[indirect_buf] = 1;
+  }
+  ibuf = rc_buf[indirect_buf];
+  ioff = rc_off[indirect_buf] + (NSUInteger)indirect_off;
+  [lock unlock];
+  if (!ibuf || ioff > ibuf.length || ibuf.length - ioff < 12) {
+    fail(@"xg_add_indirect: indirect buffer too small for 12-byte dispatch arguments");
+    batch_bad = 1;
+    return -1;
+  }
+  if (conc_on == 7 && run_n < 31) {
+    run_u[run_n].b = (uintptr_t)(__bridge void *)ibuf;
+    run_u[run_n].w = 0;
+    run_u[run_n].idx = 30;
+    run_u[run_n].lo = ioff;
+    run_u[run_n].hi = ioff + 12;
+    run_n++;
+  }
+  if (count > 0) [batch_enc setBytes:params length:(NSUInteger)count * sizeof(uint32_t) atIndex:30];
+  NSUInteger w = group_width > 0 ? (NSUInteger)group_width : p.threadExecutionWidth;
+  NSUInteger h = group_width > 0 ? (NSUInteger)group_rows : 1;
+  if (w > p.maxTotalThreadsPerThreadgroup) w = p.maxTotalThreadsPerThreadgroup;
+  if (w * h > p.maxTotalThreadsPerThreadgroup) h = p.maxTotalThreadsPerThreadgroup / w;
+  if (h < 1) h = 1;
+  if (conc_on == 7) {
+    if (auto_judge(run_u, run_n, kernel)) {
+      [batch_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      auto_barriers++;
+    }
+    if (auto_runs++ == 0) atexit(auto_report);
+  } else if (conc_on > 0 && !free_next) {
+    [batch_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+  }
+  free_next = 0;
+  hint_n = 0;
+  static NSSet<NSString *> *skip_set_ind; static int skip_init_ind;
+  if (!skip_init_ind) {
+    skip_init_ind = 1;
+    const char *e = getenv("XO_METAL_SKIP");
+    if (e && e[0]) skip_set_ind = [NSSet setWithArray:[@(e) componentsSeparatedByString:@","]];
+  }
+  if (skip_set_ind && [skip_set_ind containsObject:(knames[@(kernel)] ?: @"")]) { batch_runs++; return 0; }
+  [batch_enc dispatchThreadgroupsWithIndirectBuffer:ibuf
+                               indirectBufferOffset:ioff
+                              threadsPerThreadgroup:MTLSizeMake(w, h, 1)];
+  batch_runs++;
   if (batch_chunk > 0 && (batch_runs % batch_chunk == 0 || batch_runs == 4)) {
     [batch_enc endEncoding];
     [batch_cb commit];
@@ -1706,6 +1852,12 @@ typedef struct {
   int param_count;
   uint8_t conc7_barrier;
   uint8_t conc1_free;
+  uint8_t is_indirect;
+  uint8_t indirect_is_alias;
+  int64_t indirect_buf;
+  int64_t indirect_off;
+  __unsafe_unretained id<MTLBuffer> indirect_mbuf;
+  NSUInteger indirect_moff;
 } xg_tmpl_step;
 
 typedef struct {
@@ -1888,6 +2040,123 @@ static int64_t tmpl_record_add(int64_t kernel, const int64_t *bufs, int64_t buf_
   }
 }
 
+static int64_t tmpl_record_add_indirect(int64_t kernel, const int64_t *bufs, int64_t buf_count,
+                                        int64_t indirect_buf, int64_t indirect_off,
+                                        int64_t group_width, const uint32_t *params, int64_t count) {
+  @autoreleasepool {
+    xg_tmpl *t = tmpl_rec;
+    if (!t) { fail(@"xg_add_indirect: no open template"); return -1; }
+    if (indirect_buf <= 0 || indirect_off < 0 || (indirect_off & 3) != 0) {
+      fail(@"xg_add_indirect: invalid indirect buffer or offset");
+      tmpl_rec_bad = 1;
+      return -1;
+    }
+    id<MTLComputePipelineState> p = get(kernel);
+    if (!p || buf_count < 0 || buf_count > 29 || count < 0 || count > 32) {
+      fail(@"no such kernel, or invalid buffer/param count");
+      tmpl_rec_bad = 1;
+      return -1;
+    }
+    if (t->len == t->cap) {
+      int64_t ncap = t->cap ? t->cap * 2 : 128;
+      xg_tmpl_step *ns = (xg_tmpl_step *)realloc(t->steps, (size_t)ncap * sizeof(xg_tmpl_step));
+      if (!ns) { fail(@"xg_tmpl: out of memory"); tmpl_rec_bad = 1; return -1; }
+      t->steps = ns;
+      t->cap = ncap;
+    }
+    xg_tmpl_step *s = &t->steps[t->len];
+    memset(s, 0, sizeof(*s));
+    s->kernel = kernel;
+    s->pipe = p;
+    NSMutableArray *ret = (__bridge NSMutableArray *)t->retained;
+    [ret addObject:p];
+    s->is_indirect = 1;
+    s->indirect_buf = indirect_buf;
+    s->indirect_off = indirect_off;
+    s->group_width = group_width;
+    s->group_rows = group_rows;
+    NSUInteger w = group_width > 0 ? (NSUInteger)group_width : p.threadExecutionWidth;
+    NSUInteger h = group_width > 0 ? (NSUInteger)group_rows : 1;
+    if (w > p.maxTotalThreadsPerThreadgroup) w = p.maxTotalThreadsPerThreadgroup;
+    if (w * h > p.maxTotalThreadsPerThreadgroup) h = p.maxTotalThreadsPerThreadgroup / w;
+    if (h < 1) h = 1;
+    s->tg_w = w;
+    s->tg_h = h;
+    s->buf_count = (int)buf_count;
+    s->param_count = (int)count;
+    if (count > 0 && params) memcpy(s->params, params, (size_t)count * sizeof(uint32_t));
+
+    uint64_t kacc = ~0ull;
+    auto_use run_u[31];
+    int run_n = 0;
+    if (t->conc_recorded == 7) {
+      NSNumber *ka = kaccess[@(kernel)];
+      kacc = ka ? ka.unsignedLongLongValue : ~0ull;
+    }
+    [lock lock];
+    for (int64_t i = 0; i < buf_count; i++) {
+      int64_t a = bufs[i];
+      s->bufs[i] = a;
+      if (a <= 0) continue;
+      BOOL is_al = (aliases[@(a)] != nil);
+      s->is_alias[i] = is_al ? 1 : 0;
+      if (is_al) { s->has_alias = 1; t->has_any_alias = 1; }
+      int64_t th = target(a);
+      id<MTLBuffer> b = objs[@(th)];
+      if (!b && !is_al) { [lock unlock]; fail(@"no such buffer"); tmpl_rec_bad = 1; return -1; }
+      if (b) {
+        if (!is_al) [ret addObject:b];
+        s->mbufs[i] = b;
+        s->moffs[i] = offs[@(th)].unsignedIntegerValue + alias_at[@(a)].unsignedIntegerValue;
+        if (t->conc_recorded == 7 && i < 30 && (((kacc >> 32) >> i) & 1) && run_n < 30) {
+          run_u[run_n].b = (uintptr_t)(__bridge void *)b;
+          run_u[run_n].w = (kacc >> i) & 1;
+          run_u[run_n].idx = (int)i;
+          run_u[run_n].lo = 0;
+          run_u[run_n].hi = NSUIntegerMax;
+          if (i < hint_n && hint_lo[i] >= 0 && hint_hi[i] > hint_lo[i]) {
+            run_u[run_n].lo = s->moffs[i] + (NSUInteger)hint_lo[i];
+            run_u[run_n].hi = s->moffs[i] + (NSUInteger)hint_hi[i];
+          }
+          run_n++;
+        }
+      }
+    }
+    BOOL ial = (aliases[@(indirect_buf)] != nil);
+    s->indirect_is_alias = ial ? 1 : 0;
+    if (ial) { s->has_alias = 1; t->has_any_alias = 1; }
+    int64_t ih = target(indirect_buf);
+    id<MTLBuffer> ib = objs[@(ih)];
+    if (!ib && !ial) { [lock unlock]; fail(@"xg_add_indirect: no such indirect buffer"); tmpl_rec_bad = 1; return -1; }
+    if (ib) {
+      if (!ial) [ret addObject:ib];
+      s->indirect_mbuf = ib;
+      s->indirect_moff = offs[@(ih)].unsignedIntegerValue + alias_at[@(indirect_buf)].unsignedIntegerValue + (NSUInteger)indirect_off;
+      if (t->conc_recorded == 7 && run_n < 31) {
+        run_u[run_n].b = (uintptr_t)(__bridge void *)ib;
+        run_u[run_n].w = 0;
+        run_u[run_n].idx = 30;
+        run_u[run_n].lo = s->indirect_moff;
+        run_u[run_n].hi = s->indirect_moff + 12;
+        run_n++;
+      }
+    }
+    [lock unlock];
+
+    if (t->conc_recorded == 7) s->conc7_barrier = auto_judge(run_u, run_n, kernel) ? 1 : 0;
+    s->conc1_free = free_next ? 1 : 0;
+    free_next = 0;
+    hint_n = 0;
+    t->len++;
+    tmpl_rec_runs++;
+    if (t->chunk_recorded > 0 && (tmpl_rec_runs % t->chunk_recorded == 0 || tmpl_rec_runs == 4)) {
+      auto_nw = 0;
+      auto_nr = 0;
+    }
+    return 0;
+  }
+}
+
 int64_t xg_tmpl_end(void) {
   @autoreleasepool {
     xg_tmpl *t = tmpl_rec;
@@ -1997,6 +2266,20 @@ int64_t xg_tmpl_replay(int64_t tmpl) {
           s->mbufs[j] = rc_buf[a];
           s->moffs[j] = rc_off[a];
         }
+        if (s->is_indirect && s->indirect_is_alias) {
+          int64_t a = s->indirect_buf;
+          rc_room(a);
+          if (!rc_ok[a]) {
+            int64_t h = target(a);
+            id<MTLBuffer> b = objs[@(h)];
+            if (!b) { [lock unlock]; fail(@"xg_tmpl_replay: unbound indirect alias"); batch_bad = 1; return -1; }
+            rc_buf[a] = b;
+            rc_off[a] = offs[@(h)].unsignedIntegerValue + alias_at[@(a)].unsignedIntegerValue;
+            rc_ok[a] = 1;
+          }
+          s->indirect_mbuf = rc_buf[a];
+          s->indirect_moff = rc_off[a] + (NSUInteger)s->indirect_off;
+        }
       }
       [lock unlock];
     }
@@ -2039,8 +2322,14 @@ int64_t xg_tmpl_replay(int64_t tmpl) {
       } else if (conc_on > 0 && !s->conc1_free) {
         [batch_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
       }
-      [batch_enc dispatchThreads:MTLSizeMake((NSUInteger)s->gx, (NSUInteger)s->gy, 1)
-           threadsPerThreadgroup:MTLSizeMake(s->tg_w, s->tg_h, 1)];
+      if (s->is_indirect) {
+        [batch_enc dispatchThreadgroupsWithIndirectBuffer:s->indirect_mbuf
+                                     indirectBufferOffset:s->indirect_moff
+                                    threadsPerThreadgroup:MTLSizeMake(s->tg_w, s->tg_h, 1)];
+      } else {
+        [batch_enc dispatchThreads:MTLSizeMake((NSUInteger)s->gx, (NSUInteger)s->gy, 1)
+             threadsPerThreadgroup:MTLSizeMake(s->tg_w, s->tg_h, 1)];
+      }
       batch_runs++;
       if (batch_chunk > 0 && (batch_runs % batch_chunk == 0 || batch_runs == 4)) {
         [batch_enc endEncoding];
