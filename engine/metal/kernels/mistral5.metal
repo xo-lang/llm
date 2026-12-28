@@ -944,14 +944,16 @@ kernel void m5_lin8_f16_b(device const uchar *w [[buffer(0)]], device const half
 }
 
 // 2-row-per-simdgroup (8 rows/TG) Q8 batched matmul for n_tok = 3 or 4: halves x4 loads & TG count!
-// Grid: gx = 128, gy = (N + 7) / 8, tg = 128. p: K, N, n_tok
+// Grid: gx = 128, gy = (N + 7) / 8, tg = 128. p: K, N, n_tok, clamp_scale_bits (0 = none)
 kernel void m5_lin8_f16_b2(device const uchar *w [[buffer(0)]], device const half *s [[buffer(1)]],
                            device const half *b [[buffer(2)]], device const float *x [[buffer(3)]],
                            device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
                            uint2 gt [[thread_position_in_grid]],
                            uint sg [[simdgroup_index_in_threadgroup]],
                            uint li [[thread_index_in_simdgroup]]) {
-  uint K = p[0], N = p[1], n_tok = p[2];
+  uint K = p[0], N = p[1], n_tok = p[2], cs_bits = p[3];
+  bool do_cr2 = (cs_bits != 0u);
+  float cs = as_type<float>(cs_bits);
   uint row0 = gt.y * 8u + sg * 2u;
   if (row0 >= N) return;
   uint row1 = min(row0 + 1u, N - 1u);
@@ -987,6 +989,10 @@ kernel void m5_lin8_f16_b2(device const uchar *w [[buffer(0)]], device const hal
     a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2);
     b0 = simd_sum(b0); b1 = simd_sum(b1); b2 = simd_sum(b2);
     if (li == 0u) {
+      if (do_cr2) {
+        a0 = m5_clamped_relu2_val(a0, cs); a1 = m5_clamped_relu2_val(a1, cs); a2 = m5_clamped_relu2_val(a2, cs);
+        b0 = m5_clamped_relu2_val(b0, cs); b1 = m5_clamped_relu2_val(b1, cs); b2 = m5_clamped_relu2_val(b2, cs);
+      }
       out[row0] = a0; out[ulong(N) + row0] = a1; out[2ul * N + row0] = a2;
       if (has1) { out[row1] = b0; out[ulong(N) + row1] = b1; out[2ul * N + row1] = b2; }
     }
@@ -1013,8 +1019,12 @@ kernel void m5_lin8_f16_b2(device const uchar *w [[buffer(0)]], device const hal
   a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
   b0 = simd_sum(b0); b1 = simd_sum(b1); b2 = simd_sum(b2); b3 = simd_sum(b3);
   if (li == 0u) {
+    if (do_cr2) {
+      a0 = m5_clamped_relu2_val(a0, cs); a1 = m5_clamped_relu2_val(a1, cs); a2 = m5_clamped_relu2_val(a2, cs); a3 = m5_clamped_relu2_val(a3, cs);
+      b0 = m5_clamped_relu2_val(b0, cs); b1 = m5_clamped_relu2_val(b1, cs); b2 = m5_clamped_relu2_val(b2, cs); b3 = m5_clamped_relu2_val(b3, cs);
+    }
     out[row0] = a0; out[ulong(N) + row0] = a1; out[2ul * N + row0] = a2; out[3ul * N + row0] = a3;
-    out[row1] = b0; out[ulong(N) + row1] = b1; out[2ul * N + row1] = b2; out[3ul * N + row1] = b3;
+    if (has1) { out[row1] = b0; out[ulong(N) + row1] = b1; out[2ul * N + row1] = b2; out[3ul * N + row1] = b3; }
   }
 }
 
@@ -1028,14 +1038,16 @@ static inline float4 m5_nib4_hi(uint u) {
 }
 
 // 2-row/simdgroup (8 rows/TG) Q4 batched matmul for n_tok = 1..8 (and general fallback).
-// Grid: gx = 128, gy = (N + 7) / 8, tg = 128. p: K, N, n_tok
+// Grid: gx = 128, gy = (N + 7) / 8, tg = 128. p: K, N, n_tok, clamp_scale_bits (0 = none)
 kernel void m5_lin4_f16_b2(device const uchar *w [[buffer(0)]], device const half *s [[buffer(1)]],
                            device const half *b [[buffer(2)]], device const float *x [[buffer(3)]],
                            device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
                            uint2 gt [[thread_position_in_grid]],
                            uint sg [[simdgroup_index_in_threadgroup]],
                            uint li [[thread_index_in_simdgroup]]) {
-  uint K = p[0], N = p[1], n_tok = p[2];
+  uint K = p[0], N = p[1], n_tok = p[2], cs_bits = p[3];
+  bool do_cr2 = (cs_bits != 0u);
+  float cs = as_type<float>(cs_bits);
   uint row0 = gt.y * 8u + sg * 2u;
   if (row0 >= N) return;
   uint row1 = min(row0 + 1u, N - 1u);
@@ -1068,7 +1080,10 @@ kernel void m5_lin4_f16_b2(device const uchar *w [[buffer(0)]], device const hal
       #undef M5_Q4_1
     }
     a0 = simd_sum(a0); b0 = simd_sum(b0);
-    if (li == 0u) { out[row0] = a0; if (has1) out[row1] = b0; }
+    if (li == 0u) {
+      if (do_cr2) { a0 = m5_clamped_relu2_val(a0, cs); b0 = m5_clamped_relu2_val(b0, cs); }
+      out[row0] = a0; if (has1) out[row1] = b0;
+    }
     return;
   }
   if (n_tok == 3u) {
@@ -1098,6 +1113,10 @@ kernel void m5_lin4_f16_b2(device const uchar *w [[buffer(0)]], device const hal
     a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2);
     b0 = simd_sum(b0); b1 = simd_sum(b1); b2 = simd_sum(b2);
     if (li == 0u) {
+      if (do_cr2) {
+        a0 = m5_clamped_relu2_val(a0, cs); a1 = m5_clamped_relu2_val(a1, cs); a2 = m5_clamped_relu2_val(a2, cs);
+        b0 = m5_clamped_relu2_val(b0, cs); b1 = m5_clamped_relu2_val(b1, cs); b2 = m5_clamped_relu2_val(b2, cs);
+      }
       out[row0] = a0; out[ulong(N) + row0] = a1; out[2ul * N + row0] = a2;
       if (has1) { out[row1] = b0; out[ulong(N) + row1] = b1; out[2ul * N + row1] = b2; }
     }
@@ -1130,6 +1149,10 @@ kernel void m5_lin4_f16_b2(device const uchar *w [[buffer(0)]], device const hal
     a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
     b0 = simd_sum(b0); b1 = simd_sum(b1); b2 = simd_sum(b2); b3 = simd_sum(b3);
     if (li == 0u) {
+      if (do_cr2) {
+        a0 = m5_clamped_relu2_val(a0, cs); a1 = m5_clamped_relu2_val(a1, cs); a2 = m5_clamped_relu2_val(a2, cs); a3 = m5_clamped_relu2_val(a3, cs);
+        b0 = m5_clamped_relu2_val(b0, cs); b1 = m5_clamped_relu2_val(b1, cs); b2 = m5_clamped_relu2_val(b2, cs); b3 = m5_clamped_relu2_val(b3, cs);
+      }
       out[row0] = a0; out[ulong(N) + row0] = a1; out[2ul * N + row0] = a2; out[3ul * N + row0] = a3;
       if (has1) { out[row1] = b0; out[ulong(N) + row1] = b1; out[2ul * N + row1] = b2; out[3ul * N + row1] = b3; }
     }
@@ -1164,6 +1187,12 @@ kernel void m5_lin4_f16_b2(device const uchar *w [[buffer(0)]], device const hal
     if (rem > 2u) { a2 = simd_sum(a2); b2 = simd_sum(b2); }
     if (rem > 3u) { a3 = simd_sum(a3); b3 = simd_sum(b3); }
     if (li == 0u) {
+      if (do_cr2) {
+        a0 = m5_clamped_relu2_val(a0, cs); b0 = m5_clamped_relu2_val(b0, cs);
+        if (rem > 1u) { a1 = m5_clamped_relu2_val(a1, cs); b1 = m5_clamped_relu2_val(b1, cs); }
+        if (rem > 2u) { a2 = m5_clamped_relu2_val(a2, cs); b2 = m5_clamped_relu2_val(b2, cs); }
+        if (rem > 3u) { a3 = m5_clamped_relu2_val(a3, cs); b3 = m5_clamped_relu2_val(b3, cs); }
+      }
       out[ulong(t0) * N + row0] = a0; if (has1) out[ulong(t0) * N + row1] = b0;
       if (rem > 1u) { out[ulong(t0 + 1u) * N + row0] = a1; if (has1) out[ulong(t0 + 1u) * N + row1] = b1; }
       if (rem > 2u) { out[ulong(t0 + 2u) * N + row0] = a2; if (has1) out[ulong(t0 + 2u) * N + row1] = b2; }

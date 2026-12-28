@@ -166,6 +166,7 @@ struct M5 {
   tmpl_v3_split: Int = 0
   tmpl_v3_r_short: Int = 0
   tmpl_v3_r_split: Int = 0
+  any_has_indexer: Bool = false
   tmpl_s1_short: Int = 0
   tmpl_s1_split: Int = 0
   k_deq8h: Int
@@ -655,19 +656,24 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int) -> M5 ! Str {
   let o_dim = lin_h * lin_vd
   let max_o = if dsa_qdim > o_dim { dsa_qdim } else { o_dim }
   let max_xh = if inter > k_dim { inter } else { k_dim }
+  var any_idx = false
+  for ly in layers {
+    if ly.has_indexer { any_idx = true }
+  }
   let idx_q_batch = if max_pos > 262144 { 32 } else { b_cap }
-  let idx_scores_buf = if idx_topk > 0 && max_pos > idx_topk {
+  let idx_scores_buf = if any_idx && idx_topk > 0 && max_pos > idx_topk {
     m5_alloc_b(idx_q_batch * max_pos * 2)?
   } else {
     m5_alloc_b(4)?
   }
-  let idx_sel_buf = if idx_topk > 0 {
+  let idx_sel_buf = if any_idx && idx_topk > 0 {
     m5_alloc_b(b_cap * idx_topk * 4)?
   } else {
     m5_alloc_b(4)?
   }
 
   var m = M5{
+    any_has_indexer: any_idx,
     hidden: hidden, inter: inter, head_dim: head_dim, n_heads: n_heads, n_kv: n_kv,
     eps: eps, vocab: vocab, clamp_scale: clamp_scale, n_streams: n_streams, max_forget: max_forget,
     lin_h: lin_h, lin_kd: lin_kd, lin_vd: lin_vd, lin_conv_k: lin_conv_k, lin_nh: lin_nh,
@@ -838,7 +844,7 @@ fn (m: M5) lin8(q: M5Q8, x: Int, out: Int, n_tok: Int, out_dim: Int, in_dim: Int
       run_plain(m.k_deq4h, [q.w, q.s, q.b, m.b_wh], (out_dim * in_dim) / 4, [u(in_dim), u(out_dim)])
       let _mm = kadd(m.k_mmhh, [m.b_xh, m.b_wh, out], 128 * ((out_dim + 63) / 64), (n_tok + 31) / 32, 128, [u(n_tok), u(out_dim), u(in_dim), u(0), u(0), u(0)])
     } else {
-      let _r = kadd(m.k_lin4_b2, [q.w, q.s, q.b, x, out], 128, (out_dim + 7) / 8, 128, [u(in_dim), u(out_dim), u(n_tok)])
+      let _r = kadd(m.k_lin4_b2, [q.w, q.s, q.b, x, out], 128, (out_dim + 7) / 8, 128, [u(in_dim), u(out_dim), u(n_tok), u(0)])
     }
     return
   }
@@ -852,10 +858,24 @@ fn (m: M5) lin8(q: M5Q8, x: Int, out: Int, n_tok: Int, out_dim: Int, in_dim: Int
   } else if m.nax_verify >= 1 && m.k_lin8_nax4 != 0 && n_tok <= 8 && out_dim >= 3072 && out_dim % 32 == 0 && in_dim % 64 == 0 {
     let _r = kadd(m.k_lin8_nax4, [x, q.w, q.s, q.b, out], 256 * (out_dim / 32), 1, 256, [u(n_tok), u(out_dim), u(in_dim)])
   } else if m.lin8_2row && m.k_lin8_b2 != 0 && (n_tok == 3 || n_tok == 4) && out_dim % 2 == 0 {
-    let _r = kadd(m.k_lin8_b2, [q.w, q.s, q.b, x, out], 128, (out_dim + 7) / 8, 128, [u(in_dim), u(out_dim), u(n_tok)])
+    let _r = kadd(m.k_lin8_b2, [q.w, q.s, q.b, x, out], 128, (out_dim + 7) / 8, 128, [u(in_dim), u(out_dim), u(n_tok), u(0)])
   } else {
     let _r = kadd(m.k_lin8_b, [q.w, q.s, q.b, x, out], 128, (out_dim + 3) / 4, 128, [u(in_dim), u(out_dim), u(n_tok)])
   }
+}
+
+// Fused linear + clamped_relu2 epilogue (saves 40 dispatches + 40 barriers per pass on Q4/2row spine!).
+fn (m: M5) lin8_crelu2(q: M5Q8, x: Int, out: Int, n_tok: Int, out_dim: Int, in_dim: Int, cs: UInt32) {
+  if q.is_q4 && n_tok < 16 {
+    let _r = kadd(m.k_lin4_b2, [q.w, q.s, q.b, x, out], 128, (out_dim + 7) / 8, 128, [u(in_dim), u(out_dim), u(n_tok), cs])
+    return
+  }
+  if !q.is_q4 && m.lin8_2row && m.k_lin8_b2 != 0 && (n_tok == 3 || n_tok == 4) && out_dim % 2 == 0 {
+    let _r = kadd(m.k_lin8_b2, [q.w, q.s, q.b, x, out], 128, (out_dim + 7) / 8, 128, [u(in_dim), u(out_dim), u(n_tok), cs])
+    return
+  }
+  m.lin8(q, x, out, n_tok, out_dim, in_dim)
+  run_plain(m.k_crelu2, [out], n_tok * out_dim, [u(n_tok * out_dim), cs])
 }
 
 const M5_VSPEC = 8
@@ -1143,8 +1163,7 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> List[(Int, I
     }
     if ly.ffn_type == 1 {
       let _wr = kadd(m.k_wwrite_rn, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit, ly.ffn_read_logit, ly.post_ln_w, m.b_x], 128, n, 128, [u(d), u(s), eps, mf])
-      m.lin8(ly.dw1, m.b_x, m.b_ffn, n, m.inter, d)
-      run_plain(m.k_crelu2, [m.b_ffn], n * m.inter, [u(n * m.inter), cs])
+      m.lin8_crelu2(ly.dw1, m.b_x, m.b_ffn, n, m.inter, d, cs)
       m.lin8(ly.dw2, m.b_ffn, m.b_upd, n, d, m.inter)
       if can_fuse_next {
         let nxt = m.layers[li + 1]
@@ -1162,13 +1181,12 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> List[(Int, I
       if do_il {
         // Interleaved routed MoE + shared expert (100% disjoint buffers at every stage!)
         let _rk = kadd(m.k_router, [m.b_rlog, ly.router_bias, m.b_eids, m.b_ew], 32, n, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale), u(m.min_k), fbits(m.router_top_p)])
-        m.lin8(ly.sh_w1, m.b_x, m.b_shh, n, m.moe_inter, d)
+        m.lin8_crelu2(ly.sh_w1, m.b_x, m.b_shh, n, m.moe_inter, d, cs)
         if m.moe_2row && m.k_moe_w1_b2 != 0 && m.k_moe_w2_part_b2 != 0 {
           let _mw1 = kadd(m.k_moe_w1_b2, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 7) / 8), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
         } else {
           let _mw1 = kadd(m.k_moe_w1, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 3) / 4), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
         }
-        run_plain(m.k_crelu2, [m.b_shh], n * m.moe_inter, [u(n * m.moe_inter), cs])
         if m.moe_2row && m.k_moe_w1_b2 != 0 && m.k_moe_w2_part_b2 != 0 {
           let _mw2p = kadd(m.k_moe_w2_part_b2, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 7) / 8), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
         } else {
@@ -1184,8 +1202,7 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> List[(Int, I
         m.lin8(ly.up_proj, m.b_ylatn, m.b_upd, n, d, m.moe_latent)
       } else {
         // Shared expert on x_ffn
-        m.lin8(ly.sh_w1, m.b_x, m.b_shh, n, m.moe_inter, d)
-        run_plain(m.k_crelu2, [m.b_shh], n * m.moe_inter, [u(n * m.moe_inter), cs])
+        m.lin8_crelu2(ly.sh_w1, m.b_x, m.b_shh, n, m.moe_inter, d, cs)
         m.lin8(ly.sh_w2, m.b_shh, m.b_sho, n, d, m.moe_inter)
         // Router on pre-mixer x_sc
         if n == 3 || n == 4 || n == 5 || n == 6 || n == 8 {
@@ -1525,7 +1542,7 @@ fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int, restore_kept: I
   }
 
   let has_slab_r = restore_kept > 0 && m.b_gdp_state != 0 && m.b_gdp_vsnap != 0 && m.gdp_total_n4 > 0
-  let can_tmpl_v3 = m.use_tmpl && n == 3 && (restore_kept == 0 || has_slab_r) && (m.dflash2.is_empty() || m.dflash2[0].pend_ingest_n == 0) && (m.idx_topk == 0 || p0 + n <= m.idx_topk)
+  let can_tmpl_v3 = m.use_tmpl && n == 3 && (restore_kept == 0 || has_slab_r) && (m.dflash2.is_empty() || m.dflash2[0].pend_ingest_n == 0) && (!m.any_has_indexer || m.idx_topk == 0 || p0 + n <= m.idx_topk)
   if can_tmpl_v3 {
     var idb = BytesBuilder.with_capacity(n * 4)
     for id in batch { idb.write_le(id, 4) }

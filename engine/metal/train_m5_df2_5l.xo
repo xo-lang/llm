@@ -237,12 +237,14 @@ fn cmd_m5_df2_cache(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.write
   }
   if engram_dir != "" {
     var egs: List[M5EngramAdapter] = []
-    let eg1 = init_m5_engram_adapter(fs, engram_dir, model_dir, m.hidden, 512, 512, 1, 0)?
+    var eg1 = init_m5_engram_adapter(fs, engram_dir, model_dir, m.hidden, 512, 512, 1, 0)?
     if engram_adapter != "" { load_m5_engram_weights(fs, eg1, engram_adapter)? }
+    eg1.pack_fp16(m)
     egs.push(eg1)
     if fs.exists("${engram_dir}/engram-l14-r0of1.bin").ok() ?? false {
-      let eg14 = init_m5_engram_adapter(fs, engram_dir, model_dir, m.hidden, 512, 512, 14, 1)?
+      var eg14 = init_m5_engram_adapter(fs, engram_dir, model_dir, m.hidden, 512, 512, 14, 1)?
       if engram_adapter != "" { load_m5_engram_weights(fs, eg14, engram_adapter)? }
+      eg14.pack_fp16(m)
       egs.push(eg14)
     }
     m.engram = egs
@@ -347,16 +349,27 @@ fn cmd_m5_df2_cache(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.write
         fs.write("${out_dir}/parity_ref.bin", ref_norm) ?? e => return Err("write parity_ref.bin: ${e}")
         wrote_parity = true
       }
-      // Forward completion chunk -> df.taps holds completion taps, m.b_x holds final hidden!
-      let _ = m.forward(c_ids, p_len, false)
+      // Forward completion chunk -> want_tok=true on eval[0] gives exact target greedy token at c_len-1 for parity assertion!
+      let want_tcheck = idx == 0 && label == "eval"
+      let ref_last_tok = m.forward(c_ids, p_len, want_tcheck)
       mg.xg_begin()
       run_plain(m.k_f2h4, [df.taps, b_taps_h], (c_len * DF5_TAPS * d) / 4, none)
+      // CRITICAL: run final WideResidual readout + norm (m.k_wread) before lm_head!
+      let _fo = kadd(m.k_wread, [m.b_streams, m.wide_readout_logit, m.norm_w, m.b_x], 128, c_len, 128, [u(d), u(m.n_streams), fbits(m.eps)])
       m5_train_lin8_fwd(m, m.lm_head, m.b_x, b_logits, b_xh, b_wh, wh_cap, c_len, v, d)
       let _tk = kadd(k_topk, [b_logits, b_tk_ids, b_tk_lps], 256, c_len, 256, [u(c_len), u(v), u(DF5_TOPK)])
       let _ = mg.xg_commit()
       taps_bb.write(mg.xg_read_at(b_taps_h, 0, c_len * DF5_TAPS * d * 2))
       let tk_ids = mg.xg_read_at(b_tk_ids, 0, c_len * DF5_TOPK * 4)
       let tk_lps = mg.xg_read_at(b_tk_lps, 0, c_len * DF5_TOPK * 2)
+      if want_tcheck {
+        let last_off = (c_len - 1) * DF5_TOPK * 4
+        let cached_top1 = Int(tk_ids[last_off]) | (Int(tk_ids[last_off + 1]) << 8) | (Int(tk_ids[last_off + 2]) << 16) | (Int(tk_ids[last_off + 3]) << 24)
+        io.println("[m5-df2-cache] TEACHER PARITY GATE (eval[0] last tok): cached_top1=${cached_top1} vs m.forward_greedy=${ref_last_tok}")
+        if cached_top1 != ref_last_tok {
+          return Err("TEACHER PARITY GATE FAILED: cached_top1=${cached_top1} != ref_last_tok=${ref_last_tok}")
+        }
+      }
 
       out.push(DF5CachedSeq{p_len: p_len, c_len: c_len, ids: all_ids, taps_f16: taps_bb.freeze(), tk_ids: tk_ids, tk_lps: tk_lps})
       if (idx + 1) % 100 == 0 || idx + 1 == pairs.len() {
