@@ -40,6 +40,7 @@ struct EngramLookup {
   token_map: List[Int]
   ds_tok: chat.Tokenizer
   m5_tok: chat.Tokenizer
+  ds_tok_lens: List[Int] = []
   has_table: Bool
 }
 
@@ -193,6 +194,10 @@ fn load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str, table_idx: Int = 
 
   let ds_tok = chat.load_tokenizer(fs, engram_dir)?
   let m5_tok = chat.load_tokenizer(fs, model_dir)?
+  var ds_tok_lens: List[Int] = []
+  for tid in 0..raw_vocab {
+    ds_tok_lens.push(ds_tok.decode([tid]).len())
+  }
 
   let has_table = fs.exists(lcfg.bin_path).ok() ?? false
 
@@ -206,6 +211,7 @@ fn load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str, table_idx: Int = 
     token_map: token_map,
     ds_tok: ds_tok,
     m5_tok: m5_tok,
+    ds_tok_lens: ds_tok_lens,
     has_table: has_table,
   })
 }
@@ -319,7 +325,7 @@ fn (el: EngramLookup) pread_sequence_gpu(m5_ids: List[Int], initial_suffix: Str,
   var ds_ends: List[Int] = []
   var ds_bytes = 0
   for did in ds_ids {
-    ds_bytes += el.ds_tok.decode([did]).len()
+    ds_bytes += if did >= 0 && did < el.ds_tok_lens.len() { el.ds_tok_lens[did] } else { el.ds_tok.decode([did]).len() }
     ds_ends.push(ds_bytes)
   }
 
@@ -434,6 +440,19 @@ fn (var ad: M5EngramAdapter) reset() {
   ad.suffix_text = ""
 }
 
+// Reconstruct clean Engram suffix_text from the tail of `prefix_ids` (used on slot switch & reconcile rollback).
+fn (var m: M5) rebuild_engram_suffix(prefix_ids: List[Int]) {
+  if m.engram.is_empty() { return }
+  let start = if prefix_ids.len() > 32 { prefix_ids.len() - 32 } else { 0 }
+  let tail = prefix_ids[start..prefix_ids.len()]
+  let suf = m.engram[0].lookup.advance_suffix(tail, "")
+  for ai in 0..m.engram.len() {
+    var ad = m.engram[ai]
+    ad.suffix_text = suf
+    m.engram[ai] = ad
+  }
+}
+
 // Advance suffix string for `m5_ids` without reading SSD (used for speculative rollback).
 fn (el: EngramLookup) advance_suffix(m5_ids: List[Int], initial_suffix: Str) -> Str {
   var suffix = initial_suffix
@@ -499,12 +518,17 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
     var sb = StrBuilder.new()
     sb.write(init_suf)
     var m5_ends: List[Int] = []
+    var m5_bad: List[Bool] = []
     var cur_bytes = init_suf.len()
     for t in 0..t_len {
-      let piece = el0.m5_tok.decode([m5_ids[t]])
-      sb.write(piece)
-      cur_bytes += piece.len()
-      m5_ends.push(cur_bytes)
+      // Decode cumulative prefix to avoid splitting multi-byte UTF-8 across adjacent tokens
+      let cum = el0.m5_tok.decode(m5_ids[0..(t + 1)])
+      let bad = cum.ends_with("\u{FFFD}")
+      m5_bad.push(bad)
+      if t == t_len - 1 {
+        sb.write(cum)
+      }
+      m5_ends.push(cur_bytes + cum.len())
     }
     let full_str = sb.freeze()
     if full_str.len() > 96 {
@@ -521,14 +545,14 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
         var ds_ends: List[Int] = []
         var ds_bytes = 0
         for did in ds_ids {
-          ds_bytes += el0.ds_tok.decode([did]).len()
+          ds_bytes += if did >= 0 && did < el0.ds_tok_lens.len() { el0.ds_tok_lens[did] } else { el0.ds_tok.decode([did]).len() }
           ds_ends.push(ds_bytes)
         }
         var ds_ptr = 0
         for t in 0..t_len {
           let target_b = m5_ends[t]
           while ds_ptr < ds_ends.len() && ds_ends[ds_ptr] <= target_b { ds_ptr += 1 }
-          if ds_ptr == 0 { continue }
+          if ds_ptr == 0 || m5_bad[t] { continue }
           let ds_prefix = ds_ids[0..ds_ptr]
           for ai in 0..ads.len() {
             let el = ads[ai].lookup

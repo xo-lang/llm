@@ -40,6 +40,37 @@ kernel void df2_bf16_mm_f32(
   const device ushort4 *w4 = (const device ushort4 *)(w + (ulong)m * K);
   const device float4 *x4 = (const device float4 *)x;
 
+  if (nt == 2u) {
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint i = lane; i < k4; i += 32u) {
+      float4 wf = df2_bf4(w4[i]);
+      a0 += dot(wf, x4[(ulong)(t0 + 0u) * k4 + i]);
+      a1 += dot(wf, x4[(ulong)(t0 + 1u) * k4 + i]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1);
+    if (lane == 0u) {
+      y[(ulong)(t0 + 0u) * M + m] = a0;
+      y[(ulong)(t0 + 1u) * M + m] = a1;
+    }
+    return;
+  }
+  if (nt == 3u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    for (uint i = lane; i < k4; i += 32u) {
+      float4 wf = df2_bf4(w4[i]);
+      a0 += dot(wf, x4[(ulong)(t0 + 0u) * k4 + i]);
+      a1 += dot(wf, x4[(ulong)(t0 + 1u) * k4 + i]);
+      a2 += dot(wf, x4[(ulong)(t0 + 2u) * k4 + i]);
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2);
+    if (lane == 0u) {
+      y[(ulong)(t0 + 0u) * M + m] = a0;
+      y[(ulong)(t0 + 1u) * M + m] = a1;
+      y[(ulong)(t0 + 2u) * M + m] = a2;
+    }
+    return;
+  }
+
   float acc[8];
   for (uint j = 0; j < 8u; j++) acc[j] = 0.0f;
 

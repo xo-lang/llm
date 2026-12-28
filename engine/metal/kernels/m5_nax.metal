@@ -11,7 +11,7 @@ using namespace mpp::tensor_ops;
 // Register-dequantizing Q8 affine (gs=64, FP16 s/b) NAX matmul2d for n_tok <= T1.
 // Grid: gx = 256 * (N / 32), gy = 1, tg = 256 (8 split-K simdgroups). p: [n_tok, N, K]
 template <int T0, int T1>
-kernel void m5_lin8_nax_t(device float *a [[buffer(0)]],
+kernel void m5_lin8_nax_t(device const float *a [[buffer(0)]],
                           device const uchar *w [[buffer(1)]],
                           device const half *s [[buffer(2)]],
                           device const half *b [[buffer(3)]],
@@ -19,8 +19,11 @@ kernel void m5_lin8_nax_t(device float *a [[buffer(0)]],
                           constant uint *p [[buffer(30)]],
                           uint3 tg [[threadgroup_position_in_grid]],
                           uint lid [[thread_index_in_threadgroup]],
-                          uint part [[simdgroup_index_in_threadgroup]]) {
+                          uint part [[simdgroup_index_in_threadgroup]],
+                          uint ln [[thread_index_in_simdgroup]]) {
   threadgroup float tp[8 * T0];
+  threadgroup float ta[8 * T1 * 32];
+  threadgroup float *tA = ta + part * T1 * 32;
   uint n_tok = p[0], N = p[1], K = p[2];
   uint row0 = tg.x * 32u, ty = tg.y;
   uint ngrp = K >> 6;
@@ -28,17 +31,17 @@ kernel void m5_lin8_nax_t(device float *a [[buffer(0)]],
   uint k0 = part * kper;
   uint k1 = min(K, k0 + kper);
 
-  tensor<device float, dextents<int32_t, 2>, tensor_inline> A(a, dextents<int32_t, 2>(K, n_tok));
+  tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> AT(tA, dextents<int32_t, 2>(32, T1));
   tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> T(tp + part * T0, dextents<int32_t, 2>(32, T1));
   constexpr auto desc = matmul2d_descriptor(T1, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
   auto mT = T.slice(0, 0);
-  auto a0 = A.slice(0, ty * T1);
+  auto mA = AT.slice(0, 0);
   auto wB = op.template get_right_input_cooperative_tensor<float, float, float>();
-  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a0)>, decltype(wB), float>();
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, decltype(wB), float>();
   #pragma clang loop unroll(full)
   for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] = 0.0f; }
-  auto ct2 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a0)>, decltype(wB), float>();
+  auto ct2 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, decltype(wB), float>();
   #pragma clang loop unroll(full)
   for (uint16_t i = 0; i < ct2.get_capacity(); ++i) { if (ct2.is_valid_element(i)) ct2[i] = 0.0f; }
 
@@ -62,6 +65,12 @@ kernel void m5_lin8_nax_t(device float *a [[buffer(0)]],
     #pragma clang loop unroll(full)
     for (uint h = 0; h < 64u; h += 32u) {
       #pragma clang loop unroll(full)
+      for (uint r = 0u; r < T1; ++r) {
+        uint pos = ty * T1 + r;
+        tA[r * 32u + ln] = (pos < n_tok) ? a[ulong(pos) * K + kk + h + ln] : 0.0f;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma clang loop unroll(full)
       for (uint e = 0; e < 8; ++e) {
         const device uchar *wr = w + ulong(rw[e]) * K + (kk + h);
         wB[e]      = float(wr[c0]) * sc[e] + bi[e];
@@ -69,7 +78,6 @@ kernel void m5_lin8_nax_t(device float *a [[buffer(0)]],
         wB[16 + e] = float(wr[c2]) * sc[e] + bi[e];
         wB[24 + e] = float(wr[c3]) * sc[e] + bi[e];
       }
-      auto mA = A.slice(kk + h, ty * T1);
       if (h == 0u) op.run(mA, wB, ct); else op.run(mA, wB, ct2);
     }
   }
@@ -86,15 +94,15 @@ kernel void m5_lin8_nax_t(device float *a [[buffer(0)]],
 }
 
 template [[host_name("m5_lin8_nax4")]] kernel void m5_lin8_nax_t<256, 8>(
-    device float *a [[buffer(0)]], device const uchar *w [[buffer(1)]],
+    device const float *a [[buffer(0)]], device const uchar *w [[buffer(1)]],
     device const half *s [[buffer(2)]], device const half *b [[buffer(3)]],
     device float *c [[buffer(4)]], constant uint *p [[buffer(30)]],
     uint3 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
-    uint part [[simdgroup_index_in_threadgroup]]);
+    uint part [[simdgroup_index_in_threadgroup]], uint ln [[thread_index_in_simdgroup]]);
 
-// Fused Q/K/V/Gate register-dequantizing Q8 NAX matmul2d for n_tok <= 4.
+// Fused Q/K/V/Gate register-dequantizing Q8 NAX matmul2d for n_tok <= 8 (ReadOnly buffer(0)!).
 // Grid: gx = 256 * ((qd + kd + vd + od) / 32), gy = 1, tg = 256. p: [K, qd, kd, vd, od, n_tok]
-kernel void m5_qkvg_nax4(device float *a [[buffer(0)]],
+kernel void m5_qkvg_nax4(device const float *a [[buffer(0)]],
                          device const uchar *wq [[buffer(1)]], device const half *sq [[buffer(2)]], device const half *bq [[buffer(3)]],
                          device const uchar *wk [[buffer(4)]], device const half *sk [[buffer(5)]], device const half *bk [[buffer(6)]],
                          device const uchar *wv [[buffer(7)]], device const half *sv [[buffer(8)]], device const half *bv [[buffer(9)]],
@@ -104,9 +112,12 @@ kernel void m5_qkvg_nax4(device float *a [[buffer(0)]],
                          constant uint *p [[buffer(30)]],
                          uint3 tg [[threadgroup_position_in_grid]],
                          uint lid [[thread_index_in_threadgroup]],
-                         uint part [[simdgroup_index_in_threadgroup]]) {
+                         uint part [[simdgroup_index_in_threadgroup]],
+                         uint ln [[thread_index_in_simdgroup]]) {
   constexpr int T0 = 256, T1 = 8;
   threadgroup float tp[8 * T0];
+  threadgroup float ta[8 * T1 * 32];
+  threadgroup float *tA = ta + part * T1 * 32;
   uint K = p[0], qd = p[1], kd = p[2], vd = p[3], od = p[4], n_tok = p[5];
   uint gr0 = tg.x * 32u;
   const device uchar *w; const device half *s; const device half *b; device float *out;
@@ -121,17 +132,17 @@ kernel void m5_qkvg_nax4(device float *a [[buffer(0)]],
   uint k0 = part * kper;
   uint k1 = min(K, k0 + kper);
 
-  tensor<device float, dextents<int32_t, 2>, tensor_inline> A(a, dextents<int32_t, 2>(K, n_tok));
+  tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> AT(tA, dextents<int32_t, 2>(32, T1));
   tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> T(tp + part * T0, dextents<int32_t, 2>(32, T1));
   constexpr auto desc = matmul2d_descriptor(T1, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
   auto mT = T.slice(0, 0);
-  auto a0 = A.slice(0, 0);
+  auto mA = AT.slice(0, 0);
   auto wB = op.template get_right_input_cooperative_tensor<float, float, float>();
-  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a0)>, decltype(wB), float>();
+  auto ct = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, decltype(wB), float>();
   #pragma clang loop unroll(full)
   for (uint16_t i = 0; i < ct.get_capacity(); ++i) { if (ct.is_valid_element(i)) ct[i] = 0.0f; }
-  auto ct2 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a0)>, decltype(wB), float>();
+  auto ct2 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(mA)>, decltype(wB), float>();
   #pragma clang loop unroll(full)
   for (uint16_t i = 0; i < ct2.get_capacity(); ++i) { if (ct2.is_valid_element(i)) ct2[i] = 0.0f; }
 
@@ -155,6 +166,11 @@ kernel void m5_qkvg_nax4(device float *a [[buffer(0)]],
     #pragma clang loop unroll(full)
     for (uint h = 0; h < 64u; h += 32u) {
       #pragma clang loop unroll(full)
+      for (uint r = 0u; r < T1; ++r) {
+        tA[r * 32u + ln] = (r < n_tok) ? a[ulong(r) * K + kk + h + ln] : 0.0f;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma clang loop unroll(full)
       for (uint e = 0; e < 8; ++e) {
         const device uchar *wr = w + ulong(rw[e]) * K + (kk + h);
         wB[e]      = float(wr[c0]) * sc[e] + bi[e];
@@ -162,7 +178,6 @@ kernel void m5_qkvg_nax4(device float *a [[buffer(0)]],
         wB[16 + e] = float(wr[c2]) * sc[e] + bi[e];
         wB[24 + e] = float(wr[c3]) * sc[e] + bi[e];
       }
-      auto mA = A.slice(kk + h, 0);
       if (h == 0u) op.run(mA, wB, ct); else op.run(mA, wB, ct2);
     }
   }

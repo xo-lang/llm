@@ -1145,6 +1145,12 @@ fn (var m: M5) verify_accept(batch: List[Int], p0: Int) -> List[Int] {
   }
 
   mg.xg_begin()
+  if !m.dflash2.is_empty() && m.dflash2[0].pend_ingest_n > 0 {
+    var df_p = m.dflash2[0]
+    df_p.commit_taps_in_batch(df_p.pend_ingest_n, df_p.pend_ingest_pos)
+    df_p.pend_ingest_n = 0
+    m.dflash2[0] = df_p
+  }
   m.encode_body(batch, p0, true)
   let _fo = kadd(m.k_wread, [m.b_streams, m.wide_readout_logit, m.norm_w, m.b_x], 128, n, 128, [u(d), u(s), eps])
   // One batched lm_head read for all n tokens into b_vlogits [n, vocab]
@@ -1186,12 +1192,19 @@ fn (var m: M5) verify_accept(batch: List[Int], p0: Int) -> List[Int] {
   acc
 }
 
-// Same as `verify_accept` but leaves GDP snapshot restore to the caller (so it
-// can be fused into the next `feed_and_draft_k` Metal command buffer with zero extra sync!).
-fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int) -> (List[Int], Int) {
+// Same as `verify_accept` but leaves GDP snapshot restore to the caller AND optionally
+// fuses a prior round's `restore_kept` + pending DFlash-2 tap commit into the start of this batch!
+fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int, restore_kept: Int = 0) -> (List[Int], Int) {
   let n = batch.len()
   if n == 0 || n > M5_VSPEC || p0 < 0 || p0 + n > m.max_pos { return ([], 0) }
   if n == 1 {
+    if restore_kept > 0 { m.restore_vsnap(restore_kept) }
+    if !m.dflash2.is_empty() && m.dflash2[0].pend_ingest_n > 0 {
+      var df_p = m.dflash2[0]
+      let _ = df_p.commit_taps(df_p.pend_ingest_n, df_p.pend_ingest_pos)
+      df_p.pend_ingest_n = 0
+      m.dflash2[0] = df_p
+    }
     let t = m.step(batch[0], p0)
     return if t < 0 { ([], 0) } else { ([t], 0) }
   }
@@ -1209,6 +1222,15 @@ fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int) -> (List[Int], 
   }
 
   mg.xg_begin()
+  if restore_kept > 0 {
+    m.encode_restore_vsnap(restore_kept)
+  }
+  if !m.dflash2.is_empty() && m.dflash2[0].pend_ingest_n > 0 {
+    var df_p = m.dflash2[0]
+    df_p.commit_taps_in_batch(df_p.pend_ingest_n, df_p.pend_ingest_pos)
+    df_p.pend_ingest_n = 0
+    m.dflash2[0] = df_p
+  }
   m.encode_body(batch, p0, true)
   let _fo = kadd(m.k_wread, [m.b_streams, m.wide_readout_logit, m.norm_w, m.b_x], 128, n, 128, [u(d), u(s), eps])
   m.lin8(m.lm_head, m.b_x, m.b_vlogits, n, m.vocab, d)
@@ -1286,6 +1308,35 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
     }
     None => {}
   }
+  match os.env.get("XO_M5_TOPK") {
+    Some(sv) => {
+      match Int.parse(sv) {
+        Some(k) => { if k > 0 && k <= m.top_k { m.top_k = k } }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  match os.env.get("XO_M5_MINK") {
+    Some(sv) => {
+      match Int.parse(sv) {
+        Some(k) => { if k > 0 { m.min_k = k } }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  match os.env.get("XO_M5_TOPP") {
+    Some(sv) => {
+      match Float.parse(sv) {
+        Some(tp) => { m.router_top_p = tp }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  m.nax_verify = Int.parse(os.env.get("XO_M5_NAX_VERIFY") ?? "") ?? 0
+  m.dsa_nax = (os.env.get("XO_M5_DSA_NAX") ?? "0") == "1"
   if lora_path != "" {
     let tl0 = os.clock.now()
     let (folded, sc) = m5_apply_lora(os.fs, m, lora_path, lora_scale)?
@@ -1294,11 +1345,41 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
   if df2_dir != "" {
     let td0 = os.clock.now()
     let df2_q4 = (os.env.get("XO_M5_DF2_Q4") ?? "0") == "1"
+    let df2_mix = (os.env.get("XO_M5_DF2_MIX") ?? "0") == "1"
     let df2_blk = Int.parse(os.env.get("XO_M5_DF2_BLOCK") ?? "") ?? 8
-    let df2 = load_m5_dflash2(os.fs, m, df2_dir, mtp_sl, df2_q4, df2_blk)?
+    var df2 = load_m5_dflash2(os.fs, m, df2_dir, mtp_sl, df2_q4, df2_blk, df2_mix)?
+    let df2_adapt_path = os.env.get("XO_M5_DF2_ADAPTER") ?? ""
+    if df2_adapt_path != "" {
+      df2 = load_m5_df2_adapter(os.fs, df2, df2_adapt_path, m.hidden)?
+    }
     m.dflash2 = [df2]
     let _ = m.ensure_vsnap()
-    os.stdio.println("m5ids: loaded DFlash2 from ${df2_dir} (${df2.bytes / 1048576} MB, block=${df2.block_size}, shortlist=${df2.shortlist_base}) in ${os.clock.since(td0).millis()}ms")
+    os.stdio.println("m5ids: loaded DFlash2 from ${df2_dir} (${df2.bytes / 1048576} MB, block=${df2.block_size}, shortlist=${df2.shortlist_base}, mix=${df2_mix}) in ${os.clock.since(td0).millis()}ms")
+  }
+  let engram_dir = os.env.get("XO_M5_ENGRAM_DIR") ?? ""
+  let engram_adapter = os.env.get("XO_M5_ENGRAM_ADAPTER") ?? ""
+  if engram_dir != "" {
+    let te0 = os.clock.now()
+    let eg_rank = Int.parse(os.env.get("XO_M5_ENGRAM_RANK") ?? "") ?? 512
+    var egs: List[M5EngramAdapter] = []
+    var eg1 = init_m5_engram_adapter(os.fs, engram_dir, dir, m.hidden, eg_rank, m.b_cap, 1, 0)?
+    if engram_adapter != "" {
+      load_m5_engram_weights(os.fs, eg1, engram_adapter)?
+      eg1.pack_fp16(m)
+    }
+    egs.push(eg1)
+    if (os.fs.exists("${engram_dir}/engram-l14-r0of1.bin").ok() ?? false) && engram_adapter != "" {
+      var eg14 = init_m5_engram_adapter(os.fs, engram_dir, dir, m.hidden, eg_rank, m.b_cap, 14, 1)?
+      match load_m5_engram_weights(os.fs, eg14, engram_adapter) {
+        Ok(_) => {
+          eg14.pack_fp16(m)
+          egs.push(eg14)
+        }
+        Err(_) => {}
+      }
+    }
+    m.engram = egs
+    os.stdio.println("m5ids: loaded ${egs.len()}-layer SSD Engram in ${os.clock.since(te0).millis()}ms")
   }
   if mtp_path != "" {
     let tm0 = os.clock.now()
@@ -1330,11 +1411,16 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
   var total_accepted = 0
 
   if !m.dflash2.is_empty() {
+    var pend_snap = 0
     while out.len() < gen {
       let rem = gen - out.len()
       var dk = m.dflash2[0].block_size - 1
       if dk > rem - 1 { dk = rem - 1 }
       if dk <= 0 {
+        if pend_snap > 0 {
+          m.restore_vsnap(pend_snap)
+          pend_snap = 0
+        }
         tok = m.step(tok, pos)
         if tok < 0 { return Err("m5ids: step failed at pos=${pos}") }
         out.push(tok)
@@ -1342,14 +1428,16 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
         break
       }
       var df2 = m.dflash2[0]
-      let drafts = df2.draft_block(m, tok, pos, dk)
+      let drafts = df2.draft_block(m, tok, pos, dk, pend_snap)
+      pend_snap = 0
       m.dflash2[0] = df2
       var batch: List[Int] = [tok]
       for dtok in drafts { batch.push(dtok) }
       total_drafted += drafts.len()
       rounds += 1
-      let acc = m.verify_accept(batch, pos)
-      if acc.is_empty() { return Err("m5ids: verify_accept failed at pos=${pos}") }
+      let (acc, def_rk) = m.verify_accept_deferred(batch, pos)
+      if acc.is_empty() { return Err("m5ids: verify_accept_deferred failed at pos=${pos}") }
+      pend_snap = def_rk
       let kept = acc.len()
       total_accepted += (kept - 1)
       var df2_2 = m.dflash2[0]
