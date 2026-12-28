@@ -354,3 +354,202 @@ kernel void fuse_affine_q_3d(
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// OCP MXFP4 (E2M1 + E8M0, gs=32) and NVFP4 (E2M1 + E4M3FN + global_scale, gs=16)
+// in-place GPU LoRA fusion (task #2620).
+// ---------------------------------------------------------------------------
+
+static inline float fl_e2m1_val(uint c) {
+  uint m = c & 7u;
+  float v = (m == 0u) ? 0.0f : (m == 1u) ? 0.5f : (m == 2u) ? 1.0f : (m == 3u) ? 1.5f
+          : (m == 4u) ? 2.0f : (m == 5u) ? 3.0f : (m == 6u) ? 4.0f : 6.0f;
+  return (c & 8u) ? -v : v;
+}
+
+static inline uchar fl_e2m1_bits(float x) {
+  uint sign = (as_type<uint>(x) & 0x80000000u) ? 8u : 0u;
+  float a = fabs(x);
+  uint mag = (a <= 0.25f) ? 0u
+           : (a < 0.75f) ? 1u
+           : (a <= 1.25f) ? 2u
+           : (a < 1.75f) ? 3u
+           : (a <= 2.5f) ? 4u
+           : (a < 3.5f) ? 5u
+           : (a <= 5.0f) ? 6u : 7u;
+  return uchar(sign | mag);
+}
+
+static inline float fl_e8m0_val(uchar b) {
+  if (b == 255u) return NAN;
+  if (b == 0u) return as_type<float>(0x00400000u);
+  return as_type<float>(uint(b) << 23);
+}
+
+static inline uchar fl_e8m0_bits(float scale) {
+  if (!(scale > 0.0f)) return 0u;
+  uint u = as_type<uint>(scale);
+  int exp = int((u >> 23) & 0xFFu);
+  uint man = u & 0x7FFFFFu;
+  int e = exp + (man != 0u ? 1 : 0);
+  if (e < 0) e = 0;
+  if (e > 254) e = 254;
+  return uchar(e);
+}
+
+static inline float fl_e4m3_val(uchar b) {
+  uint bits = uint(b);
+  uint sign = (bits >> 7) & 1u;
+  uint exp = (bits >> 3) & 15u;
+  uint man = bits & 7u;
+  uint out = 0u;
+  if (exp == 15u && man == 7u) {
+    out = (255u << 23) | (1u << 22);
+  } else if (exp != 0u) {
+    out = ((exp + 120u) << 23) | (man << 20);
+  } else if (man != 0u) {
+    uint e = 121u;
+    uint m = man;
+    while ((m & 8u) == 0u) { m <<= 1; e -= 1u; }
+    out = (e << 23) | ((m & 7u) << 20);
+  }
+  return as_type<float>(out | (sign << 31));
+}
+
+static inline uchar fl_e4m3_bits(float x) {
+  uint b = as_type<uint>(x);
+  uint sign = (b >> 31) << 7;
+  uint exp = (b >> 23) & 255u;
+  uint man = b & 0x7FFFFFu;
+  if (exp == 255u) return uchar(sign | 0x7Fu);
+  if (exp == 0u) return uchar(sign);
+  int e = int(exp) - 127;
+  if (e > 8) return uchar(sign | 0x7Eu);
+  int shift = 20;
+  uint sig = man;
+  int field = e + 7;
+  if (e < -6) {
+    shift += (-6 - e);
+    if (shift > 25) return uchar(sign);
+    sig = man | 0x800000u;
+    field = 0;
+  }
+  uint lsb = (sig >> shift) & 1u;
+  uint out = uint(field << 3) + ((sig + (1u << (shift - 1)) - 1u + lsb) >> shift);
+  return uchar(sign | (out >= 0x7Fu ? 0x7Eu : out));
+}
+
+// OCP MXFP4 (E2M1 + E8M0, gs=32) LoRA fusion in place.
+// One 32-lane SIMD threadgroup per (row o, group g).
+// Grid: ((D_out * (D_in / 32)) * 32, 1, 1), threadgroup: (32, 1, 1).
+kernel void fuse_mxfp4(
+    device uchar       *w_packed [[buffer(0)]],
+    device uchar       *scales   [[buffer(1)]],
+    device const float *lora_a   [[buffer(2)]],
+    device const float *lora_b   [[buffer(3)]],
+    constant uint      *p        [[buffer(30)]],
+    uint gid                     [[threadgroup_position_in_grid]],
+    uint lane                    [[thread_index_in_simdgroup]]) {
+  uint D_out   = p[0];
+  uint D_in    = p[1];
+  uint R       = p[2];
+  float lscale = as_type<float>(p[3]);
+
+  uint n_groups = D_in >> 5;
+  if (gid >= D_out * n_groups) return;
+  uint o = gid / n_groups;
+  uint g = gid % n_groups;
+
+  ulong row_bytes = ulong(D_in >> 1);
+  device uchar *wrow = w_packed + ulong(o) * row_bytes;
+  ulong goff = ulong(o) * ulong(n_groups) + ulong(g);
+
+  float old_s = fl_e8m0_val(scales[goff]);
+  uint k = (g << 5) + lane;
+  uchar packed_b = wrow[k >> 1];
+  uint code = (k & 1u) ? uint(packed_b >> 4) : uint(packed_b & 0xFu);
+  float w_old = fl_e2m1_val(code) * old_s;
+
+  float dot = 0.0f;
+  ulong a_off = ulong(k) * ulong(R);
+  for (uint r = 0u; r < R; r++) {
+    dot += lora_b[ulong(r) * ulong(D_out) + ulong(o)] * lora_a[a_off + ulong(r)];
+  }
+  float w_new = w_old + lscale * dot;
+  float max_abs = simd_max(fabs(w_new));
+
+  uchar sc_b = (max_abs == 0.0f) ? 0u : fl_e8m0_bits(max_abs / 6.0f);
+  float new_s = fl_e8m0_val(sc_b);
+  float inv_s = (max_abs == 0.0f) ? 0.0f : (1.0f / new_s);
+  if (lane == 0u) scales[goff] = sc_b;
+
+  threadgroup uchar qbuf[32];
+  qbuf[lane] = fl_e2m1_bits(w_new * inv_s);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (lane < 16u) {
+    uchar lo = qbuf[lane * 2u] & 0xFu;
+    uchar hi = qbuf[lane * 2u + 1u] & 0xFu;
+    wrow[(g << 4) + lane] = lo | uchar(hi << 4);
+  }
+}
+
+// NVFP4 (E2M1 + E4M3FN + global_scale, gs=16) LoRA fusion in place.
+// One 32-lane SIMD threadgroup per (row o, group g); lanes 0..15 process the 16 elements.
+// Grid: ((D_out * (D_in / 16)) * 32, 1, 1), threadgroup: (32, 1, 1).
+kernel void fuse_nvfp4(
+    device uchar       *w_packed [[buffer(0)]],
+    device uchar       *scales   [[buffer(1)]],
+    device const float *lora_a   [[buffer(2)]],
+    device const float *lora_b   [[buffer(3)]],
+    constant uint      *p        [[buffer(30)]],
+    uint gid                     [[threadgroup_position_in_grid]],
+    uint lane                    [[thread_index_in_simdgroup]]) {
+  uint D_out     = p[0];
+  uint D_in      = p[1];
+  uint R         = p[2];
+  float lscale   = as_type<float>(p[3]);
+  float g_scale  = as_type<float>(p[4]);
+
+  uint n_groups = D_in >> 4;
+  if (gid >= D_out * n_groups) return;
+  uint o = gid / n_groups;
+  uint g = gid % n_groups;
+
+  ulong row_bytes = ulong(D_in >> 1);
+  device uchar *wrow = w_packed + ulong(o) * row_bytes;
+  ulong goff = ulong(o) * ulong(n_groups) + ulong(g);
+
+  float old_s = fl_e4m3_val(scales[goff]) * g_scale;
+  float w_new = 0.0f;
+  float my_abs = 0.0f;
+  if (lane < 16u) {
+    uint k = (g << 4) + lane;
+    uchar packed_b = wrow[k >> 1];
+    uint code = (k & 1u) ? uint(packed_b >> 4) : uint(packed_b & 0xFu);
+    float w_old = fl_e2m1_val(code) * old_s;
+    float dot = 0.0f;
+    ulong a_off = ulong(k) * ulong(R);
+    for (uint r = 0u; r < R; r++) {
+      dot += lora_b[ulong(r) * ulong(D_out) + ulong(o)] * lora_a[a_off + ulong(r)];
+    }
+    w_new = w_old + lscale * dot;
+    my_abs = fabs(w_new);
+  }
+  float max_abs = simd_max(my_abs);
+
+  uchar sc_b = (max_abs == 0.0f || g_scale <= 0.0f) ? 0u : fl_e4m3_bits((max_abs / 6.0f) / g_scale);
+  float eff_s = fl_e4m3_val(sc_b) * g_scale;
+  float inv_s = (eff_s > 0.0f) ? (1.0f / eff_s) : 0.0f;
+  if (lane == 0u) scales[goff] = sc_b;
+
+  threadgroup uchar qbuf[16];
+  if (lane < 16u) qbuf[lane] = fl_e2m1_bits(w_new * inv_s);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (lane < 8u) {
+    uchar lo = qbuf[lane * 2u] & 0xFu;
+    uchar hi = qbuf[lane * 2u + 1u] & 0xFu;
+    wrow[(g << 3) + lane] = lo | uchar(hi << 4);
+  }
+}

@@ -1135,3 +1135,84 @@ pub fn cmd_soup_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () 
   stdio.println("soup-lora: merged ${nt} tensors (mode=${mode}, alpha=${alpha_mix.to_fixed(3)}, rank=${rk}) -> ${out_dir} in ${ms} ms")
   Ok(())
 }
+
+/// GPU LoRA fusion for OCP MXFP4 (E2M1 + E8M0, gs=32):
+/// computes `W_new = W_old + scale * B @ A` on Metal and returns `(weight_packed, scales)`.
+pub fn fuse_mxfp4_gpu(
+  w_packed: Bytes,
+  scales: Bytes,
+  lora_a: List[Float32],
+  lora_b: List[Float32],
+  d_out: Int,
+  d_in: Int,
+  rank: Int,
+  scale: Float32,
+) -> (Bytes, Bytes) ! Str uses ffi {
+  if d_out <= 0 || d_in <= 0 || d_in % 32 != 0 || rank <= 0 {
+    return Err("fuse_mxfp4_gpu: invalid dimensions (${d_out}x${d_in}, rank=${rank})")
+  }
+  if w_packed.len() < d_out * (d_in / 2) || scales.len() < d_out * (d_in / 32) {
+    return Err("fuse_mxfp4_gpu: weight or scale buffer too small")
+  }
+  let kern = mg.xg_kernel(K_FUSE_LORA, "fuse_mxfp4")
+  if kern == 0 {
+    return Err("fuse_mxfp4_gpu: kernel compile failed: ${mg.xg_last_error()}")
+  }
+  let bw = mg.xg_buffer(w_packed)
+  let bs = mg.xg_buffer(scales)
+  let ba = mg.xg_buffer(view_of(lora_a).as_bytes())
+  let bb = mg.xg_buffer(view_of(lora_b).as_bytes())
+  defer { fl_free_handles([bw, bs, ba, bb]) }
+  if bw == 0 || bs == 0 || ba == 0 || bb == 0 {
+    return Err("fuse_mxfp4_gpu: buffer alloc failed: ${mg.xg_last_error()}")
+  }
+  let n_groups = d_in / 32
+  let params: List[UInt32] = [UInt32(d_out), UInt32(d_in), UInt32(rank), scale.to_bits()]
+  mg.xg_begin()
+  let _r = mg.xg_add(kern, view_of([bw, bs, ba, bb]), d_out * n_groups * 32, 1, 32, view_of(params))
+  if mg.xg_commit() < 0 {
+    return Err("fuse_mxfp4_gpu: commit failed: ${mg.xg_last_error()}")
+  }
+  Ok((mg.xg_read(bw), mg.xg_read(bs)))
+}
+
+/// GPU LoRA fusion for NVFP4 (E2M1 + E4M3FN + global_scale, gs=16):
+/// computes `W_new = W_old + scale * B @ A` on Metal and returns `(weight_packed, scales)`.
+pub fn fuse_nvfp4_gpu(
+  w_packed: Bytes,
+  scales: Bytes,
+  global_scale: Float32,
+  lora_a: List[Float32],
+  lora_b: List[Float32],
+  d_out: Int,
+  d_in: Int,
+  rank: Int,
+  scale: Float32,
+) -> (Bytes, Bytes) ! Str uses ffi {
+  if d_out <= 0 || d_in <= 0 || d_in % 16 != 0 || rank <= 0 {
+    return Err("fuse_nvfp4_gpu: invalid dimensions (${d_out}x${d_in}, rank=${rank})")
+  }
+  if w_packed.len() < d_out * (d_in / 2) || scales.len() < d_out * (d_in / 16) {
+    return Err("fuse_nvfp4_gpu: weight or scale buffer too small")
+  }
+  let kern = mg.xg_kernel(K_FUSE_LORA, "fuse_nvfp4")
+  if kern == 0 {
+    return Err("fuse_nvfp4_gpu: kernel compile failed: ${mg.xg_last_error()}")
+  }
+  let bw = mg.xg_buffer(w_packed)
+  let bs = mg.xg_buffer(scales)
+  let ba = mg.xg_buffer(view_of(lora_a).as_bytes())
+  let bb = mg.xg_buffer(view_of(lora_b).as_bytes())
+  defer { fl_free_handles([bw, bs, ba, bb]) }
+  if bw == 0 || bs == 0 || ba == 0 || bb == 0 {
+    return Err("fuse_nvfp4_gpu: buffer alloc failed: ${mg.xg_last_error()}")
+  }
+  let n_groups = d_in / 16
+  let params: List[UInt32] = [UInt32(d_out), UInt32(d_in), UInt32(rank), scale.to_bits(), global_scale.to_bits()]
+  mg.xg_begin()
+  let _r = mg.xg_add(kern, view_of([bw, bs, ba, bb]), d_out * n_groups * 32, 1, 32, view_of(params))
+  if mg.xg_commit() < 0 {
+    return Err("fuse_nvfp4_gpu: commit failed: ${mg.xg_last_error()}")
+  }
+  Ok((mg.xg_read(bw), mg.xg_read(bs)))
+}

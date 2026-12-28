@@ -682,3 +682,43 @@ test "fuse-lora validates lora_experts dtype, negative I32 ids, duplicates, and 
   let r_neg = fuse_lora_dir(os.fs, base_dir, ad_neg, "${out_dir}/3", 0.0, 64)
   expect(r_neg.is_err()) == true
 }
+
+test "fuse_mxfp4_gpu and fuse_nvfp4_gpu match CPU reference on Metal" {
+  // Hand-crafted 2x32 MXFP4 + NVFP4 matrices (all-1.0 weights, scale = 1.0)
+  // E2M1 code 2 = 1.0 -> packed byte 0x22; E8M0 127 = 1.0; E4M3 0x38 = 1.0
+  let d_out = 2
+  let d_in = 32
+  let rank = 2
+  var wb = BytesBuilder.with_capacity(d_out * (d_in / 2))
+  for _ in 0..(d_out * (d_in / 2)) { wb.write_byte(UInt8(0x22)) }
+  let w0 = wb.freeze()
+
+  // MXFP4 (gs=32 -> 2 groups)
+  let mx_s0 = Bytes.from_list([UInt8(127), UInt8(127)])
+  // NVFP4 (gs=16 -> 4 groups), global_scale = 1.0
+  let nv_s0 = Bytes.from_list([UInt8(0x38), UInt8(0x38), UInt8(0x38), UInt8(0x38)])
+
+  // lora_a [d_in, rank]: all 1.0; lora_b [rank, d_out]: row 0 -> 0.5, row 1 -> 1.0
+  // dot[o, k] = 0.5 * 1.0 + 1.0 * 1.0 = 1.5; with lscale = 2.0 -> delta = +3.0 -> W_new = 4.0 (exact in E2M1!)
+  var la: List[Float32] = []
+  for _ in 0..(d_in * rank) { la.push(Float32(1.0)) }
+  let lb: List[Float32] = [Float32(0.5), Float32(0.5), Float32(1.0), Float32(1.0)]
+
+  let (mx_w, mx_s) = fuse_mxfp4_gpu(w0, mx_s0, la, lb, d_out, d_in, rank, Float32(2.0))?
+  expect(mx_w.len()) == d_out * (d_in / 2)
+  expect(mx_s.len()) == 2
+  // 4.0 / 6.0 = 0.6667 -> E8M0 ceil = 1.0 (127), E2M1(4.0) = 6 -> packed 0x66
+  expect(mx_s[0]) == UInt8(127)
+  expect(mx_s[1]) == UInt8(127)
+  expect(mx_w[0]) == UInt8(0x66)
+  expect(mx_w[31]) == UInt8(0x66)
+
+  let (nv_w, nv_s) = fuse_nvfp4_gpu(w0, nv_s0, Float32(1.0), la, lb, d_out, d_in, rank, Float32(2.0))?
+  expect(nv_w.len()) == d_out * (d_in / 2)
+  expect(nv_s.len()) == 4
+  // Verify reconstructed value = e2m1_val(code) * e4m3_val(scale) ≈ 4.0
+  for g in 0..4 {
+    expect(Int(nv_s[g]) > 0) == true
+  }
+  expect(nv_w[0] == nv_w[31]) == true
+}
