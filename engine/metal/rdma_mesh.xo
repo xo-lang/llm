@@ -242,3 +242,362 @@ pub fn rdma_p2p_roundtrip(src_buf: Int, dst_buf: Int, byte_len: Int) -> () ! Str
   }
   Ok(())
 }
+
+const K_RDMA_BENCH_METAL: Str = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void rdma_fill_f32(
+  device float *out [[buffer(0)]],
+  constant uint *p [[buffer(30)]],
+  uint tid [[thread_position_in_grid]]
+) {
+  uint n = p[0];
+  uint rank = p[1];
+  if (tid >= n) return;
+  if (rank == 0) {
+    out[tid] = float(tid % 97u) * 0.25f + 1.0f;
+  } else {
+    out[tid] = float((tid * 3u) % 89u) * 0.5f + 2.0f;
+  }
+}
+"""
+
+enum BenchSock {
+  Srv(c: ServerConn)
+  Cli(c: Conn)
+}
+
+fn sock_write(s: BenchSock, data: Bytes) -> () ! Str uses (net.listen, net.dial) {
+  match s {
+    BenchSock.Srv(c) => { let _ = c.write(data) ?? e => return Err("tcp write: ${e}") }
+    BenchSock.Cli(c) => { let _ = c.write(data) ?? e => return Err("tcp write: ${e}") }
+  }
+  Ok(())
+}
+
+fn sock_read(s: BenchSock, n: Int) -> Bytes ! Str uses (net.listen, net.dial) {
+  let chunk_opt = match s {
+    BenchSock.Srv(c) => c.read(n) ?? e => return Err("tcp read: ${e}")
+    BenchSock.Cli(c) => c.read(n) ?? e => return Err("tcp read: ${e}")
+  }
+  Ok(chunk_opt ?? return Err("tcp read: EOF"))
+}
+
+fn sock_close(s: BenchSock) uses (net.listen, net.dial) {
+  match s {
+    BenchSock.Srv(c) => { let _ = c.close() }
+    BenchSock.Cli(c) => { let _ = c.close() }
+  }
+}
+
+fn tcp_drain_exact(s: BenchSock, n: Int) -> () ! Str uses (net.listen, net.dial) {
+  var got = 0
+  while got < n {
+    let rem = n - got
+    let take = if rem > 65536 { 65536 } else { rem }
+    let chunk = sock_read(s, take)?
+    if chunk.len() == 0 { return Err("tcp read: EOF after ${got}/${n} bytes") }
+    got += chunk.len()
+  }
+  Ok(())
+}
+
+fn tcp_barrier(s: BenchSock, rank: Int) -> () ! Str uses (net.listen, net.dial) {
+  let tok = "K".bytes()
+  if rank == 0 {
+    sock_write(s, tok)?
+    tcp_drain_exact(s, 1)?
+  } else {
+    tcp_drain_exact(s, 1)?
+    sock_write(s, tok)?
+  }
+  Ok(())
+}
+
+fn fmt2(x: Float) -> Str {
+  let scaled = Int((x * 100.0 + 0.5).floor())
+  let whole = scaled / 100
+  let frac = scaled % 100
+  let fstr = if frac < 10 { "0${frac}" } else { "${frac}" }
+  "${whole}.${fstr}"
+}
+
+fn rdma_bench_connect(os: Os, rank: Int, listen_addr: Str, peer_addr: Str) -> BenchSock ! Str uses (net.listen, net.dial, clock) {
+  if rank == 0 {
+    let ln = os.net.listen(listen_addr) ?? e => return Err("listen ${listen_addr}: ${e}")
+    defer { let _ = ln.close() }
+    let conn = ln.accept() ?? e => return Err("accept: ${e}")
+    return Ok(BenchSock.Srv(conn))
+  }
+  for attempt in 0..60 {
+    match os.net.dial(peer_addr) {
+      Ok(c) => return Ok(BenchSock.Cli(c))
+      Err(e) => {
+        if attempt == 59 { return Err("dial ${peer_addr}: ${e}") }
+        os.clock.sleep(Duration.from_millis(250))
+      }
+    }
+  }
+  Err("dial ${peer_addr}: timed out")
+}
+
+/// Live 2-Mac GPU-to-GPU Thunderbolt 5 RDMA benchmark (`xollm rdma-bench`).
+pub fn rdma_bench_cmd(os: Os, args: List[Str]) -> () ! Str uses (clock, ffi, net.dial, net.listen, stdio) {
+  var rank = 0
+  var listen_addr = "0.0.0.0:19444"
+  var peer_addr = ""
+  var dev_name = ""
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--rank" && i + 1 < args.len() {
+      rank = Int.parse(args[i + 1]) ?? 0
+      i += 2
+    } else if a == "--listen" && i + 1 < args.len() {
+      listen_addr = args[i + 1]
+      i += 2
+    } else if a == "--peer" && i + 1 < args.len() {
+      peer_addr = args[i + 1]
+      i += 2
+    } else if a == "--dev" && i + 1 < args.len() {
+      dev_name = args[i + 1]
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  if rank != 0 && peer_addr == "" {
+    return Err("usage: xollm rdma-bench --rank 0|1 --listen HOST:PORT --peer HOST:PORT [--dev HCA]")
+  }
+  let gpu_name = mg.xg_device()
+  if gpu_name == "" {
+    return Err("xg_device failed: ${mg.xg_last_error()}")
+  }
+  if mg.xg_rdma_init(dev_name) != 0 {
+    return Err("xg_rdma_init failed: ${mg.xg_last_error()}")
+  }
+  defer { mg.xg_rdma_close() }
+
+  let hca = mg.xg_rdma_dev_name()
+  let lid = mg.xg_rdma_local_lid()
+  let gid = mg.xg_rdma_local_gid()
+  os.stdio.println("[rank ${rank}] GPU=${gpu_name} | HCA=${hca} | LID=${lid} | GID=${gid}")
+
+  // Allocate 15 MiB page-aligned Metal GPU buffers (within Apple TB5 0xfa0000 = 16,384,000 B MR limit)
+  let max_bytes = 15 * 1024 * 1024
+  let buf_send = mg.xg_alloc(max_bytes)
+  let buf_recv = mg.xg_alloc(max_bytes)
+  if buf_send == 0 || buf_recv == 0 {
+    return Err("xg_alloc failed: ${mg.xg_last_error()}")
+  }
+  defer {
+    mg.xg_free(buf_send)
+    mg.xg_free(buf_recv)
+  }
+  let mr_send = mg.xg_rdma_reg_buf(buf_send)
+  let mr_recv = mg.xg_rdma_reg_buf(buf_recv)
+  if mr_send == 0 || mr_recv == 0 {
+    return Err("xg_rdma_reg_buf failed: ${mg.xg_last_error()}")
+  }
+  defer {
+    mg.xg_rdma_dereg_buf(mr_send)
+    mg.xg_rdma_dereg_buf(mr_recv)
+  }
+  if mg.xg_rdma_qp_create(0) != 0 {
+    return Err("xg_rdma_qp_create failed: ${mg.xg_last_error()}")
+  }
+
+  let local_ep = RdmaPeerEndpoint{
+    rank: rank,
+    qpn: mg.xg_rdma_qp_num(0),
+    lid: lid,
+    gid: gid,
+    raddr: mg.xg_rdma_mr_addr(mr_recv),
+    rkey: mg.xg_rdma_mr_rkey(mr_recv),
+  }
+  let conn = rdma_bench_connect(os, rank, listen_addr, peer_addr)?
+  defer { sock_close(conn) }
+
+  let payload = encode_rdma_endpoint(local_ep).bytes()
+  var remote_line = ""
+  if rank == 0 {
+    sock_write(conn, payload)?
+    let got = sock_read(conn, 256)?
+    remote_line = got.to_str() ?? ""
+  } else {
+    let got = sock_read(conn, 256)?
+    remote_line = got.to_str() ?? ""
+    sock_write(conn, payload)?
+  }
+  let rem = decode_rdma_endpoint(remote_line)?
+  if mg.xg_rdma_qp_connect(0, rem.qpn, rem.lid, rem.gid, 0) != 0 {
+    return Err("xg_rdma_qp_connect failed: ${mg.xg_last_error()}")
+  }
+  tcp_barrier(conn, rank)?
+  os.stdio.println("[rank ${rank}] RDMA QP connected! local_qpn=${local_ep.qpn} <-> peer_qpn=${rem.qpn} (LID=${rem.lid})")
+
+  // --- Phase A: Zero-copy RDMA Ping-Pong Latency (1-way us = RTT/2) ---
+  if rank == 0 {
+    os.stdio.println("\n=== A. Zero-Copy RDMA Ping-Pong Latency (1-way us = RTT/2) ===")
+  }
+  let lat_sizes: List[(Int, Str, Int, Int)] = [
+    (64, "64 B", 200, 1000),
+    (4096, "4 KB", 200, 1000),
+    (16384, "16 KB", 200, 1000),
+    (36864, "36 KB (1-tok M5 b_streams)", 200, 1000),
+    (147456, "144 KB (4-tok M5 verify)", 200, 1000),
+    (1048576, "1 MB", 40, 200),
+  ]
+  for (sz, label, warm, iters) in lat_sizes {
+    tcp_barrier(conn, rank)?
+    let med_ns = mg.xg_rdma_pingpong_ns(0, rank, mr_send, mr_recv, rem.raddr, rem.rkey, sz, warm, iters)
+    if med_ns < 0 {
+      return Err("xg_rdma_pingpong_ns failed at ${label}: ${mg.xg_last_error()}")
+    }
+    if rank == 0 {
+      let min_us = Float(mg.xg_rdma_pingpong_min_ns()) / 1000.0
+      let med_us = Float(med_ns) / 1000.0
+      os.stdio.println("  ${label}: min=${fmt2(min_us)} us | median=${fmt2(med_us)} us (${iters} iters)")
+    }
+  }
+
+  // --- Phase B: Sustained Zero-Copy RDMA Bandwidth (both ranks participate via SEND/RECV) ---
+  if rank == 0 {
+    os.stdio.println("\n=== B. Sustained Zero-Copy RDMA Bandwidth (80 Gbps TB5 link) ===")
+  }
+  let bw_sizes: List[(Int, Str, Int)] = [
+    (1048576, "1 MB", 512),
+    (4194304, "4 MB", 128),
+    (8388608, "8 MB", 64),
+    (15728640, "15 MB", 32),
+  ]
+  for (sz, label, iters) in bw_sizes {
+    // 1. Single-WR synchronous (batch=1)
+    tcp_barrier(conn, rank)?
+    let t0 = os.clock.now()
+    if mg.xg_rdma_bw_send_recv(0, rank, mr_send, mr_recv, sz, iters, 1) != 0 {
+      return Err("xg_rdma_bw_send_recv(batch=1) failed at ${label}")
+    }
+    let s1 = Float(os.clock.since(t0).micros()) / 1000000.0
+    let gb1 = (Float(sz) * Float(iters)) / 1000000000.0 / s1
+    let gbps1 = gb1 * 8.0
+
+    // 2. Pipelined multi-WR burst (batch=16)
+    tcp_barrier(conn, rank)?
+    let t1 = os.clock.now()
+    if mg.xg_rdma_bw_send_recv(0, rank, mr_send, mr_recv, sz, iters, 16) != 0 {
+      return Err("xg_rdma_bw_send_recv(batch=16) failed at ${label}")
+    }
+    let s16 = Float(os.clock.since(t1).micros()) / 1000000.0
+    let gb16 = (Float(sz) * Float(iters)) / 1000000000.0 / s16
+    let gbps16 = gb16 * 8.0
+    if rank == 0 {
+      os.stdio.println("  ${label}: sync(b=1)=${fmt2(gb1)} GB/s (${fmt2(gbps1)} Gbps) | burst(b=16)=${fmt2(gb16)} GB/s (${fmt2(gbps16)} Gbps)")
+    }
+    tcp_barrier(conn, rank)?
+  }
+
+  // --- Phase C: 2-GPU Compute + Zero-Copy RDMA Ring All-Reduce ---
+  if rank == 0 {
+    os.stdio.println("\n=== C. 2-GPU Metal Compute + Zero-Copy RDMA Ring All-Reduce ===")
+  }
+  let k_fill = mg.xg_kernel(K_RDMA_BENCH_METAL, "rdma_fill_f32")
+  if k_fill == 0 {
+    return Err("compile rdma_fill_f32 failed: ${mg.xg_last_error()}")
+  }
+  defer { mg.xg_free(k_fill) }
+
+  let ar_cases: List[(Int, Str)] = [
+    (9216, "36 KB (9,216 floats)"),
+    (36864, "144 KB (36,864 floats)"),
+  ]
+  for (cnt, label) in ar_cases {
+    // 1. Exactness proof: both GPUs fill their MTLBuffers via Metal compute kernel, then ring all-reduce
+    mg.xg_begin()
+    let _ = mg.xg_add(k_fill, view_of([buf_send]), cnt, 1, 0, view_of([UInt32(cnt), UInt32(rank)]))
+    let gpu_us = mg.xg_commit()
+    if gpu_us < 0 { return Err("rdma_fill_f32 commit failed") }
+    tcp_barrier(conn, rank)?
+    if mg.xg_rdma_ring_allreduce_sum_f32(rank, 2, 0, 0, mr_send, mr_recv, rem.raddr, rem.rkey, 0, cnt) != 0 {
+      return Err("xg_rdma_ring_allreduce_sum_f32 failed at ${label}")
+    }
+    let got = mg.xg_read_at(buf_send, 0, cnt * 4).view[Float32]()
+    var max_err = 0.0
+    for idx in 0..cnt {
+      let a = Float(idx % 97) * 0.25 + 1.0
+      let b = Float((idx * 3) % 89) * 0.5 + 2.0
+      let e = (Float(got[idx]) - (a + b)).abs()
+      if e > max_err { max_err = e }
+    }
+    // 2. Latency timing over 100 iterations after 20 warmup
+    tcp_barrier(conn, rank)?
+    for _w in 0..20 {
+      if mg.xg_rdma_ring_allreduce_sum_f32(rank, 2, 0, 0, mr_send, mr_recv, rem.raddr, rem.rkey, 0, cnt) != 0 {
+        return Err("ring_allreduce warmup failed")
+      }
+    }
+    tcp_barrier(conn, rank)?
+    let t0 = os.clock.now()
+    for _r in 0..100 {
+      if mg.xg_rdma_ring_allreduce_sum_f32(rank, 2, 0, 0, mr_send, mr_recv, rem.raddr, rem.rkey, 0, cnt) != 0 {
+        return Err("ring_allreduce timed failed")
+      }
+    }
+    let avg_us = Float(os.clock.since(t0).micros()) / 100.0
+    os.stdio.println("  [rank ${rank}] ${label}: max_err=${max_err} | avg_latency=${fmt2(avg_us)} us (100 iters)")
+  }
+
+  // --- Phase D: Apples-to-Apples TCP over bridge0 Baseline ---
+  if rank == 0 {
+    os.stdio.println("\n=== D. Apples-to-Apples TCP over bridge0 Baseline (same TB5 cable) ===")
+  }
+  let tcp_lat_sizes: List[(Int, Str, Int)] = [
+    (36864, "36 KB", 200),
+    (147456, "144 KB", 200),
+  ]
+  for (sz, label, iters) in tcp_lat_sizes {
+    let msg = Bytes.zeroed(sz)
+    tcp_barrier(conn, rank)?
+    var samples: List[Int] = []
+    for it in 0..(20 + iters) {
+      if rank == 0 {
+        let t0 = os.clock.now()
+        sock_write(conn, msg)?
+        tcp_drain_exact(conn, sz)?
+        let rtt_us = os.clock.since(t0).micros()
+        if it >= 20 { samples.push(rtt_us / 2) }
+      } else {
+        tcp_drain_exact(conn, sz)?
+        sock_write(conn, msg)?
+      }
+    }
+    if rank == 0 {
+      samples = samples.sort()
+      let min_us = samples[0]
+      let med_us = samples[samples.len() / 2]
+      os.stdio.println("  TCP ${label} ping-pong (1-way): min=${min_us} us | median=${med_us} us (${iters} iters)")
+    }
+  }
+  // TCP 8 MB sustained throughput (32 x 8 MB = 256 MB)
+  let tcp_bw_sz = 8388608
+  let tcp_bw_iters = 32
+  let big_msg = Bytes.zeroed(tcp_bw_sz)
+  tcp_barrier(conn, rank)?
+  if rank == 0 {
+    let t0 = os.clock.now()
+    for _r in 0..tcp_bw_iters {
+      sock_write(conn, big_msg)?
+    }
+    tcp_drain_exact(conn, 1)?
+    let secs = Float(os.clock.since(t0).micros()) / 1000000.0
+    let gbs = (Float(tcp_bw_sz) * Float(tcp_bw_iters)) / 1000000000.0 / secs
+    os.stdio.println("  TCP 8 MB sustained (${tcp_bw_iters}x): ${fmt2(gbs)} GB/s (${fmt2(gbs * 8.0)} Gbps)")
+  } else {
+    for _r in 0..tcp_bw_iters {
+      tcp_drain_exact(conn, tcp_bw_sz)?
+    }
+    sock_write(conn, "K".bytes())?
+  }
+  tcp_barrier(conn, rank)?
+  Ok(())
+}
