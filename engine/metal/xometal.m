@@ -2886,12 +2886,17 @@ static int (*fn_dereg_mr)(struct ibv_mr *);
 static struct ibv_qp *(*fn_create_qp)(struct ibv_pd *, struct ibv_qp_init_attr *);
 static int (*fn_destroy_qp)(struct ibv_qp *);
 static int (*fn_modify_qp)(struct ibv_qp *, struct ibv_qp_attr *, int);
+static int (*fn_query_device)(struct ibv_context *, struct ibv_device_attr *);
 static int (*fn_query_port)(struct ibv_context *, uint8_t, struct ibv_port_attr *);
 static int (*fn_query_gid)(struct ibv_context *, uint8_t, int, union ibv_gid *);
 
 static struct ibv_context *rdma_ctx = NULL;
 static struct ibv_pd *rdma_pd = NULL;
 static struct ibv_cq *rdma_cq = NULL;
+static int rdma_max_qp_rd_atom = 0;
+static int rdma_max_qp_init_rd_atom = 0;
+static size_t rdma_max_mr_size = 0xfa0000;
+static size_t rdma_max_msg_sz = 0xfa0000;
 static char rdma_gid_hex_buf[33] = "00000000000000000000000000000000";
 
 static int rdma_load_lib(void) {
@@ -2913,6 +2918,7 @@ static int rdma_load_lib(void) {
   fn_create_qp = dlsym(ibv_dl, "ibv_create_qp");
   fn_destroy_qp = dlsym(ibv_dl, "ibv_destroy_qp");
   fn_modify_qp = dlsym(ibv_dl, "ibv_modify_qp");
+  fn_query_device = dlsym(ibv_dl, "ibv_query_device");
   fn_query_port = dlsym(ibv_dl, "ibv_query_port");
   fn_query_gid = dlsym(ibv_dl, "ibv_query_gid");
   return fn_get_device_list && fn_open_device && fn_alloc_pd && fn_create_cq && fn_reg_mr && fn_create_qp && fn_modify_qp;
@@ -2945,22 +2951,58 @@ int64_t xg_rdma_init(const char *dev_name) {
     fail(@"xg_rdma_init: no RDMA devices found (enable via rdma_ctl on macOS 26.2+)");
     return -1;
   }
-  struct ibv_device *picked = list[0];
-  if (dev_name && dev_name[0]) {
-    picked = NULL;
+  const char *want_dev = (dev_name && dev_name[0]) ? dev_name : getenv("XO_RDMA_DEV");
+  if (want_dev && want_dev[0]) {
+    struct ibv_device *picked = NULL;
     for (int i = 0; i < n; i++) {
       const char *nm = fn_get_device_name ? fn_get_device_name(list[i]) : "";
-      if (nm && strcmp(nm, dev_name) == 0) { picked = list[i]; break; }
+      if (nm && strcmp(nm, want_dev) == 0) { picked = list[i]; break; }
     }
+    if (!picked) {
+      fn_free_device_list(list);
+      fail(@"xg_rdma_init: requested RDMA device not found");
+      return -1;
+    }
+    rdma_ctx = fn_open_device(picked);
+  } else {
+    // Each Thunderbolt 5 receptacle exposes its own HCA (rdma_en1, rdma_en2, rdma_en6, ...).
+    // Auto-select the first HCA whose port 1 is IBV_PORT_ACTIVE; fall back to list[0] if none are active yet.
+    for (int i = 0; i < n; i++) {
+      struct ibv_context *c = fn_open_device(list[i]);
+      if (!c) continue;
+      struct ibv_port_attr pa;
+      memset(&pa, 0, sizeof(pa));
+      if (fn_query_port && fn_query_port(c, 1, &pa) == 0 && pa.state == IBV_PORT_ACTIVE) {
+        rdma_ctx = c;
+        break;
+      }
+      if (fn_close_device) fn_close_device(c);
+    }
+    if (!rdma_ctx) rdma_ctx = fn_open_device(list[0]);
   }
-  if (!picked) {
-    fn_free_device_list(list);
-    fail(@"xg_rdma_init: requested RDMA device not found");
-    return -1;
-  }
-  rdma_ctx = fn_open_device(picked);
   fn_free_device_list(list);
   if (!rdma_ctx) { fail(@"xg_rdma_init: ibv_open_device failed"); return -1; }
+  // Query HCA hardware limits (Apple TB5: max_qp_rd_atom=0, max_qp_init_rd_atom=0, max_mr_size=0xfa0000).
+  rdma_max_qp_rd_atom = 0;
+  rdma_max_qp_init_rd_atom = 0;
+  rdma_max_mr_size = 0xfa0000;
+  rdma_max_msg_sz = 0xfa0000;
+  if (fn_query_device) {
+    struct ibv_device_attr da;
+    memset(&da, 0, sizeof(da));
+    if (fn_query_device(rdma_ctx, &da) == 0) {
+      rdma_max_qp_rd_atom = da.max_qp_rd_atom;
+      rdma_max_qp_init_rd_atom = da.max_qp_init_rd_atom;
+      if (da.max_mr_size > 0) rdma_max_mr_size = (size_t)da.max_mr_size;
+    }
+  }
+  if (fn_query_port) {
+    struct ibv_port_attr pa;
+    memset(&pa, 0, sizeof(pa));
+    if (fn_query_port(rdma_ctx, 1, &pa) == 0 && pa.max_msg_sz > 0) {
+      rdma_max_msg_sz = (size_t)pa.max_msg_sz;
+    }
+  }
   rdma_pd = fn_alloc_pd(rdma_ctx);
   rdma_cq = rdma_pd ? fn_create_cq(rdma_ctx, 256, NULL, NULL, 0) : NULL;
   if (!rdma_pd || !rdma_cq) {
@@ -3005,9 +3047,16 @@ int64_t xg_rdma_reg_buf(int64_t mtl_buf) {
     uint32_t rkey = (uint32_t)(0x52440000u | (uint32_t)slot);
 #if XO_HAS_IBVERBS_HDR
     if (rdma_mode == 1) {
-      int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+      if (len == 0 || (rdma_max_mr_size > 0 && len > rdma_max_mr_size)) {
+        fail([NSString stringWithFormat:@"xg_rdma_reg_buf: buffer size %zu exceeds HCA max_mr_size %zu (Apple TB5 limit is 0xfa0000 = 1000 x 16 KiB pages)", len, rdma_max_mr_size]);
+        return 0;
+      }
+      int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | (rdma_max_qp_rd_atom > 0 ? IBV_ACCESS_REMOTE_READ : 0);
       struct ibv_mr *m = fn_reg_mr(rdma_pd, ptr, len, access);
-      if (!m) { fail(@"xg_rdma_reg_buf: ibv_reg_mr failed"); return 0; }
+      if (!m) {
+        fail([NSString stringWithFormat:@"xg_rdma_reg_buf: ibv_reg_mr failed (len=%zu, errno=%d)", len, errno]);
+        return 0;
+      }
       ibv_m = m;
       rkey = m->rkey;
     }
@@ -3104,7 +3153,7 @@ int64_t xg_rdma_qp_connect(int64_t peer_id, int64_t remote_qpn, int64_t remote_l
   attr.qp_state = IBV_QPS_INIT;
   attr.pkey_index = 0;
   attr.port_num = 1;
-  attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+  attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | (rdma_max_qp_rd_atom > 0 ? IBV_ACCESS_REMOTE_READ : 0);
   if (fn_modify_qp(qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
     fail(@"xg_rdma_qp_connect: INIT transition failed");
     return -1;
@@ -3114,12 +3163,13 @@ int64_t xg_rdma_qp_connect(int64_t peer_id, int64_t remote_qpn, int64_t remote_l
   attr.path_mtu = IBV_MTU_4096;
   attr.dest_qp_num = (uint32_t)remote_qpn;
   attr.rq_psn = (uint32_t)psn;
-  attr.max_dest_rd_atomic = 1;
+  attr.max_dest_rd_atomic = (uint8_t)(rdma_max_qp_rd_atom > 0 ? 1 : 0);
   attr.min_rnr_timer = 12;
   attr.ah_attr.dlid = (uint16_t)remote_lid;
   attr.ah_attr.port_num = 1;
   if (remote_gid_hex && strlen(remote_gid_hex) >= 32) {
     attr.ah_attr.is_global = 1;
+    attr.ah_attr.grh.sgid_index = 0;
     attr.ah_attr.grh.hop_limit = 1;
     for (int i = 0; i < 16; i++) {
       unsigned int byte_v = 0;
@@ -3137,7 +3187,7 @@ int64_t xg_rdma_qp_connect(int64_t peer_id, int64_t remote_qpn, int64_t remote_l
   attr.retry_cnt = 7;
   attr.rnr_retry = 7;
   attr.sq_psn = (uint32_t)psn;
-  attr.max_rd_atomic = 1;
+  attr.max_rd_atomic = (uint8_t)(rdma_max_qp_init_rd_atom > 0 ? 1 : 0);
   if (fn_modify_qp(qp, &attr, IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
     fail(@"xg_rdma_qp_connect: RTS transition failed");
     return -1;
@@ -3231,16 +3281,24 @@ int64_t xg_rdma_write(int64_t peer_id, int64_t local_mr, int64_t local_off, int6
   if (peer_id < 0 || peer_id >= RDMA_MAX_QPS || !rdma_qps[peer_id].active) return -1;
   struct ibv_qp *qp = (struct ibv_qp *)rdma_qps[peer_id].ibv_qp_ptr;
   struct ibv_mr *imr = (struct ibv_mr *)rdma_mrs[local_mr].ibv_mr_ptr;
-  struct ibv_sge sge = {(uintptr_t)((char *)rdma_mrs[local_mr].ptr + local_off), (uint32_t)len, imr->lkey};
-  struct ibv_send_wr wr, *bad = NULL;
-  memset(&wr, 0, sizeof(wr));
-  wr.sg_list = &sge; wr.num_sge = 1; wr.opcode = IBV_WR_RDMA_WRITE; wr.send_flags = IBV_SEND_SIGNALED;
-  wr.wr.rdma.remote_addr = (uint64_t)remote_addr;
-  wr.wr.rdma.rkey = (uint32_t)remote_rkey;
-  if (ibv_post_send(qp, &wr, &bad) != 0) return -1;
-  struct ibv_wc wc;
-  while (ibv_poll_cq(rdma_cq, 1, &wc) == 0) {}
-  return wc.status == IBV_WC_SUCCESS ? 0 : -1;
+  size_t max_chunk = rdma_max_msg_sz > 0 ? rdma_max_msg_sz : 0xfa0000;
+  size_t sent = 0;
+  do {
+    size_t chunk = (size_t)len - sent;
+    if (chunk > max_chunk) chunk = max_chunk;
+    struct ibv_sge sge = {(uintptr_t)((char *)rdma_mrs[local_mr].ptr + local_off + sent), (uint32_t)chunk, imr->lkey};
+    struct ibv_send_wr wr, *bad = NULL;
+    memset(&wr, 0, sizeof(wr));
+    wr.sg_list = &sge; wr.num_sge = 1; wr.opcode = IBV_WR_RDMA_WRITE; wr.send_flags = IBV_SEND_SIGNALED;
+    wr.wr.rdma.remote_addr = (uint64_t)remote_addr + (uint64_t)sent;
+    wr.wr.rdma.rkey = (uint32_t)remote_rkey;
+    if (ibv_post_send(qp, &wr, &bad) != 0) return -1;
+    struct ibv_wc wc;
+    while (ibv_poll_cq(rdma_cq, 1, &wc) == 0) {}
+    if (wc.status != IBV_WC_SUCCESS) return -1;
+    sent += chunk;
+  } while (sent < (size_t)len);
+  return 0;
 #else
   (void)peer_id; (void)remote_addr; (void)remote_rkey;
   return -1;
