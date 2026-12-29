@@ -436,6 +436,7 @@ kernel void m5_wide_read_norm_tap(device const float *streams [[buffer(0)]],
                                   device const ushort *read_logit [[buffer(1)]],
                                   device const ushort *norm_w [[buffer(2)]],
                                   device float *taps [[buffer(3)]],
+                                  device float *out_x [[buffer(4)]],
                                   constant uint *p [[buffer(30)]],
                                   uint2 gt [[thread_position_in_grid]],
                                   uint tid [[thread_index_in_threadgroup]],
@@ -444,7 +445,7 @@ kernel void m5_wide_read_norm_tap(device const float *streams [[buffer(0)]],
   threadgroup float sh[4];
   uint D = p[0], S = p[1];
   float eps = as_type<float>(p[2]);
-  uint n_taps = p[3], tap_idx = p[4];
+  uint n_taps = p[3], tap_idx = p[4], write_x = p[5];
   uint tok = gt.y;
   float f0 = 1.0f / (1.0f + exp(-m5_bf(read_logit[0])));
   float f1 = S > 1u ? 1.0f / (1.0f + exp(-m5_bf(read_logit[1]))) : 0.0f;
@@ -461,8 +462,11 @@ kernel void m5_wide_read_norm_tap(device const float *streams [[buffer(0)]],
   if (li == 0u) sh[sg] = ss;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float inv = rsqrt((sh[0] + sh[1] + sh[2] + sh[3]) / float(D) + eps);
+  device float *dx = out_x + ulong(tok) * D;
   for (uint i = tid; i < D; i += 128u) {
-    dst[i] = dst[i] * inv * m5_bf(norm_w[i]);
+    float ov = dst[i] * inv * m5_bf(norm_w[i]);
+    dst[i] = ov;
+    if (write_x != 0u) dx[i] = ov;
   }
 }
 
