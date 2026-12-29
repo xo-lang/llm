@@ -198,7 +198,6 @@ fn m5_df2_build_shortlist(vocab: Int, base_req: Int) -> (List[Int], List[Int]) {
   (base, mark)
 }
 
-/// @kernel_unchecked
 fn m5_df2_quantize_bf16(k_bf16_q8: Int, bf_buf: Int, m_rows: Int, k_cols: Int, use_q4_fmt: Bool, q4_bits: Bool = false) -> M5DF2Q8 ! Str {
   let qw = m5_alloc_b(if q4_bits { (m_rows * k_cols) / 2 } else { m_rows * k_cols })?
   let n_groups = m_rows * (k_cols / 64)
@@ -632,7 +631,6 @@ fn (var df: M5DFlash2) sync_shortlist() {
   df.ctx_dirty = false
 }
 
-/// @kernel_unchecked
 fn (df: M5DFlash2) record_tap_in_batch(src_buf: Int, n_rows: Int, tap_idx: Int) {
   if n_rows <= 0 || n_rows > df.max_tap_rows || tap_idx < 0 || tap_idx >= df.target_layers.len() {
     return
@@ -643,12 +641,15 @@ fn (df: M5DFlash2) record_tap_in_batch(src_buf: Int, n_rows: Int, tap_idx: Int) 
 /// @kernel_unchecked
 fn (df: M5DFlash2) q8_mm(x: Int, w: M5DF2Q8, y: Int, t: Int, m: Int, k: Int, is_q4: Bool = false) {
   let nt_blks = (t + 7) / 8
-  if is_q4 && df.use_2row && df.k_q4_mm_b2 != 0 && (t == 2 || t == 3) {
+  if is_q4 && df.use_2row && df.k_q4_mm_b2 != 0 && t >= 2 && t <= 4 {
     let _r = kadd(df.k_q4_mm_b2, [x, w.w, w.s, w.b, y], 128 * nt_blks, (m + 7) / 8, 128, [u(t), u(m), u(k)])
     return
   }
-  let kern = if is_q4 { df.k_q4_mm } else { df.k_q8_mm }
-  let _r = kadd(kern, [x, w.w, w.s, w.b, y], 128 * nt_blks, (m + 3) / 4, 128, [u(t), u(m), u(k)])
+  if is_q4 {
+    let _r = kadd(df.k_q4_mm, [x, w.w, w.s, w.b, y], 128 * nt_blks, (m + 3) / 4, 128, [u(t), u(m), u(k)])
+  } else {
+    let _r = kadd(df.k_q8_mm, [x, w.w, w.s, w.b, y], 128 * nt_blks, (m + 3) / 4, 128, [u(t), u(m), u(k)])
+  }
 }
 
 /// @kernel_unchecked
@@ -671,15 +672,25 @@ fn (df: M5DFlash2) commit_taps_in_batch(n_rows: Int, pos0: Int, rec: Bool = fals
     let ly = df.layers[l]
     let ly_theta = if ly.no_rope { 0.0 } else { df.theta }
     if df.has_conv {
-      let kqkv = if ly.is_q4 { df.k_q4_qkv } else { df.k_q8_qkv }
-      let _kv = kadd(
-        kqkv,
-        [df.act, ly.k.w, ly.k.s, ly.k.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb],
-        128 * nt_blks,
-        (2 * kv + 3) / 4,
-        128,
-        [u(n_rows), u(0), u(kv), u(h)],
-      )
+      if ly.is_q4 {
+        let _kv = kadd(
+          df.k_q4_qkv,
+          [df.act, ly.k.w, ly.k.s, ly.k.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb],
+          128 * nt_blks,
+          (2 * kv + 3) / 4,
+          128,
+          [u(n_rows), u(0), u(kv), u(h)],
+        )
+      } else {
+        let _kv = kadd(
+          df.k_q8_qkv,
+          [df.act, ly.k.w, ly.k.s, ly.k.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb],
+          128 * nt_blks,
+          (2 * kv + 3) / 4,
+          128,
+          [u(n_rows), u(0), u(kv), u(h)],
+        )
+      }
     } else {
       df.q8_mm(df.act, ly.k, df.kb, n_rows, kv, h)
       df.q8_mm(df.act, ly.v, df.vb, n_rows, kv, h)
@@ -726,11 +737,9 @@ fn (df: M5DFlash2) encode_backbone(m: M5, anchor_tok: Int, pos: Int, rec: Bool =
     }
     skip_in_norm = false
     if df.has_conv {
-      let kqkv = if ly.is_q4 { df.k_q4_qkv } else { df.k_q8_qkv }
-      let ksw = if ly.is_q4 { df.k_q4_swiglu } else { df.k_q8_swiglu }
       df.q8_mm(df.xn, ly.attn_proj, df.dyn, b, dyn_cols, h, ly.is_q4)
       let _c1 = mg.xg_add(df.k_conv_pre, view_of([df.xn, df.dyn, ly.attn_base, df.conv_out]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
-      if ly.is_q4 && df.use_2row && df.k_q4_qkv_b2 != 0 && (b == 2 || b == 3) {
+      if ly.is_q4 && df.use_2row && df.k_q4_qkv_b2 != 0 && b >= 2 && b <= 4 {
         let _qkv = kadd(
           df.k_q4_qkv_b2,
           [df.conv_out, ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb],
@@ -739,9 +748,18 @@ fn (df: M5DFlash2) encode_backbone(m: M5, anchor_tok: Int, pos: Int, rec: Bool =
           128,
           [u(b), u(aq), u(kv), u(h)],
         )
+      } else if ly.is_q4 {
+        let _qkv = kadd(
+          df.k_q4_qkv,
+          [df.conv_out, ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb],
+          128 * nt_b,
+          (aq + 2 * kv + 3) / 4,
+          128,
+          [u(b), u(aq), u(kv), u(h)],
+        )
       } else {
         let _qkv = kadd(
-          kqkv,
+          df.k_q8_qkv,
           [df.conv_out, ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb],
           128 * nt_b,
           (aq + 2 * kv + 3) / 4,
@@ -776,10 +794,12 @@ fn (df: M5DFlash2) encode_backbone(m: M5, anchor_tok: Int, pos: Int, rec: Bool =
       }
       df.q8_mm(df.xn, ly.mlp_proj, df.dyn, b, dyn_cols, h, ly.is_q4)
       let _c3 = mg.xg_add(df.k_conv_pre, view_of([df.xn, df.dyn, ly.mlp_base, df.conv_out]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
-      if ly.is_q4 && df.use_2row && df.k_q4_swiglu_b2 != 0 && (b == 2 || b == 3) {
+      if ly.is_q4 && df.use_2row && df.k_q4_swiglu_b2 != 0 && b >= 2 && b <= 4 {
         let _sw = kadd(df.k_q4_swiglu_b2, [df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out], 128, (df.inter + 7) / 8, 128, [u(b), u(df.inter), u(h)])
+      } else if ly.is_q4 {
+        let _sw = kadd(df.k_q4_swiglu, [df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out], 128 * nt_b, (df.inter + 3) / 4, 128, [u(b), u(df.inter), u(h)])
       } else {
-        let _sw = kadd(ksw, [df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out], 128 * nt_b, (df.inter + 3) / 4, 128, [u(b), u(df.inter), u(h)])
+        let _sw = kadd(df.k_q8_swiglu, [df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out], 128 * nt_b, (df.inter + 3) / 4, 128, [u(b), u(df.inter), u(h)])
       }
       df.q8_mm(df.sw_out, ly.down, df.tmp, b, h, df.inter, ly.is_q4)
       if df.k_conv_post_rms != 0 && l + 1 < df.n_layers {
@@ -833,10 +853,10 @@ fn (var df: M5DFlash2) draft_block(m: M5, anchor_tok: Int, pos: Int, max_k: Int,
   let pend_pos = df.pend_ingest_pos
   df.pend_ingest_n = 0
 
-  let can_tmpl = df.use_tmpl && pend_n >= 0 && pend_n <= 3 && (restore_kept == 0 || m.b_gdp_vsnap != 0)
+  let can_tmpl = df.use_tmpl && pend_n >= 0 && pend_n <= M5_VSPEC && (restore_kept == 0 || m.b_gdp_vsnap != 0)
   if can_tmpl {
     if df.tmpl_ids.is_empty() {
-      for _ in 0..16 {
+      for _ in 0..((M5_VSPEC + 1) * 4) {
         df.tmpl_ids.push(0)
         df.tmpl_n_rows.push(0)
       }

@@ -364,6 +364,40 @@ kernel void df2_q4_mm_f32_b2(
   const device ushort *sr0 = s + (ulong)m0 * ng, *br0 = b + (ulong)m0 * ng;
   const device ushort *sr1 = s + (ulong)m1 * ng, *br1 = b + (ulong)m1 * ng;
 
+  if (nt == 4u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    for (uint q = lane; q < pairs; q += 32u) {
+      uint grp = q >> 2;
+      float sc0 = df2_bf(sr0[grp]), bi0 = df2_bf(br0[grp]);
+      float sc1 = df2_bf(sr1[grp]), bi1 = df2_bf(br1[grp]);
+      uint2 v0 = w2_0[q], v1 = w2_1[q];
+      uint base = q << 4;
+      float4 f0 = df2_nib4(v0.x) * sc0 + bi0, f1 = df2_nib4(v0.x >> 16) * sc0 + bi0;
+      float4 f2 = df2_nib4(v0.y) * sc0 + bi0, f3 = df2_nib4(v0.y >> 16) * sc0 + bi0;
+      float4 g0 = df2_nib4(v1.x) * sc1 + bi1, g1 = df2_nib4(v1.x >> 16) * sc1 + bi1;
+      float4 g2 = df2_nib4(v1.y) * sc1 + bi1, g3 = df2_nib4(v1.y >> 16) * sc1 + bi1;
+      #define DF2_MMB2_4(A, B, J) { \
+        const device float *xj = x + (ulong)(t0 + J) * K + base; \
+        float4 x0 = df2_ld4(xj), x1 = df2_ld4(xj + 4u), x2 = df2_ld4(xj + 8u), x3 = df2_ld4(xj + 12u); \
+        A += dot(f0, x0) + dot(f1, x1) + dot(f2, x2) + dot(f3, x3); \
+        B += dot(g0, x0) + dot(g1, x1) + dot(g2, x2) + dot(g3, x3); \
+      }
+      DF2_MMB2_4(a0, b0, 0u); DF2_MMB2_4(a1, b1, 1u); DF2_MMB2_4(a2, b2, 2u); DF2_MMB2_4(a3, b3, 3u);
+      #undef DF2_MMB2_4
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+    b0 = simd_sum(b0); b1 = simd_sum(b1); b2 = simd_sum(b2); b3 = simd_sum(b3);
+    if (lane == 0u) {
+      y[(ulong)(t0 + 0u) * M + m0] = a0; y[(ulong)(t0 + 1u) * M + m0] = a1;
+      y[(ulong)(t0 + 2u) * M + m0] = a2; y[(ulong)(t0 + 3u) * M + m0] = a3;
+      if (has1) {
+        y[(ulong)(t0 + 0u) * M + m1] = b0; y[(ulong)(t0 + 1u) * M + m1] = b1;
+        y[(ulong)(t0 + 2u) * M + m1] = b2; y[(ulong)(t0 + 3u) * M + m1] = b3;
+      }
+    }
+    return;
+  }
   if (nt == 3u) {
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
     float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
@@ -1057,6 +1091,45 @@ kernel void df2_q4_qkv_f32_b2(
   const device ushort *sr0 = s + (ulong)m0 * ng, *br0 = b + (ulong)m0 * ng;
   const device ushort *sr1 = s + (ulong)m1 * ng, *br1 = b + (ulong)m1 * ng;
 
+  if (nt == 4u) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    for (uint q = lane; q < quads; q += 32u) {
+      uint grp = q >> 1;
+      float sc0 = df2_bf(sr0[grp]), bi0 = df2_bf(br0[grp]);
+      float sc1 = df2_bf(sr1[grp]), bi1 = df2_bf(br1[grp]);
+      uint4 v0 = w4_0[q], v1 = w4_1[q];
+      uint base = q << 5;
+      float4 f0 = df2_nib4(v0.x) * sc0 + bi0, f1 = df2_nib4(v0.x >> 16) * sc0 + bi0;
+      float4 f2 = df2_nib4(v0.y) * sc0 + bi0, f3 = df2_nib4(v0.y >> 16) * sc0 + bi0;
+      float4 f4 = df2_nib4(v0.z) * sc0 + bi0, f5 = df2_nib4(v0.z >> 16) * sc0 + bi0;
+      float4 f6 = df2_nib4(v0.w) * sc0 + bi0, f7 = df2_nib4(v0.w >> 16) * sc0 + bi0;
+      float4 g0 = df2_nib4(v1.x) * sc1 + bi1, g1 = df2_nib4(v1.x >> 16) * sc1 + bi1;
+      float4 g2 = df2_nib4(v1.y) * sc1 + bi1, g3 = df2_nib4(v1.y >> 16) * sc1 + bi1;
+      float4 g4 = df2_nib4(v1.z) * sc1 + bi1, g5 = df2_nib4(v1.z >> 16) * sc1 + bi1;
+      float4 g6 = df2_nib4(v1.w) * sc1 + bi1, g7 = df2_nib4(v1.w >> 16) * sc1 + bi1;
+      #define DF2_QKVB2_4(A, B, J) { \
+        const device float *xj = x + (ulong)(t0 + J) * K + base; \
+        float4 x0 = df2_ld4(xj), x1 = df2_ld4(xj + 4u), x2 = df2_ld4(xj + 8u), x3 = df2_ld4(xj + 12u); \
+        float4 x4 = df2_ld4(xj + 16u), x5 = df2_ld4(xj + 20u), x6 = df2_ld4(xj + 24u), x7 = df2_ld4(xj + 28u); \
+        A += dot(f0, x0) + dot(f1, x1) + dot(f2, x2) + dot(f3, x3) + dot(f4, x4) + dot(f5, x5) + dot(f6, x6) + dot(f7, x7); \
+        B += dot(g0, x0) + dot(g1, x1) + dot(g2, x2) + dot(g3, x3) + dot(g4, x4) + dot(g5, x5) + dot(g6, x6) + dot(g7, x7); \
+      }
+      DF2_QKVB2_4(a0, b0, 0u); DF2_QKVB2_4(a1, b1, 1u); DF2_QKVB2_4(a2, b2, 2u); DF2_QKVB2_4(a3, b3, 3u);
+      #undef DF2_QKVB2_4
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+    b0 = simd_sum(b0); b1 = simd_sum(b1); b2 = simd_sum(b2); b3 = simd_sum(b3);
+    if (lane == 0u) {
+      y[(ulong)(t0 + 0u) * M_out + m0] = a0; y[(ulong)(t0 + 1u) * M_out + m0] = a1;
+      y[(ulong)(t0 + 2u) * M_out + m0] = a2; y[(ulong)(t0 + 3u) * M_out + m0] = a3;
+      if (has1) {
+        y[(ulong)(t0 + 0u) * M_out + m1] = b0; y[(ulong)(t0 + 1u) * M_out + m1] = b1;
+        y[(ulong)(t0 + 2u) * M_out + m1] = b2; y[(ulong)(t0 + 3u) * M_out + m1] = b3;
+      }
+    }
+    return;
+  }
   if (nt == 3u) {
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
     float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
@@ -1278,10 +1351,10 @@ kernel void df2_q4_swiglu_f32_b2(
   const device ushort *us0 = us + (ulong)m0 * ng, *ub0 = ub + (ulong)m0 * ng;
   const device ushort *us1 = us + (ulong)m1 * ng, *ub1 = ub + (ulong)m1 * ng;
 
-  float g00 = 0.0f, g01 = 0.0f, g02 = 0.0f;
-  float u00 = 0.0f, u01 = 0.0f, u02 = 0.0f;
-  float g10 = 0.0f, g11 = 0.0f, g12 = 0.0f;
-  float u10 = 0.0f, u11 = 0.0f, u12 = 0.0f;
+  float g00 = 0.0f, g01 = 0.0f, g02 = 0.0f, g03 = 0.0f;
+  float u00 = 0.0f, u01 = 0.0f, u02 = 0.0f, u03 = 0.0f;
+  float g10 = 0.0f, g11 = 0.0f, g12 = 0.0f, g13 = 0.0f;
+  float u10 = 0.0f, u11 = 0.0f, u12 = 0.0f, u13 = 0.0f;
 
   for (uint q = lane; q < quads; q += 32u) {
     uint grp = q >> 1;
@@ -1295,6 +1368,7 @@ kernel void df2_q4_swiglu_f32_b2(
     const device float *xa = x + base;
     const device float *xb = x + K + base;
     const device float *xc = (T > 2u) ? (x + 2ul * K + base) : xa;
+    const device float *xd = (T > 3u) ? (x + 3ul * K + base) : xa;
 
     #define DF2_SWB2_W(COMP, OFF) { \
       float4 xa0 = df2_ld4(xa + OFF), xa1 = df2_ld4(xa + OFF + 4u); \
@@ -1312,6 +1386,11 @@ kernel void df2_q4_swiglu_f32_b2(
         g02 += dot(g0l, xc0) + dot(g0h, xc1); u02 += dot(u0l, xc0) + dot(u0h, xc1); \
         g12 += dot(g1l, xc0) + dot(g1h, xc1); u12 += dot(u1l, xc0) + dot(u1h, xc1); \
       } \
+      if (T > 3u) { \
+        float4 xd0 = df2_ld4(xd + OFF), xd1 = df2_ld4(xd + OFF + 4u); \
+        g03 += dot(g0l, xd0) + dot(g0h, xd1); u03 += dot(u0l, xd0) + dot(u0h, xd1); \
+        g13 += dot(g1l, xd0) + dot(g1h, xd1); u13 += dot(u1l, xd0) + dot(u1h, xd1); \
+      } \
     }
     DF2_SWB2_W(x, 0u); DF2_SWB2_W(y, 8u); DF2_SWB2_W(z, 16u); DF2_SWB2_W(w, 24u);
     #undef DF2_SWB2_W
@@ -1321,14 +1400,19 @@ kernel void df2_q4_swiglu_f32_b2(
   if (T > 2u) {
     g02 = simd_sum(g02); u02 = simd_sum(u02); g12 = simd_sum(g12); u12 = simd_sum(u12);
   }
+  if (T > 3u) {
+    g03 = simd_sum(g03); u03 = simd_sum(u03); g13 = simd_sum(g13); u13 = simd_sum(u13);
+  }
   if (lane == 0u) {
     y[m0] = (g00 / (1.0f + exp(-g00))) * u00;
     y[(ulong)M + m0] = (g01 / (1.0f + exp(-g01))) * u01;
     if (T > 2u) y[2ul * M + m0] = (g02 / (1.0f + exp(-g02))) * u02;
+    if (T > 3u) y[3ul * M + m0] = (g03 / (1.0f + exp(-g03))) * u03;
     if (has1) {
       y[m1] = (g10 / (1.0f + exp(-g10))) * u10;
       y[(ulong)M + m1] = (g11 / (1.0f + exp(-g11))) * u11;
       if (T > 2u) y[2ul * M + m1] = (g12 / (1.0f + exp(-g12))) * u12;
+      if (T > 3u) y[3ul * M + m1] = (g13 / (1.0f + exp(-g13))) * u13;
     }
   }
 }
