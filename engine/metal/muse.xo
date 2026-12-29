@@ -24,6 +24,9 @@ struct MuseQ8 {
   w: Int
   s: Int
   b: Int
+  q4_w: Int = 0
+  q4_s: Int = 0
+  q4_b: Int = 0
 }
 
 struct MuseLayer {
@@ -72,6 +75,12 @@ struct Muse {
   k_post_add_rms_h: Int
   k_lin8: Int
   k_lin8_b: Int
+  k_lin8_b2: Int = 0
+  k_lin4_b2: Int = 0
+  k_lin4_r8: Int = 0
+  k_qkvg_q4_r8: Int = 0
+  k_mlp_swiglu_q4_r8: Int = 0
+  k_deq4h: Int = 0
   k_lin8_sg8: Int
   k_lin8_r8: Int
   k_qkvg_r8: Int
@@ -125,6 +134,13 @@ struct Muse {
   b_win_nodes: Int
   // Optional DFlash-2 drafter
   dflash2: List[MuseDFlash2] = []
+  // Command-graph template replay (keyed on pos0 split & verify batch size)
+  use_tmpl: Bool = true
+  tmpl_s1_short: Int = 0
+  tmpl_s1_split: Int = 0
+  tmpl_vn: Int = 0
+  tmpl_v_short: Int = 0
+  tmpl_v_split: Int = 0
   // Telemetry
   weight_bytes: Int
   gpu_us: Int
@@ -387,6 +403,12 @@ fn load_muse(fs: Fs, dir: Str, max_pos: Int) -> Muse ! Str {
     k_post_add_rms_h: mk_kernel(src_mu, "mu_post_add_rms_h")?,
     k_lin8: mk_kernel(src_mu, "mu_lin8_f16")?,
     k_lin8_b: mk_kernel(src_mu, "mu_lin8_f16_b")?,
+    k_lin8_b2: mk_kernel(src_mu, "mu_lin8_f16_b2")?,
+    k_lin4_b2: mk_kernel(src_mu, "mu_lin4_f16_b2")?,
+    k_lin4_r8: mk_kernel(src_mu, "mu_lin4_f16_r8")?,
+    k_qkvg_q4_r8: mk_kernel(src_mu, "mu_qkvg_q4_r8")?,
+    k_mlp_swiglu_q4_r8: mk_kernel(src_mu, "mu_mlp_swiglu_q4_r8")?,
+    k_deq4h: mk_kernel(src_mu, "mu_deq4_f16_h")?,
     k_lin8_sg8: mk_kernel(src_mu, "mu_lin8_f16_sg8")?,
     k_lin8_r8: mk_kernel(src_mu, "mu_lin8_f16_r8")?,
     k_qkvg_r8: mk_kernel(src_mu, "mu_qkvg_r8")?,
@@ -450,6 +472,12 @@ fn (m: Muse) prep_xh(x: Int, in_dim: Int, n_tok: Int) {
 }
 
 fn (m: Muse) lin8_xh(q: MuseQ8, out: Int, in_dim: Int, out_dim: Int, n_tok: Int) {
+  if q.q4_w != 0 && m.k_deq4h != 0 {
+    let total_u32 = (out_dim * in_dim) / 8
+    run_plain(m.k_deq4h, [q.q4_w, q.q4_s, q.q4_b, m.b_wh], total_u32, [u(total_u32), u(in_dim)])
+    let _mm = kadd(m.k_mmhh, [m.b_xh, m.b_wh, out], 128 * ((out_dim + 63) / 64), (n_tok + 31) / 32, 128, [u(n_tok), u(out_dim), u(in_dim), u(0), u(0), u(0)])
+    return
+  }
   let gx = 128 * ((out_dim + 63) / 64)
   if n_tok <= 8 {
     let _r = kadd(m.k_nax8, [m.b_xh, q.w, q.s, q.b, out], gx, 1, 128, [u(n_tok), u(out_dim), u(in_dim)])
@@ -463,8 +491,24 @@ fn (m: Muse) lin8_xh(q: MuseQ8, out: Int, in_dim: Int, out_dim: Int, n_tok: Int)
 }
 
 fn (m: Muse) lin8(q: MuseQ8, x: Int, out: Int, in_dim: Int, out_dim: Int, n_tok: Int, _use_tensor_ops: Bool) {
+  if q.q4_w != 0 && m.k_lin4_b2 != 0 {
+    if n_tok == 1 {
+      let _r = kadd(m.k_lin4_b2, [q.q4_w, q.q4_s, q.q4_b, x, out], 128, (out_dim + 7) / 8, 128, [u(in_dim), u(out_dim)])
+    } else if n_tok <= 12 {
+      m.prep_xh(x, in_dim, n_tok)
+      let _r = kadd(m.k_lin4_r8, [q.q4_w, q.q4_s, q.q4_b, m.b_xh, out], 128, (out_dim + 3) / 4, 128, [u(in_dim), u(out_dim), u(n_tok)])
+    } else {
+      m.prep_xh(x, in_dim, n_tok)
+      m.lin8_xh(q, out, in_dim, out_dim, n_tok)
+    }
+    return
+  }
   if n_tok == 1 {
-    let _r = kadd(m.k_lin8, [q.w, q.s, q.b, x, out], 128, (out_dim + 3) / 4, 128, [u(in_dim), u(out_dim)])
+    if m.k_lin8_b2 != 0 {
+      let _r = kadd(m.k_lin8_b2, [q.w, q.s, q.b, x, out], 128, (out_dim + 7) / 8, 128, [u(in_dim), u(out_dim)])
+    } else {
+      let _r = kadd(m.k_lin8, [q.w, q.s, q.b, x, out], 128, (out_dim + 3) / 4, 128, [u(in_dim), u(out_dim)])
+    }
   } else if n_tok <= 12 {
     m.prep_xh(x, in_dim, n_tok)
     let _r = kadd(m.k_lin8_r8, [q.w, q.s, q.b, m.b_xh, out], 128, (out_dim + 3) / 4, 128, [u(in_dim), u(out_dim), u(n_tok)])
@@ -478,7 +522,9 @@ fn (m: Muse) lin8(q: MuseQ8, x: Int, out: Int, in_dim: Int, out_dim: Int, n_tok:
 // If `want_logits == 1`: compute final logits for the LAST token into `m.b_logits` + argmax into `m.arg_pick`.
 // If `want_logits == 2`: compute final logits for ALL `n_tok` tokens (<= 16) into `m.b_vlogits` + argmax into `m.arg_vpicks`.
 // If `is_tree` is true (n_tok <= 12): uses `m.b_tree_pos` for RoPE depths and `m.b_tree_mask` for ancestor-masked attention.
-fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_taps: Bool, is_tree: Bool = false) {
+// Returns list of (step_idx, param_word_idx) pairs for `pos0` template binding when recording.
+fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_taps: Bool, is_tree: Bool = false, want_binds: Bool = false) -> List[(Int, Int)] {
+  var binds: List[(Int, Int)] = []
   let h = m.hidden
   let q_dim = m.n_heads * m.head_dim
   let kv_dim = m.n_kv * m.head_dim
@@ -493,9 +539,7 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
   // 1. Weightless-normed 8-bit affine embedding
   let _e = kadd(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, m.b_ids, m.b_x], 128, n_tok, 128, [u(h), u(n_tok), eps_b, u(1)])
 
-  // 2. 52 dense layers
-  // For n_tok > 1, prime b_xh with layer 0's input_layernorm; subsequent layers
-  // fuse post_feedforward_layernorm + next input_layernorm (and post_attention + pre_ffn)!
+  // 2. Dense layers
   if n_tok > 1 {
     let _n0 = kadd(m.k_rms_h, [m.b_x, m.layers[0].input_ln, m.b_xh], 128, n_tok, 128, [u(h), eps_b, u(1)])
   }
@@ -510,7 +554,11 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
       m.lin8(ly.wgate, m.b_xn, m.b_gate, h, q_dim, 1, true)
     } else if n_tok <= 12 {
       let tot_qkvg = 2 * q_dim + 2 * kv_dim
-      let _qkvg = kadd(m.k_qkvg_r8, [m.b_xh, ly.wq.w, ly.wq.s, ly.wq.b, ly.wk.w, ly.wk.s, ly.wk.b, ly.wv.w, ly.wv.s, ly.wv.b, ly.wgate.w, ly.wgate.s, ly.wgate.b, m.b_q, m.b_k, m.b_v, m.b_gate], 128, (tot_qkvg + 3) / 4, 128, [u(h), u(q_dim), u(kv_dim), u(n_tok)])
+      if ly.wq.q4_w != 0 && ly.wk.q4_w != 0 && ly.wv.q4_w != 0 && ly.wgate.q4_w != 0 && m.k_qkvg_q4_r8 != 0 {
+        let _qkvg = kadd(m.k_qkvg_q4_r8, [m.b_xh, ly.wq.q4_w, ly.wq.q4_s, ly.wq.q4_b, ly.wk.q4_w, ly.wk.q4_s, ly.wk.q4_b, ly.wv.q4_w, ly.wv.q4_s, ly.wv.q4_b, ly.wgate.q4_w, ly.wgate.q4_s, ly.wgate.q4_b, m.b_q, m.b_k, m.b_v, m.b_gate], 128, (tot_qkvg + 3) / 4, 128, [u(h), u(q_dim), u(kv_dim), u(n_tok)])
+      } else {
+        let _qkvg = kadd(m.k_qkvg_r8, [m.b_xh, ly.wq.w, ly.wq.s, ly.wq.b, ly.wk.w, ly.wk.s, ly.wk.b, ly.wv.w, ly.wv.s, ly.wv.b, ly.wgate.w, ly.wgate.s, ly.wgate.b, m.b_q, m.b_k, m.b_v, m.b_gate], 128, (tot_qkvg + 3) / 4, 128, [u(h), u(q_dim), u(kv_dim), u(n_tok)])
+      }
     } else {
       m.lin8_xh(ly.wq, m.b_q, h, q_dim, n_tok)
       m.lin8_xh(ly.wk, m.b_k, h, kv_dim, n_tok)
@@ -524,6 +572,7 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
       let _qp = kadd(m.k_qkv_prep_tree, [m.b_q, m.b_k, m.b_v, ly.k16, ly.v16, m.b_tree_pos], 32, n_tok * total_h, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(pos0), eps_b, qk_b, fbits(ly.theta), u(ly.ring_cap)])
     } else {
       let _qp = kadd(m.k_qkv_prep, [m.b_q, m.b_k, m.b_v, ly.k16, ly.v16], 32, n_tok * total_h, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(pos0), eps_b, qk_b, fbits(ly.theta), u(ly.ring_cap)])
+      if want_binds { binds.push((mg.xg_tmpl_rec_len() - 1, 3)) }
     }
 
     // GQA Attention (8-split FlashDecoding for T=1 long-context, tree-masked for tree verify, direct otherwise)
@@ -534,9 +583,11 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
     } else if n_tok == 1 && attend_len > 256 {
       let n_splits = 8
       let _as = kadd(m.k_attend_split, [m.b_q, ly.k16, ly.v16, m.b_po, m.b_pml], 32, m.n_heads * n_splits, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(pos0), att_scale_b, u(win), u(ly.ring_cap), u(n_splits)])
+      if want_binds { binds.push((mg.xg_tmpl_rec_len() - 1, 3)) }
       run_plain(m.k_attend_comb, [m.b_po, m.b_pml, m.b_att], q_dim, [u(m.n_heads), u(m.head_dim), u(n_splits)])
     } else {
       let _a = kadd(m.k_attend, [m.b_q, ly.k16, ly.v16, m.b_att], 32, n_tok * m.n_heads, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(pos0), att_scale_b, u(win), u(ly.ring_cap)])
+      if want_binds { binds.push((mg.xg_tmpl_rec_len() - 1, 3)) }
     }
 
     // Sigmoid gate * attn_out -> O projection -> fused post_attention + pre_ffn norm
@@ -552,10 +603,22 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
       let _pf = kadd(m.k_post_add, [m.b_x, m.b_o, ly.post_ffn_ln], 128, 1, 128, [u(h), peps_b])
     } else if n_tok <= 12 {
       run_plain(m.k_sigmoid_mul_h, [m.b_att, m.b_gate, m.b_xh], n_tok * q_dim, [u(n_tok * q_dim)])
-      let _wo = kadd(m.k_lin8_r8, [ly.wo.w, ly.wo.s, ly.wo.b, m.b_xh, m.b_o], 128, (h + 3) / 4, 128, [u(q_dim), u(h), u(n_tok)])
+      if ly.wo.q4_w != 0 && m.k_lin4_r8 != 0 {
+        let _wo = kadd(m.k_lin4_r8, [ly.wo.q4_w, ly.wo.q4_s, ly.wo.q4_b, m.b_xh, m.b_o], 128, (h + 3) / 4, 128, [u(q_dim), u(h), u(n_tok)])
+      } else {
+        let _wo = kadd(m.k_lin8_r8, [ly.wo.w, ly.wo.s, ly.wo.b, m.b_xh, m.b_o], 128, (h + 3) / 4, 128, [u(q_dim), u(h), u(n_tok)])
+      }
       let _pa = kadd(m.k_post_add_rms_h, [m.b_x, m.b_o, ly.post_attn_ln, ly.pre_ffn_ln, m.b_xh], 128, n_tok, 128, [u(h), peps_b, eps_b, u(1)])
-      let _ms = kadd(m.k_mlp_swiglu_r8, [m.b_xh, ly.mlp_gate.w, ly.mlp_gate.s, ly.mlp_gate.b, ly.mlp_up.w, ly.mlp_up.s, ly.mlp_up.b, m.b_mg], 128, (m.inter + 3) / 4, 128, [u(h), u(m.inter), u(n_tok)])
-      let _md = kadd(m.k_lin8_r8, [ly.mlp_down.w, ly.mlp_down.s, ly.mlp_down.b, m.b_mg, m.b_o], 128, (h + 3) / 4, 128, [u(m.inter), u(h), u(n_tok)])
+      if ly.mlp_gate.q4_w != 0 && ly.mlp_up.q4_w != 0 && m.k_mlp_swiglu_q4_r8 != 0 {
+        let _ms = kadd(m.k_mlp_swiglu_q4_r8, [m.b_xh, ly.mlp_gate.q4_w, ly.mlp_gate.q4_s, ly.mlp_gate.q4_b, ly.mlp_up.q4_w, ly.mlp_up.q4_s, ly.mlp_up.q4_b, m.b_mg], 128, (m.inter + 3) / 4, 128, [u(h), u(m.inter), u(n_tok)])
+      } else {
+        let _ms = kadd(m.k_mlp_swiglu_r8, [m.b_xh, ly.mlp_gate.w, ly.mlp_gate.s, ly.mlp_gate.b, ly.mlp_up.w, ly.mlp_up.s, ly.mlp_up.b, m.b_mg], 128, (m.inter + 3) / 4, 128, [u(h), u(m.inter), u(n_tok)])
+      }
+      if ly.mlp_down.q4_w != 0 && m.k_lin4_r8 != 0 {
+        let _md = kadd(m.k_lin4_r8, [ly.mlp_down.q4_w, ly.mlp_down.q4_s, ly.mlp_down.q4_b, m.b_mg, m.b_o], 128, (h + 3) / 4, 128, [u(m.inter), u(h), u(n_tok)])
+      } else {
+        let _md = kadd(m.k_lin8_r8, [ly.mlp_down.w, ly.mlp_down.s, ly.mlp_down.b, m.b_mg, m.b_o], 128, (h + 3) / 4, 128, [u(m.inter), u(h), u(n_tok)])
+      }
       if li + 1 < n_layers {
         let _pf = kadd(m.k_post_add_rms_h, [m.b_x, m.b_o, ly.post_ffn_ln, m.layers[li + 1].input_ln, m.b_xh], 128, n_tok, 128, [u(h), peps_b, eps_b, u(1)])
       } else {
@@ -592,19 +655,13 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
     if n_tok == 1 {
       let _nf = kadd(m.k_rms, [m.b_x, m.norm_w, m.b_xn], 128, 1, 128, [u(h), eps_b, u(0)])
     } else {
-      // Norm all rows and read the last row? Better: norm only last row via offset or copy last row into b_o
       let _nf = kadd(m.k_rms, [m.b_x, m.norm_w, m.b_xn], 128, n_tok, 128, [u(h), eps_b, u(0)])
-      // Copy last row of b_xn into b_o (offset (n_tok - 1) * h)
-      // Since we're inside a command buffer, use mu_copy_tap with tap_i=0, n_taps=1? No, just compute norm on all and run lin8 on b_o after copying via CPU? No!
-      // Instead, let's handle n_tok > 1 in step_tokens by keeping last-token norm cleanly or passing n_tok=1 for the final token!
     }
     m.lin8(m.lm_head, m.b_xn, m.b_logits, h, m.vocab, 1, false)
     run_plain(m.k_softcap, [m.b_logits], m.vocab, [u(m.vocab), fbits(m.out_mult), fbits(m.softcap)])
     let _ap = kadd(m.k_argp_row, [m.b_logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(0)])
     let _ar = kadd(m.k_argr_at, [m.arg_part, m.arg_pick], 32, 1, 32, [u(0)])
   } else if want_logits == 2 {
-    // Note: softcap is strictly monotonic, so argmax(raw_logits) == argmax(softcap(logits)).
-    // For n_tok <= 12, layer 51 already fused final norm into `m.b_xh`!
     if n_tok <= 12 {
       let _lh = kadd(m.k_lin8_r8, [m.lm_head.w, m.lm_head.s, m.lm_head.b, m.b_xh, m.b_vlogits], 128, (m.vocab + 3) / 4, 128, [u(h), u(m.vocab), u(n_tok)])
     } else {
@@ -617,6 +674,7 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
       let _ar = kadd(m.k_argr_at, [m.arg_part, m.arg_vpicks], 32, 1, 32, [u(t)])
     }
   }
+  binds
 }
 
 fn muse_write_ids(buf: Int, ids: List[Int]) {
@@ -663,7 +721,7 @@ fn (var m: Muse) forward_tokens(ids: List[Int], pos0: Int, want_next: Bool) -> I
     let need_df2 = has_df2 && (pos0 + at + take > df2_win_start)
     muse_write_ids(m.b_ids, chunk)
     mg.xg_begin()
-    m.encode_forward(take, pos0 + at, 0, need_df2)
+    let _ = m.encode_forward(take, pos0 + at, 0, need_df2)
     if need_df2 {
       m.dflash2[0].encode_ingest(m, take, pos0 + at)
     }
@@ -680,13 +738,39 @@ fn (var m: Muse) forward_tokens(ids: List[Int], pos0: Int, want_next: Bool) -> I
   }
   if !want_next { return 0 }
 
-  // Final single token (T = 1) with logits + argmax
+  // Final single token (T = 1) with logits + argmax (with xg_tmpl_replay when !has_df2)
   let last_tok = ids[n - 1]
+  let p_last = pos0 + n - 1
   muse_write_ids(m.b_ids, [last_tok])
+  if m.use_tmpl && !has_df2 {
+    let is_split = p_last + 1 > 256
+    var tmpl = if is_split { m.tmpl_s1_split } else { m.tmpl_s1_short }
+    if tmpl == 0 {
+      mg.xg_tmpl_begin()
+      let binds = m.encode_forward(1, p_last, 1, false, false, true)
+      tmpl = mg.xg_tmpl_end()
+      if tmpl != 0 {
+        for (st, wi) in binds {
+          let _ = mg.xg_tmpl_bind_param(tmpl, st, wi, 1)
+        }
+        if is_split { m.tmpl_s1_split = tmpl } else { m.tmpl_s1_short = tmpl }
+      }
+    }
+    if tmpl != 0 {
+      mg.xg_begin()
+      let _ = mg.xg_tmpl_set_tag(tmpl, 1, p_last)
+      let _ = mg.xg_tmpl_replay(tmpl)
+      let us = mg.xg_commit()
+      if us < 0 { return -1 }
+      m.gpu_us += us
+      m.runs += 1
+      return muse_read_u32(m.arg_pick, 1)[0]
+    }
+  }
   mg.xg_begin()
-  m.encode_forward(1, pos0 + n - 1, 1, has_df2)
+  let _ = m.encode_forward(1, p_last, 1, has_df2)
   if has_df2 {
-    m.dflash2[0].encode_ingest(m, 1, pos0 + n - 1)
+    m.dflash2[0].encode_ingest(m, 1, p_last)
   }
   let us = mg.xg_commit()
   if us < 0 { return -1 }
@@ -705,8 +789,52 @@ fn (var m: Muse) verify_accept(batch: List[Int], pos0: Int) -> List[Int] {
   if n == 0 || n > 16 { return [] }
   let has_df2 = !m.dflash2.is_empty()
   muse_write_ids(m.b_ids, batch)
+  if m.use_tmpl && n <= 12 {
+    if m.tmpl_vn != n {
+      if m.tmpl_v_short != 0 { mg.xg_tmpl_free(m.tmpl_v_short); m.tmpl_v_short = 0 }
+      if m.tmpl_v_split != 0 { mg.xg_tmpl_free(m.tmpl_v_split); m.tmpl_v_split = 0 }
+      m.tmpl_vn = n
+    }
+    var tmpl = m.tmpl_v_short
+    if tmpl == 0 {
+      mg.xg_tmpl_begin()
+      let binds = m.encode_forward(n, pos0, 2, has_df2, false, true)
+      tmpl = mg.xg_tmpl_end()
+      if tmpl != 0 {
+        for (st, wi) in binds {
+          let _ = mg.xg_tmpl_bind_param(tmpl, st, wi, 1)
+        }
+        m.tmpl_v_short = tmpl
+      }
+    }
+    if tmpl != 0 {
+      mg.xg_begin()
+      let _ = mg.xg_tmpl_set_tag(tmpl, 1, pos0)
+      let _ = mg.xg_tmpl_replay(tmpl)
+      let us = mg.xg_commit()
+      if us < 0 { return [] }
+      m.gpu_us += us
+      m.runs += 1
+      let picks = muse_read_u32(m.arg_vpicks, n)
+      var acc: List[Int] = []
+      for j in 0..n {
+        let tok = picks[j]
+        acc.push(tok)
+        if j + 1 < n && tok != batch[j + 1] { break }
+      }
+      let kept = acc.len()
+      mg.xg_copy_at(m.b_logits, 0, m.b_vlogits, (kept - 1) * m.vocab * 4, m.vocab * 4)
+      if has_df2 {
+        var df2 = m.dflash2[0]
+        df2.pend_ingest_n = kept
+        df2.pend_ingest_pos = pos0
+        m.dflash2[0] = df2
+      }
+      return acc
+    }
+  }
   mg.xg_begin()
-  m.encode_forward(n, pos0, 2, has_df2)
+  let _ = m.encode_forward(n, pos0, 2, has_df2)
   let us = mg.xg_commit()
   if us < 0 { return [] }
   m.gpu_us += us
@@ -755,7 +883,7 @@ fn (var m: Muse) verify_accept_tree(nodes: List[Int], parent: List[Int], depth: 
   muse_write_ids(m.b_tree_pos, depth)
   muse_write_ids(m.b_tree_mask, masks)
   mg.xg_begin()
-  m.encode_forward(n, pos0, 2, has_df2, true)
+  let _ = m.encode_forward(n, pos0, 2, has_df2, true)
   let us = mg.xg_commit()
   if us < 0 { return ([], []) }
   m.gpu_us += us
@@ -834,7 +962,7 @@ fn (var m: Muse) verify_logits_tree(nodes: List[Int], parent: List[Int], depth: 
     muse_write_ids(m.b_tree_mask, masks)
   }
   mg.xg_begin()
-  m.encode_forward(n, pos0, 2, has_df2, is_tree)
+  let _ = m.encode_forward(n, pos0, 2, has_df2, is_tree)
   let us = mg.xg_commit()
   if us < 0 { return false }
   m.gpu_us += us

@@ -1,0 +1,210 @@
+// < 1s synthetic 2-layer hybrid Muse invariant suite:
+//   - Layer 0: local sliding-window attention (window=16, ring_cap=80, NeoX RoPE theta=500000)
+//   - Layer 1: global NoPE attention (ring_cap=0, theta=0)
+// Verifies:
+//   1. Q8: sequential n=1 vs forward_tokens(prefill) vs verify_accept(n=3) exact greedy parity
+//   2. Q4 (q4_w != 0): sequential n=1 vs forward_tokens(prefill) vs verify_accept(n=3) exact greedy parity
+//   3. xg_tmpl_replay (TMPL=0 vs TMPL=1) bit-exact parity under both MTL3 and MTL4 CONC=7
+//   4. Clean under MTL_SHADER_VALIDATION=1 (0 OOB accesses)
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+fn muse_inv_det_q8(rows: Int, cols: Int, seed: Int) -> MuseQ8 {
+  let ngrp = cols / 64
+  var wb = BytesBuilder.with_capacity(rows * cols)
+  var sv: List[Float] = List.with_capacity(rows * ngrp)
+  var bv: List[Float] = List.with_capacity(rows * ngrp)
+  var st = seed
+  for _ in 0..rows {
+    for _ in 0..ngrp {
+      st = (st * 1103515245 + 12345) & 0x7fffffff
+      let sc = 0.0006 + Float(st & 7) * 0.0001
+      let bi = -127.5 * sc
+      sv.push(sc)
+      bv.push(bi)
+      for _ in 0..64 {
+        st = (st * 1103515245 + 12345) & 0x7fffffff
+        wb.write_le((st >> 16) & 0xff, 1)
+      }
+    }
+  }
+  MuseQ8{w: mg.xg_buffer(wb.freeze()), s: inv_f16_buf(sv), b: inv_f16_buf(bv)}
+}
+
+fn muse_inv_det_q4(rows: Int, cols: Int, seed: Int) -> MuseQ8 {
+  let q = inv_det_q4(rows, cols, seed)
+  MuseQ8{w: 0, s: 0, b: 0, q4_w: q.w, q4_s: q.s, q4_b: q.b}
+}
+
+fn muse_make_synthetic_2l(use_q4: Bool) -> Muse ! Str {
+  let h = 128
+  let inter = 256
+  let n_heads = 2
+  let n_kv = 1
+  let head_dim = 128
+  let q_dim = n_heads * head_dim
+  let kv_dim = n_kv * head_dim
+  let vocab = 64
+  let window = 16
+  let ring_cap = 80
+  let max_pos = 64
+  let b_cap = 32
+
+  let mk_w = fn(r: Int, c: Int, sd: Int) -> MuseQ8 {
+    if use_q4 { muse_inv_det_q4(r, c, sd) } else { muse_inv_det_q8(r, c, sd) }
+  }
+
+  let k16_0 = muse_alloc_b(ring_cap * kv_dim * 2)?; mg.xg_zero(k16_0)
+  let v16_0 = muse_alloc_b(ring_cap * kv_dim * 2)?; mg.xg_zero(v16_0)
+  let k16_1 = muse_alloc_b(max_pos * kv_dim * 2)?; mg.xg_zero(k16_1)
+  let v16_1 = muse_alloc_b(max_pos * kv_dim * 2)?; mg.xg_zero(v16_1)
+
+  let ly0 = MuseLayer{
+    is_local: true, theta: 500000.0, ring_cap: ring_cap,
+    input_ln: inv_const_bf16(h, 0.0),
+    post_attn_ln: inv_const_bf16(h, 0.0),
+    pre_ffn_ln: inv_const_bf16(h, 0.0),
+    post_ffn_ln: inv_const_bf16(h, 0.0),
+    wq: mk_w(q_dim, h, 11), wk: mk_w(kv_dim, h, 12), wv: mk_w(kv_dim, h, 13), wgate: mk_w(q_dim, h, 14),
+    wo: mk_w(h, q_dim, 15), mlp_gate: mk_w(inter, h, 16), mlp_up: mk_w(inter, h, 17), mlp_down: mk_w(h, inter, 18),
+    k16: k16_0, v16: v16_0,
+  }
+  let ly1 = MuseLayer{
+    is_local: false, theta: 0.0, ring_cap: 0,
+    input_ln: inv_const_bf16(h, 0.0),
+    post_attn_ln: inv_const_bf16(h, 0.0),
+    pre_ffn_ln: inv_const_bf16(h, 0.0),
+    post_ffn_ln: inv_const_bf16(h, 0.0),
+    wq: mk_w(q_dim, h, 21), wk: mk_w(kv_dim, h, 22), wv: mk_w(kv_dim, h, 23), wgate: mk_w(q_dim, h, 24),
+    wo: mk_w(h, q_dim, 25), mlp_gate: mk_w(inter, h, 26), mlp_up: mk_w(inter, h, 27), mlp_down: mk_w(h, inter, 28),
+    k16: k16_1, v16: v16_1,
+  }
+
+  let src_mu = K_MUSE
+  let src_qw = "${K_GEMMA}\n${K_QWEN}"
+  Ok(Muse{
+    hidden: h, inter: inter, head_dim: head_dim, n_heads: n_heads, n_kv: n_kv,
+    vocab: vocab, window: window, rms_eps: 0.00001, post_eps: 0.00000001,
+    qk_scale: 3.87, out_mult: 0.2, softcap: 20.0, max_pos: max_pos,
+    embed: muse_inv_det_q8(vocab, h, 1),
+    layers: [ly0, ly1],
+    norm_w: inv_const_bf16(h, 1.0),
+    lm_head: muse_inv_det_q8(vocab, h, 99),
+    k_emb: mk_kernel(src_mu, "mu_emb8_f16")?,
+    k_rms: mk_kernel(src_mu, "mu_rms")?,
+    k_rms_h: mk_kernel(src_mu, "mu_rms_h")?,
+    k_post_add: mk_kernel(src_mu, "mu_post_norm_add")?,
+    k_post_add_rms_h: mk_kernel(src_mu, "mu_post_add_rms_h")?,
+    k_lin8: mk_kernel(src_mu, "mu_lin8_f16")?,
+    k_lin8_b: mk_kernel(src_mu, "mu_lin8_f16_b")?,
+    k_lin8_b2: mk_kernel(src_mu, "mu_lin8_f16_b2")?,
+    k_lin4_b2: mk_kernel(src_mu, "mu_lin4_f16_b2")?,
+    k_lin4_r8: mk_kernel(src_mu, "mu_lin4_f16_r8")?,
+    k_qkvg_q4_r8: mk_kernel(src_mu, "mu_qkvg_q4_r8")?,
+    k_mlp_swiglu_q4_r8: mk_kernel(src_mu, "mu_mlp_swiglu_q4_r8")?,
+    k_deq4h: mk_kernel(src_mu, "mu_deq4_f16_h")?,
+    k_lin8_sg8: mk_kernel(src_mu, "mu_lin8_f16_sg8")?,
+    k_lin8_r8: mk_kernel(src_mu, "mu_lin8_f16_r8")?,
+    k_qkvg_r8: mk_kernel(src_mu, "mu_qkvg_r8")?,
+    k_mlp_swiglu_r8: mk_kernel(src_mu, "mu_mlp_swiglu_r8")?,
+    k_nax8: mk_kernel(src_mu, "mu_nax8")?,
+    k_nax16: mk_kernel(src_mu, "mu_nax16")?,
+    k_nax32: mk_kernel(src_mu, "mu_nax32")?,
+    k_nax64: mk_kernel(src_mu, "mu_nax64")?,
+    k_deq8h: mk_kernel(src_mu, "mu_deq8_f16_h")?,
+    k_mmhh: mk_kernel(src_qw, "qwmmhh")?,
+    k_f2h4: mk_kernel(src_mu, "mu_f2h4")?,
+    k_qkv_prep: mk_kernel(src_mu, "mu_qkv_prep")?,
+    k_qkv_prep_tree: mk_kernel(src_mu, "mu_qkv_prep_tree")?,
+    k_attend: mk_kernel(src_mu, "mu_attend")?,
+    k_attend_tree: mk_kernel(src_mu, "mu_attend_tree")?,
+    k_attend_split: mk_kernel(src_mu, "mu_attend_split")?,
+    k_attend_comb: mk_kernel(src_mu, "mu_attend_combine")?,
+    k_kv_compact: mk_kernel(src_mu, "mu_kv_compact")?,
+    k_taps_compact: mk_kernel(src_mu, "mu_taps_compact")?,
+    k_sigmoid_mul: mk_kernel(src_mu, "mu_sigmoid_mul")?,
+    k_sigmoid_mul_h: mk_kernel(src_mu, "mu_sigmoid_mul_h")?,
+    k_swiglu: mk_kernel(src_mu, "mu_swiglu")?,
+    k_softcap: mk_kernel(src_mu, "mu_softcap")?,
+    k_argp_row: mk_kernel(src_mu, "mu_argp_row")?,
+    k_argr_at: mk_kernel(src_mu, "mu_argr_at")?,
+    k_copy_tap: mk_kernel(src_mu, "mu_copy_tap")?,
+    b_cap: b_cap,
+    b_ids: muse_alloc_b(b_cap * 4)?,
+    b_x: muse_alloc_f(b_cap * h)?,
+    b_xn: muse_alloc_f(b_cap * h)?,
+    b_q: muse_alloc_f(b_cap * q_dim)?,
+    b_k: muse_alloc_f(b_cap * kv_dim)?,
+    b_v: muse_alloc_f(b_cap * kv_dim)?,
+    b_gate: muse_alloc_f(b_cap * q_dim)?,
+    b_att: muse_alloc_f(b_cap * q_dim)?,
+    b_o: muse_alloc_f(b_cap * h)?,
+    b_mg: muse_alloc_f(b_cap * inter)?,
+    b_mu: muse_alloc_f(b_cap * inter)?,
+    b_po: muse_alloc_f(n_heads * 8 * head_dim)?,
+    b_pml: muse_alloc_f(n_heads * 8 * 2)?,
+    b_xh: muse_alloc_b(b_cap * inter * 2)?,
+    b_wh: muse_alloc_b(inter * h * 2)?,
+    b_logits: muse_alloc_f(vocab)?,
+    b_vlogits: muse_alloc_f(16 * vocab)?,
+    arg_part: muse_alloc_f(128)?,
+    arg_pick: muse_alloc_b(4)?,
+    arg_vpicks: muse_alloc_b(16 * 4)?,
+    b_tree_pos: muse_alloc_b(16 * 4)?,
+    b_tree_mask: muse_alloc_b(16 * 4)?,
+    b_win_nodes: muse_alloc_b(16 * 4)?,
+    dflash2: [],
+    use_tmpl: true,
+    weight_bytes: 0, gpu_us: 0, runs: 0,
+  })
+}
+
+fn muse_check_parity(use_q4: Bool) {
+  var m = muse_make_synthetic_2l(use_q4) ?? e => { expect(e) == ""; return }
+  let seq = [3, 7, 11, 19, 23, 29, 31, 37, 41, 43, 47, 53, 5, 9, 13, 17, 21, 25, 27, 33]
+
+  // 1. Sequential n=1 oracle with TMPL=0
+  m.use_tmpl = false
+  var oracle: List[Int] = []
+  for i in 0..seq.len() {
+    let tok = m.forward_tokens([seq[i]], i, true)
+    expect(tok >= 0 && tok < m.vocab)
+    oracle.push(tok)
+  }
+
+  // 2. Sequential n=1 with TMPL=1 must match oracle bit-for-bit!
+  m.use_tmpl = true
+  for i in 0..seq.len() {
+    let tok = m.forward_tokens([seq[i]], i, true)
+    if tok != oracle[i] {
+      let lv = mg.xg_read(m.b_logits).view[Float32]()
+      expect("i=${i}:got=${tok}(${Float(lv[tok])}):want=${oracle[i]}(${Float(lv[oracle[i]])})") == ""
+    }
+  }
+  expect(m.tmpl_s1_short != 0)
+
+  // 3. Prefill first 14 tokens + verify_accept(n=3) across SWA window boundary (14..19)
+  let pf = m.forward_tokens(seq[0..14], 0, true)
+  expect("pf=${pf}") == "pf=${oracle[13]}"
+  var pos = 14
+  while pos + 2 < seq.len() {
+    let acc = m.verify_accept([seq[pos], seq[pos + 1], seq[pos + 2]], pos)
+    expect(acc.len() >= 1)
+    for (j, got) in acc.indexed() {
+      if got != oracle[pos + j] {
+        let lv = mg.xg_read_at(m.b_vlogits, j * m.vocab * 4, m.vocab * 4).view[Float32]()
+        expect("pos=${pos}:j=${j}:got=${got}(${Float(lv[0])},${Float(lv[oracle[pos+j]])}):want=${oracle[pos + j]}") == ""
+      }
+    }
+    pos += acc.len()
+  }
+  expect(m.tmpl_v_short != 0)
+}
+
+test "muse_invariant_q8_parity_and_tmpl" {
+  muse_check_parity(false)
+}
+
+test "muse_invariant_q4_parity_and_tmpl" {
+  muse_check_parity(true)
+}

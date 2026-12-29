@@ -1,0 +1,238 @@
+// Pure-Xo GPU imatrix calibration + MSE-clipped 4-bit spine quantization & zero-copy
+// sidecar loader for Muse Glimmer 1.5 30B (`muse.xo`).
+//
+// Usage:
+//   xollm muse-quant-q4 --model MODEL_DIR --out muse_q4.safetensors
+//
+// Quantizes all 52 dense layers' 8 linear projections (wq, wk, wv, wgate, wo,
+// mlp_gate, mlp_up, mlp_down = 416 tensors) from 8-bit (~30 GB) to MSE-clipped
+// 4-bit affine gs=64 (~15.5 GB), keeping embed_tokens and lm_head in 8-bit.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/safetensors
+use github.com/xo-lang/llm/engine/chat
+
+fn muse_quant_one_gpu(k_quant: Int, q: MuseQ8, imp_buf: Int, d_out: Int, d_in: Int, name: Str) -> M5Q4Out ! Str {
+  let n_groups = (d_out * d_in) / 64
+  let gpr = d_in / 64
+  let w_len = d_out * (d_in / 2)
+  let sb_len = n_groups * 2
+  let dst_w = mg.xg_alloc(w_len)
+  let dst_s = mg.xg_alloc(sb_len)
+  let dst_b = mg.xg_alloc(sb_len)
+  if dst_w == 0 || dst_s == 0 || dst_b == 0 {
+    return Err("muse_quant_one_gpu alloc failed for ${name}")
+  }
+  mg.xg_begin()
+  let _ = kadd(k_quant, [q.w, q.s, q.b, imp_buf, dst_w, dst_s, dst_b], 128, (n_groups + 3) / 4, 128, [u(n_groups), u(gpr), u(1)])
+  let us = mg.xg_commit()
+  if us < 0 {
+    mg.xg_free(dst_w); mg.xg_free(dst_s); mg.xg_free(dst_b)
+    return Err("muse_quant_one_gpu commit failed for ${name}")
+  }
+  let wb = mg.xg_read(dst_w)
+  let sb = mg.xg_read(dst_s)
+  let bb = mg.xg_read(dst_b)
+  mg.xg_free(dst_w); mg.xg_free(dst_s); mg.xg_free(dst_b)
+  Ok(M5Q4Out{name: name, w_bytes: wb, s_bytes: sb, b_bytes: bb, d_out: d_out, d_in: d_in})
+}
+
+fn muse_load_q4_opt(sf: safetensors.File, path: Str, data_start: Int, name: Str, q_in: MuseQ8, d_out: Int, d_in: Int) -> (MuseQ8, Bool) ! Str {
+  match sf.get("${name}.weight") {
+    None => return Ok((q_in, false))
+    Some(wt) => {
+      let st = sf.get("${name}.scales") ?? return Err("muse_load_q4: missing ${name}.scales")
+      let bt = sf.get("${name}.biases") ?? return Err("muse_load_q4: missing ${name}.biases")
+      let exp_w = d_out * (d_in / 2)
+      let exp_s = (d_out * d_in / 64) * 2
+      if wt.size != exp_w || st.size != exp_s || bt.size != exp_s {
+        return Err("muse_load_q4: shape mismatch for ${name}: got w=${wt.size}/s=${st.size}/b=${bt.size}, want w=${exp_w}/s=${exp_s}/b=${exp_s}")
+      }
+      let qw = mg.xg_alloc(wt.size)
+      let qs = mg.xg_alloc(st.size)
+      let qb = mg.xg_alloc(bt.size)
+      if qw == 0 || qs == 0 || qb == 0 {
+        return Err("muse_load_q4: xg_alloc failed for ${name}")
+      }
+      mg.xg_fread_add(qw, 0, path, data_start + wt.offset, wt.size)
+      mg.xg_fread_add(qs, 0, path, data_start + st.offset, st.size)
+      mg.xg_fread_add(qb, 0, path, data_start + bt.offset, bt.size)
+      // Free original Q8 buffers to reclaim ~15 GB RAM!
+      if q_in.w != 0 { mg.xg_free(q_in.w) }
+      if q_in.s != 0 { mg.xg_free(q_in.s) }
+      if q_in.b != 0 { mg.xg_free(q_in.b) }
+      var q = q_in
+      q.w = 0; q.s = 0; q.b = 0
+      q.q4_w = qw; q.q4_s = qs; q.q4_b = qb
+      Ok((q, true))
+    }
+  }
+}
+
+fn muse_load_q4(fs: Fs, m_in: Muse, path: Str) -> (Muse, Int) ! Str {
+  let (sf, data_start) = muse_open_st(fs, path)?
+  var m = m_in
+  let h = m.hidden
+  let q_dim = m.n_heads * m.head_dim
+  let kv_dim = m.n_kv * m.head_dim
+  var count = 0
+  for li in 0..m.layers.len() {
+    var ly = m.layers[li]
+    let lp = "layers.${li}"
+    let (wq, f1) = muse_load_q4_opt(sf, path, data_start, "${lp}.wq", ly.wq, q_dim, h)?; if f1 { ly.wq = wq; count += 1 }
+    let (wk, f2) = muse_load_q4_opt(sf, path, data_start, "${lp}.wk", ly.wk, kv_dim, h)?; if f2 { ly.wk = wk; count += 1 }
+    let (wv, f3) = muse_load_q4_opt(sf, path, data_start, "${lp}.wv", ly.wv, kv_dim, h)?; if f3 { ly.wv = wv; count += 1 }
+    let (wg, f4) = muse_load_q4_opt(sf, path, data_start, "${lp}.wgate", ly.wgate, q_dim, h)?; if f4 { ly.wgate = wg; count += 1 }
+    let (wo, f5) = muse_load_q4_opt(sf, path, data_start, "${lp}.wo", ly.wo, h, q_dim)?; if f5 { ly.wo = wo; count += 1 }
+    let (mg_, f6) = muse_load_q4_opt(sf, path, data_start, "${lp}.mlp_gate", ly.mlp_gate, m.inter, h)?; if f6 { ly.mlp_gate = mg_; count += 1 }
+    let (mu_, f7) = muse_load_q4_opt(sf, path, data_start, "${lp}.mlp_up", ly.mlp_up, m.inter, h)?; if f7 { ly.mlp_up = mu_; count += 1 }
+    let (md_, f8) = muse_load_q4_opt(sf, path, data_start, "${lp}.mlp_down", ly.mlp_down, h, m.inter)?; if f8 { ly.mlp_down = md_; count += 1 }
+    m.layers[li] = ly
+  }
+  if mg.xg_fread_run() < 0 {
+    return Err("muse_load_q4 fread: ${mg.xg_last_error()}")
+  }
+  mg.xg_fread_close_all()
+  let _ = mg.xg_make_resident_all()
+  // Invalidate any recorded templates since weight handles changed
+  if m.tmpl_s1_short != 0 { mg.xg_tmpl_free(m.tmpl_s1_short); m.tmpl_s1_short = 0 }
+  if m.tmpl_s1_split != 0 { mg.xg_tmpl_free(m.tmpl_s1_split); m.tmpl_s1_split = 0 }
+  if m.tmpl_v_short != 0 { mg.xg_tmpl_free(m.tmpl_v_short); m.tmpl_v_short = 0 }
+  if m.tmpl_v_split != 0 { mg.xg_tmpl_free(m.tmpl_v_split); m.tmpl_v_split = 0 }
+  Ok((m, count))
+}
+
+// Calibrate per-layer input importance (E[x^2]) and quantize all 52 dense layers to MSE-clipped Q4.
+fn cmd_muse_quant_q4(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.write, ffi, stdio, clock) {
+  let fs = os.fs
+  let io = os.stdio
+  let clock = os.clock
+  var model_dir = ""
+  var out_path = ""
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--model" && i + 1 < args.len() { model_dir = args[i + 1]; i += 2; continue }
+    if a == "--out" && i + 1 < args.len() { out_path = args[i + 1]; i += 2; continue }
+    i += 1
+  }
+  if model_dir == "" || out_path == "" {
+    return Err("usage: xollm muse-quant-q4 --model MODEL_DIR --out muse_q4.safetensors")
+  }
+
+  let t0 = clock.now()
+  let m = load_muse(fs, model_dir, 512)?
+  let tok = chat.load_tokenizer(fs, model_dir)?
+  let k_im_acc = mk_kernel(K_M5, "m5_imatrix_accum")?
+  let k_quant = mk_kernel(K_M5, "m5_q8_to_q4_imatrix")?
+  let h = m.hidden
+  let q_dim = m.n_heads * m.head_dim
+  let kv_dim = m.n_kv * m.head_dim
+  let eps_b = fbits(m.rms_eps)
+  let peps_b = fbits(m.post_eps)
+  let qk_b = fbits(m.qk_scale)
+  let att_scale_b = fbits(1.0 / Float(m.head_dim).sqrt())
+  let n_layers = m.layers.len()
+
+  // Allocate per-layer imatrix accumulators (in_attn [H], in_o [q_dim], in_ffn [H], in_down [inter])
+  var im_attn: List[Int] = []
+  var im_o: List[Int] = []
+  var im_ffn: List[Int] = []
+  var im_down: List[Int] = []
+  for _ in 0..n_layers {
+    let ba = muse_alloc_f(h)?; mg.xg_zero(ba); im_attn.push(ba)
+    let bo = muse_alloc_f(q_dim)?; mg.xg_zero(bo); im_o.push(bo)
+    let bf = muse_alloc_f(h)?; mg.xg_zero(bf); im_ffn.push(bf)
+    let bd = muse_alloc_f(m.inter)?; mg.xg_zero(bd); im_down.push(bd)
+  }
+
+  let prompts = m5_cal_prompts()
+  var total_toks = 0
+  io.println("muse-quant-q4: calibrating imatrix over ${prompts.len()} prompts...")
+  for p_txt in prompts {
+    let ids = tok.encode(p_txt)
+    let n_tok = if ids.len() > 256 { 256 } else { ids.len() }
+    if n_tok == 0 { continue }
+    total_toks += n_tok
+    muse_write_ids(m.b_ids, ids[0..n_tok])
+    mg.xg_begin()
+    let _e = kadd(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, m.b_ids, m.b_x], 128, n_tok, 128, [u(h), u(n_tok), eps_b, u(1)])
+    for (li, ly) in m.layers.indexed() {
+      let _n1 = kadd(m.k_rms, [m.b_x, ly.input_ln, m.b_xn], 128, n_tok, 128, [u(h), eps_b, u(1)])
+      run_plain(k_im_acc, [m.b_xn, im_attn[li]], h, [u(h), u(n_tok)])
+      m.lin8(ly.wq, m.b_xn, m.b_q, h, q_dim, n_tok, true)
+      m.lin8(ly.wk, m.b_xn, m.b_k, h, kv_dim, n_tok, true)
+      m.lin8(ly.wv, m.b_xn, m.b_v, h, kv_dim, n_tok, true)
+      m.lin8(ly.wgate, m.b_xn, m.b_gate, h, q_dim, n_tok, true)
+      let total_h = m.n_heads + 2 * m.n_kv
+      let _qp = kadd(m.k_qkv_prep, [m.b_q, m.b_k, m.b_v, ly.k16, ly.v16], 32, n_tok * total_h, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(0), eps_b, qk_b, fbits(ly.theta), u(ly.ring_cap)])
+      let win = if ly.is_local { m.window } else { 0 }
+      let _a = kadd(m.k_attend, [m.b_q, ly.k16, ly.v16, m.b_att], 32, n_tok * m.n_heads, 32, [u(m.n_heads), u(m.n_kv), u(m.head_dim), u(0), att_scale_b, u(win), u(ly.ring_cap)])
+      run_plain(m.k_sigmoid_mul, [m.b_att, m.b_gate], n_tok * q_dim, [u(n_tok * q_dim)])
+      run_plain(k_im_acc, [m.b_att, im_o[li]], q_dim, [u(q_dim), u(n_tok)])
+      m.lin8(ly.wo, m.b_att, m.b_o, q_dim, h, n_tok, true)
+      let _pa = kadd(m.k_post_add, [m.b_x, m.b_o, ly.post_attn_ln], 128, n_tok, 128, [u(h), peps_b])
+      let _n2 = kadd(m.k_rms, [m.b_x, ly.pre_ffn_ln, m.b_xn], 128, n_tok, 128, [u(h), eps_b, u(1)])
+      run_plain(k_im_acc, [m.b_xn, im_ffn[li]], h, [u(h), u(n_tok)])
+      m.lin8(ly.mlp_gate, m.b_xn, m.b_mg, h, m.inter, n_tok, true)
+      m.lin8(ly.mlp_up, m.b_xn, m.b_mu, h, m.inter, n_tok, true)
+      run_plain(m.k_swiglu, [m.b_mg, m.b_mu, m.b_mg], n_tok * m.inter, [u(n_tok * m.inter)])
+      run_plain(k_im_acc, [m.b_mg, im_down[li]], m.inter, [u(m.inter), u(n_tok)])
+      m.lin8(ly.mlp_down, m.b_mg, m.b_o, m.inter, h, n_tok, true)
+      let _pf = kadd(m.k_post_add, [m.b_x, m.b_o, ly.post_ffn_ln], 128, n_tok, 128, [u(h), peps_b])
+    }
+    if mg.xg_commit() < 0 { return Err("muse-quant-q4 calibration commit failed") }
+  }
+  io.println("muse-quant-q4: calibrated ${total_toks} tokens in ${clock.since(t0).millis()}ms; quantizing ${n_layers * 8} tensors...")
+
+  var outs: List[M5Q4Out] = []
+  for li in 0..n_layers {
+    let ly = m.layers[li]
+    let lp = "layers.${li}"
+    outs.push(muse_quant_one_gpu(k_quant, ly.wq, im_attn[li], q_dim, h, "${lp}.wq")?)
+    outs.push(muse_quant_one_gpu(k_quant, ly.wk, im_attn[li], kv_dim, h, "${lp}.wk")?)
+    outs.push(muse_quant_one_gpu(k_quant, ly.wv, im_attn[li], kv_dim, h, "${lp}.wv")?)
+    outs.push(muse_quant_one_gpu(k_quant, ly.wgate, im_attn[li], q_dim, h, "${lp}.wgate")?)
+    outs.push(muse_quant_one_gpu(k_quant, ly.wo, im_o[li], h, q_dim, "${lp}.wo")?)
+    outs.push(muse_quant_one_gpu(k_quant, ly.mlp_gate, im_ffn[li], m.inter, h, "${lp}.mlp_gate")?)
+    outs.push(muse_quant_one_gpu(k_quant, ly.mlp_up, im_ffn[li], m.inter, h, "${lp}.mlp_up")?)
+    outs.push(muse_quant_one_gpu(k_quant, ly.mlp_down, im_down[li], h, m.inter, "${lp}.mlp_down")?)
+    if (li + 1) % 13 == 0 || li + 1 == n_layers {
+      io.println("muse-quant-q4: quantized layer ${li + 1}/${n_layers} (${clock.since(t0).millis()}ms)")
+    }
+  }
+  muse_write_q4_sf(fs, out_path, outs)?
+  io.println("muse-quant-q4: wrote ${outs.len()} Q4 tensors -> ${out_path} in ${clock.since(t0).millis()}ms")
+  Ok(())
+}
+
+// Stream-write multi-GB safetensors directly to disk (avoids 4 GiB single Bytes limit).
+fn muse_write_q4_sf(fs: Fs, out_path: Str, outs: List[M5Q4Out]) -> () ! Str uses fs.write {
+  var hdr = BytesBuilder.with_capacity(65536)
+  hdr.write("{\"__metadata__\":{\"tier\":\"muse_full\"}".bytes())
+  var off = 0
+  for o in outs {
+    let w_end = off + o.w_bytes.len()
+    let s_end = w_end + o.s_bytes.len()
+    let b_end = s_end + o.b_bytes.len()
+    let gpr = o.d_in / 64
+    hdr.write(",\"${o.name}.weight\":{\"dtype\":\"U32\",\"shape\":[${o.d_out},${o.d_in / 8}],\"data_offsets\":[${off},${w_end}]}".bytes())
+    hdr.write(",\"${o.name}.scales\":{\"dtype\":\"F16\",\"shape\":[${o.d_out},${gpr}],\"data_offsets\":[${w_end},${s_end}]}".bytes())
+    hdr.write(",\"${o.name}.biases\":{\"dtype\":\"F16\",\"shape\":[${o.d_out},${gpr}],\"data_offsets\":[${s_end},${b_end}]}".bytes())
+    off = b_end
+  }
+  hdr.write("}".bytes())
+  let hbytes = hdr.freeze()
+  let fh = fs.create(out_path) ?? e => return Err("muse_write_q4_sf create ${out_path}: ${e}")
+  var len8 = BytesBuilder.with_capacity(8)
+  len8.write_le(hbytes.len(), 8)
+  let _ = fh.write(len8.freeze()) ?? e => return Err("muse_write_q4_sf hdr len: ${e}")
+  let _ = fh.write(hbytes) ?? e => return Err("muse_write_q4_sf hdr: ${e}")
+  for o in outs {
+    let _ = fh.write(o.w_bytes) ?? e => return Err("muse_write_q4_sf w: ${e}")
+    let _ = fh.write(o.s_bytes) ?? e => return Err("muse_write_q4_sf s: ${e}")
+    let _ = fh.write(o.b_bytes) ?? e => return Err("muse_write_q4_sf b: ${e}")
+  }
+  let _ = fh.close().ignore_err("close muse q4 sf")
+  Ok(())
+}
