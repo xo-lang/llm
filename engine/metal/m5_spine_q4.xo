@@ -113,10 +113,14 @@ fn m5_write_spine_q4_sf(fs: Fs, out_path: Str, items: List[M5Q4Out], tier: Str =
     }
   }
   hdr.write("}")
-  let hbytes = hdr.freeze().bytes()
-  var out = BytesBuilder.with_capacity(8 + hbytes.len() + off)
-  out.write_le(hbytes.len(), 8)
-  out.write(hbytes)
+  // Pad header with trailing spaces so data_start (8 + hdr_len) is 16 KB page-aligned for direct pread/mmap
+  let raw_hdr = hdr.freeze().bytes()
+  let rem = (8 + raw_hdr.len()) % 16384
+  let pad = if rem == 0 { 0 } else { 16384 - rem }
+  var out = BytesBuilder.with_capacity(8 + raw_hdr.len() + pad + off)
+  out.write_le(raw_hdr.len() + pad, 8)
+  out.write(raw_hdr)
+  for _ in 0..pad { out.write_byte(UInt8(32)) }
   for p in payloads { out.write(p) }
   fs.write(out_path, out.freeze()) ?? e => return Err("write ${out_path}: ${e}")
   Ok(())
@@ -339,7 +343,7 @@ fn m5_quant_spine_cli(os: Os, args: List[Str]) -> () ! Str {
   Ok(())
 }
 
-fn m5_load_q4_opt(sf: safetensors.File, fh: File, data_start: Int, name: Str, cur: M5Q8, d_out: Int, d_in: Int) -> (M5Q8, Int) ! Str {
+fn m5_load_q4_opt(sf: safetensors.File, path: Str, data_start: Int, name: Str, cur: M5Q8, d_out: Int, d_in: Int) -> (M5Q8, Int) ! Str {
   let wt = match sf.get("${name}.weight") {
     Some(t) => t
     None => return Ok((cur, 0))
@@ -351,25 +355,24 @@ fn m5_load_q4_opt(sf: safetensors.File, fh: File, data_start: Int, name: Str, cu
   if wt.size != exp_w || st.size != exp_s || bt.size != exp_s {
     return Err("m5_load_spine_q4: shape mismatch for ${name}: got w=${wt.size}/s=${st.size}/b=${bt.size}, want w=${exp_w}/s=${exp_s}/b=${exp_s}")
   }
-  let wb = (fh.read_at(data_start + wt.offset, wt.size) ?? e => return Err("read ${name}.weight: ${e}")) ?? return Err("short ${name}.weight")
-  let sb = (fh.read_at(data_start + st.offset, st.size) ?? e => return Err("read ${name}.scales: ${e}")) ?? return Err("short ${name}.scales")
-  let bb = (fh.read_at(data_start + bt.offset, bt.size) ?? e => return Err("read ${name}.biases: ${e}")) ?? return Err("short ${name}.biases")
-  let hw = mg.xg_buffer(wb)
-  let hs = mg.xg_buffer(sb)
-  let hb = mg.xg_buffer(bb)
-  if hw == 0 || hs == 0 || hb == 0 {
-    return Err("m5_load_spine_q4: xg_buffer failed for ${name}")
-  }
   if cur.w != 0 { mg.xg_free(cur.w) }
   if cur.s != 0 { mg.xg_free(cur.s) }
   if cur.b != 0 { mg.xg_free(cur.b) }
+  let hw = mg.xg_alloc(wt.size)
+  let hs = mg.xg_alloc(st.size)
+  let hb = mg.xg_alloc(bt.size)
+  if hw == 0 || hs == 0 || hb == 0 {
+    return Err("m5_load_spine_q4: xg_alloc failed for ${name}")
+  }
+  mg.xg_fread_add(hw, 0, path, data_start + wt.offset, wt.size)
+  mg.xg_fread_add(hs, 0, path, data_start + st.offset, st.size)
+  mg.xg_fread_add(hb, 0, path, data_start + bt.offset, bt.size)
   Ok((M5Q8{w: hw, s: hs, b: hb, is_q4: true}, 1))
 }
 
 fn m5_load_spine_q4(fs: Fs, m_in: M5, path: Str, lora_path: Str = "") -> (M5, Int) ! Str {
   let sf = safetensors.load(fs, path) ?? e => return Err("m5_load_spine_q4 load ${path}: ${e}")
   let fh = fs.open(path) ?? e => return Err("m5_load_spine_q4 open ${path}: ${e}")
-  defer { fh.close().ignore_err("read-only close") }
   let hdr8 = (fh.read_at(0, 8) ?? e => return Err("m5_load_spine_q4 hdr: ${e}")) ?? return Err("m5_load_spine_q4 short hdr")
   let hdr_len = le64(hdr8, 0)
   let data_start = 8 + hdr_len
@@ -384,6 +387,7 @@ fn m5_load_spine_q4(fs: Fs, m_in: M5, path: Str, lora_path: Str = "") -> (M5, In
               let file_tag = m5_jstr(mv, "lora_tag", "")
               let want_tag = m5_lora_tag_of(lora_path)
               if file_tag != "" && file_tag != want_tag {
+                fh.close().ignore_err("read-only close")
                 return Err("m5_load_spine_q4: lora_tag mismatch in ${path}: file has '${file_tag}', expected '${want_tag}'")
               }
             }
@@ -394,6 +398,7 @@ fn m5_load_spine_q4(fs: Fs, m_in: M5, path: Str, lora_path: Str = "") -> (M5, In
       }
     }
   }
+  fh.close().ignore_err("read-only close")
   var m = m_in
   let d = m.hidden
   let q_dim = m.lin_h * m.lin_kd
@@ -407,28 +412,33 @@ fn m5_load_spine_q4(fs: Fs, m_in: M5, path: Str, lora_path: Str = "") -> (M5, In
     var ly = m.layers[li]
     let p = "layers.${li}"
     if ly.is_linear {
-      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.wq", ly.wq, q_dim, d)?; ly.wq = q1; loaded += c1
-      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.wk", ly.wk, k_dim, d)?; ly.wk = q2; loaded += c2
-      let (q3, c3) = m5_load_q4_opt(sf, fh, data_start, "${p}.wv", ly.wv, v_dim, d)?; ly.wv = q3; loaded += c3
-      let (q4, c4) = m5_load_q4_opt(sf, fh, data_start, "${p}.wo_gate", ly.wo_gate, o_dim, d)?; ly.wo_gate = q4; loaded += c4
-      let (q5, c5) = m5_load_q4_opt(sf, fh, data_start, "${p}.wo", ly.wo, d, o_dim)?; ly.wo = q5; loaded += c5
+      let (q1, c1) = m5_load_q4_opt(sf, path, data_start, "${p}.wq", ly.wq, q_dim, d)?; ly.wq = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, path, data_start, "${p}.wk", ly.wk, k_dim, d)?; ly.wk = q2; loaded += c2
+      let (q3, c3) = m5_load_q4_opt(sf, path, data_start, "${p}.wv", ly.wv, v_dim, d)?; ly.wv = q3; loaded += c3
+      let (q4, c4) = m5_load_q4_opt(sf, path, data_start, "${p}.wo_gate", ly.wo_gate, o_dim, d)?; ly.wo_gate = q4; loaded += c4
+      let (q5, c5) = m5_load_q4_opt(sf, path, data_start, "${p}.wo", ly.wo, d, o_dim)?; ly.wo = q5; loaded += c5
     } else {
-      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.dq", ly.dq, dsa_q, d)?; ly.dq = q1; loaded += c1
-      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.dk", ly.dk, dsa_kv, d)?; ly.dk = q2; loaded += c2
-      let (q3, c3) = m5_load_q4_opt(sf, fh, data_start, "${p}.dv", ly.dv, dsa_kv, d)?; ly.dv = q3; loaded += c3
-      let (q4, c4) = m5_load_q4_opt(sf, fh, data_start, "${p}.do", ly.do, d, dsa_q)?; ly.do = q4; loaded += c4
+      let (q1, c1) = m5_load_q4_opt(sf, path, data_start, "${p}.dq", ly.dq, dsa_q, d)?; ly.dq = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, path, data_start, "${p}.dk", ly.dk, dsa_kv, d)?; ly.dk = q2; loaded += c2
+      let (q3, c3) = m5_load_q4_opt(sf, path, data_start, "${p}.dv", ly.dv, dsa_kv, d)?; ly.dv = q3; loaded += c3
+      let (q4, c4) = m5_load_q4_opt(sf, path, data_start, "${p}.do", ly.do, d, dsa_q)?; ly.do = q4; loaded += c4
       if ly.idx_wk.w != 0 && m.idx_head_dim > 0 {
-        let (q5, c5) = m5_load_q4_opt(sf, fh, data_start, "${p}.idx_wk", ly.idx_wk, m.idx_head_dim, d)?; ly.idx_wk = q5; loaded += c5
+        let (q5, c5) = m5_load_q4_opt(sf, path, data_start, "${p}.idx_wk", ly.idx_wk, m.idx_head_dim, d)?; ly.idx_wk = q5; loaded += c5
       }
     }
     if ly.ffn_type == 1 {
-      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.dw1", ly.dw1, m.inter, d)?; ly.dw1 = q1; loaded += c1
-      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.dw2", ly.dw2, d, m.inter)?; ly.dw2 = q2; loaded += c2
+      let (q1, c1) = m5_load_q4_opt(sf, path, data_start, "${p}.dw1", ly.dw1, m.inter, d)?; ly.dw1 = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, path, data_start, "${p}.dw2", ly.dw2, d, m.inter)?; ly.dw2 = q2; loaded += c2
     } else if ly.ffn_type == 2 {
-      let (q1, c1) = m5_load_q4_opt(sf, fh, data_start, "${p}.sh_w1", ly.sh_w1, m.moe_inter, d)?; ly.sh_w1 = q1; loaded += c1
-      let (q2, c2) = m5_load_q4_opt(sf, fh, data_start, "${p}.sh_w2", ly.sh_w2, d, m.moe_inter)?; ly.sh_w2 = q2; loaded += c2
+      let (q1, c1) = m5_load_q4_opt(sf, path, data_start, "${p}.sh_w1", ly.sh_w1, m.moe_inter, d)?; ly.sh_w1 = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, path, data_start, "${p}.sh_w2", ly.sh_w2, d, m.moe_inter)?; ly.sh_w2 = q2; loaded += c2
     }
     m.layers[li] = ly
+  }
+  if loaded > 0 {
+    if mg.xg_fread_run() != 0 {
+      return Err("m5_load_spine_q4: parallel xg_fread_run failed: ${mg.xg_last_error()}")
+    }
   }
   Ok((m, loaded))
 }

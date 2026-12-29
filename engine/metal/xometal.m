@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -80,6 +81,7 @@ static uint64_t slot4_ev[MTL4_RING];
 static int slot4_cur;
 static int arg4_cur;
 static int res4_dirty;
+static uint64_t res4_bytes;
 static int mtl4_spin;
 static uint64_t flying4_ev[64];
 static int flying4_head, flying4_tail;
@@ -89,7 +91,9 @@ static void mtl4_res_add(id o) {
   if (!mtl4_on) return;
   if (@available(macOS 26.0, *)) {
     if (res4 && [o conformsToProtocol:@protocol(MTLAllocation)]) {
-      [res4 addAllocation:(id<MTLAllocation>)o];
+      id<MTLAllocation> al = (id<MTLAllocation>)o;
+      [res4 addAllocation:al];
+      res4_bytes += (uint64_t)al.allocatedSize;
       res4_dirty = 1;
     }
   }
@@ -99,10 +103,37 @@ static void mtl4_res_remove(id o) {
   if (!mtl4_on) return;
   if (@available(macOS 26.0, *)) {
     if (res4 && [o conformsToProtocol:@protocol(MTLAllocation)]) {
-      [res4 removeAllocation:(id<MTLAllocation>)o];
+      id<MTLAllocation> al = (id<MTLAllocation>)o;
+      [res4 removeAllocation:al];
+      uint64_t sz = (uint64_t)al.allocatedSize;
+      res4_bytes = (res4_bytes > sz) ? (res4_bytes - sz) : 0;
       res4_dirty = 1;
     }
   }
+}
+
+static int mtl4_check_wired_headroom(void) {
+  if (!mtl4_on || !dev || res4_bytes < (8ULL << 30)) return 1;
+  uint64_t max_ws = (uint64_t)dev.recommendedMaxWorkingSetSize;
+  if (max_ws == 0) return 1;
+  vm_size_t page_sz = 16384;
+  host_page_size(mach_host_self(), &page_sz);
+  vm_statistics64_data_t vm;
+  mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+  uint64_t sys_wired = 0;
+  if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) == KERN_SUCCESS) {
+    sys_wired = (uint64_t)vm.wire_count * (uint64_t)page_sz;
+  }
+  uint64_t margin = 2ULL << 30;
+  if (res4_bytes + sys_wired + margin > max_ws) {
+    fprintf(stderr, "xometal: Metal 4 residency (%.1f GB) + system wired (%.1f GB) exceeds GPU working set (%.1f GB); falling back to Metal 3 chunked encoding\n",
+            (double)res4_bytes / (double)(1ULL << 30),
+            (double)sys_wired / (double)(1ULL << 30),
+            (double)max_ws / (double)(1ULL << 30));
+    mtl4_on = 0;
+    return 0;
+  }
+  return 1;
 }
 
 static void fail(NSString *s) { strlcpy(err, s.UTF8String ?: "error", sizeof err); }
@@ -829,7 +860,7 @@ void xg_begin(void) {
     batch_runs = 0;
     tmpl_need_barrier = 0;
     batch_prof0 = prof_head;
-    if (mtl4_on && !prof_on) {
+    if (mtl4_on && !prof_on && (!res4_dirty || mtl4_check_wired_headroom())) {
       if (@available(macOS 26.0, *)) {
         if (enc4) {
           [enc4 endEncoding];
