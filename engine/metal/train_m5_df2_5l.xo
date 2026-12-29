@@ -81,13 +81,13 @@ struct DF5Layer {
   s_d_tmp: Int
 }
 
-struct DF5CachedSeq {
+struct DF5SeqIndex {
   p_len: Int
   c_len: Int
   ids: List[Int]        // p_len + c_len
-  taps_f16: Bytes       // (p_len + c_len) * 5 * H * 2
-  tk_ids: Bytes         // c_len * 32 * 4 (UInt32)
-  tk_lps: Bytes         // c_len * 32 * 2 (Float16)
+  taps_off: Int         // byte offset in cache_*.bin
+  tk_ids_off: Int       // byte offset in cache_*.bin
+  tk_lps_off: Int       // byte offset in cache_*.bin
 }
 
 fn df5_init_lora(name: Str, d_out: Int, d_in: Int, rank: Int, seed: Int) -> DF5Lora ! Str uses ffi {
@@ -96,54 +96,40 @@ fn df5_init_lora(name: Str, d_out: Int, d_in: Int, rank: Int, seed: Int) -> DF5L
   Ok(DF5Lora{name: name, d_out: d_out, d_in: d_in, rank: rank, wa: wa, wb: wb})
 }
 
-fn df5_write_cached_seqs(fs: Fs, path: Str, seqs: List[DF5CachedSeq]) -> () ! Str {
-  var total = 8
-  for s in seqs {
-    total += 8 + s.ids.len() * 4 + s.taps_f16.len() + s.tk_ids.len() + s.tk_lps.len()
-  }
-  var bb = BytesBuilder.with_capacity(total)
-  bb.write_le(seqs.len(), 8)
-  for s in seqs {
-    bb.write_le(s.p_len, 4)
-    bb.write_le(s.c_len, 4)
-    for id in s.ids { bb.write_le(id, 4) }
-    bb.write(s.taps_f16)
-    bb.write(s.tk_ids)
-    bb.write(s.tk_lps)
-  }
-  fs.write(path, bb.freeze()) ?? e => return Err("df5 write cache ${path}: ${e}")
-  Ok(())
-}
-
-fn df5_read_cached_seqs(fs: Fs, path: Str, h: Int) -> List[DF5CachedSeq] ! Str {
-  let raw = fs.read(path) ?? e => return Err("df5 read cache ${path}: ${e}")
-  if raw.len() < 8 { return Err("df5 cache truncated: ${path}") }
-  let n_seq = le64(raw, 0)
+// Stream-index cache_*.bin via read_at without loading multi-GB taps_f16 into RAM!
+fn df5_index_cached_seqs(fs: Fs, path: Str, h: Int) -> (File, List[DF5SeqIndex]) ! Str {
+  let fh = fs.open(path) ?? e => return Err("df5 open cache ${path}: ${e}")
+  let hdr = (fh.read_at(0, 8) ?? e => return Err("df5 read hdr ${path}: ${e}")) ?? return Err("df5 cache truncated: ${path}")
+  if hdr.len() < 8 { return Err("df5 cache truncated: ${path}") }
+  let n_seq = le64(hdr, 0)
   var pos = 8
-  var out: List[DF5CachedSeq] = List.with_capacity(n_seq)
+  var out: List[DF5SeqIndex] = List.with_capacity(n_seq)
   for _ in 0..n_seq {
-    let p_len = Int(raw[pos]) | (Int(raw[pos + 1]) << 8) | (Int(raw[pos + 2]) << 16) | (Int(raw[pos + 3]) << 24)
-    let c_len = Int(raw[pos + 4]) | (Int(raw[pos + 5]) << 8) | (Int(raw[pos + 6]) << 16) | (Int(raw[pos + 7]) << 24)
+    let pc = (fh.read_at(pos, 8) ?? e => return Err("df5 read pc ${path}: ${e}")) ?? return Err("df5 cache truncated pc")
+    let p_len = Int(pc[0]) | (Int(pc[1]) << 8) | (Int(pc[2]) << 16) | (Int(pc[3]) << 24)
+    let c_len = Int(pc[4]) | (Int(pc[5]) << 8) | (Int(pc[6]) << 16) | (Int(pc[7]) << 24)
     pos += 8
     let tot = p_len + c_len
+    let id_raw = (fh.read_at(pos, tot * 4) ?? e => return Err("df5 read ids ${path}: ${e}")) ?? return Err("df5 cache truncated ids")
     var ids: List[Int] = List.with_capacity(tot)
-    for _ in 0..tot {
-      let id = Int(raw[pos]) | (Int(raw[pos + 1]) << 8) | (Int(raw[pos + 2]) << 16) | (Int(raw[pos + 3]) << 24)
+    for j in 0..tot {
+      let o = j * 4
+      let id = Int(id_raw[o]) | (Int(id_raw[o + 1]) << 8) | (Int(id_raw[o + 2]) << 16) | (Int(id_raw[o + 3]) << 24)
       ids.push(id)
-      pos += 4
     }
+    pos += tot * 4
+    let taps_off = pos
     let tap_b = tot * DF5_TAPS * h * 2
-    let taps_f16 = raw[pos..(pos + tap_b)]
     pos += tap_b
+    let tk_ids_off = pos
     let tk_id_b = c_len * DF5_TOPK * 4
-    let tk_ids = raw[pos..(pos + tk_id_b)]
     pos += tk_id_b
+    let tk_lps_off = pos
     let tk_lp_b = c_len * DF5_TOPK * 2
-    let tk_lps = raw[pos..(pos + tk_lp_b)]
     pos += tk_lp_b
-    out.push(DF5CachedSeq{p_len: p_len, c_len: c_len, ids: ids, taps_f16: taps_f16, tk_ids: tk_ids, tk_lps: tk_lps})
+    out.push(DF5SeqIndex{p_len: p_len, c_len: c_len, ids: ids, taps_off: taps_off, tk_ids_off: tk_ids_off, tk_lps_off: tk_lps_off})
   }
-  Ok(out)
+  Ok((fh, out))
 }
 
 fn df5_load_prompt_comp_pairs(fs: Fs, tok: chat.Tokenizer, path: Str, max_prompt: Int, max_comp: Int, min_comp: Int, limit: Int) -> List[(List[Int], List[Int])] ! Str {
@@ -194,6 +180,7 @@ fn cmd_m5_df2_cache(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.write
   var n_tools = 160
   var n_eval = 40
   var block_size = 4
+  var max_comp = 160
 
   var i = 0
   while i < args.len() {
@@ -212,17 +199,18 @@ fn cmd_m5_df2_cache(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.write
     if a == "--n-tools" && i + 1 < args.len() { n_tools = Int.parse(args[i + 1]) ?? n_tools; i += 2; continue }
     if a == "--n-eval" && i + 1 < args.len() { n_eval = Int.parse(args[i + 1]) ?? n_eval; i += 2; continue }
     if a == "--block" && i + 1 < args.len() { block_size = Int.parse(args[i + 1]) ?? block_size; i += 2; continue }
+    if a == "--max-comp" && i + 1 < args.len() { max_comp = Int.parse(args[i + 1]) ?? max_comp; i += 2; continue }
     i += 1
   }
   if model_dir == "" || df2_dir == "" || data_path == "" || out_dir == "" {
-    return Err("usage: xollm m5-df2-cache --model DIR --dflash2 DIR --data JSONL --out-dir DIR [--tools JSONL] [--eval JSONL] [--spine-q4 FILE] [--lora PATH] [--engram DIR --engram-adapter FILE] [--n-train 800] [--n-tools 160] [--n-eval 40] [--block 4]")
+    return Err("usage: xollm m5-df2-cache --model DIR --dflash2 DIR --data JSONL --out-dir DIR [--tools JSONL] [--eval JSONL] [--spine-q4 FILE] [--lora PATH] [--engram DIR --engram-adapter FILE] [--n-train 800] [--n-tools 160] [--n-eval 40] [--block 4] [--max-comp 160]")
   }
 
   let t0 = clock.now()
   let max_prompt = 192
-  var max_comp = 64
+  if max_comp > 192 { max_comp = 192 }
   var m = load_m5(fs, model_dir, 512)?
-  if max_comp > m.b_cap { max_comp = m.b_cap }
+  let chunk_cap = m.b_cap
   let (m_loaded, stack_info) = m5_apply_stack(fs, m, M5StackOpts{
     model_dir: model_dir,
     top_k: 6,
@@ -263,12 +251,12 @@ fn cmd_m5_df2_cache(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.write
   let v = m.vocab
   let k_topk = mk_kernel(K_TRAIN_M5_DF2_5L, "tdf5_topk_extract")?
   let wh_cap = 8192 * d
-  let b_xh = m5_alloc_b(max_comp * v * 2)?
+  let b_xh = m5_alloc_b(chunk_cap * v * 2)?
   let b_wh = m5_alloc_b(wh_cap * 2)?
-  let b_logits = m5_alloc_f(max_comp * v)?
-  let b_tk_ids = m5_alloc_b(max_comp * DF5_TOPK * 4)?
-  let b_tk_lps = m5_alloc_b(max_comp * DF5_TOPK * 2)?
-  let b_taps_h = m5_alloc_b(m.b_cap * DF5_TAPS * d * 2)?
+  let b_logits = m5_alloc_f(chunk_cap * v)?
+  let b_tk_ids = m5_alloc_b(chunk_cap * DF5_TOPK * 4)?
+  let b_tk_lps = m5_alloc_b(chunk_cap * DF5_TOPK * 2)?
+  let b_taps_h = m5_alloc_b(chunk_cap * DF5_TAPS * d * 2)?
   let none: List[UInt32] = []
 
   let _ = fs.create_dir_all(out_dir).ignore_err("ensure df2 cache out_dir")
@@ -288,22 +276,24 @@ fn cmd_m5_df2_cache(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.write
   fs.write("${out_dir}/target_io.bin", io_bb.freeze()) ?? e => return Err("write target_io.bin: ${e}")
   io.println("[m5-df2-cache] saved target_io.bin (${(emb_w.len() + lm_w.len()) / 1048576} MB Q8)")
 
-  // Collect eval then train splits
+  // Collect eval then train splits, streaming each sequence directly to disk (zero RAM spike!)
   var wrote_parity = false
   let splits: List[(Str, List[(List[Int], List[Int])])] = [("eval", eval_pairs), ("train", train_pairs)]
   for sp in splits {
     let label = sp.0
     let pairs = sp.1
-    var out: List[DF5CachedSeq] = List.with_capacity(pairs.len())
+    let cache_path = "${out_dir}/cache_${label}.bin"
+    let fh = fs.create(cache_path) ?? e => return Err("df5 create cache ${cache_path}: ${e}")
+    var hdr_bb = BytesBuilder.with_capacity(8)
+    hdr_bb.write_le(pairs.len(), 8)
+    let _ = fh.write(hdr_bb.freeze()) ?? e => return Err("df5 write hdr ${cache_path}: ${e}")
+
     for (idx, pr) in pairs.indexed() {
       let p_ids = pr.0
       let c_ids = pr.1
       let p_len = p_ids.len()
       let c_len = c_ids.len()
       let tot = p_len + c_len
-      var all_ids: List[Int] = List.with_capacity(tot)
-      for id in p_ids { all_ids.push(id) }
-      for id in c_ids { all_ids.push(id) }
 
       m.reset()
       df.reset()
@@ -317,7 +307,7 @@ fn cmd_m5_df2_cache(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.write
       var taps_bb = BytesBuilder.with_capacity(tot * DF5_TAPS * d * 2)
       var p0 = 0
       while p0 < p_len {
-        var ch = m.b_cap
+        var ch = chunk_cap
         if p0 + ch > p_len { ch = p_len - p0 }
         let _ = m.forward(p_ids[p0..(p0 + ch)], p0, false)
         mg.xg_begin()
@@ -338,20 +328,33 @@ fn cmd_m5_df2_cache(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.write
         fs.write("${out_dir}/parity_ref.bin", ref_norm) ?? e => return Err("write parity_ref.bin: ${e}")
         wrote_parity = true
       }
-      // Forward completion chunk -> want_tok=true on eval[0] gives exact target greedy token at c_len-1 for parity assertion!
-      let want_tcheck = idx == 0 && label == "eval"
-      let ref_last_tok = m.forward(c_ids, p_len, want_tcheck)
-      mg.xg_begin()
-      run_plain(m.k_f2h4, [df.taps, b_taps_h], (c_len * DF5_TAPS * d) / 4, none)
-      // CRITICAL: run final WideResidual readout + norm (m.k_wread) before lm_head!
-      let _fo = kadd(m.k_wread, [m.b_streams, m.wide_readout_logit, m.norm_w, m.b_x], 128, c_len, 128, [u(d), u(m.n_streams), fbits(m.eps)])
-      m5_train_lin8_fwd(m, m.lm_head, m.b_x, b_logits, b_xh, b_wh, wh_cap, c_len, v, d)
-      let _tk = kadd(k_topk, [b_logits, b_tk_ids, b_tk_lps], 256, c_len, 256, [u(c_len), u(v), u(DF5_TOPK)])
-      let _ = mg.xg_commit()
-      taps_bb.write(mg.xg_read_at(b_taps_h, 0, c_len * DF5_TAPS * d * 2))
-      let tk_ids = mg.xg_read_at(b_tk_ids, 0, c_len * DF5_TOPK * 4)
-      let tk_lps = mg.xg_read_at(b_tk_lps, 0, c_len * DF5_TOPK * 2)
-      if want_tcheck {
+      // Forward completion in chunks of chunk_cap (<= m.b_cap = 64) for multi-window c_len=128..192!
+      var tk_ids_bb = BytesBuilder.with_capacity(c_len * DF5_TOPK * 4)
+      var tk_lps_bb = BytesBuilder.with_capacity(c_len * DF5_TOPK * 2)
+      var c0 = 0
+      var ref_last_tok = -1
+      while c0 < c_len {
+        var ch = chunk_cap
+        if c0 + ch > c_len { ch = c_len - c0 }
+        let is_last_chunk = (c0 + ch == c_len)
+        let want_tcheck = idx == 0 && label == "eval" && is_last_chunk
+        let tok_out = m.forward(c_ids[c0..(c0 + ch)], p_len + c0, want_tcheck)
+        if want_tcheck { ref_last_tok = tok_out }
+        mg.xg_begin()
+        run_plain(m.k_f2h4, [df.taps, b_taps_h], (ch * DF5_TAPS * d) / 4, none)
+        // CRITICAL: run final WideResidual readout + norm (m.k_wread) before lm_head!
+        let _fo = kadd(m.k_wread, [m.b_streams, m.wide_readout_logit, m.norm_w, m.b_x], 128, ch, 128, [u(d), u(m.n_streams), fbits(m.eps)])
+        m5_train_lin8_fwd(m, m.lm_head, m.b_x, b_logits, b_xh, b_wh, wh_cap, ch, v, d)
+        let _tk = kadd(k_topk, [b_logits, b_tk_ids, b_tk_lps], 256, ch, 256, [u(ch), u(v), u(DF5_TOPK)])
+        let _ = mg.xg_commit()
+        taps_bb.write(mg.xg_read_at(b_taps_h, 0, ch * DF5_TAPS * d * 2))
+        tk_ids_bb.write(mg.xg_read_at(b_tk_ids, 0, ch * DF5_TOPK * 4))
+        tk_lps_bb.write(mg.xg_read_at(b_tk_lps, 0, ch * DF5_TOPK * 2))
+        c0 += ch
+      }
+      let tk_ids = tk_ids_bb.freeze()
+      let tk_lps = tk_lps_bb.freeze()
+      if idx == 0 && label == "eval" {
         let last_off = (c_len - 1) * DF5_TOPK * 4
         let cached_top1 = Int(tk_ids[last_off]) | (Int(tk_ids[last_off + 1]) << 8) | (Int(tk_ids[last_off + 2]) << 16) | (Int(tk_ids[last_off + 3]) << 24)
         io.println("[m5-df2-cache] TEACHER PARITY GATE (eval[0] last tok): cached_top1=${cached_top1} vs m.forward_greedy=${ref_last_tok}")
@@ -360,12 +363,22 @@ fn cmd_m5_df2_cache(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.write
         }
       }
 
-      out.push(DF5CachedSeq{p_len: p_len, c_len: c_len, ids: all_ids, taps_f16: taps_bb.freeze(), tk_ids: tk_ids, tk_lps: tk_lps})
+      // Stream this sequence straight to cache_*.bin and drop buffers immediately
+      var seq_hdr = BytesBuilder.with_capacity(8 + tot * 4)
+      seq_hdr.write_le(p_len, 4)
+      seq_hdr.write_le(c_len, 4)
+      for id in p_ids { seq_hdr.write_le(id, 4) }
+      for id in c_ids { seq_hdr.write_le(id, 4) }
+      let _ = fh.write(seq_hdr.freeze()) ?? e => return Err("df5 write seq hdr: ${e}")
+      let _ = fh.write(taps_bb.freeze()) ?? e => return Err("df5 write seq taps: ${e}")
+      let _ = fh.write(tk_ids) ?? e => return Err("df5 write seq tk_ids: ${e}")
+      let _ = fh.write(tk_lps) ?? e => return Err("df5 write seq tk_lps: ${e}")
+
       if (idx + 1) % 100 == 0 || idx + 1 == pairs.len() {
         io.println("[m5-df2-cache] ${label} ${idx + 1}/${pairs.len()} (${clock.since(t0).millis()}ms)")
       }
     }
-    df5_write_cached_seqs(fs, "${out_dir}/cache_${label}.bin", out)?
+    let _ = fh.close().ignore_err("close df5 cache")
   }
   io.println("[m5-df2-cache] done in ${clock.since(t0).millis()}ms -> ${out_dir}")
   Ok(())
@@ -799,7 +812,7 @@ fn load_df5_trainer(fs: Fs, df2_dir: Str, cache_dir: Str, block_size: Int, rank:
     }
   }
 
-  let max_ctx = 256
+  let max_ctx = 384
   let b = block_size
   let d1 = b - 1
   let aq = n_head * head_dim
@@ -968,7 +981,7 @@ fn load_df5_trainer(fs: Fs, df2_dir: Str, cache_dir: Str, block_size: Int, rank:
 
 // Evaluate held-out exact greedy acceptance: returns (p1, p2_given_p1, p3_given_p12, e_kept, n_blocks)
 /// @kernel_unchecked
-fn df5_eval_cached(tr: DF5Trainer, seqs: List[DF5CachedSeq], use_lora: Bool) -> (Float, Float, Float, Float, Int) uses ffi {
+fn df5_eval_cached(tr: DF5Trainer, fh: File, seqs: List[DF5SeqIndex], use_lora: Bool) -> (Float, Float, Float, Float, Int) ! Str uses (ffi, fs.read) {
   let d1 = tr.block_size - 1
   let h = tr.h
   var n_blk = 0
@@ -977,12 +990,14 @@ fn df5_eval_cached(tr: DF5Trainer, seqs: List[DF5CachedSeq], use_lora: Bool) -> 
   var c_p3 = 0
   var sum_kept = 0
   for seq in seqs {
+    let tk_ids = (fh.read_at(seq.tk_ids_off, seq.c_len * DF5_TOPK * 4) ?? e => return Err("df5 eval read tk_ids: ${e}")) ?? return Err("df5 eval eof tk_ids")
     var a = 0
     while a + d1 <= seq.c_len {
       let ctx_len = seq.p_len + a
       if ctx_len > tr.max_ctx { break }
       let tap_bytes = ctx_len * DF5_TAPS * h * 2
-      mg.xg_write_at(tr.b_taps_h, 0, seq.taps_f16[0..tap_bytes])
+      let taps = (fh.read_at(seq.taps_off, tap_bytes) ?? e => return Err("df5 eval read taps: ${e}")) ?? return Err("df5 eval eof taps")
+      mg.xg_write_at(tr.b_taps_h, 0, taps)
       mg.xg_begin()
       run_plain(tr.k_f16_f32, [tr.b_taps_h, tr.b_taps_f], ctx_len * DF5_TAPS * h, [u(ctx_len * DF5_TAPS * h)])
       tr.forward_block(ctx_len, seq.ids[ctx_len], use_lora)
@@ -993,7 +1008,7 @@ fn df5_eval_cached(tr: DF5Trainer, seqs: List[DF5CachedSeq], use_lora: Bool) -> 
       var kept = 0
       for s in 0..d1 {
         let off = (a + s) * DF5_TOPK * 4
-        let tgt = Int(seq.tk_ids[off]) | (Int(seq.tk_ids[off + 1]) << 8) | (Int(seq.tk_ids[off + 2]) << 16) | (Int(seq.tk_ids[off + 3]) << 24)
+        let tgt = Int(tk_ids[off]) | (Int(tk_ids[off + 1]) << 8) | (Int(tk_ids[off + 2]) << 16) | (Int(tk_ids[off + 3]) << 24)
         if Int(pred[s]) == tgt {
           kept += 1
         } else {
@@ -1013,7 +1028,7 @@ fn df5_eval_cached(tr: DF5Trainer, seqs: List[DF5CachedSeq], use_lora: Bool) -> 
   let p2g1 = if c_p1 > 0 { Float(c_p2) / Float(c_p1) } else { 0.0 }
   let p3g12 = if c_p2 > 0 { Float(c_p3) / Float(c_p2) } else { 0.0 }
   let e_kept = Float(sum_kept) / nf
-  (p1, p2g1, p3g12, e_kept, n_blk)
+  Ok((p1, p2g1, p3g12, e_kept, n_blk))
 }
 
 // Fold all 36 LoRAs directly into BF16 model.safetensors and copy config.json + untouched tensors!
@@ -1178,10 +1193,10 @@ fn cmd_m5_df2_train_5l(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.wr
 
   let t0 = clock.now()
   let tr = load_df5_trainer(fs, df2_dir, cache_dir, block_size, rank)?
-  let eval_seqs = df5_read_cached_seqs(fs, "${cache_dir}/cache_eval.bin", tr.h)?
-  let train_seqs = df5_read_cached_seqs(fs, "${cache_dir}/cache_train.bin", tr.h)?
+  let (eval_fh, eval_seqs) = df5_index_cached_seqs(fs, "${cache_dir}/cache_eval.bin", tr.h)?
+  let (train_fh, train_seqs) = df5_index_cached_seqs(fs, "${cache_dir}/cache_train.bin", tr.h)?
   let loras = tr.all_loras()
-  io.println("[m5-df2-train-5l] loaded 5L drafter + ${loras.len()} rank-${rank} LoRAs | train=${train_seqs.len()} eval=${eval_seqs.len()} block=${block_size}")
+  io.println("[m5-df2-train-5l] loaded 5L drafter + ${loras.len()} rank-${rank} LoRAs | train=${train_seqs.len()} eval=${eval_seqs.len()} block=${block_size} (streamed)")
 
   // ---- Mandatory Gate 1: 0-step forward parity vs inference parity_ref.bin ----
   let d1 = block_size - 1
@@ -1191,7 +1206,8 @@ fn cmd_m5_df2_train_5l(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.wr
     let ref_v = ref_raw.view[Float32]()
     let es0 = eval_seqs[0]
     let tap_b = es0.p_len * DF5_TAPS * h * 2
-    mg.xg_write_at(tr.b_taps_h, 0, es0.taps_f16[0..tap_b])
+    let es0_taps = (eval_fh.read_at(es0.taps_off, tap_b) ?? e => return Err("gate1 read taps: ${e}")) ?? return Err("gate1 eof taps")
+    mg.xg_write_at(tr.b_taps_h, 0, es0_taps)
     mg.xg_begin()
     run_plain(tr.k_f16_f32, [tr.b_taps_h, tr.b_taps_f], es0.p_len * DF5_TAPS * h, [u(es0.p_len * DF5_TAPS * h)])
     tr.forward_block(es0.p_len, es0.ids[es0.p_len], false)
@@ -1230,9 +1246,12 @@ fn cmd_m5_df2_train_5l(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.wr
     let es0 = eval_seqs[0]
     let ctx_len = es0.p_len
     let tap_b = ctx_len * DF5_TAPS * h * 2
-    mg.xg_write_at(tr.b_taps_h, 0, es0.taps_f16[0..tap_b])
-    mg.xg_write_at(tr.b_tk_ids, 0, es0.tk_ids[0..(d1 * DF5_TOPK * 4)])
-    mg.xg_write_at(tr.b_tk_lps, 0, es0.tk_lps[0..(d1 * DF5_TOPK * 2)])
+    let g2_taps = (eval_fh.read_at(es0.taps_off, tap_b) ?? e => return Err("gate2 read taps: ${e}")) ?? return Err("gate2 eof taps")
+    let g2_ids = (eval_fh.read_at(es0.tk_ids_off, d1 * DF5_TOPK * 4) ?? e => return Err("gate2 read tk_ids: ${e}")) ?? return Err("gate2 eof tk_ids")
+    let g2_lps = (eval_fh.read_at(es0.tk_lps_off, d1 * DF5_TOPK * 2) ?? e => return Err("gate2 read tk_lps: ${e}")) ?? return Err("gate2 eof tk_lps")
+    mg.xg_write_at(tr.b_taps_h, 0, g2_taps)
+    mg.xg_write_at(tr.b_tk_ids, 0, g2_ids)
+    mg.xg_write_at(tr.b_tk_lps, 0, g2_lps)
 
     // Compute analytic gradients at B=0
     mg.xg_begin()
@@ -1296,7 +1315,7 @@ fn cmd_m5_df2_train_5l(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.wr
   }
 
   // ---- Baseline held-out eval ----
-  let (bp1, bp2, bp3, bek, bnb) = df5_eval_cached(tr, eval_seqs, false)
+  let (bp1, bp2, bp3, bek, bnb) = df5_eval_cached(tr, eval_fh, eval_seqs, false)?
   io.println("[m5-df2-train-5l] BASELINE eval (${bnb} blks): p1=${bp1 * 100.0}% p2|1=${bp2 * 100.0}% p3|12=${bp3 * 100.0}% E[kept]=${bek}")
 
   // Build flat list of training block coordinates (seq_idx, a) with stride 8 for diverse coverage
@@ -1347,9 +1366,12 @@ fn cmd_m5_df2_train_5l(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.wr
         let tap_b = ctx_len * DF5_TAPS * h * 2
         let tk_id_off = a * DF5_TOPK * 4
         let tk_lp_off = a * DF5_TOPK * 2
-        mg.xg_write_at(tr.b_taps_h, 0, seq.taps_f16[0..tap_b])
-        mg.xg_write_at(tr.b_tk_ids, 0, seq.tk_ids[tk_id_off..(tk_id_off + d1 * DF5_TOPK * 4)])
-        mg.xg_write_at(tr.b_tk_lps, 0, seq.tk_lps[tk_lp_off..(tk_lp_off + d1 * DF5_TOPK * 2)])
+        let b_taps = (train_fh.read_at(seq.taps_off, tap_b) ?? e => return Err("train read taps: ${e}")) ?? return Err("train eof taps")
+        let b_ids = (train_fh.read_at(seq.tk_ids_off + tk_id_off, d1 * DF5_TOPK * 4) ?? e => return Err("train read tk_ids: ${e}")) ?? return Err("train eof tk_ids")
+        let b_lps = (train_fh.read_at(seq.tk_lps_off + tk_lp_off, d1 * DF5_TOPK * 2) ?? e => return Err("train read tk_lps: ${e}")) ?? return Err("train eof tk_lps")
+        mg.xg_write_at(tr.b_taps_h, 0, b_taps)
+        mg.xg_write_at(tr.b_tk_ids, 0, b_ids)
+        mg.xg_write_at(tr.b_tk_lps, 0, b_lps)
 
         mg.xg_begin()
         run_plain(tr.k_f16_f32, [tr.b_taps_h, tr.b_taps_f], ctx_len * DF5_TAPS * h, [u(ctx_len * DF5_TAPS * h)])
@@ -1399,7 +1421,7 @@ fn cmd_m5_df2_train_5l(os: Os, args: List[Str]) -> () ! Str uses (fs.read, fs.wr
       bi = tend
     }
 
-    let (ep1, ep2, ep3, eek, enb) = df5_eval_cached(tr, eval_seqs, true)
+    let (ep1, ep2, ep3, eek, enb) = df5_eval_cached(tr, eval_fh, eval_seqs, true)?
     io.println("[m5-df2-train-5l] EPOCH ${ep}/${epochs} (${clock.since(tep).millis()}ms) train_loss=${ep_loss / Float(ep_n)} | eval (${enb} blks): p1=${ep1 * 100.0}% p2|1=${ep2 * 100.0}% p3|12=${ep3 * 100.0}% E[kept]=${eek} (delta=${eek - bek})")
     if eek > best_ek {
       best_ek = eek
