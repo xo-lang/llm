@@ -2238,6 +2238,164 @@ kernel void m5_moe_mxfp4_w1_b2(device const uchar *w [[buffer(0)]], device const
   }
 }
 
+// Compact active DTop-p MoE slots (`eids[s] != 0xFFFFFFFFu`) into `active_slots[0..active_n-1]`
+// and write two MTLDispatchThreadgroupsIndirectArguments structs into `ind_buf`:
+//   offset 0  (uint[0..2]): {1, active_n * rgrps_w1, 1}
+//   offset 16 (uint[4..6]): {1, active_n * rgrps_w2, 1}
+// Grid: gx = 32, gy = 1, tg = 32. p: [n_slots, rgrps_w1, rgrps_w2]
+kernel void m5_moe_compact_slots(device const uint *eids [[buffer(0)]],
+                                 device uint *active_slots [[buffer(1)]],
+                                 device uint *ind_buf [[buffer(2)]],
+                                 constant uint *p [[buffer(30)]],
+                                 uint li [[thread_index_in_simdgroup]]) {
+  if (li != 0u) return;
+  uint n_slots = p[0], rgrps_w1 = p[1], rgrps_w2 = p[2];
+  uint cnt = 0u;
+  for (uint s = 0u; s < n_slots; s++) {
+    if (eids[s] != 0xFFFFFFFFu) {
+      active_slots[cnt++] = s;
+    }
+  }
+  ind_buf[0] = (cnt > 0u) ? 1u : 0u;
+  ind_buf[1] = cnt * rgrps_w1;
+  ind_buf[2] = 1u;
+  ind_buf[3] = cnt;
+  ind_buf[4] = (cnt > 0u) ? 1u : 0u;
+  ind_buf[5] = cnt * rgrps_w2;
+  ind_buf[6] = 1u;
+  ind_buf[7] = cnt;
+}
+
+// Indirect-dispatch 2-row/SG MXFP4 MoE w1: launches ONLY active DTop-p slots (zero sentinel TGs!).
+kernel void m5_moe_mxfp4_w1_b2_ind(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
+                                   device const float *z [[buffer(2)]], device const uint *eids [[buffer(3)]],
+                                   device float *out [[buffer(4)]], device const uint *active_slots [[buffer(5)]],
+                                   constant uint *p [[buffer(30)]],
+                                   uint2 gt [[thread_position_in_grid]],
+                                   uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint li [[thread_index_in_simdgroup]]) {
+  uint L = p[0], Eh = p[1], topk = p[2];
+  float clamp_scale = as_type<float>(p[3]);
+  uint rgrps = (Eh + 7u) >> 3;
+  uint slot = active_slots[gt.y / rgrps];
+  uint row0 = (gt.y % rgrps) * 8u + sg * 2u;
+  if (row0 >= Eh) return;
+  uint eid = eids[slot];
+  if (eid == 0xFFFFFFFFu) return;
+  uint row1 = min(row0 + 1u, Eh - 1u);
+  bool has1 = (row0 + 1u) < Eh;
+  uint tok = slot / topk;
+  uint ngrp = L >> 5;
+  ulong rbytes = ulong(L >> 1);
+  const device uint4 *wr0 = (const device uint4 *)(w + (ulong(eid) * Eh + row0) * rbytes);
+  const device uint4 *wr1 = (const device uint4 *)(w + (ulong(eid) * Eh + row1) * rbytes);
+  const device uchar *sr0 = s + (ulong(eid) * Eh + row0) * ngrp;
+  const device uchar *sr1 = s + (ulong(eid) * Eh + row1) * ngrp;
+  const device float4 *z4 = (const device float4 *)(z + ulong(tok) * L);
+  float acc0 = 0.0f, acc1 = 0.0f;
+  for (uint g = li; g < ngrp; g += 32u) {
+    uint4 qw0 = wr0[g], qw1 = wr1[g];
+    float sc0 = m5_e8m0(sr0[g]), sc1 = m5_e8m0(sr1[g]);
+    uint z_idx = g << 3;
+    float4 zv0 = z4[z_idx],      zv1 = z4[z_idx + 1u];
+    float4 zv2 = z4[z_idx + 2u], zv3 = z4[z_idx + 3u];
+    float4 zv4 = z4[z_idx + 4u], zv5 = z4[z_idx + 5u];
+    float4 zv6 = z4[z_idx + 6u], zv7 = z4[z_idx + 7u];
+    #define M5_FP4_DOT8I(QW, ACC, SC) { \
+      uint w0 = QW.x, w1 = QW.y, w2 = QW.z, w3 = QW.w; \
+      float d = M5_FP4_LUT[w0 & 15u] * zv0.x + M5_FP4_LUT[(w0 >> 4) & 15u] * zv0.y \
+              + M5_FP4_LUT[(w0 >> 8) & 15u] * zv0.z + M5_FP4_LUT[(w0 >> 12) & 15u] * zv0.w \
+              + M5_FP4_LUT[(w0 >> 16) & 15u] * zv1.x + M5_FP4_LUT[(w0 >> 20) & 15u] * zv1.y \
+              + M5_FP4_LUT[(w0 >> 24) & 15u] * zv1.z + M5_FP4_LUT[w0 >> 28] * zv1.w \
+              + M5_FP4_LUT[w1 & 15u] * zv2.x + M5_FP4_LUT[(w1 >> 4) & 15u] * zv2.y \
+              + M5_FP4_LUT[(w1 >> 8) & 15u] * zv2.z + M5_FP4_LUT[(w1 >> 12) & 15u] * zv2.w \
+              + M5_FP4_LUT[(w1 >> 16) & 15u] * zv3.x + M5_FP4_LUT[(w1 >> 20) & 15u] * zv3.y \
+              + M5_FP4_LUT[(w1 >> 24) & 15u] * zv3.z + M5_FP4_LUT[w1 >> 28] * zv3.w \
+              + M5_FP4_LUT[w2 & 15u] * zv4.x + M5_FP4_LUT[(w2 >> 4) & 15u] * zv4.y \
+              + M5_FP4_LUT[(w2 >> 8) & 15u] * zv4.z + M5_FP4_LUT[(w2 >> 12) & 15u] * zv4.w \
+              + M5_FP4_LUT[(w2 >> 16) & 15u] * zv5.x + M5_FP4_LUT[(w2 >> 20) & 15u] * zv5.y \
+              + M5_FP4_LUT[(w2 >> 24) & 15u] * zv5.z + M5_FP4_LUT[w2 >> 28] * zv5.w \
+              + M5_FP4_LUT[w3 & 15u] * zv6.x + M5_FP4_LUT[(w3 >> 4) & 15u] * zv6.y \
+              + M5_FP4_LUT[(w3 >> 8) & 15u] * zv6.z + M5_FP4_LUT[(w3 >> 12) & 15u] * zv6.w \
+              + M5_FP4_LUT[(w3 >> 16) & 15u] * zv7.x + M5_FP4_LUT[(w3 >> 20) & 15u] * zv7.y \
+              + M5_FP4_LUT[(w3 >> 24) & 15u] * zv7.z + M5_FP4_LUT[w3 >> 28] * zv7.w; \
+      ACC += d * SC; \
+    }
+    M5_FP4_DOT8I(qw0, acc0, sc0);
+    M5_FP4_DOT8I(qw1, acc1, sc1);
+    #undef M5_FP4_DOT8I
+  }
+  acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
+  if (li == 0u) {
+    out[ulong(slot) * Eh + row0] = m5_clamped_relu2_val(acc0, clamp_scale);
+    if (has1) out[ulong(slot) * Eh + row1] = m5_clamped_relu2_val(acc1, clamp_scale);
+  }
+}
+
+// Indirect-dispatch 2-row/SG MXFP4 MoE w2_part: launches ONLY active DTop-p slots (zero sentinel TGs!).
+kernel void m5_moe_mxfp4_w2_part_b2_ind(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
+                                        device const float *h [[buffer(2)]], device const uint *eids [[buffer(3)]],
+                                        device float *out_part [[buffer(4)]], device const uint *active_slots [[buffer(5)]],
+                                        constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                                        uint sg [[simdgroup_index_in_threadgroup]],
+                                        uint li [[thread_index_in_simdgroup]]) {
+  uint Eh = p[0], L = p[1], topk = p[2];
+  (void)topk;
+  uint rgrps = (L + 7u) >> 3;
+  uint slot = active_slots[gt.y / rgrps];
+  uint row0 = (gt.y % rgrps) * 8u + sg * 2u;
+  if (row0 >= L) return;
+  uint eid = eids[slot];
+  if (eid == 0xFFFFFFFFu) return;
+  uint row1 = min(row0 + 1u, L - 1u);
+  bool has1 = (row0 + 1u) < L;
+  uint ngrp = Eh >> 5;
+  ulong rbytes = ulong(Eh >> 1);
+  const device uint4 *wr0 = (const device uint4 *)(w + (ulong(eid) * L + row0) * rbytes);
+  const device uint4 *wr1 = (const device uint4 *)(w + (ulong(eid) * L + row1) * rbytes);
+  const device uchar *sr0 = s + (ulong(eid) * L + row0) * ngrp;
+  const device uchar *sr1 = s + (ulong(eid) * L + row1) * ngrp;
+  const device float4 *h4 = (const device float4 *)(h + ulong(slot) * Eh);
+  float acc0 = 0.0f, acc1 = 0.0f;
+  for (uint g = li; g < ngrp; g += 32u) {
+    uint4 qw0 = wr0[g], qw1 = wr1[g];
+    float sc0 = m5_e8m0(sr0[g]), sc1 = m5_e8m0(sr1[g]);
+    uint h_idx = g << 3;
+    float4 hv0 = h4[h_idx],      hv1 = h4[h_idx + 1u];
+    float4 hv2 = h4[h_idx + 2u], hv3 = h4[h_idx + 3u];
+    float4 hv4 = h4[h_idx + 4u], hv5 = h4[h_idx + 5u];
+    float4 hv6 = h4[h_idx + 6u], hv7 = h4[h_idx + 7u];
+    #define M5_FP4_HDOT8I(QW, ACC, SC) { \
+      uint w0 = QW.x, w1 = QW.y, w2 = QW.z, w3 = QW.w; \
+      float d = M5_FP4_LUT[w0 & 15u] * hv0.x + M5_FP4_LUT[(w0 >> 4) & 15u] * hv0.y \
+              + M5_FP4_LUT[(w0 >> 8) & 15u] * hv0.z + M5_FP4_LUT[(w0 >> 12) & 15u] * hv0.w \
+              + M5_FP4_LUT[(w0 >> 16) & 15u] * hv1.x + M5_FP4_LUT[(w0 >> 20) & 15u] * hv1.y \
+              + M5_FP4_LUT[(w0 >> 24) & 15u] * hv1.z + M5_FP4_LUT[w0 >> 28] * hv1.w \
+              + M5_FP4_LUT[w1 & 15u] * hv2.x + M5_FP4_LUT[(w1 >> 4) & 15u] * hv2.y \
+              + M5_FP4_LUT[(w1 >> 8) & 15u] * hv2.z + M5_FP4_LUT[(w1 >> 12) & 15u] * hv2.w \
+              + M5_FP4_LUT[(w1 >> 16) & 15u] * hv3.x + M5_FP4_LUT[(w1 >> 20) & 15u] * hv3.y \
+              + M5_FP4_LUT[(w1 >> 24) & 15u] * hv3.z + M5_FP4_LUT[w1 >> 28] * hv3.w \
+              + M5_FP4_LUT[w2 & 15u] * hv4.x + M5_FP4_LUT[(w2 >> 4) & 15u] * hv4.y \
+              + M5_FP4_LUT[(w2 >> 8) & 15u] * hv4.z + M5_FP4_LUT[(w2 >> 12) & 15u] * hv4.w \
+              + M5_FP4_LUT[(w2 >> 16) & 15u] * hv5.x + M5_FP4_LUT[(w2 >> 20) & 15u] * hv5.y \
+              + M5_FP4_LUT[(w2 >> 24) & 15u] * hv5.z + M5_FP4_LUT[w2 >> 28] * hv5.w \
+              + M5_FP4_LUT[w3 & 15u] * hv6.x + M5_FP4_LUT[(w3 >> 4) & 15u] * hv6.y \
+              + M5_FP4_LUT[(w3 >> 8) & 15u] * hv6.z + M5_FP4_LUT[(w3 >> 12) & 15u] * hv6.w \
+              + M5_FP4_LUT[(w3 >> 16) & 15u] * hv7.x + M5_FP4_LUT[(w3 >> 20) & 15u] * hv7.y \
+              + M5_FP4_LUT[(w3 >> 24) & 15u] * hv7.z + M5_FP4_LUT[w3 >> 28] * hv7.w; \
+      ACC += d * SC; \
+    }
+    M5_FP4_HDOT8I(qw0, acc0, sc0);
+    M5_FP4_HDOT8I(qw1, acc1, sc1);
+    #undef M5_FP4_HDOT8I
+  }
+  acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
+  if (li == 0u) {
+    out_part[ulong(slot) * L + row0] = acc0;
+    if (has1) out_part[ulong(slot) * L + row1] = acc1;
+  }
+}
+
 // 2-row/simdgroup (8 rows/TG) OCP MXFP4 MoE w2 per-expert partial:
 // Reuses hv0..hv7 activation vector loads in registers across 2 output rows!
 // Grid: gx = 128, gy = (T * topk) * ((L + 7) / 8), tg = 128. p: Eh, L, topk

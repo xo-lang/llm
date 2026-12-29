@@ -204,6 +204,9 @@ struct M5 {
   k_moe_w2: Int
   k_moe_w2_part: Int
   k_moe_w2_part_b2: Int = 0
+  k_moe_compact: Int = 0
+  k_moe_w1_b2_ind: Int = 0
+  k_moe_w2_part_b2_ind: Int = 0
   k_moe_w2_sum: Int
   k_moe_w2_sum_rms: Int = 0
   moe_2row: Bool = true
@@ -748,6 +751,9 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int, idx_topk_override: Int = -1, skip_q8:
     k_moe_w2: mk_kernel(src_m5, "m5_moe_mxfp4_w2_red")?,
     k_moe_w2_part: mk_kernel(src_m5, "m5_moe_mxfp4_w2_part")?,
     k_moe_w2_part_b2: mk_kernel(src_m5, "m5_moe_mxfp4_w2_part_b2")?,
+    k_moe_compact: mk_kernel(src_m5, "m5_moe_compact_slots")?,
+    k_moe_w1_b2_ind: mk_kernel(src_m5, "m5_moe_mxfp4_w1_b2_ind")?,
+    k_moe_w2_part_b2_ind: mk_kernel(src_m5, "m5_moe_mxfp4_w2_part_b2_ind")?,
     k_moe_w2_sum: mk_kernel(src_m5, "m5_moe_w2_sum")?,
     k_moe_w2_sum_rms: mk_kernel(src_m5, "m5_moe_w2_sum_rms")?,
     k_moe_sort: mk_kernel(src_m5, "m5_moe_sort_bin")?,
@@ -1201,16 +1207,25 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> List[(Int, I
       if do_il {
         // Interleaved routed MoE + shared expert (100% disjoint buffers at every stage!)
         let _rk = kadd(m.k_router, [m.b_rlog, ly.router_bias, m.b_eids, m.b_ew], 32, n, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale), u(m.min_k), fbits(m.router_top_p)])
-        m.lin8_crelu2(ly.sh_w1, m.b_x, m.b_shh, n, m.moe_inter, d, cs)
-        if m.moe_2row && m.k_moe_w1_b2 != 0 && m.k_moe_w2_part_b2 != 0 {
-          let _mw1 = kadd(m.k_moe_w1_b2, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 7) / 8), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
-        } else {
-          let _mw1 = kadd(m.k_moe_w1, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 3) / 4), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+        let use_ind_moe = m.router_top_p > 0.0 && m.router_top_p < 1.0 && m.moe_2row && m.k_moe_compact != 0 && m.k_moe_w1_b2_ind != 0 && m.k_moe_w2_part_b2_ind != 0 && m.b_g_stok != 0 && m.b_g_ind != 0
+        if use_ind_moe {
+          let _mc = kadd(m.k_moe_compact, [m.b_eids, m.b_g_stok, m.b_g_ind], 32, 1, 32, [u(n * m.top_k), u((m.moe_inter + 7) / 8), u((m.moe_latent + 7) / 8)])
         }
-        if m.moe_2row && m.k_moe_w1_b2 != 0 && m.k_moe_w2_part_b2 != 0 {
-          let _mw2p = kadd(m.k_moe_w2_part_b2, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 7) / 8), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+        m.lin8_crelu2(ly.sh_w1, m.b_x, m.b_shh, n, m.moe_inter, d, cs)
+        if use_ind_moe {
+          let _mw1 = mg.xg_add_indirect(m.k_moe_w1_b2_ind, view_of([ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh, m.b_g_stok]), m.b_g_ind, 0, 128, view_of([u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs]))
+          let _mw2p = mg.xg_add_indirect(m.k_moe_w2_part_b2_ind, view_of([ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part, m.b_g_stok]), m.b_g_ind, 16, 128, view_of([u(m.moe_inter), u(m.moe_latent), u(m.top_k)]))
         } else {
-          let _mw2p = kadd(m.k_moe_w2_part, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+          if m.moe_2row && m.k_moe_w1_b2 != 0 && m.k_moe_w2_part_b2 != 0 {
+            let _mw1 = kadd(m.k_moe_w1_b2, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 7) / 8), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+          } else {
+            let _mw1 = kadd(m.k_moe_w1, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 3) / 4), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+          }
+          if m.moe_2row && m.k_moe_w1_b2 != 0 && m.k_moe_w2_part_b2 != 0 {
+            let _mw2p = kadd(m.k_moe_w2_part_b2, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 7) / 8), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+          } else {
+            let _mw2p = kadd(m.k_moe_w2_part, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+          }
         }
         m.lin8(ly.sh_w2, m.b_shh, m.b_sho, n, d, m.moe_inter)
         if m.k_moe_w2_sum_rms != 0 {

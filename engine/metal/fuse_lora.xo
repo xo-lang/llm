@@ -698,6 +698,52 @@ pub fn fuse_lora_dir(
             })
             if bits == 4 { stats.fused_q4 += 1 } else if bits == 5 { stats.fused_q5 += 1 } else { stats.fused_q8 += 1 }
           }
+          (Some(ts), None) => {
+            // MXFP4 (gs=32, E8M0) or NVFP4 (gs=16, E4M3FN + optional weight_scale_2) (#2620)
+            if ts.shape.len() != 2 || ts.shape[0] != d_out {
+              prod_err = "fuse-lora: FP4 scales shape mismatch for ${pref}: ${ts.shape}"; break
+            }
+            let n_groups = ts.shape[1]
+            let gs = d_in / n_groups
+            if n_groups * gs != d_in || (gs != 32 && gs != 16) {
+              prod_err = "fuse-lora: unsupported FP4 group_size ${gs} for ${pref}"; break
+            }
+            let s_raw = sf.region(ts).bytes(0, ts.size)
+            let ba = mg.xg_buffer(a_bytes)
+            let blb = mg.xg_buffer(b_bytes)
+            let bw = mg.xg_buffer(w_raw)
+            let bs = mg.xg_buffer(s_raw)
+            if ba == 0 || blb == 0 || bw == 0 || bs == 0 {
+              fl_free_handles([ba, blb, bw, bs])
+              prod_err = "fuse-lora: GPU buffer alloc failed for ${pref}: ${mg.xg_last_error()}"
+              break
+            }
+            pending.push(FusePending{w_name: t.name, s_name: ts.name, bi_name: "", bw: bw, bs: bs, bbi: 0, ba: ba, blb: blb, beids: 0})
+            if gs == 32 {
+              dispatches.push(FuseDispatch{
+                kind: 3, bw: bw, bs: bs, bbi: 0, ba: ba, blb: blb, beids: 0,
+                n_groups_total: d_out * n_groups,
+                p: [u(d_out), u(d_in), u(rank), fbits(scale)],
+              })
+            } else {
+              var gscale = 1.0
+              match sf.get("${pref}.weight_scale_2") {
+                Some(tgs) => {
+                  if tgs.size >= 4 {
+                    let gsb = sf.region(tgs).bytes(0, 4)
+                    gscale = Float(gsb.view[Float32]()[0])
+                  }
+                }
+                None => {}
+              }
+              dispatches.push(FuseDispatch{
+                kind: 4, bw: bw, bs: bs, bbi: 0, ba: ba, blb: blb, beids: 0,
+                n_groups_total: d_out * n_groups,
+                p: [u(d_out), u(d_in), u(rank), fbits(scale), fbits(gscale)],
+              })
+            }
+            stats.fused_q4 += 1
+          }
           _ => {
             if t.shape[1] != d_in {
               prod_err = "fuse-lora: dense weight shape mismatch for ${t.name}: ${t.shape} vs [${d_out}, ${d_in}]"; break
@@ -734,12 +780,18 @@ pub fn fuse_lora_dir(
       // Single batched GPU command buffer for ALL fused tensors in this shard!
       var replaced: Map[Str, Bytes] = {}
       if dispatches.len() > 0 {
+        let k_mxfp4 = mg.xg_kernel(K_FUSE_LORA, "fuse_mxfp4")
+        let k_nvfp4 = mg.xg_kernel(K_FUSE_LORA, "fuse_nvfp4")
         mg.xg_begin()
         for d in dispatches {
           if d.kind == 0 {
             run_simd1d(k_q, [d.bw, d.bs, d.bbi, d.ba, d.blb], d.n_groups_total, d.p)
           } else if d.kind == 1 {
             run_simd1d(k_q3d, [d.bw, d.bs, d.bbi, d.ba, d.blb, d.beids], d.n_groups_total, d.p)
+          } else if d.kind == 3 {
+            let _r = mg.xg_add(k_mxfp4, view_of([d.bw, d.bs, d.ba, d.blb]), d.n_groups_total * 32, 1, 32, view_of(d.p))
+          } else if d.kind == 4 {
+            let _r = mg.xg_add(k_nvfp4, view_of([d.bw, d.bs, d.ba, d.blb]), d.n_groups_total * 32, 1, 32, view_of(d.p))
           } else {
             let tg = 256
             let gx = ((d.n_groups_total + tg - 1) / tg) * tg
@@ -747,10 +799,14 @@ pub fn fuse_lora_dir(
           }
         }
         if mg.xg_commit() < 0 {
+          if k_mxfp4 != 0 { mg.xg_free(k_mxfp4) }
+          if k_nvfp4 != 0 { mg.xg_free(k_nvfp4) }
           prod_err = "fuse-lora GPU commit failed on shard ${sname}: ${mg.xg_last_error()}"
           fl_free_pending(pending)
           break
         }
+        if k_mxfp4 != 0 { mg.xg_free(k_mxfp4) }
+        if k_nvfp4 != 0 { mg.xg_free(k_nvfp4) }
         for p in pending {
           replaced.put(p.w_name, mg.xg_read(p.bw))
           if p.bs != 0 { replaced.put(p.s_name, mg.xg_read(p.bs)) }
