@@ -616,6 +616,7 @@ int64_t xg_mmap_buffer(uint64_t addr, int64_t n) {
                                         deallocator:nil];
     if (!b) { fail(@"xg_mmap_buffer: Metal refused mmap region"); return 0; }
     int64_t h = keep(b);
+    prefault((void *)(uintptr_t)addr, (size_t)aligned_len);
     [lock lock];
     if (!inplace) inplace = [NSMutableSet set];
     [inplace addObject:b];
@@ -1441,7 +1442,7 @@ int64_t xg_commit_async(void) {
       if (@available(macOS 26.0, *)) {
         [enc4 endEncoding];
         [cb4[slot4_cur] endCommandBuffer];
-        if (res4_dirty) { [res4 commit]; res4_dirty = 0; }
+        if (res4_dirty) { [res4 requestResidency]; [res4 commit]; res4_dirty = 0; }
         id<MTL4CommandBuffer> cbs[1] = { cb4[slot4_cur] };
         [queue4 commit:cbs count:1];
         uint64_t v = ++ev4_val;
@@ -1559,7 +1560,7 @@ int64_t xg_commit(void) {
         mach_timebase_info(&tb);
         last_encode_us = (int64_t)((mach_absolute_time() - batch_t0) * tb.numer / tb.denom / 1000);
         uint64_t c0 = mach_absolute_time();
-        if (res4_dirty) { [res4 commit]; res4_dirty = 0; }
+        if (res4_dirty) { [res4 requestResidency]; [res4 commit]; res4_dirty = 0; }
         id<MTL4CommandBuffer> cbs[1] = { cb4[slot4_cur] };
         [queue4 commit:cbs count:1];
         uint64_t v = ++ev4_val;
