@@ -124,14 +124,34 @@ pub fn load_tokenizer(fs: Fs, dir: Str) -> Tokenizer ! Str uses fs.read {
     return load_sp(model, vocab, tokens, specials)
   }
   var ranks: Map[Str, Int] = {}
+  var pairs: Map[Int, Int] = {}
   match model.get("merges") {
     Some(json.Value.List(items)) => {
       for (i, it) in items.indexed() {
         match it {
-          json.Value.Str(s) => ranks.put(s, i)
+          json.Value.Str(s) => {
+            ranks.put(s, i)
+            match s.find(" ") {
+              Some(sp_i) => {
+                let a = s[0..sp_i]
+                let b = s[(sp_i + 1)..s.len()]
+                match (vocab.get(a), vocab.get(b), vocab.get(a + b)) {
+                  (Some(ia), Some(ib), Some(im)) => pairs.put(ia * SHIFT + ib, i * SHIFT + im)
+                  _ => {}
+                }
+              }
+              None => {}
+            }
+          }
           json.Value.List(pair) => {
             match (pair.get(0), pair.get(1)) {
-              (Some(json.Value.Str(a)), Some(json.Value.Str(b))) => ranks.put("${a} ${b}", i)
+              (Some(json.Value.Str(a)), Some(json.Value.Str(b))) => {
+                ranks.put("${a} ${b}", i)
+                match (vocab.get(a), vocab.get(b), vocab.get(a + b)) {
+                  (Some(ia), Some(ib), Some(im)) => pairs.put(ia * SHIFT + ib, i * SHIFT + im)
+                  _ => {}
+                }
+              }
               _ => return Err("tokenizer.json: merge ${i}")
             }
           }
@@ -143,16 +163,19 @@ pub fn load_tokenizer(fs: Fs, dir: Str) -> Tokenizer ! Str uses fs.read {
   }
   let byte_rune = byte_table()
   var byte_strs: List[Str] = List.with_capacity(256)
+  var byte_ids: List[Int] = List.with_capacity(256)
   var rune_byte: Map[Int, Int] = {}
   for (b, r) in byte_rune.indexed() {
-    byte_strs.push("${r}")
+    let s = "${r}"
+    byte_strs.push(s)
+    byte_ids.push(vocab.get(s) ?? -1)
     rune_byte.put(Int(r), b)
   }
   let ignore = match model.get("ignore_merges") {
     Some(json.Value.Bool(b)) => b
     _ => false
   }
-  Ok(Tokenizer{vocab: vocab, tokens: tokens, ranks: ranks, specials: specials, byte_rune: byte_rune, byte_strs: byte_strs, rune_byte: rune_byte, split: split_kind(t), ignore_merges: ignore}.with_piece_arena())
+  Ok(Tokenizer{vocab: vocab, tokens: tokens, ranks: ranks, specials: specials, byte_rune: byte_rune, byte_strs: byte_strs, rune_byte: rune_byte, split: split_kind(t), ignore_merges: ignore, pairs: pairs, byte_ids: byte_ids}.with_piece_arena())
 }
 
 // The word pattern a tokenizer.json's pre_tokenizer asks for: 1 for
@@ -1189,6 +1212,30 @@ fn words(text: Str) -> List[Str] {
 }
 
 fn (t: Tokenizer) bpe(word: Str) -> List[Int] {
+  let wb = word.bytes()
+  if !t.pairs.is_empty() && t.byte_ids.len() == 256 {
+    if t.ignore_merges {
+      var sb = StrBuilder.new()
+      let has_strs = t.byte_strs.len() == 256
+      for b in wb {
+        if has_strs { sb.write(t.byte_strs[Int(b)]) } else { sb.write("${t.byte_rune[Int(b)]}") }
+      }
+      match t.vocab.get(sb.freeze()) {
+        Some(id) => return [id]
+        None => {}
+      }
+    }
+    var ids: List[Int] = List.with_capacity(wb.len())
+    var all_ok = true
+    for b in wb {
+      let id = t.byte_ids[Int(b)]
+      if id < 0 { all_ok = false; break }
+      ids.push(id)
+    }
+    if all_ok {
+      return t.merge_ids(ids)
+    }
+  }
   var syms: List[Str] = []
   let has_strs = t.byte_strs.len() == 256
   for b in word.bytes() {
