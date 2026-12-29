@@ -82,6 +82,7 @@ static int slot4_cur;
 static int arg4_cur;
 static int res4_dirty;
 static uint64_t res4_bytes;
+static uint64_t sys_wired_at_init;
 static int mtl4_spin;
 static uint64_t flying4_ev[64];
 static int flying4_head, flying4_tail;
@@ -116,19 +117,12 @@ static int mtl4_check_wired_headroom(void) {
   if (!mtl4_on || !dev || res4_bytes < (8ULL << 30)) return 1;
   uint64_t max_ws = (uint64_t)dev.recommendedMaxWorkingSetSize;
   if (max_ws == 0) return 1;
-  vm_size_t page_sz = 16384;
-  host_page_size(mach_host_self(), &page_sz);
-  vm_statistics64_data_t vm;
-  mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
-  uint64_t sys_wired = 0;
-  if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) == KERN_SUCCESS) {
-    sys_wired = (uint64_t)vm.wire_count * (uint64_t)page_sz;
-  }
+  uint64_t other_wired = sys_wired_at_init;
   uint64_t margin = 2ULL << 30;
-  if (res4_bytes + sys_wired + margin > max_ws) {
-    fprintf(stderr, "xometal: Metal 4 residency (%.1f GB) + system wired (%.1f GB) exceeds GPU working set (%.1f GB); falling back to Metal 3 chunked encoding\n",
+  if (res4_bytes + other_wired + margin > max_ws) {
+    fprintf(stderr, "xometal: Metal 4 residency (%.1f GB) + other wired (%.1f GB) exceeds GPU working set (%.1f GB); falling back to Metal 3 chunked encoding\n",
             (double)res4_bytes / (double)(1ULL << 30),
-            (double)sys_wired / (double)(1ULL << 30),
+            (double)other_wired / (double)(1ULL << 30),
             (double)max_ws / (double)(1ULL << 30));
     mtl4_on = 0;
     return 0;
@@ -177,6 +171,15 @@ static int ready(void) {
           [queue4 addResidencySet:res4];
           param_ptr4 = (char *)param_ring4.contents;
           param_gpu4 = param_ring4.gpuAddress;
+          {
+            vm_size_t page_sz = 16384;
+            host_page_size(mach_host_self(), &page_sz);
+            vm_statistics64_data_t vm;
+            mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+            if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) == KERN_SUCCESS) {
+              sys_wired_at_init = (uint64_t)vm.wire_count * (uint64_t)page_sz;
+            }
+          }
           mtl4_on = 1;
           const char *sp = getenv("XO_METAL_SPIN");
           mtl4_spin = (sp && sp[0] == '1') ? 1 : 0;
@@ -596,6 +599,29 @@ int64_t xg_buffer_in_place_align(const unsigned char *data, int64_t n, int64_t a
 
 int64_t xg_buffer_in_place(const unsigned char *data, int64_t n) {
   return xg_buffer_in_place_align(data, n, 4);
+}
+
+int64_t xg_mmap_buffer(uint64_t addr, int64_t n) {
+  @autoreleasepool {
+    if (!ready() || addr == 0 || n <= 0) { fail(@"xg_mmap_buffer: invalid region"); return 0; }
+    uintptr_t page = (uintptr_t)getpagesize();
+    if ((uintptr_t)addr % page != 0) {
+      fail(@"xg_mmap_buffer: base address is not page-aligned");
+      return 0;
+    }
+    NSUInteger aligned_len = ((NSUInteger)n + page - 1) / page * page;
+    id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:(void *)(uintptr_t)addr
+                                             length:aligned_len
+                                            options:MTLResourceStorageModeShared
+                                        deallocator:nil];
+    if (!b) { fail(@"xg_mmap_buffer: Metal refused mmap region"); return 0; }
+    int64_t h = keep(b);
+    [lock lock];
+    if (!inplace) inplace = [NSMutableSet set];
+    [inplace addObject:b];
+    [lock unlock];
+    return h;
+  }
 }
 
 static id<MTLResidencySet> res_set API_AVAILABLE(macos(15.0));

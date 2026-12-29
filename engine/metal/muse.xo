@@ -15,7 +15,8 @@
 
 use c "xometal.h" link "libxometal.dylib" as mg
 use std/json
-use std/safetensors
+use std/mmap
+use github.com/xo-lang/x/safetensors
 
 const K_MUSE: Str = embed("kernels/muse.metal")
 const MUSE_RING_PAD: Int = 64
@@ -142,6 +143,7 @@ struct Muse {
   tmpl_v_short: Int = 0
   tmpl_v_split: Int = 0
   // Telemetry
+  mmaps: List[mmap.MappedRegion] = []
   weight_bytes: Int
   gpu_us: Int
   runs: Int
@@ -167,6 +169,8 @@ struct MuseLoader {
   files: List[safetensors.File]
   paths: List[Str]
   starts: List[Int]
+  mmaps: List[mmap.MappedRegion] = []
+  mbufs: List[Int] = []
   bytes: Int
 }
 
@@ -187,11 +191,18 @@ fn (var l: MuseLoader) buf(name: Str, dtype: Str) -> Int ! Str {
         if t.dtype != dtype {
           return Err("${name}: got ${t.dtype}, want ${dtype}")
         }
+        let file_off = l.starts[fi] + t.offset
+        if fi < l.mbufs.len() && l.mbufs[fi] != 0 && file_off % 16 == 0 {
+          let h = mg.xg_alias()
+          mg.xg_point_at(h, l.mbufs[fi], file_off)
+          l.bytes += t.size
+          return Ok(h)
+        }
         let h = mg.xg_alloc(t.size)
         if h == 0 {
           return Err("${name}: ${mg.xg_last_error()}")
         }
-        mg.xg_fread_add(h, 0, l.paths[fi], l.starts[fi] + t.offset, t.size)
+        mg.xg_fread_add(h, 0, l.paths[fi], file_off, t.size)
         l.bytes += t.size
         return Ok(h)
       }
@@ -318,13 +329,33 @@ fn load_muse(fs: Fs, dir: Str, max_pos: Int, skip_q8: Set[Str] = #{}) -> Muse ! 
 
   var files: List[safetensors.File] = []
   var starts: List[Int] = []
+  var mmaps: List[mmap.MappedRegion] = []
+  var mbufs: List[Int] = []
   for p in st_paths {
     let (sf, data_start) = muse_open_st(fs, p)?
+    var mb = 0
+    if data_start % 16 == 0 {
+      match mmap.open_region(fs, p) {
+        Ok(reg) => {
+          reg.advise_willneed(fs).ignore_err("prefetch hint")
+          let h = mg.xg_mmap_buffer(reg.raw_ptr(), reg.len())
+          if h != 0 {
+            mb = h
+            mmaps.push(reg)
+          } else {
+            var r2 = reg
+            r2.close()
+          }
+        }
+        Err(_) => {}
+      }
+    }
     files.push(sf)
     starts.push(data_start)
+    mbufs.push(mb)
   }
 
-  var loader = MuseLoader{files: files, paths: st_paths, starts: starts, bytes: 0}
+  var loader = MuseLoader{files: files, paths: st_paths, starts: starts, mmaps: mmaps, mbufs: mbufs, bytes: 0}
   let pfx = if loader.has("language_model.model.norm.weight") { "language_model." } else { "" }
 
   let embed = loader.q8("${pfx}model.embed_tokens")?
@@ -462,6 +493,7 @@ fn load_muse(fs: Fs, dir: Str, max_pos: Int, skip_q8: Set[Str] = #{}) -> Muse ! 
     b_tree_mask: muse_alloc_b(16 * 4)?,
     b_win_nodes: muse_alloc_b(16 * 4)?,
     dflash2: [],
+    mmaps: loader.mmaps,
     weight_bytes: loader.bytes,
     gpu_us: 0,
     runs: 0,

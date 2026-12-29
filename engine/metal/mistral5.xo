@@ -6,7 +6,8 @@
 
 use c "xometal.h" link "libxometal.dylib" as mg
 use std/json
-use std/safetensors
+use std/mmap
+use github.com/xo-lang/x/safetensors
 
 const K_M5: Str = embed("kernels/mistral5.metal")
 const K_M5_NAX: Str = embed("kernels/m5_nax.metal")
@@ -291,6 +292,7 @@ struct M5 {
   vsnap_ready: Bool
   layer_start: Int = 0
   layer_end: Int = -1
+  mmaps: List[mmap.MappedRegion] = []
   gpu_us: Int
   runs: Int
 }
@@ -323,6 +325,8 @@ struct M5Loader {
   files: List[safetensors.File]
   paths: List[Str]
   starts: List[Int]
+  mmaps: List[mmap.MappedRegion]
+  mbufs: List[Int]
   keep: List[Bytes]
   bytes: Int
 }
@@ -337,18 +341,25 @@ fn (l: M5Loader) has(name: Str) -> Bool {
   false
 }
 
-fn (var l: M5Loader) buf(name: Str, dtype: Str) -> Int ! Str {
+fn (var l: M5Loader) buf(name: Str, dtype: Str, read_only: Bool = false) -> Int ! Str {
   for (fi, f) in l.files.indexed() {
     match f.get(name) {
       Some(t) => {
         if t.dtype != dtype {
           return Err("${name}: got ${t.dtype}, want ${dtype}")
         }
+        let file_off = l.starts[fi] + t.offset
+        if read_only && fi < l.mbufs.len() && l.mbufs[fi] != 0 && file_off % 16 == 0 {
+          let h = mg.xg_alias()
+          mg.xg_point_at(h, l.mbufs[fi], file_off)
+          l.bytes += t.size
+          return Ok(h)
+        }
         let h = mg.xg_alloc(t.size)
         if h == 0 {
           return Err("${name}: ${mg.xg_last_error()}")
         }
-        mg.xg_fread_add(h, 0, l.paths[fi], l.starts[fi] + t.offset, t.size)
+        mg.xg_fread_add(h, 0, l.paths[fi], file_off, t.size)
         l.bytes += t.size
         return Ok(h)
       }
@@ -358,16 +369,16 @@ fn (var l: M5Loader) buf(name: Str, dtype: Str) -> Int ! Str {
   Err("missing tensor ${name}")
 }
 
-fn (var l: M5Loader) q8(name: Str) -> M5Q8 ! Str {
-  let w = l.buf("${name}.weight", "U32")?
-  let s = l.buf("${name}.scales", "F16")?
-  let b = l.buf("${name}.biases", "F16")?
+fn (var l: M5Loader) q8(name: Str, read_only: Bool = false) -> M5Q8 ! Str {
+  let w = l.buf("${name}.weight", "U32", read_only)?
+  let s = l.buf("${name}.scales", "F16", read_only)?
+  let b = l.buf("${name}.biases", "F16", read_only)?
   Ok(M5Q8{w: w, s: s, b: b})
 }
 
 fn (var l: M5Loader) mx4(name: Str) -> M5MX4 ! Str {
-  let w = l.buf("${name}.weight", "U32")?
-  let s = l.buf("${name}.scales", "U8")?
+  let w = l.buf("${name}.weight", "U32", true)?
+  let s = l.buf("${name}.scales", "U8", true)?
   Ok(M5MX4{w: w, s: s})
 }
 
@@ -470,6 +481,8 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int, idx_topk_override: Int = -1, skip_q8:
   var files: List[safetensors.File] = []
   var paths: List[Str] = []
   var starts: List[Int] = []
+  var mmaps: List[mmap.MappedRegion] = []
+  var mbufs: List[Int] = []
   for fnm in shard_names {
     let spath = "${dir}/${fnm}"
     let sf = safetensors.load(fs, spath) ?? e => return Err("${fnm}: ${e}")
@@ -477,16 +490,35 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int, idx_topk_override: Int = -1, skip_q8:
     let hdr8 = (fh.read_at(0, 8) ?? e => return Err("${fnm}: ${e}")) ?? return Err("${fnm}: short header")
     fh.close().ignore_err("read-only close")
     let hlen = le64(hdr8, 0)
+    let data_start = 8 + hlen
+    var mb = 0
+    if data_start % 16 == 0 {
+      match mmap.open_region(fs, spath) {
+        Ok(reg) => {
+          reg.advise_willneed(fs).ignore_err("prefetch hint")
+          let h = mg.xg_mmap_buffer(reg.raw_ptr(), reg.len())
+          if h != 0 {
+            mb = h
+            mmaps.push(reg)
+          } else {
+            var r2 = reg
+            r2.close()
+          }
+        }
+        Err(_) => {}
+      }
+    }
     files.push(sf)
     paths.push(spath)
-    starts.push(8 + hlen)
+    starts.push(data_start)
+    mbufs.push(mb)
   }
 
-  var loader = M5Loader{fs: fs, files: files, paths: paths, starts: starts, keep: [], bytes: 0}
-  let embed = loader.q8("language_model.model.embed_tokens")?
-  let wide_readout_logit = loader.buf("language_model.wide_readout_logit", "BF16")?
-  let norm_w = loader.buf("language_model.norm_weight", "BF16")?
-  let lm_head = loader.q8("language_model.lm_head")?
+  var loader = M5Loader{fs: fs, files: files, paths: paths, starts: starts, mmaps: mmaps, mbufs: mbufs, keep: [], bytes: 0}
+  let embed = loader.q8("language_model.model.embed_tokens", true)?
+  let wide_readout_logit = loader.buf("language_model.wide_readout_logit", "BF16", true)?
+  let norm_w = loader.buf("language_model.norm_weight", "BF16", true)?
+  let lm_head = loader.q8("language_model.lm_head", true)?
 
   let q_dim = lin_h * lin_kd
   let k_dim = lin_h * lin_nh * lin_kd
@@ -828,6 +860,7 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int, idx_topk_override: Int = -1, skip_q8:
     gdp_total_floats: total_gdp_floats,
     gdp_total_n4: total_gdp_floats / 4,
     vsnap_ready: false,
+    mmaps: loader.mmaps,
     gpu_us: 0,
     runs: 0,
   }

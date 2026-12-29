@@ -28,6 +28,9 @@ int64_t xg_buffer(const unsigned char *data, int64_t n);
 // data at index 0. 0 when Metal refuses it. Not for xg_read.
 int64_t xg_buffer_in_place(const unsigned char *data, int64_t n);
 int64_t xg_buffer_in_place_align(const unsigned char *data, int64_t n, int64_t align);
+// Wraps a page-aligned 64-bit mmap region (e.g. std/mmap.MappedRegion, >4 GiB supported)
+// as a single zero-copy shared MTLBuffer; sub-tensors bind via xg_alias + xg_point_at.
+int64_t xg_mmap_buffer(uint64_t addr, int64_t n);
 // Keeps mapped memory resident (mlock); 0, or errno.
 int64_t xg_wire(const unsigned char *data, int64_t n);
 // A zeroed buffer of n bytes.

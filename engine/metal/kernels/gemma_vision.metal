@@ -41,7 +41,7 @@ kernel void gv_posadd(device float *x [[buffer(0)]], device const ushort *tab [[
 kernel void gv_clip(device const float *x [[buffer(0)]], device float *y [[buffer(1)]],
                     constant uint *p [[buffer(30)]], uint g [[thread_position_in_grid]]) {
   if (g >= p[0]) return;
-  y[g] = clamp(x[g], gv_f(p[1]), gv_f(p[2]));
+  y[g] = clamp(x[g], as_type<float>(p[1]), as_type<float>(p[2]));
 }
 
 // RMS norm of each row (one SIMD group a row): out = [r +] norm(x) [* w].
@@ -57,7 +57,7 @@ kernel void gv_norm(device const float *x [[buffer(0)]], device const ushort *w 
   float s = 0.0f;
   for (uint d = lane; d < D; d += 32u) { float v = x[base + d]; s += v * v; }
   s = simd_sum(s);
-  float inv = rsqrt(s / float(D) + gv_f(p[2]));
+  float inv = rsqrt(s / float(D) + as_type<float>(p[2]));
   for (uint d = lane; d < D; d += 32u) {
     float v = x[base + d] * inv;
     if (mode & 1u) v *= gv_bf(w[d]);
@@ -84,7 +84,7 @@ kernel void gv_heads_t(device const float *x [[buffer(0)]], device T *y [[buffer
   float a = x[src + c1], b = x[src + c2];
   if (mode == 1u) {
     float pos = float(d == 0u ? (t % pW) : (t / pW));
-    float ts = pow(gv_f(p[4]), float(2u * j) / 32.0f);
+    float ts = pow(as_type<float>(p[4]), float(2u * j) / 32.0f);
     float ang = pos / ts;
     float cs = cos(ang), sn = sin(ang);
     y[dst + c1] = T(a * cs - b * sn);
@@ -171,7 +171,7 @@ kernel void gv_merge(device const float *x [[buffer(0)]], device float *y [[buff
   uint Tp = p[0], Hh = p[1];
   if (g >= Tp * Hh * 64u) return;
   uint c = g % 64u, h = (g / 64u) % Hh, t = g / (64u * Hh);
-  y[g] = clamp(x[(ulong(h) * Tp + t) * 64u + c], gv_f(p[2]), gv_f(p[3]));
+  y[g] = clamp(x[(ulong(h) * Tp + t) * 64u + c], as_type<float>(p[2]), as_type<float>(p[3]));
 }
 
 // out = clamp(gelu_tanh(clamp(g)) * clamp(u)) with the gate's and up's output ranges and
@@ -180,10 +180,10 @@ kernel void gv_geglu(device const float *gt [[buffer(0)]], device const float *u
                      device float *out [[buffer(2)]], constant uint *p [[buffer(30)]],
                      uint g [[thread_position_in_grid]]) {
   if (g >= p[0]) return;
-  float a = clamp(gt[g], gv_f(p[1]), gv_f(p[2]));
-  float b = clamp(up[g], gv_f(p[3]), gv_f(p[4]));
+  float a = clamp(gt[g], as_type<float>(p[1]), as_type<float>(p[2]));
+  float b = clamp(up[g], as_type<float>(p[3]), as_type<float>(p[4]));
   float ge = 0.5f * a * (1.0f + precise::tanh(0.7978845608028654f * (a + 0.044715f * a * a * a)));
-  out[g] = clamp(ge * b, gv_f(p[5]), gv_f(p[6]));
+  out[g] = clamp(ge * b, as_type<float>(p[5]), as_type<float>(p[6]));
 }
 
 // Average k x k patches into one soft token, times sqrt(768): token (kx, ky) of the
@@ -203,7 +203,7 @@ kernel void gv_pool(device const float *x [[buffer(0)]], device float *y [[buffe
       s += x[ulong(t) * 768u + d];
     }
   }
-  y[g] = s / float(k * k) * gv_f(p[4]);
+  y[g] = s / float(k * k) * as_type<float>(p[4]);
 }
 
 // y = x W^T with W BF16 [N, K] read straight from the weights (no staging): x [M, K] FP32,

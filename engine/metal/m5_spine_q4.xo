@@ -11,7 +11,8 @@
 
 use c "xometal.h" link "libxometal.dylib" as mg
 use std/json
-use std/safetensors
+use std/mmap
+use github.com/xo-lang/x/safetensors
 use github.com/xo-lang/llm/engine/chat
 
 // Diverse non-benchmark calibration prompts (code, systems, math, prose, tool-use;
@@ -343,7 +344,21 @@ fn m5_quant_spine_cli(os: Os, args: List[Str]) -> () ! Str {
   Ok(())
 }
 
-fn m5_load_q4_opt(sf: safetensors.File, path: Str, data_start: Int, name: Str, cur: M5Q8, d_out: Int, d_in: Int) -> (M5Q8, Int) ! Str {
+fn m5_q4_buf_or_mmap(path: Str, mbuf: Int, file_off: Int, size: Int, align: Int) -> Int ! Str {
+  if mbuf != 0 && file_off % align == 0 {
+    let h = mg.xg_alias()
+    mg.xg_point_at(h, mbuf, file_off)
+    return Ok(h)
+  }
+  let h = mg.xg_alloc(size)
+  if h == 0 {
+    return Err("m5_load_spine_q4: xg_alloc failed (${size}B)")
+  }
+  mg.xg_fread_add(h, 0, path, file_off, size)
+  Ok(h)
+}
+
+fn m5_load_q4_opt(sf: safetensors.File, path: Str, data_start: Int, mbuf: Int, name: Str, cur: M5Q8, d_out: Int, d_in: Int) -> (M5Q8, Int) ! Str {
   let wt = match sf.get("${name}.weight") {
     Some(t) => t
     None => return Ok((cur, 0))
@@ -358,15 +373,9 @@ fn m5_load_q4_opt(sf: safetensors.File, path: Str, data_start: Int, name: Str, c
   if cur.w != 0 { mg.xg_free(cur.w) }
   if cur.s != 0 { mg.xg_free(cur.s) }
   if cur.b != 0 { mg.xg_free(cur.b) }
-  let hw = mg.xg_alloc(wt.size)
-  let hs = mg.xg_alloc(st.size)
-  let hb = mg.xg_alloc(bt.size)
-  if hw == 0 || hs == 0 || hb == 0 {
-    return Err("m5_load_spine_q4: xg_alloc failed for ${name}")
-  }
-  mg.xg_fread_add(hw, 0, path, data_start + wt.offset, wt.size)
-  mg.xg_fread_add(hs, 0, path, data_start + st.offset, st.size)
-  mg.xg_fread_add(hb, 0, path, data_start + bt.offset, bt.size)
+  let hw = m5_q4_buf_or_mmap(path, mbuf, data_start + wt.offset, wt.size, 16)?
+  let hs = m5_q4_buf_or_mmap(path, mbuf, data_start + st.offset, st.size, 16)?
+  let hb = m5_q4_buf_or_mmap(path, mbuf, data_start + bt.offset, bt.size, 16)?
   Ok((M5Q8{w: hw, s: hs, b: hb, is_q4: true}, 1))
 }
 
@@ -442,6 +451,23 @@ fn m5_load_spine_q4(fs: Fs, m_in: M5, path: Str, lora_path: Str = "") -> (M5, In
   }
   fh.close().ignore_err("read-only close")
   var m = m_in
+  var mbuf = 0
+  if data_start % 16 == 0 {
+    match mmap.open_region(fs, path) {
+      Ok(reg) => {
+        reg.advise_willneed(fs).ignore_err("prefetch hint")
+        let h = mg.xg_mmap_buffer(reg.raw_ptr(), reg.len())
+        if h != 0 {
+          mbuf = h
+          m.mmaps.push(reg)
+        } else {
+          var r2 = reg
+          r2.close()
+        }
+      }
+      Err(_) => {}
+    }
+  }
   let d = m.hidden
   let q_dim = m.lin_h * m.lin_kd
   let k_dim = m.lin_h * m.lin_nh * m.lin_kd
@@ -454,26 +480,26 @@ fn m5_load_spine_q4(fs: Fs, m_in: M5, path: Str, lora_path: Str = "") -> (M5, In
     var ly = m.layers[li]
     let p = "layers.${li}"
     if ly.is_linear {
-      let (q1, c1) = m5_load_q4_opt(sf, path, data_start, "${p}.wq", ly.wq, q_dim, d)?; ly.wq = q1; loaded += c1
-      let (q2, c2) = m5_load_q4_opt(sf, path, data_start, "${p}.wk", ly.wk, k_dim, d)?; ly.wk = q2; loaded += c2
-      let (q3, c3) = m5_load_q4_opt(sf, path, data_start, "${p}.wv", ly.wv, v_dim, d)?; ly.wv = q3; loaded += c3
-      let (q4, c4) = m5_load_q4_opt(sf, path, data_start, "${p}.wo_gate", ly.wo_gate, o_dim, d)?; ly.wo_gate = q4; loaded += c4
-      let (q5, c5) = m5_load_q4_opt(sf, path, data_start, "${p}.wo", ly.wo, d, o_dim)?; ly.wo = q5; loaded += c5
+      let (q1, c1) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.wq", ly.wq, q_dim, d)?; ly.wq = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.wk", ly.wk, k_dim, d)?; ly.wk = q2; loaded += c2
+      let (q3, c3) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.wv", ly.wv, v_dim, d)?; ly.wv = q3; loaded += c3
+      let (q4, c4) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.wo_gate", ly.wo_gate, o_dim, d)?; ly.wo_gate = q4; loaded += c4
+      let (q5, c5) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.wo", ly.wo, d, o_dim)?; ly.wo = q5; loaded += c5
     } else {
-      let (q1, c1) = m5_load_q4_opt(sf, path, data_start, "${p}.dq", ly.dq, dsa_q, d)?; ly.dq = q1; loaded += c1
-      let (q2, c2) = m5_load_q4_opt(sf, path, data_start, "${p}.dk", ly.dk, dsa_kv, d)?; ly.dk = q2; loaded += c2
-      let (q3, c3) = m5_load_q4_opt(sf, path, data_start, "${p}.dv", ly.dv, dsa_kv, d)?; ly.dv = q3; loaded += c3
-      let (q4, c4) = m5_load_q4_opt(sf, path, data_start, "${p}.do", ly.do, d, dsa_q)?; ly.do = q4; loaded += c4
+      let (q1, c1) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.dq", ly.dq, dsa_q, d)?; ly.dq = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.dk", ly.dk, dsa_kv, d)?; ly.dk = q2; loaded += c2
+      let (q3, c3) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.dv", ly.dv, dsa_kv, d)?; ly.dv = q3; loaded += c3
+      let (q4, c4) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.do", ly.do, d, dsa_q)?; ly.do = q4; loaded += c4
       if ly.idx_wk.w != 0 && m.idx_head_dim > 0 {
-        let (q5, c5) = m5_load_q4_opt(sf, path, data_start, "${p}.idx_wk", ly.idx_wk, m.idx_head_dim, d)?; ly.idx_wk = q5; loaded += c5
+        let (q5, c5) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.idx_wk", ly.idx_wk, m.idx_head_dim, d)?; ly.idx_wk = q5; loaded += c5
       }
     }
     if ly.ffn_type == 1 {
-      let (q1, c1) = m5_load_q4_opt(sf, path, data_start, "${p}.dw1", ly.dw1, m.inter, d)?; ly.dw1 = q1; loaded += c1
-      let (q2, c2) = m5_load_q4_opt(sf, path, data_start, "${p}.dw2", ly.dw2, d, m.inter)?; ly.dw2 = q2; loaded += c2
+      let (q1, c1) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.dw1", ly.dw1, m.inter, d)?; ly.dw1 = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.dw2", ly.dw2, d, m.inter)?; ly.dw2 = q2; loaded += c2
     } else if ly.ffn_type == 2 {
-      let (q1, c1) = m5_load_q4_opt(sf, path, data_start, "${p}.sh_w1", ly.sh_w1, m.moe_inter, d)?; ly.sh_w1 = q1; loaded += c1
-      let (q2, c2) = m5_load_q4_opt(sf, path, data_start, "${p}.sh_w2", ly.sh_w2, d, m.moe_inter)?; ly.sh_w2 = q2; loaded += c2
+      let (q1, c1) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.sh_w1", ly.sh_w1, m.moe_inter, d)?; ly.sh_w1 = q1; loaded += c1
+      let (q2, c2) = m5_load_q4_opt(sf, path, data_start, mbuf, "${p}.sh_w2", ly.sh_w2, d, m.moe_inter)?; ly.sh_w2 = q2; loaded += c2
     }
     m.layers[li] = ly
   }

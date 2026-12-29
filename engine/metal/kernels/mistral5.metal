@@ -953,9 +953,9 @@ kernel void m5_lin8_f16_b2(device const uchar *w [[buffer(0)]], device const hal
                            uint2 gt [[thread_position_in_grid]],
                            uint sg [[simdgroup_index_in_threadgroup]],
                            uint li [[thread_index_in_simdgroup]]) {
-  uint K = p[0], N = p[1], n_tok = p[2], cs_bits = p[3];
-  bool do_cr2 = (cs_bits != 0u);
-  float cs = as_type<float>(cs_bits);
+  uint K = p[0], N = p[1], n_tok = p[2];
+  float cs = as_type<float>(p[3]);
+  bool do_cr2 = (p[3] != 0u);
   uint row0 = gt.y * 8u + sg * 2u;
   if (row0 >= N) return;
   uint row1 = min(row0 + 1u, N - 1u);
@@ -1047,9 +1047,9 @@ kernel void m5_lin4_f16_b2(device const uchar *w [[buffer(0)]], device const hal
                            uint2 gt [[thread_position_in_grid]],
                            uint sg [[simdgroup_index_in_threadgroup]],
                            uint li [[thread_index_in_simdgroup]]) {
-  uint K = p[0], N = p[1], n_tok = p[2], cs_bits = p[3];
-  bool do_cr2 = (cs_bits != 0u);
-  float cs = as_type<float>(cs_bits);
+  uint K = p[0], N = p[1], n_tok = p[2];
+  float cs = as_type<float>(p[3]);
+  bool do_cr2 = (p[3] != 0u);
   uint row0 = gt.y * 8u + sg * 2u;
   if (row0 >= N) return;
   uint row1 = min(row0 + 1u, N - 1u);
