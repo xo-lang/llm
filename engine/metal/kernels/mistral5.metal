@@ -1745,6 +1745,8 @@ kernel void m5_gdp_conv_silu(device const float *x [[buffer(0)]], device float *
 // 1 simdgroup (32 threads) per (head h, value row v); each thread holds 4 floats of S[h, v, 0..127]
 // in registers across the entire chunk T!
 // q_c: [T, H*kd], k_c: [T, H*nh*kd], v_c: [T, H*nh*vd], decay: [T, H], beta_raw: [T, H*nh],
+// 4-v-row tiled Gated Delta Product SSM: 1 simdgroup (32 threads) handles (h, v0..v0+3),
+// amortizing q_c/k_c DRAM loads and L2-norm simd_sum reductions 4x across all 32 GDP layers!
 // A_log: BF16 [H], dt_bias: BF16 [H], S: [H, vd, kd], out: [T, H*vd]
 // p: H, kd, vd, nh, T, has_lb, lb_bits
 kernel void m5_gdp_ssm(device const float *q_c [[buffer(0)]], device const float *k_c [[buffer(1)]],
@@ -1755,13 +1757,21 @@ kernel void m5_gdp_ssm(device const float *q_c [[buffer(0)]], device const float
                        uint2 gt [[thread_position_in_grid]], uint li [[thread_index_in_simdgroup]]) {
   uint H = p[0], kd = p[1], vd = p[2], nh = p[3], T = p[4], has_lb = p[5];
   float lb = as_type<float>(p[6]);
+  uint vblocks = (vd + 3u) >> 2;
   uint hv = gt.y;
-  uint h = hv / vd;
-  uint v = hv % vd;
-  if (h >= H) return;
+  uint h = hv / vblocks;
+  uint v0 = (hv % vblocks) << 2;
+  if (h >= H || v0 >= vd) return;
   uint k_off = li * 4u;
-  device float *sp = S + (ulong(h) * vd + v) * kd + k_off;
-  float4 sv = float4(sp[0], sp[1], sp[2], sp[3]);
+  bool h1 = (v0 + 1u) < vd, h2 = (v0 + 2u) < vd, h3 = (v0 + 3u) < vd;
+  device float *sp0 = S + (ulong(h) * vd + v0) * kd + k_off;
+  device float *sp1 = h1 ? (sp0 + kd) : sp0;
+  device float *sp2 = h2 ? (sp0 + 2ul * kd) : sp0;
+  device float *sp3 = h3 ? (sp0 + 3ul * kd) : sp0;
+  float4 sv0 = float4(sp0[0], sp0[1], sp0[2], sp0[3]);
+  float4 sv1 = h1 ? float4(sp1[0], sp1[1], sp1[2], sp1[3]) : float4(0.0f);
+  float4 sv2 = h2 ? float4(sp2[0], sp2[1], sp2[2], sp2[3]) : float4(0.0f);
+  float4 sv3 = h3 ? float4(sp3[0], sp3[1], sp3[2], sp3[3]) : float4(0.0f);
   float neg_exp_A = -exp(m5_bf(A_log[h]));
   float dtb = m5_bf(dt_bias[h]);
   float q_scale = rsqrt(float(kd));
@@ -1769,29 +1779,43 @@ kernel void m5_gdp_ssm(device const float *q_c [[buffer(0)]], device const float
   for (uint t = 0; t < T; t++) {
     float g = neg_exp_A * m5_softplus(decay[ulong(t) * H + h] + dtb);
     if (has_lb != 0u && g < lb) g = lb;
-    sv *= exp(g);
+    float eg = exp(g);
+    sv0 *= eg; sv1 *= eg; sv2 *= eg; sv3 *= eg;
 
     for (uint u = 0; u < nh; u++) {
       const device float *kp = k_c + ((ulong(t) * H + h) * nh + u) * kd + k_off;
       float4 ku = float4(kp[0], kp[1], kp[2], kp[3]);
       float kn2 = simd_sum(dot(ku, ku));
       ku *= rsqrt(kn2 + 1e-12f);
-      float pred = simd_sum(dot(sv, ku));
-      float vu = v_c[((ulong(t) * H + h) * nh + u) * vd + v];
       float bu = 1.0f / (1.0f + exp(-beta_raw[(ulong(t) * H + h) * nh + u]));
-      float delta = (vu - pred) * bu;
-      sv += delta * ku;
+      ulong vbase = ((ulong(t) * H + h) * nh + u) * vd + v0;
+      sv0 += (v_c[vbase] - simd_sum(dot(sv0, ku))) * bu * ku;
+      if (h1) sv1 += (v_c[vbase + 1u] - simd_sum(dot(sv1, ku))) * bu * ku;
+      if (h2) sv2 += (v_c[vbase + 2u] - simd_sum(dot(sv2, ku))) * bu * ku;
+      if (h3) sv3 += (v_c[vbase + 3u] - simd_sum(dot(sv3, ku))) * bu * ku;
     }
 
     const device float *qp = q_c + (ulong(t) * H + h) * kd + k_off;
     float4 qu = float4(qp[0], qp[1], qp[2], qp[3]);
     float qn2 = simd_sum(dot(qu, qu));
     qu *= rsqrt(qn2 + 1e-12f);
-    float ot = simd_sum(dot(sv, qu)) * q_scale;
-    if (li == 0u) out[(ulong(t) * H + h) * vd + v] = ot;
+    float o0 = simd_sum(dot(sv0, qu)) * q_scale;
+    float o1 = h1 ? (simd_sum(dot(sv1, qu)) * q_scale) : 0.0f;
+    float o2 = h2 ? (simd_sum(dot(sv2, qu)) * q_scale) : 0.0f;
+    float o3 = h3 ? (simd_sum(dot(sv3, qu)) * q_scale) : 0.0f;
+    if (li == 0u) {
+      ulong obase = (ulong(t) * H + h) * vd + v0;
+      out[obase] = o0;
+      if (h1) out[obase + 1u] = o1;
+      if (h2) out[obase + 2u] = o2;
+      if (h3) out[obase + 3u] = o3;
+    }
   }
 
-  sp[0] = sv.x; sp[1] = sv.y; sp[2] = sv.z; sp[3] = sv.w;
+  sp0[0] = sv0.x; sp0[1] = sv0.y; sp0[2] = sv0.z; sp0[3] = sv0.w;
+  if (h1) { sp1[0] = sv1.x; sp1[1] = sv1.y; sp1[2] = sv1.z; sp1[3] = sv1.w; }
+  if (h2) { sp2[0] = sv2.x; sp2[1] = sv2.y; sp2[2] = sv2.z; sp2[3] = sv2.w; }
+  if (h3) { sp3[0] = sv3.x; sp3[1] = sv3.y; sp3[2] = sv3.z; sp3[3] = sv3.w; }
 }
 
 // RMSNormGated(norm_before_gate=False, group_size=vd=64):
@@ -2996,8 +3020,8 @@ kernel void m5_gdp_conv3_snap(device const float *xq [[buffer(0)]], device const
 }
 
 // Snapshot-recording GDP Householder SSM for zero-replay speculative verify (T <= 8):
-// saves post-step SSM state `snap[t, H, vd, kd]` for each t in 0..T-1.
-// p: H, kd, vd, nh, T, has_lb, lb_bits
+// 4-v-row tiled GDP SSM with per-token snapshot saving into `snap[t, H, vd, kd]` for t in 0..T-2.
+// p: H, kd, vd, nh, T, has_lb, lb_bits, slot_stride, snap_off
 kernel void m5_gdp_ssm_snap(device const float *q_c [[buffer(0)]], device const float *k_c [[buffer(1)]],
                             device const float *v_c [[buffer(2)]], device const float *decay [[buffer(3)]],
                             device const float *beta_raw [[buffer(4)]], device const ushort *A_log [[buffer(5)]],
@@ -3008,15 +3032,23 @@ kernel void m5_gdp_ssm_snap(device const float *q_c [[buffer(0)]], device const 
   uint H = p[0], kd = p[1], vd = p[2], nh = p[3], T = p[4], has_lb = p[5];
   float lb = as_type<float>(p[6]);
   uint slot_stride = p[7], snap_off = p[8];
+  uint vblocks = (vd + 3u) >> 2;
   uint hv = gt.y;
-  uint h = hv / vd;
-  uint v = hv % vd;
-  if (h >= H) return;
+  uint h = hv / vblocks;
+  uint v0 = (hv % vblocks) << 2;
+  if (h >= H || v0 >= vd) return;
   uint k_off = li * 4u;
-  ulong elem_off = (ulong(h) * vd + v) * kd + k_off;
+  bool h1 = (v0 + 1u) < vd, h2 = (v0 + 2u) < vd, h3 = (v0 + 3u) < vd;
+  ulong elem_off = (ulong(h) * vd + v0) * kd + k_off;
   ulong stride = (slot_stride != 0u) ? ulong(slot_stride) : (ulong(H) * vd * kd);
-  device float *sp = S + elem_off;
-  float4 sv = float4(sp[0], sp[1], sp[2], sp[3]);
+  device float *sp0 = S + elem_off;
+  device float *sp1 = h1 ? (sp0 + kd) : sp0;
+  device float *sp2 = h2 ? (sp0 + 2ul * kd) : sp0;
+  device float *sp3 = h3 ? (sp0 + 3ul * kd) : sp0;
+  float4 sv0 = float4(sp0[0], sp0[1], sp0[2], sp0[3]);
+  float4 sv1 = h1 ? float4(sp1[0], sp1[1], sp1[2], sp1[3]) : float4(0.0f);
+  float4 sv2 = h2 ? float4(sp2[0], sp2[1], sp2[2], sp2[3]) : float4(0.0f);
+  float4 sv3 = h3 ? float4(sp3[0], sp3[1], sp3[2], sp3[3]) : float4(0.0f);
   float neg_exp_A = -exp(m5_bf(A_log[h]));
   float dtb = m5_bf(dt_bias[h]);
   float q_scale = rsqrt(float(kd));
@@ -3024,34 +3056,51 @@ kernel void m5_gdp_ssm_snap(device const float *q_c [[buffer(0)]], device const 
   for (uint t = 0; t < T; t++) {
     float g = neg_exp_A * m5_softplus(decay[ulong(t) * H + h] + dtb);
     if (has_lb != 0u && g < lb) g = lb;
-    sv *= exp(g);
+    float eg = exp(g);
+    sv0 *= eg; sv1 *= eg; sv2 *= eg; sv3 *= eg;
 
     for (uint u = 0; u < nh; u++) {
       const device float *kp = k_c + ((ulong(t) * H + h) * nh + u) * kd + k_off;
       float4 ku = float4(kp[0], kp[1], kp[2], kp[3]);
       float kn2 = simd_sum(dot(ku, ku));
       ku *= rsqrt(kn2 + 1e-12f);
-      float pred = simd_sum(dot(sv, ku));
-      float vu = v_c[((ulong(t) * H + h) * nh + u) * vd + v];
       float bu = 1.0f / (1.0f + exp(-beta_raw[(ulong(t) * H + h) * nh + u]));
-      float delta = (vu - pred) * bu;
-      sv += delta * ku;
+      ulong vbase = ((ulong(t) * H + h) * nh + u) * vd + v0;
+      sv0 += (v_c[vbase] - simd_sum(dot(sv0, ku))) * bu * ku;
+      if (h1) sv1 += (v_c[vbase + 1u] - simd_sum(dot(sv1, ku))) * bu * ku;
+      if (h2) sv2 += (v_c[vbase + 2u] - simd_sum(dot(sv2, ku))) * bu * ku;
+      if (h3) sv3 += (v_c[vbase + 3u] - simd_sum(dot(sv3, ku))) * bu * ku;
     }
 
     const device float *qp = q_c + (ulong(t) * H + h) * kd + k_off;
     float4 qu = float4(qp[0], qp[1], qp[2], qp[3]);
     float qn2 = simd_sum(dot(qu, qu));
     qu *= rsqrt(qn2 + 1e-12f);
-    float ot = simd_sum(dot(sv, qu)) * q_scale;
-    if (li == 0u) out[(ulong(t) * H + h) * vd + v] = ot;
+    float o0 = simd_sum(dot(sv0, qu)) * q_scale;
+    float o1 = h1 ? (simd_sum(dot(sv1, qu)) * q_scale) : 0.0f;
+    float o2 = h2 ? (simd_sum(dot(sv2, qu)) * q_scale) : 0.0f;
+    float o3 = h3 ? (simd_sum(dot(sv3, qu)) * q_scale) : 0.0f;
+    if (li == 0u) {
+      ulong obase = (ulong(t) * H + h) * vd + v0;
+      out[obase] = o0;
+      if (h1) out[obase + 1u] = o1;
+      if (h2) out[obase + 2u] = o2;
+      if (h3) out[obase + 3u] = o3;
+    }
 
     if (t + 1u < T) {
-      device float *snp = snap + ulong(t) * stride + ulong(snap_off) + elem_off;
-      snp[0] = sv.x; snp[1] = sv.y; snp[2] = sv.z; snp[3] = sv.w;
+      device float *snp0 = snap + ulong(t) * stride + ulong(snap_off) + elem_off;
+      snp0[0] = sv0.x; snp0[1] = sv0.y; snp0[2] = sv0.z; snp0[3] = sv0.w;
+      if (h1) { device float *snp1 = snp0 + kd; snp1[0] = sv1.x; snp1[1] = sv1.y; snp1[2] = sv1.z; snp1[3] = sv1.w; }
+      if (h2) { device float *snp2 = snp0 + 2ul * kd; snp2[0] = sv2.x; snp2[1] = sv2.y; snp2[2] = sv2.z; snp2[3] = sv2.w; }
+      if (h3) { device float *snp3 = snp0 + 3ul * kd; snp3[0] = sv3.x; snp3[1] = sv3.y; snp3[2] = sv3.z; snp3[3] = sv3.w; }
     }
   }
 
-  sp[0] = sv.x; sp[1] = sv.y; sp[2] = sv.z; sp[3] = sv.w;
+  sp0[0] = sv0.x; sp0[1] = sv0.y; sp0[2] = sv0.z; sp0[3] = sv0.w;
+  if (h1) { sp1[0] = sv1.x; sp1[1] = sv1.y; sp1[2] = sv1.z; sp1[3] = sv1.w; }
+  if (h2) { sp2[0] = sv2.x; sp2[1] = sv2.y; sp2[2] = sv2.z; sp2[3] = sv2.w; }
+  if (h3) { sp3[0] = sv3.x; sp3[1] = sv3.y; sp3[2] = sv3.z; sp3[3] = sv3.w; }
 }
 
 // Partial argmax for row `row` of a batched logits buffer [T, vocab]:
