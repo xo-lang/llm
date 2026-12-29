@@ -74,6 +74,8 @@ struct MuseDFlash2 {
   k_q_mm: Int
   k_q8_qkv: Int
   k_q8_swiglu: Int
+  k_q4_qkv_b2: Int = 0
+  k_q4_swiglu_b2: Int = 0
   k_swiglu: Int
   k_rms: Int
   k_conv_pre: Int
@@ -309,6 +311,8 @@ fn load_muse_dflash2(os: Os, dir: Str, vocab: Int) -> MuseDFlash2 ! Str {
     k_q_mm: mk_kernel(K_Q4_DFLASH2, if q_bits == 4 { "df2_q4_mm_f32" } else { "df2_q8_mm_f32" })?,
     k_q8_qkv: mk_kernel(K_Q4_DFLASH2, if q_bits == 4 { "df2_q4_qkv_f32" } else { "df2_q8_qkv_f32" })?,
     k_q8_swiglu: mk_kernel(K_Q4_DFLASH2, if q_bits == 4 { "df2_q4_swiglu_f32" } else { "df2_q8_swiglu_f32" })?,
+    k_q4_qkv_b2: if q_bits == 4 { mk_kernel(K_Q4_DFLASH2, "df2_q4_qkv_f32_b2")? } else { 0 },
+    k_q4_swiglu_b2: if q_bits == 4 { mk_kernel(K_Q4_DFLASH2, "df2_q4_swiglu_f32_b2")? } else { 0 },
     k_swiglu: mk_kernel(K_Q4_DFLASH2, "df2_swiglu")?,
     k_rms: mk_kernel(K_Q4_DFLASH2, "df2_rms_norm")?,
     k_conv_pre: mk_kernel(K_Q4_DFLASH2, "df2_dyn_conv2_pre")?,
@@ -435,8 +439,11 @@ fn mdf2_rms(k_rms: Int, x: Int, w: Int, y: Int, t: Int, h: Int, eps: Float) {
 
 // Ingest `n_rows` captured target taps (`df.taps[0..n_rows-1]`) for positions `[pos0 .. pos0+n_rows-1]`
 // into the 5-layer DFlash-2 sliding ring KV cache inside an open Metal command batch.
-fn (df: MuseDFlash2) encode_ingest(_m: Muse, n_rows: Int, pos0: Int) {
-  if n_rows <= 0 || n_rows > df.max_tap_rows { return }
+// When `want_binds` is true (recording a command-buffer template), returns `(step_idx, word_idx)`
+// pairs for every `pos0` parameter word that must be bound to template tag 1.
+fn (df: MuseDFlash2) encode_ingest(_m: Muse, n_rows: Int, pos0: Int, want_binds: Bool = false) -> List[(Int, Int)] {
+  var binds: List[(Int, Int)] = []
+  if n_rows <= 0 || n_rows > df.max_tap_rows { return binds }
   let h = df.hidden
   let tap_k = df.target_layers.len() * h
   let kv = df.n_kv * df.head_dim
@@ -447,14 +454,25 @@ fn (df: MuseDFlash2) encode_ingest(_m: Muse, n_rows: Int, pos0: Int) {
   let nt_blks = (n_rows + 7) / 8
   for l in 0..df.n_layers {
     let ly = df.layers[l]
-    let _kv = mg.xg_add(
-      df.k_q8_qkv,
-      view_of([df.act, ly.k.w, ly.k.s, ly.k.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb]),
-      128 * nt_blks,
-      (2 * kv + 3) / 4,
-      128,
-      view_of([u(n_rows), u(0), u(kv), u(h)]),
-    )
+    if df.q_bits == 4 && df.k_q4_qkv_b2 != 0 && n_rows >= 2 && n_rows <= 4 {
+      let _kv = mg.xg_add(
+        df.k_q4_qkv_b2,
+        view_of([df.act, ly.k.w, ly.k.s, ly.k.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb]),
+        128,
+        (2 * kv + 7) / 8,
+        128,
+        view_of([u(n_rows), u(0), u(kv), u(h)]),
+      )
+    } else {
+      let _kv = mg.xg_add(
+        df.k_q8_qkv,
+        view_of([df.act, ly.k.w, ly.k.s, ly.k.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb]),
+        128 * nt_blks,
+        (2 * kv + 3) / 4,
+        128,
+        view_of([u(n_rows), u(0), u(kv), u(h)]),
+      )
+    }
     let _r = mg.xg_add(
       df.k_qk_ring,
       view_of([df.q_buf, df.kb, df.vb, ly.q_norm, ly.k_norm, ly.k_ring, ly.v_ring]),
@@ -463,7 +481,9 @@ fn (df: MuseDFlash2) encode_ingest(_m: Muse, n_rows: Int, pos0: Int) {
       32,
       view_of([u(n_rows), u(0), u(df.n_kv), u(df.head_dim), u(pos0), u(df.cap), fbits(df.eps), fbits(df.theta)]),
     )
+    if want_binds { binds.push((mg.xg_tmpl_rec_len() - 1, 4)) }
   }
+  binds
 }
 
 // Draft `block_size - 1` tokens in ONE Metal command buffer using DFlash-2 block diffusion.
@@ -501,14 +521,25 @@ fn (var df: MuseDFlash2) draft_block(m: Muse, anchor_tok: Int, pos: Int) -> List
     mdf2_rms(df.k_rms, df.x, ly.in_norm, df.xn, b, h, df.eps)
     mdf2_q8_mm(df.k_q_mm, df.xn, ly.attn_proj, df.dyn, b, dyn_cols, h)
     let _c1 = mg.xg_add(df.k_conv_pre, view_of([df.xn, df.dyn, ly.attn_base, df.conv_out]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
-    let _qkv = mg.xg_add(
-      df.k_q8_qkv,
-      view_of([df.conv_out, ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb]),
-      128 * nt_b,
-      (aq + 2 * kv + 3) / 4,
-      128,
-      view_of([u(b), u(aq), u(kv), u(h)]),
-    )
+    if df.q_bits == 4 && df.k_q4_qkv_b2 != 0 && b >= 2 && b <= 4 {
+      let _qkv = mg.xg_add(
+        df.k_q4_qkv_b2,
+        view_of([df.conv_out, ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb]),
+        128 * nt_b,
+        (aq + 2 * kv + 7) / 8,
+        128,
+        view_of([u(b), u(aq), u(kv), u(h)]),
+      )
+    } else {
+      let _qkv = mg.xg_add(
+        df.k_q8_qkv,
+        view_of([df.conv_out, ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, df.q_buf, df.kb, df.vb]),
+        128 * nt_b,
+        (aq + 2 * kv + 3) / 4,
+        128,
+        view_of([u(b), u(aq), u(kv), u(h)]),
+      )
+    }
     let _qr = mg.xg_add(
       df.k_qk_ring,
       view_of([df.q_buf, df.kb, df.vb, ly.q_norm, ly.k_norm, ly.k_ring, ly.v_ring]),
@@ -550,14 +581,25 @@ fn (var df: MuseDFlash2) draft_block(m: Muse, anchor_tok: Int, pos: Int) -> List
     mdf2_rms(df.k_rms, df.x, ly.post_norm, df.xn, b, h, df.eps)
     mdf2_q8_mm(df.k_q_mm, df.xn, ly.mlp_proj, df.dyn, b, dyn_cols, h)
     let _c3 = mg.xg_add(df.k_conv_pre, view_of([df.xn, df.dyn, ly.mlp_base, df.conv_out]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
-    let _sw = mg.xg_add(
-      df.k_q8_swiglu,
-      view_of([df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out]),
-      128 * nt_b,
-      (df.inter + 3) / 4,
-      128,
-      view_of([u(b), u(df.inter), u(h)]),
-    )
+    if df.q_bits == 4 && df.k_q4_swiglu_b2 != 0 && b >= 2 && b <= 4 {
+      let _sw = mg.xg_add(
+        df.k_q4_swiglu_b2,
+        view_of([df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out]),
+        128,
+        (df.inter + 7) / 8,
+        128,
+        view_of([u(b), u(df.inter), u(h)]),
+      )
+    } else {
+      let _sw = mg.xg_add(
+        df.k_q8_swiglu,
+        view_of([df.conv_out, ly.gate.w, ly.gate.s, ly.gate.b, ly.up.w, ly.up.s, ly.up.b, df.sw_out]),
+        128 * nt_b,
+        (df.inter + 3) / 4,
+        128,
+        view_of([u(b), u(df.inter), u(h)]),
+      )
+    }
     mdf2_q8_mm(df.k_q_mm, df.sw_out, ly.down, df.tmp, b, h, df.inter)
     let _c4 = mg.xg_add(df.k_conv_post, view_of([df.tmp, df.dyn, ly.mlp_base, df.x]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
   }
