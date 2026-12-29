@@ -148,6 +148,12 @@ struct Q4DFlash2 {
   ctx_ring: List[Int]
   ctx_at: Int
   ctx_dirty: Bool
+  // Command-graph template replay for draft_block_in_batch (keyed on slot, n_rows, is_split)
+  use_tmpl: Bool = true
+  tmpl_slot: Int = -1
+  tmpl_nrows: Int = -1
+  tmpl_short: Int = 0
+  tmpl_split: Int = 0
 }
 
 fn df2_json_int(v: json.Value, key: Str, def: Int) -> Int {
@@ -565,6 +571,8 @@ fn (var df: Q4DFlash2) free() uses ffi {
     df2_free_handles(sl.k_rings)
     df2_free_handles(sl.v_rings)
   }
+  if df.tmpl_short != 0 { mg.xg_tmpl_free(df.tmpl_short); df.tmpl_short = 0 }
+  if df.tmpl_split != 0 { mg.xg_tmpl_free(df.tmpl_split); df.tmpl_split = 0 }
   df.slots = []
   df.layers = []
 }
@@ -782,9 +790,9 @@ fn (var df: Q4DFlash2) commit_taps(slot: Int, n_rows: Int, pos0: Int) -> Bool us
 }
 
 /// Encode ONE parallel DFlash 2 block-diffusion forward pass + top-16 shortlist head + candidate_selector
-/// Markov walk into an already-open Metal command batch. Caller must have called `ensure_slot`, `note_token`,
-/// and `sync_shortlist` before `mg.xg_begin()`.
-fn (df: Q4DFlash2) draft_block_in_batch(m: Q4, slot: Int, anchor_tok: Int, pos: Int) uses ffi {
+/// Markov walk into an already-open Metal command batch. Returns (tag, step, word_idx) bindings when recording.
+fn (df: Q4DFlash2) encode_draft_block_steps(m: Q4, slot: Int, anchor_tok: Int, pos: Int, want_binds: Bool) -> List[(Int, Int, Int)] uses ffi {
+  var binds: List[(Int, Int, Int)] = []
   let sl = df.slots[slot]
   let b = df.block_size
   let d1 = b - 1
@@ -803,6 +811,7 @@ fn (df: Q4DFlash2) draft_block_in_batch(m: Q4, slot: Int, anchor_tok: Int, pos: 
     0,
     view_of([u(b), u(h), u(anchor_tok), u(df.mask_id), u(64), u(8)]),
   )
+  if want_binds { binds.push((3, mg.xg_tmpl_rec_len() - 1, 2)) }
 
   // 2. 5 causal GQA layers wrapped in dynamic 2-tap group-16 causal pre/post convs
   let nt_b = (b + 7) / 8
@@ -834,6 +843,7 @@ fn (df: Q4DFlash2) draft_block_in_batch(m: Q4, slot: Int, anchor_tok: Int, pos: 
       32,
       view_of([u(b), u(df.n_head), u(df.n_kv), u(df.head_dim), u(pos), u(df.cap), fbits(df.eps), fbits(df.theta)]),
     )
+    if want_binds { binds.push((1, mg.xg_tmpl_rec_len() - 1, 4)) }
     let min_p = if sl.min_pos < pos { sl.min_pos } else { pos }
     if pos - min_p >= 64 {
       let _gs = mg.xg_add(
@@ -844,6 +854,11 @@ fn (df: Q4DFlash2) draft_block_in_batch(m: Q4, slot: Int, anchor_tok: Int, pos: 
         32,
         view_of([u(b), u(df.n_head), u(df.n_kv), u(df.head_dim), u(pos), u(min_p), u(df.window), u(df.cap), causal_u, u(DF2_ATTN_SPLITS)]),
       )
+      if want_binds {
+        let st = mg.xg_tmpl_rec_len() - 1
+        binds.push((1, st, 4))
+        binds.push((2, st, 5))
+      }
       let _gm = mg.xg_add(
         df.k_gqa_merge,
         view_of([df.att_part, df.att_out]),
@@ -861,6 +876,11 @@ fn (df: Q4DFlash2) draft_block_in_batch(m: Q4, slot: Int, anchor_tok: Int, pos: 
         32,
         view_of([u(b), u(df.n_head), u(df.n_kv), u(df.head_dim), u(pos), u(min_p), u(df.window), u(df.cap), causal_u]),
       )
+      if want_binds {
+        let st = mg.xg_tmpl_rec_len() - 1
+        binds.push((1, st, 4))
+        binds.push((2, st, 5))
+      }
     }
     df2_add_q8_mm(df.k_q8_mm, df.att_out, ly.o, df.tmp, b, h, aq)
     let _c2 = mg.xg_add(df.k_conv_post, view_of([df.tmp, df.dyn, ly.attn_base, df.x]), b * h, 1, 0, view_of([u(b), u(h), u(df.conv_group)]))
@@ -927,6 +947,51 @@ fn (df: Q4DFlash2) draft_block_in_batch(m: Q4, slot: Int, anchor_tok: Int, pos: 
     256,
     view_of([u(d1), u(df.top_k), u(df.rank), u(anchor_tok)]),
   )
+  if want_binds { binds.push((3, mg.xg_tmpl_rec_len() - 1, 3)) }
+  binds
+}
+
+fn (var df: Q4DFlash2) ensure_draft_tmpl(m: Q4, slot: Int, anchor_tok: Int, pos: Int) uses ffi {
+  if !df.use_tmpl { return }
+  let sl = df.slots[slot]
+  let min_p = if sl.min_pos < pos { sl.min_pos } else { pos }
+  let is_split = (pos - min_p) >= 64
+  let n_rows = if df.use_shortlist { df.shortlist_n } else { df.vocab }
+  if df.tmpl_slot != slot || df.tmpl_nrows != n_rows {
+    if df.tmpl_short != 0 { mg.xg_tmpl_free(df.tmpl_short); df.tmpl_short = 0 }
+    if df.tmpl_split != 0 { mg.xg_tmpl_free(df.tmpl_split); df.tmpl_split = 0 }
+    df.tmpl_slot = slot
+    df.tmpl_nrows = n_rows
+  }
+  let cur = if is_split { df.tmpl_split } else { df.tmpl_short }
+  if cur != 0 { return }
+  mg.xg_tmpl_begin()
+  let binds = df.encode_draft_block_steps(m, slot, anchor_tok, pos, true)
+  let tmpl = mg.xg_tmpl_end()
+  if tmpl != 0 {
+    for (tg, st, wi) in binds {
+      let _ = mg.xg_tmpl_bind_param(tmpl, st, wi, tg)
+    }
+    if is_split { df.tmpl_split = tmpl } else { df.tmpl_short = tmpl }
+  }
+}
+
+fn (df: Q4DFlash2) draft_block_in_batch(m: Q4, slot: Int, anchor_tok: Int, pos: Int) uses ffi {
+  let sl = df.slots[slot]
+  let min_p = if sl.min_pos < pos { sl.min_pos } else { pos }
+  let is_split = (pos - min_p) >= 64
+  let n_rows = if df.use_shortlist { df.shortlist_n } else { df.vocab }
+  if df.use_tmpl && df.tmpl_slot == slot && df.tmpl_nrows == n_rows {
+    let tmpl = if is_split { df.tmpl_split } else { df.tmpl_short }
+    if tmpl != 0 {
+      let _ = mg.xg_tmpl_set_tag(tmpl, 1, pos)
+      let _ = mg.xg_tmpl_set_tag(tmpl, 2, min_p)
+      let _ = mg.xg_tmpl_set_tag(tmpl, 3, anchor_tok)
+      let _ = mg.xg_tmpl_replay(tmpl)
+      return
+    }
+  }
+  let _ = df.encode_draft_block_steps(m, slot, anchor_tok, pos, false)
 }
 
 fn (df: Q4DFlash2) read_draft_output_with_conf() -> (List[Int], Float) uses ffi {
@@ -968,6 +1033,7 @@ fn (var df: Q4DFlash2) draft_block(m: Q4, slot: Int, anchor_tok: Int, pos: Int) 
   if !df.ensure_slot(slot) { return [] }
   df.note_token(anchor_tok)
   df.sync_shortlist()
+  df.ensure_draft_tmpl(m, slot, anchor_tok, pos)
   mg.xg_begin()
   df.draft_block_in_batch(m, slot, anchor_tok, pos)
   if mg.xg_commit() < 0 {
@@ -996,6 +1062,7 @@ fn (var m: Q4) df2_replay_commit_draft(
   }
   df.note_token(anchor_tok)
   df.sync_shortlist()
+  df.ensure_draft_tmpl(m, m.active_slot, anchor_tok, pos)
 
   let hc_dim = m.hc * m.hidden
   let cdim = 2 * m.hk * m.dk + m.hv * m.dv
