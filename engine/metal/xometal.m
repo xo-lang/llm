@@ -2801,7 +2801,8 @@ void xg_tmpl_free(int64_t tmpl) {
 // libxometal.dylib has no hard link-time dependency, plus an in-process
 // loopback mode for single-Mac testing over real MTLBuffers.
 // ---------------------------------------------------------------------------
-#if __has_include(<infiniband/verbs.h>)
+#if defined(XO_HAS_IBVERBS_HDR) || __has_include(<infiniband/verbs.h>)
+#undef XO_HAS_IBVERBS_HDR
 #include <infiniband/verbs.h>
 #define XO_HAS_IBVERBS_HDR 1
 #else
@@ -2854,10 +2855,13 @@ static int (*fn_dereg_mr)(struct ibv_mr *);
 static struct ibv_qp *(*fn_create_qp)(struct ibv_pd *, struct ibv_qp_init_attr *);
 static int (*fn_destroy_qp)(struct ibv_qp *);
 static int (*fn_modify_qp)(struct ibv_qp *, struct ibv_qp_attr *, int);
+static int (*fn_query_port)(struct ibv_context *, uint8_t, struct ibv_port_attr *);
+static int (*fn_query_gid)(struct ibv_context *, uint8_t, int, union ibv_gid *);
 
 static struct ibv_context *rdma_ctx = NULL;
 static struct ibv_pd *rdma_pd = NULL;
 static struct ibv_cq *rdma_cq = NULL;
+static char rdma_gid_hex_buf[33] = "00000000000000000000000000000000";
 
 static int rdma_load_lib(void) {
   if (ibv_dl) return 1;
@@ -2878,6 +2882,8 @@ static int rdma_load_lib(void) {
   fn_create_qp = dlsym(ibv_dl, "ibv_create_qp");
   fn_destroy_qp = dlsym(ibv_dl, "ibv_destroy_qp");
   fn_modify_qp = dlsym(ibv_dl, "ibv_modify_qp");
+  fn_query_port = dlsym(ibv_dl, "ibv_query_port");
+  fn_query_gid = dlsym(ibv_dl, "ibv_query_gid");
   return fn_get_device_list && fn_open_device && fn_alloc_pd && fn_create_cq && fn_reg_mr && fn_create_qp && fn_modify_qp;
 }
 #endif
@@ -3030,6 +3036,33 @@ int64_t xg_rdma_qp_num(int64_t peer_id) {
   return (int64_t)rdma_qps[peer_id].qpn;
 }
 
+int64_t xg_rdma_local_lid(void) {
+#if XO_HAS_IBVERBS_HDR
+  if (rdma_mode == 1 && rdma_ctx && fn_query_port) {
+    struct ibv_port_attr pa;
+    memset(&pa, 0, sizeof(pa));
+    if (fn_query_port(rdma_ctx, 1, &pa) == 0) return (int64_t)pa.lid;
+  }
+#endif
+  return 0;
+}
+
+const char *xg_rdma_local_gid(void) {
+#if XO_HAS_IBVERBS_HDR
+  if (rdma_mode == 1 && rdma_ctx && fn_query_gid) {
+    union ibv_gid g;
+    memset(&g, 0, sizeof(g));
+    if (fn_query_gid(rdma_ctx, 1, 0, &g) == 0) {
+      for (int i = 0; i < 16; i++) {
+        snprintf(rdma_gid_hex_buf + i * 2, 3, "%02x", g.raw[i]);
+      }
+      return rdma_gid_hex_buf;
+    }
+  }
+#endif
+  return "00000000000000000000000000000000";
+}
+
 int64_t xg_rdma_qp_connect(int64_t peer_id, int64_t remote_qpn, int64_t remote_lid, const char *remote_gid_hex, int64_t psn) {
   if (rdma_mode == 0 || peer_id < 0 || peer_id >= RDMA_MAX_QPS || !rdma_qps[peer_id].active) return -1;
   if (rdma_mode == 2) return 0;
@@ -3111,7 +3144,25 @@ int64_t xg_rdma_send(int64_t peer_id, int64_t mr, int64_t offset, int64_t len) {
 #endif
 }
 
-int64_t xg_rdma_recv(int64_t peer_id, int64_t mr, int64_t offset, int64_t len) {
+// Pre-post a receive WR before the peer calls xg_rdma_send to eliminate RNR NAK races on hardware RoCE/TB5.
+int64_t xg_rdma_post_recv(int64_t peer_id, int64_t mr, int64_t offset, int64_t len) {
+  if (rdma_mode == 0 || peer_id < 0 || peer_id >= RDMA_MAX_QPS || mr < 1 || mr >= RDMA_MAX_MRS || !rdma_mrs[mr].active) return -1;
+  if (offset < 0 || len < 0 || (size_t)offset + (size_t)len > rdma_mrs[mr].len) return -1;
+  if (rdma_mode == 2) return 0;
+#if XO_HAS_IBVERBS_HDR
+  struct ibv_qp *qp = (struct ibv_qp *)rdma_qps[peer_id].ibv_qp_ptr;
+  struct ibv_mr *imr = (struct ibv_mr *)rdma_mrs[mr].ibv_mr_ptr;
+  struct ibv_sge sge = {(uintptr_t)((char *)rdma_mrs[mr].ptr + offset), (uint32_t)len, imr->lkey};
+  struct ibv_recv_wr wr, *bad = NULL;
+  memset(&wr, 0, sizeof(wr));
+  wr.sg_list = &sge; wr.num_sge = 1;
+  return ibv_post_recv(qp, &wr, &bad) == 0 ? 0 : -1;
+#else
+  return -1;
+#endif
+}
+
+int64_t xg_rdma_poll_recv(int64_t peer_id, int64_t mr, int64_t offset, int64_t len) {
   if (rdma_mode == 0 || peer_id < 0 || peer_id >= RDMA_MAX_QPS || mr < 1 || mr >= RDMA_MAX_MRS || !rdma_mrs[mr].active) return -1;
   if (offset < 0 || len < 0 || (size_t)offset + (size_t)len > rdma_mrs[mr].len) return -1;
   if (rdma_mode == 2) {
@@ -3123,19 +3174,17 @@ int64_t xg_rdma_recv(int64_t peer_id, int64_t mr, int64_t offset, int64_t len) {
     return 0;
   }
 #if XO_HAS_IBVERBS_HDR
-  struct ibv_qp *qp = (struct ibv_qp *)rdma_qps[peer_id].ibv_qp_ptr;
-  struct ibv_mr *imr = (struct ibv_mr *)rdma_mrs[mr].ibv_mr_ptr;
-  struct ibv_sge sge = {(uintptr_t)((char *)rdma_mrs[mr].ptr + offset), (uint32_t)len, imr->lkey};
-  struct ibv_recv_wr wr, *bad = NULL;
-  memset(&wr, 0, sizeof(wr));
-  wr.sg_list = &sge; wr.num_sge = 1;
-  if (ibv_post_recv(qp, &wr, &bad) != 0) return -1;
   struct ibv_wc wc;
   while (ibv_poll_cq(rdma_cq, 1, &wc) == 0) {}
   return wc.status == IBV_WC_SUCCESS ? 0 : -1;
 #else
   return -1;
 #endif
+}
+
+int64_t xg_rdma_recv(int64_t peer_id, int64_t mr, int64_t offset, int64_t len) {
+  if (xg_rdma_post_recv(peer_id, mr, offset, len) != 0) return -1;
+  return xg_rdma_poll_recv(peer_id, mr, offset, len);
 }
 
 int64_t xg_rdma_write(int64_t peer_id, int64_t local_mr, int64_t local_off, int64_t remote_addr, int64_t remote_rkey, int64_t len) {
@@ -3182,6 +3231,47 @@ int64_t xg_rdma_allreduce_sum_f32(const int64_t *mrs, int64_t n_ranks, int64_t o
   for (int64_t r = 1; r < n_ranks; r++) {
     float *dst = (float *)((char *)rdma_mrs[mrs[r]].ptr + offset);
     memcpy(dst, dst0, (size_t)count * sizeof(float));
+  }
+  return 0;
+}
+
+// Hardware + loopback ring all-reduce SUM over F32 using one-sided IBV_WR_RDMA_WRITE.
+// Each rank writes its local buffer to its right neighbor's `remote_scratch_addr`,
+// synchronizes with its left neighbor, and accumulates `scratch` into `local`.
+int64_t xg_rdma_ring_allreduce_sum_f32(
+  int64_t rank,
+  int64_t world_size,
+  int64_t send_peer,
+  int64_t recv_peer,
+  int64_t local_mr,
+  int64_t scratch_mr,
+  int64_t remote_scratch_addr,
+  int64_t remote_scratch_rkey,
+  int64_t offset,
+  int64_t count
+) {
+  if (rdma_mode == 0 || world_size < 1 || rank < 0 || rank >= world_size || offset < 0 || count < 0) return -1;
+  if (world_size == 1 || count == 0) return 0;
+  if (local_mr < 1 || local_mr >= RDMA_MAX_MRS || !rdma_mrs[local_mr].active) return -1;
+  if (scratch_mr < 1 || scratch_mr >= RDMA_MAX_MRS || !rdma_mrs[scratch_mr].active) return -1;
+  size_t nbytes = (size_t)count * sizeof(float);
+  if ((size_t)offset + nbytes > rdma_mrs[local_mr].len || (size_t)offset + nbytes > rdma_mrs[scratch_mr].len) return -1;
+  if (!remote_scratch_addr) return -1;
+
+  float *local_f = (float *)((char *)rdma_mrs[local_mr].ptr + offset);
+  float *scratch_f = (float *)((char *)rdma_mrs[scratch_mr].ptr + offset);
+  for (int64_t step = 0; step < world_size - 1; step++) {
+    if (rdma_mode == 1) {
+      if (xg_rdma_post_recv(recv_peer, scratch_mr, 0, 0) != 0) return -1;
+    }
+    if (xg_rdma_write(send_peer, local_mr, offset, remote_scratch_addr + offset, remote_scratch_rkey, (int64_t)nbytes) != 0) return -1;
+    if (rdma_mode == 1) {
+      if (xg_rdma_send(send_peer, local_mr, 0, 0) != 0) return -1;
+      if (xg_rdma_poll_recv(recv_peer, scratch_mr, 0, 0) != 0) return -1;
+    }
+    for (int64_t i = 0; i < count; i++) {
+      local_f[i] += scratch_f[i];
+    }
   }
   return 0;
 }

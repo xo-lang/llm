@@ -8,6 +8,105 @@
 
 use c "xometal.h" link "libxometal.dylib" as mg
 
+/// Out-of-band QP + MR metadata exchanged over TCP before transitioning RC QPs to RTR/RTS.
+pub struct RdmaPeerEndpoint {
+  pub rank: Int
+  pub qpn: Int
+  pub lid: Int
+  pub gid: Str
+  pub raddr: Int
+  pub rkey: Int
+}
+
+/// Runtime pipeline-parallel stage assignment parsed from `--rdma-peers` / `--rdma-rank`.
+pub struct RdmaStageConfig {
+  pub enabled: Bool
+  pub rank: Int
+  pub world_size: Int
+  pub layer_start: Int
+  pub layer_end: Int
+  pub peers: List[Str]
+}
+
+pub fn encode_rdma_endpoint(ep: RdmaPeerEndpoint) -> Str {
+  "${ep.rank}|${ep.qpn}|${ep.lid}|${ep.gid}|${ep.raddr}|${ep.rkey}\n"
+}
+
+pub fn decode_rdma_endpoint(line: Str) -> RdmaPeerEndpoint ! Str {
+  let parts = line.trim().split("|")
+  if parts.len() != 6 {
+    return Err("rdma_mesh: invalid OOB endpoint line: ${line}")
+  }
+  let rank = Int.parse(parts[0]) ?? return Err("rdma_mesh: bad rank")
+  let qpn = Int.parse(parts[1]) ?? return Err("rdma_mesh: bad qpn")
+  let lid = Int.parse(parts[2]) ?? return Err("rdma_mesh: bad lid")
+  let gid = parts[3]
+  let raddr = Int.parse(parts[4]) ?? return Err("rdma_mesh: bad raddr")
+  let rkey = Int.parse(parts[5]) ?? return Err("rdma_mesh: bad rkey")
+  Ok(RdmaPeerEndpoint{rank: rank, qpn: qpn, lid: lid, gid: gid, raddr: raddr, rkey: rkey})
+}
+
+/// Parses `--rdma-peers host0:port0,host1:port1,...` and `--rdma-rank r` into a contiguous
+/// `[layer_start, layer_end)` stage for `n_layers` (equal split; use `plan_asymmetric_pp`
+/// when heterogeneous VRAM/bandwidth profiles are supplied).
+pub fn parse_rdma_stage_config(peers_csv: Str, rank: Int, n_layers: Int) -> RdmaStageConfig ! Str {
+  if peers_csv.trim() == "" {
+    return Ok(RdmaStageConfig{
+      enabled: false, rank: 0, world_size: 1,
+      layer_start: 0, layer_end: n_layers, peers: [],
+    })
+  }
+  var peers: List[Str] = []
+  for p in peers_csv.split(",") {
+    let t = p.trim()
+    if t != "" { peers.push(t) }
+  }
+  let world = peers.len()
+  if world < 2 {
+    return Err("rdma_mesh: --rdma-peers requires at least 2 peers, got ${world}")
+  }
+  if rank < 0 || rank >= world {
+    return Err("rdma_mesh: --rdma-rank ${rank} out of range [0..${world})")
+  }
+  let base = n_layers / world
+  let rem = n_layers % world
+  let l0 = rank * base + (if rank < rem { rank } else { rem })
+  let cnt = base + (if rank < rem { 1 } else { 0 })
+  Ok(RdmaStageConfig{
+    enabled: true, rank: rank, world_size: world,
+    layer_start: l0, layer_end: l0 + cnt, peers: peers,
+  })
+}
+
+/// Exchanges RDMA QP/MR metadata over TCP between two ranks:
+/// rank 0 binds `listen_addr` and accepts; rank > 0 connects to `peer_addr`.
+pub fn rdma_oob_exchange_pair(
+  n: Net,
+  rank: Int,
+  listen_addr: Str,
+  peer_addr: Str,
+  local_ep: RdmaPeerEndpoint,
+) -> RdmaPeerEndpoint ! Str uses (net.listen, net.dial) {
+  let payload = encode_rdma_endpoint(local_ep).bytes()
+  if rank == 0 {
+    let ln = n.listen(listen_addr) ?? e => return Err("rdma_oob listen ${listen_addr}: ${e}")
+    defer { let _ = ln.close() }
+    let conn = ln.accept() ?? e => return Err("rdma_oob accept: ${e}")
+    defer { let _ = conn.close() }
+    let _ = conn.write(payload) ?? e => return Err("rdma_oob write: ${e}")
+    let got_opt = conn.read(256) ?? e => return Err("rdma_oob read: ${e}")
+    let got = got_opt ?? return Err("rdma_oob: EOF from peer")
+    decode_rdma_endpoint(got.to_str() ?? "")
+  } else {
+    let conn = n.dial(peer_addr) ?? e => return Err("rdma_oob dial ${peer_addr}: ${e}")
+    defer { let _ = conn.close() }
+    let got_opt = conn.read(256) ?? e => return Err("rdma_oob read: ${e}")
+    let got = got_opt ?? return Err("rdma_oob: EOF from peer")
+    let _ = conn.write(payload) ?? e => return Err("rdma_oob write: ${e}")
+    decode_rdma_endpoint(got.to_str() ?? "")
+  }
+}
+
 /// Hardware profile of one Mac node in a Thunderbolt 5 RDMA mesh.
 pub struct MacNode {
   pub name: Str

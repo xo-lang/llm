@@ -105,3 +105,57 @@ test "TB5 RDMA: symmetric 2-node TP and asymmetric 3-node M5 Ultra + M5 Pro + M4
   expect(ep.counts_per_rank[0] > ep.counts_per_rank[1]) == true
   expect(ep.counts_per_rank[0] + ep.counts_per_rank[1] + ep.counts_per_rank[2]) == 128
 }
+
+test "TB5 RDMA: pre-posted recv, ring_allreduce_sum_f32, stage parser, and endpoint codec" {
+  expect(mg.xg_rdma_loopback_init(2)) == 0
+  defer { mg.xg_rdma_close() }
+  expect(mg.xg_rdma_local_lid()) == 0
+  expect(mg.xg_rdma_local_gid().len()) == 32
+
+  let b0 = mg.xg_alloc(8 * 4)
+  let b1 = mg.xg_alloc(8 * 4)
+  let sc = mg.xg_alloc(8 * 4)
+  defer { mg.xg_free(b0); mg.xg_free(b1); mg.xg_free(sc) }
+
+  var v0: List[Float32] = []
+  var v1: List[Float32] = []
+  for i in 0..8 {
+    v0.push(Float32(Float(i + 1)))
+    v1.push(Float32(Float((i + 1) * 10)))
+  }
+  mg.xg_write_at(b0, 0, view_of(v0).as_bytes())
+  mg.xg_write_at(b1, 0, view_of(v1).as_bytes())
+
+  let mr0 = mg.xg_rdma_reg_buf(b0)
+  let mr1 = mg.xg_rdma_reg_buf(b1)
+  let mr_sc = mg.xg_rdma_reg_buf(sc)
+  expect(mg.xg_rdma_qp_create(0)) == 0
+
+  // Pre-post recv before send (RNR-race-free API)
+  expect(mg.xg_rdma_post_recv(0, mr_sc, 0, 8 * 4)) == 0
+  expect(mg.xg_rdma_send(0, mr1, 0, 8 * 4)) == 0
+  expect(mg.xg_rdma_poll_recv(0, mr_sc, 0, 8 * 4)) == 0
+  let got_sc = mg.xg_read(sc).view[Float32]()
+  expect(got_sc[0]) == Float32(10.0)
+
+  // Ring all-reduce SUM (2-rank loopback: write mr0 -> sc, accumulate sc -> mr0 => 2 * v0)
+  expect(mg.xg_rdma_ring_allreduce_sum_f32(0, 2, 0, 0, mr0, mr_sc, mg.xg_rdma_mr_addr(mr_sc), mg.xg_rdma_mr_rkey(mr_sc), 0, 8)) == 0
+  let got_ar = mg.xg_read(b0).view[Float32]()
+  expect(got_ar[0]) == Float32(2.0)
+  expect(got_ar[7]) == Float32(16.0)
+
+  // Endpoint codec + --rdma-peers stage parser
+  let ep = RdmaPeerEndpoint{rank: 1, qpn: 1024, lid: 7, gid: "00112233445566778899aabbccddeeff", raddr: 4096, rkey: 99}
+  let ep2 = decode_rdma_endpoint(encode_rdma_endpoint(ep))?
+  expect(ep2.rank) == 1
+  expect(ep2.qpn) == 1024
+  expect(ep2.gid) == ep.gid
+  expect(ep2.raddr) == 4096
+  expect(ep2.rkey) == 99
+
+  let st0 = parse_rdma_stage_config("10.0.0.1:9100,10.0.0.2:9100", 0, 40)?
+  let st1 = parse_rdma_stage_config("10.0.0.1:9100,10.0.0.2:9100", 1, 40)?
+  expect(st0.enabled && st1.enabled) == true
+  expect(st0.layer_start == 0 && st0.layer_end == 20) == true
+  expect(st1.layer_start == 20 && st1.layer_end == 40) == true
+}
