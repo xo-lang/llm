@@ -504,6 +504,7 @@ int64_t xg_wire(const unsigned char *data, int64_t n) {
 // its pages wired, for the life of the process: qwen.xo frees the
 // buffers of experts it no longer holds)
 static NSMutableSet *inplace;
+static NSMutableSet *host_only;
 static void warm_inplace(void) {
   static int done = 0;
   if (done) return;
@@ -665,6 +666,21 @@ int64_t xg_alloc(int64_t n) {
     // touch every page of scratch space that may never be used
     if (!b) { fail(@"buffer allocation failed"); return 0; }
     return keep(b);
+  }
+}
+
+int64_t xg_alloc_host(int64_t n) {
+  @autoreleasepool {
+    if (!ready() || n <= 0) { fail(@"empty buffer"); return 0; }
+    id<MTLBuffer> b = [dev newBufferWithLength:(NSUInteger)n options:MTLResourceStorageModeShared];
+    if (!b) { fail(@"host buffer allocation failed"); return 0; }
+    [lock lock];
+    int64_t h = next_id++;
+    objs[@(h)] = b;
+    if (!host_only) host_only = [NSMutableSet set];
+    [host_only addObject:b];
+    [lock unlock];
+    return h;
   }
 }
 
@@ -1442,7 +1458,7 @@ int64_t xg_commit_async(void) {
       if (@available(macOS 26.0, *)) {
         [enc4 endEncoding];
         [cb4[slot4_cur] endCommandBuffer];
-        if (res4_dirty) { [res4 requestResidency]; [res4 commit]; res4_dirty = 0; }
+        if (res4_dirty) { [res4 commit]; res4_dirty = 0; }
         id<MTL4CommandBuffer> cbs[1] = { cb4[slot4_cur] };
         [queue4 commit:cbs count:1];
         uint64_t v = ++ev4_val;
@@ -1560,7 +1576,7 @@ int64_t xg_commit(void) {
         mach_timebase_info(&tb);
         last_encode_us = (int64_t)((mach_absolute_time() - batch_t0) * tb.numer / tb.denom / 1000);
         uint64_t c0 = mach_absolute_time();
-        if (res4_dirty) { [res4 requestResidency]; [res4 commit]; res4_dirty = 0; }
+        if (res4_dirty) { [res4 commit]; res4_dirty = 0; }
         id<MTL4CommandBuffer> cbs[1] = { cb4[slot4_cur] };
         [queue4 commit:cbs count:1];
         uint64_t v = ++ev4_val;
@@ -2099,7 +2115,11 @@ void xg_free(int64_t handle) {
     [lock lock];
     id gone = objs[@(handle)];
     if (gone && inplace) [inplace removeObject:gone];
-    if (gone) mtl4_res_remove(gone);
+    if (gone && host_only && [host_only containsObject:gone]) {
+      [host_only removeObject:gone];
+    } else if (gone) {
+      mtl4_res_remove(gone);
+    }
     [objs removeObjectForKey:@(handle)];
     [offs removeObjectForKey:@(handle)];
     [aliases removeObjectForKey:@(handle)];

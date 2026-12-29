@@ -35,6 +35,9 @@ int64_t xg_mmap_buffer(uint64_t addr, int64_t n);
 int64_t xg_wire(const unsigned char *data, int64_t n);
 // A zeroed buffer of n bytes.
 int64_t xg_alloc(int64_t n);
+// A zeroed host-copy-only buffer of n bytes (excluded from Metal 4 MTLResidencySet so
+// per-request CPU KV/state snapshots never dirty or re-commit res4).
+int64_t xg_alloc_host(int64_t n);
 int64_t xg_make_resident_all(void);
 // Runs kernel over a gx by gy grid with buffers b0 to b3 at indexes 0 to
 // 3 (0 leaves an index unset) and four uint32 parameters as a struct at
