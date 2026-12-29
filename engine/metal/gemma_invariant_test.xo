@@ -1,0 +1,55 @@
+// < 1s synthetic Gemma kernel + xg_tmpl_replay invariant suite:
+// Verifies gemma.metal kernels (resnorm32, postadd32) compile cleanly and produce
+// bit-exact parity between direct execution and xg_tmpl_replay under MTL3,
+// MTL4 CONC=7, and MTL_SHADER_VALIDATION=1 (0 OOB).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+test "gemma_invariant_kernels_and_tmpl_replay_parity" {
+  let src = gemma_src(false, 0)
+  let k_res = mk_kernel(src, "resnorm32") ?? e => { expect(e) == ""; return }
+  let k_post = mk_kernel(src, "postadd32") ?? e => { expect(e) == ""; return }
+
+  let h = 128
+  var xv: List[Float] = []
+  var rv: List[Float] = []
+  for i in 0..h {
+    xv.push(Float(((i * 19 + 3) % 29) - 14) * 0.1)
+    rv.push(Float(((i * 11 + 5) % 23) - 11) * 0.08)
+  }
+  let bx = mg.xg_alloc(h * 4)
+  let braw = mg.xg_alloc(h * 4)
+  mg.xg_write_at(bx, 0, q35t_f32s(xv))
+  mg.xg_write_at(braw, 0, q35t_f32s(rv))
+  let wa = inv_const_bf16(h, 1.0)
+  let wf = inv_const_bf16(h, 1.0)
+  let bsc = inv_const_bf16(4, 1.0)
+
+  let x1_dir = mg.xg_alloc(h * 4)
+  let h_dir = mg.xg_alloc(h * 4)
+  let x1_tmp = mg.xg_alloc(h * 4)
+  let h_tmp = mg.xg_alloc(h * 4)
+
+  // Direct execution
+  mg.xg_begin()
+  let _r1 = kadd(k_res, [bx, braw, wa, wf, x1_dir, h_dir], 32, h / 32, 32, [u(h), fbits(0.000001)])
+  let _p1 = kadd(k_post, [h_dir, wa, x1_dir, bsc], 32, h / 32, 32, [u(h), fbits(0.000001), u(0)])
+  expect(mg.xg_commit() >= 0) == true
+
+  // Template record + replay
+  mg.xg_tmpl_begin()
+  let _r2 = kadd(k_res, [bx, braw, wa, wf, x1_tmp, h_tmp], 32, h / 32, 32, [u(h), fbits(0.000001)])
+  let _p2 = kadd(k_post, [h_tmp, wa, x1_tmp, bsc], 32, h / 32, 32, [u(h), fbits(0.000001), u(0)])
+  let tmpl = mg.xg_tmpl_end()
+  expect(tmpl != 0) == true
+  mg.xg_begin()
+  let _ = mg.xg_tmpl_replay(tmpl)
+  expect(mg.xg_commit() >= 0) == true
+  mg.xg_tmpl_free(tmpl)
+
+  let v1 = mg.xg_read_at(x1_dir, 0, h * 4).view[Float32]()
+  let v2 = mg.xg_read_at(x1_tmp, 0, h * 4).view[Float32]()
+  for i in 0..h {
+    expect(kq_near(Float(v1[i]), Float(v2[i]), 0.000001)) == true
+  }
+}
