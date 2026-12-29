@@ -370,6 +370,37 @@ fn m5_load_q4_opt(sf: safetensors.File, path: Str, data_start: Int, name: Str, c
   Ok((M5Q8{w: hw, s: hs, b: hb, is_q4: true}, 1))
 }
 
+// Quantize M5's 262K-vocab Q8 lm_head (~829 MB) directly on GPU into MSE-clipped Q4 gs=64 (~415 MB).
+fn m5_quant_head_q4(m: M5) -> M5Q8 ! Str {
+  let d_out = m.vocab
+  let d_in = m.hidden
+  let n_groups = (d_out * d_in) / 64
+  let gpr = d_in / 64
+  let w_len = d_out * (d_in / 2)
+  let sb_len = n_groups * 2
+  let imp = mg.xg_alloc(d_in * 4)
+  let dst_w = mg.xg_alloc(w_len)
+  let dst_s = mg.xg_alloc(sb_len)
+  let dst_b = mg.xg_alloc(sb_len)
+  if imp == 0 || dst_w == 0 || dst_s == 0 || dst_b == 0 {
+    if imp != 0 { mg.xg_free(imp) }
+    if dst_w != 0 { mg.xg_free(dst_w) }
+    if dst_s != 0 { mg.xg_free(dst_s) }
+    if dst_b != 0 { mg.xg_free(dst_b) }
+    return Err("m5_quant_head_q4: GPU buffer alloc failed")
+  }
+  defer { mg.xg_free(imp) }
+  var ones: List[Float32] = List.filled(d_in, Float32(1.0))
+  mg.xg_write_at(imp, 0, view_of(ones).as_bytes())
+  mg.xg_begin()
+  let _q = kadd(m.k_q8_to_q4_im, [m.lm_head.w, m.lm_head.s, m.lm_head.b, imp, dst_w, dst_s, dst_b], 128, (n_groups + 3) / 4, 128, [u(n_groups), u(gpr), u(0)])
+  if mg.xg_commit() < 0 {
+    mg.xg_free(dst_w); mg.xg_free(dst_s); mg.xg_free(dst_b)
+    return Err("m5_quant_head_q4 commit failed: ${mg.xg_last_error()}")
+  }
+  Ok(M5Q8{w: dst_w, s: dst_s, b: dst_b, is_q4: true})
+}
+
 fn m5_spine_q4_override_set(fs: Fs, path: Str) -> Set[Str] ! Str {
   let sf = safetensors.load(fs, path) ?? e => return Err("m5_spine_q4_override_set ${path}: ${e}")
   var s: Set[Str] = #{}
