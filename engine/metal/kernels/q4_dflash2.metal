@@ -1885,13 +1885,14 @@ kernel void df2_head_mm(
   uint gid [[thread_position_in_grid]]
 ) {
   uint D1 = p[0], n_rows = p[1], H = p[2], gs = p[3], bits = p[4], use_list = p[5];
+  if (D1 > 15u) D1 = 15u;
   uint r = gid >> 5;
   uint lane = gid & 31u;
   if (r >= n_rows) return;
   uint vrow = use_list != 0u ? shortlist[r] : r;
 
-  float acc[7];
-  for (uint j = 0; j < 7u; j++) acc[j] = 0.0f;
+  float acc[15];
+  for (uint j = 0; j < 15u; j++) acc[j] = 0.0f;
 
   if (bits == 8u) {
     uint words = H >> 2;

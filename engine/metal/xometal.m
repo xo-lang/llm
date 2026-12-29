@@ -1,5 +1,6 @@
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -830,8 +831,17 @@ void xg_begin(void) {
     batch_prof0 = prof_head;
     if (mtl4_on && !prof_on) {
       if (@available(macOS 26.0, *)) {
+        if (enc4) {
+          [enc4 endEncoding];
+          [cb4[slot4_cur] endCommandBuffer];
+          enc4 = nil;
+        }
         if (slot4_ev[slot4_cur] > 0 && ev4.signaledValue < slot4_ev[slot4_cur]) {
-          [ev4 waitUntilSignaledValue:slot4_ev[slot4_cur] timeoutMS:60000];
+          if (![ev4 waitUntilSignaledValue:slot4_ev[slot4_cur] timeoutMS:60000]) {
+            fail(@"mtl4 slot wait timed out");
+            batch_bad = 1;
+            return;
+          }
         }
         [alloc4[slot4_cur] reset];
         [cb4[slot4_cur] beginCommandBufferWithAllocator:alloc4[slot4_cur]];
@@ -1147,6 +1157,10 @@ int64_t xg_add_indirect(int64_t kernel, const int64_t *bufs, int64_t buf_count,
             run_u[run_n].idx = (int)i;
             run_u[run_n].lo = 0;
             run_u[run_n].hi = NSUIntegerMax;
+            if (i < hint_n && hint_lo[i] >= 0 && hint_hi[i] > hint_lo[i]) {
+              run_u[run_n].lo = rc_off[a] + (NSUInteger)hint_lo[i];
+              run_u[run_n].hi = rc_off[a] + (NSUInteger)hint_hi[i];
+            }
             run_n++;
           }
         }
@@ -1163,6 +1177,12 @@ int64_t xg_add_indirect(int64_t kernel, const int64_t *bufs, int64_t buf_count,
       ibuf = rc_buf[indirect_buf];
       ioff = rc_off[indirect_buf] + (NSUInteger)indirect_off;
       [lock unlock];
+      if (ioff > ibuf.length || ibuf.length - ioff < 12) {
+        fail(@"xg_add_indirect: indirect buffer out of bounds");
+        batch_bad = 1;
+        return -1;
+      }
+      hint_n = 0;
       if (conc_on == 7 && run_n < 31) {
         run_u[run_n].b = (uintptr_t)(__bridge void *)ibuf;
         run_u[run_n].w = 0; run_u[run_n].idx = 30;
@@ -1370,6 +1390,14 @@ int64_t xg_commit_async(void) {
         uint64_t v = ++ev4_val;
         [queue4 signalEvent:ev4 value:v];
         slot4_ev[slot4_cur] = v;
+        if (flying4_tail - flying4_head >= 64) {
+          uint64_t oldv = flying4_ev[flying4_head & 63];
+          flying4_head++;
+          if (![ev4 waitUntilSignaledValue:oldv timeoutMS:60000]) {
+            fail(@"mtl4 flying ring wait timed out");
+            batch_bad = 1;
+          }
+        }
         flying4_ev[flying4_tail & 63] = v;
         flying4_tail++;
         slot4_cur = (slot4_cur + 1) & (MTL4_RING - 1);
@@ -1400,7 +1428,10 @@ int64_t xg_wait(void) {
       uint64_t v = flying4_ev[flying4_head & 63];
       flying4_head++;
       uint64_t c0 = mach_absolute_time();
-      [ev4 waitUntilSignaledValue:v timeoutMS:60000];
+      if (![ev4 waitUntilSignaledValue:v timeoutMS:60000]) {
+        fail(@"mtl4 xg_wait timed out");
+        return -1;
+      }
       mach_timebase_info_data_t tb;
       mach_timebase_info(&tb);
       last_gpu_us = (int64_t)((mach_absolute_time() - c0) * tb.numer / tb.denom / 1000);
@@ -1437,6 +1468,10 @@ int64_t xg_wait(void) {
 // and before anything handed over after it).
 void xg_forget(void) {
   @autoreleasepool {
+    if (mtl4_on && flying4_head < flying4_tail) {
+      flying4_head++;
+      return;
+    }
     if (flying.count > 0) [flying removeObjectAtIndex:0];
     if (flying_prof.count > 0) {
       NSArray<NSNumber *> *pinfo = flying_prof[0];
@@ -1478,7 +1513,11 @@ int64_t xg_commit(void) {
           }
         }
         if (ev4.signaledValue < v) {
-          [ev4 waitUntilSignaledValue:v timeoutMS:60000];
+          BOOL ok = [ev4 waitUntilSignaledValue:v timeoutMS:60000];
+          if (!ok && ev4.signaledValue < v) {
+            fail([NSString stringWithFormat:@"mtl4 xg_commit timed out (sig=%llu want=%llu)", (unsigned long long)ev4.signaledValue, (unsigned long long)v]);
+            batch_bad = 1;
+          }
         }
         slot4_ev[slot4_cur] = v;
         slot4_cur = (slot4_cur + 1) & (MTL4_RING - 1);
@@ -1814,14 +1853,14 @@ int64_t xg_fread_start(void) {
   fr_flew_bad = 0;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     uint64_t t0 = mach_absolute_time();
-    __block int bad = 0;
+    __block _Atomic int bad = 0;
     dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-      if (fr_read(jobs[i].fd, (char *)jobs[i].dst, jobs[i].n, jobs[i].off) != 0) bad = 1;
+      if (fr_read(jobs[i].fd, (char *)jobs[i].dst, jobs[i].n, jobs[i].off) != 0) atomic_store(&bad, 1);
     });
     mach_timebase_info_data_t tb1;
     mach_timebase_info(&tb1);
-    fr_us += (int64_t)((mach_absolute_time() - t0) * tb1.numer / tb1.denom / 1000);
-    fr_flew_bad = bad;
+    __atomic_fetch_add(&fr_us, (int64_t)((mach_absolute_time() - t0) * tb1.numer / tb1.denom / 1000), __ATOMIC_RELAXED);
+    fr_flew_bad = atomic_load(&bad);
     free(jobs);
     dispatch_semaphore_signal(fr_sem);
   });
@@ -2453,6 +2492,7 @@ static int64_t tmpl_record_add_indirect(int64_t kernel, const int64_t *bufs, int
         if (!is_al) [ret addObject:b];
         s->mbufs[i] = b;
         s->moffs[i] = offs[@(th)].unsignedIntegerValue + alias_at[@(a)].unsignedIntegerValue;
+        s->mgpus[i] = b.gpuAddress + s->moffs[i];
         if (t->conc_recorded == 7 && i < 30 && (((kacc >> 32) >> i) & 1) && run_n < 30) {
           run_u[run_n].b = (uintptr_t)(__bridge void *)b;
           run_u[run_n].w = (kacc >> i) & 1;
@@ -2477,6 +2517,12 @@ static int64_t tmpl_record_add_indirect(int64_t kernel, const int64_t *bufs, int
       if (!ial) [ret addObject:ib];
       s->indirect_mbuf = ib;
       s->indirect_moff = offs[@(ih)].unsignedIntegerValue + alias_at[@(indirect_buf)].unsignedIntegerValue + (NSUInteger)indirect_off;
+      if (s->indirect_moff > ib.length || ib.length - s->indirect_moff < 12) {
+        [lock unlock];
+        fail(@"xg_add_indirect: indirect buffer out of bounds");
+        tmpl_rec_bad = 1;
+        return -1;
+      }
       if (t->conc_recorded == 7 && run_n < 31) {
         run_u[run_n].b = (uintptr_t)(__bridge void *)ib;
         run_u[run_n].w = 0;
@@ -2649,9 +2695,7 @@ int64_t xg_tmpl_replay(int64_t tmpl) {
             prev_pipe = s->pipe;
           }
           for (int j = 0; j < s->buf_count; j++) {
-            if (s->mgpus[j]) {
-              [a4 setAddress:s->mgpus[j] atIndex:(NSUInteger)j];
-            }
+            [a4 setAddress:s->mgpus[j] atIndex:(NSUInteger)j];
           }
           if (s->param_count > 0) {
             size_t nb = (size_t)s->param_count * sizeof(uint32_t);
@@ -2681,6 +2725,8 @@ int64_t xg_tmpl_replay(int64_t tmpl) {
           batch_runs++;
         }
         tmpl_need_barrier = 1;
+        auto_nw = 0;
+        auto_nr = 0;
         return 0;
       }
     }

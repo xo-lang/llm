@@ -24,6 +24,7 @@ struct MuseRun {
   pend_pos: Int
   pend_in: List[Int]
   pend_out: List[Int]
+  last_vrow: Int
 }
 
 struct MuseLm {
@@ -37,6 +38,7 @@ fn (var r: MuseRun) clear_pend() {
   r.pend_pos = -1
   r.pend_in = []
   r.pend_out = []
+  r.last_vrow = -1
 }
 
 fn muse_empty_slot(held: List[Int]) -> MuseSlot {
@@ -147,8 +149,14 @@ fn (var r: MuseRun) activate_slot(sid: Int) -> Bool {
   match r.slots.get(sid) {
     Some(sl) => {
       muse_restore_slot(r.m, sl)
+      let held = sl.held
+      if sl.has_snap {
+        r.snap_bytes -= sl.snap_bytes
+        muse_slot_free(sl)
+        r.slots.put(sid, muse_empty_slot(held))
+      }
       r.active_slot = sid
-      r.held = sl.held
+      r.held = held
       r.clear_pend()
       true
     }
@@ -229,6 +237,7 @@ fn load_muselm(os: Os, dir: Str, dflash2_dir: Str, ctx_len: Int) -> MuseLm ! Str
     pend_pos: -1,
     pend_in: [],
     pend_out: [],
+    last_vrow: -1,
   }
   // EOS = <|end_of_text|> (200001) and <|eot|> (200008). <|eom|> (200007) is NOT EOS!
   Ok(MuseLm{
@@ -298,6 +307,7 @@ fn (n: MuseLm) step(ids: List[Int], cache: Cache) -> (Int, Cache) {
     if ids.len() == 1 && r.pend_pos >= 0 {
       let off = start - r.pend_pos
       if off >= 0 && off < r.pend_in.len() && r.pend_in[off] == ids[0] {
+        r.last_vrow = off
         let out_tok = r.pend_out[off]
         return (out_tok, sid, start + 1)
       }
@@ -351,6 +361,7 @@ fn (n: MuseLm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
           matched.push(r.pend_out[off + j])
           j += 1
         }
+        r.last_vrow = off + j - 1
         return (sid, matched)
       }
       r.clear_pend()
@@ -441,6 +452,7 @@ fn (n: MuseLm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
           r.pend_pos = start
           r.pend_in = win_in
           r.pend_out = acc
+          r.last_vrow = 0
         }
         return (sid, [acc[0]])
       }
@@ -719,8 +731,14 @@ fn (n: MuseLm) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List
 }
 
 fn (n: MuseLm) sample_last(opts: SampleOpts) -> Int {
-  let (lg, v) = n.cell.with(fn(r) { (r.m.b_logits, r.m.vocab) })
-  sample_buf(lg, v, 0.0, opts.temp, opts.top_p, Float(opts.seed) / 2147483648.0, opts.banned, opts.allowed, opts.allow_mask)
+  let (lg, v, off) = n.cell.with(fn(r) {
+    if r.last_vrow >= 0 {
+      (r.m.b_vlogits, r.m.vocab, r.last_vrow * r.m.vocab)
+    } else {
+      (r.m.b_logits, r.m.vocab, 0)
+    }
+  })
+  sample_buf_at(lg, off, v, 0.0, opts.temp, opts.top_p, sample_u(opts.seed, opts.step), opts.banned, opts.allowed, opts.allow_mask, opts.min_p)
 }
 
 fn (n: MuseLm) truncate(cache: Cache, k: Int) -> Cache {
@@ -739,11 +757,18 @@ fn (n: MuseLm) fork(cache: Cache, k: Int) -> Cache {
   let src_sid = cache.keys[0]
   let new_sid = n.cell.with(fn(var r) {
     if !r.activate_slot(src_sid) { return -1 }
-    if k != r.held.len() { return -1 }
+    if k > r.held.len() { return -1 }
     if !r.save_active_slot() { return -1 }
     let sid2 = r.next_slot_id
     r.next_slot_id += 1
     r.active_slot = sid2
+    if k < r.held.len() {
+      if !r.reconcile(k) {
+        r.active_slot = -1
+        r.held = []
+        return -1
+      }
+    }
     r.slots.put(sid2, muse_empty_slot(r.held))
     sid2
   })

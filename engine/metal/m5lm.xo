@@ -27,6 +27,9 @@ struct M5Slot {
   mark: Int
   has_mark_gdp: Bool
   mark_gdp: M5StateCopy
+  turn_mark: Int = -1
+  has_turn_gdp: Bool = false
+  turn_gdp: M5StateCopy = M5StateCopy{slab: 0, q_st: [], k_st: [], v_st: [], ssm: []}
   dsa_k: List[Int]
   dsa_v: List[Int]
   dsa_ik: List[Int]
@@ -137,6 +140,13 @@ fn m5_slot_free(sl: M5Slot) {
     m5_free_list(sl.mark_gdp.v_st)
     m5_free_list(sl.mark_gdp.ssm)
   }
+  if sl.has_turn_gdp {
+    if sl.turn_gdp.slab != 0 { mg.xg_free(sl.turn_gdp.slab) }
+    m5_free_list(sl.turn_gdp.q_st)
+    m5_free_list(sl.turn_gdp.k_st)
+    m5_free_list(sl.turn_gdp.v_st)
+    m5_free_list(sl.turn_gdp.ssm)
+  }
   m5_free_list(sl.dsa_k)
   m5_free_list(sl.dsa_v)
   m5_free_list(sl.dsa_ik)
@@ -241,7 +251,7 @@ pub fn m5_snapshot_bytes(
 
 // Snapshot the currently active M5 GPU state (0..held.len()) and optional mark
 // checkpoint GDP state into a compact M5Slot.
-fn m5_capture_slot(m: M5, held: List[Int], mark: Int, saved: M5StateCopy) -> M5Slot ! Str {
+fn m5_capture_slot(m: M5, held: List[Int], mark: Int, saved: M5StateCopy, turn_mark: Int = -1, turn_saved: M5StateCopy = M5StateCopy{slab: 0, q_st: [], k_st: [], v_st: [], ssm: []}) -> M5Slot ! Str {
   let n_pos = held.len()
   let gdp = m5_alloc_state_copy(m)?
   m5_copy_states(m, gdp, true)
@@ -254,6 +264,16 @@ fn m5_capture_slot(m: M5, held: List[Int], mark: Int, saved: M5StateCopy) -> M5S
     m5_copy_state_copy(m, mark_gdp, saved)
     has_mark_gdp = true
     slot_mark = mark
+  }
+
+  var has_turn_gdp = false
+  var slot_turn_mark = -1
+  var turn_gdp = m5_empty_state_copy()
+  if turn_mark >= 0 && turn_mark <= n_pos && (turn_saved.slab != 0 || turn_saved.ssm.len() == m.layers.len()) {
+    turn_gdp = m5_alloc_state_copy(m)?
+    m5_copy_state_copy(m, turn_gdp, turn_saved)
+    has_turn_gdp = true
+    slot_turn_mark = turn_mark
   }
 
   let kv_bytes = n_pos * m.n_kv * m.head_dim * 2
@@ -269,6 +289,7 @@ fn m5_capture_slot(m: M5, held: List[Int], mark: Int, saved: M5StateCopy) -> M5S
       dk.push(0); dv.push(0); dik.push(0)
       total += gdp_per
       if has_mark_gdp { total += gdp_per }
+      if has_turn_gdp { total += gdp_per }
     } else if n_pos > 0 {
       let kb = m5_alloc_b(kv_bytes)?
       let vb = m5_alloc_b(kv_bytes)?
@@ -314,6 +335,9 @@ fn m5_capture_slot(m: M5, held: List[Int], mark: Int, saved: M5StateCopy) -> M5S
     mark: slot_mark,
     has_mark_gdp: has_mark_gdp,
     mark_gdp: mark_gdp,
+    turn_mark: slot_turn_mark,
+    has_turn_gdp: has_turn_gdp,
+    turn_gdp: turn_gdp,
     dsa_k: dk,
     dsa_v: dv,
     dsa_ik: dik,
@@ -371,7 +395,7 @@ fn (var r: M5Run) save_active_slot() -> Bool {
     None => {}
   }
   r.flush_deferred()
-  match m5_capture_slot(r.m, r.held, r.mark, r.saved) {
+  match m5_capture_slot(r.m, r.held, r.mark, r.saved, r.turn_mark, r.turn_saved) {
     Ok(sl) => {
       r.snap_bytes += sl.snap_bytes
       r.slots.put(r.active_slot, sl)
@@ -394,6 +418,11 @@ fn (var r: M5Run) activate_slot(sid: Int) -> Bool {
         m5_copy_state_copy(r.m, r.saved, sl.mark_gdp)
         restored_mark = sl.mark
       }
+      var restored_turn_mark = -1
+      if sl.has_turn_gdp && sl.turn_mark >= 0 && sl.turn_mark <= held_copy.len() {
+        m5_copy_state_copy(r.m, r.turn_saved, sl.turn_gdp)
+        restored_turn_mark = sl.turn_mark
+      }
       if sl.has_snap {
         r.snap_bytes -= sl.snap_bytes
         m5_slot_free(sl)
@@ -402,6 +431,7 @@ fn (var r: M5Run) activate_slot(sid: Int) -> Bool {
       r.active_slot = sid
       r.held = held_copy
       r.mark = restored_mark
+      r.turn_mark = restored_turn_mark
       r.clear_pend()
       true
     }
@@ -416,6 +446,7 @@ fn (var r: M5Run) new_slot() -> Int {
   r.active_slot = sid
   r.held = []
   r.mark = -1
+  r.turn_mark = -1
   r.clear_pend()
   r.m.reset()
   if !r.m.mtp.is_empty() {
@@ -602,12 +633,6 @@ fn load_m5lm_opts(
   }
 
   let _ = mg.xg_make_resident_all()
-  if m.step(1, 0) < 0 {
-    return Err("m5lm warmup: ${mg.xg_last_error()}")
-  }
-  m.reset()
-  let cap = m.max_pos
-  let suffix_max = Int.parse(os.env.get("XO_M5_SUFFIX_MAX") ?? "") ?? M5_VSPEC
   match os.env.get("XO_METAL_CHUNK") {
     Some(cv) => {
       match Int.parse(cv) {
@@ -624,6 +649,12 @@ fn load_m5lm_opts(
   if use_qos {
     mg.xg_qos(1)
   }
+  if m.step(1, 0) < 0 {
+    return Err("m5lm warmup: ${mg.xg_last_error()}")
+  }
+  m.reset()
+  let cap = m.max_pos
+  let suffix_max = Int.parse(os.env.get("XO_M5_SUFFIX_MAX") ?? "") ?? M5_VSPEC
   let turn_saved = m5_alloc_state_copy(m)?
   Ok(M5Lm{
     cell: Mutex.new(M5Run{
@@ -682,17 +713,19 @@ fn (var r: M5Run) reconcile(want_len: Int) -> Bool {
   let (ok, from, replay) = r.reconcile_plan(want_len)
   if !ok { return false }
   if want_len == r.held.len() { return true }
-  // Clear stale pending DFlash-2 taps and rewind min_pos safely if stranded ahead of want_len!
+  let keep = r.held[0..want_len]
+  // Clear stale pending DFlash-2 taps, handle ring wrap, rebuild ctx_ring, and set min_pos safely!
   if !r.m.dflash2.is_empty() {
     var df = r.m.dflash2[0]
     df.pend_ingest_n = 0
-    if want_len < df.min_pos || replay > 0 {
+    let ring_wrapped = r.held.len() >= df.cap && want_len <= r.held.len() - df.cap
+    if want_len < df.min_pos || replay > 0 || ring_wrapped {
       df.reset()
-      df.min_pos = want_len
+      df.note_tokens(keep)
+      df.min_pos = if replay > 0 { from } else { want_len }
     }
     r.m.dflash2[0] = df
   }
-  let keep = r.held[0..want_len]
   r.m.rebuild_engram_suffix(keep[0..from])
   var good = true
   if replay > 0 {
@@ -850,6 +883,7 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
         res.push(r.pend_out[idx + j])
         j += 1
       }
+      r.last_vrow = idx + res.len() - 1
       if idx + res.len() >= r.pend_out.len() {
         r.clear_pend()
       }
@@ -874,6 +908,10 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
       }
       r.maybe_mark_gen(start)
       if mtp_on {
+        if !r.pend_feed_toks.is_empty() {
+          let _fp = r.m.mtp[0].feed_true(r.m, r.pend_feed_toks, r.m.b_hraw, r.pend_feed_pos)
+          r.pend_feed_toks = []
+        }
         let _f0 = r.m.mtp[0].feed_true(r.m, [toks[0]], r.m.b_hlast, start - 1)
       }
       let rk_pend = r.pend_snap
@@ -903,6 +941,7 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
         mtp.note_all(acc)
         r.m.mtp[0] = mtp
       }
+      r.last_vrow = kept - 1
       for j in 0..kept { r.held.push(batch[j]) }
       return acc
     }
@@ -960,6 +999,7 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
           mtp2.note_all(acc)
           r.m.mtp[0] = mtp2
         }
+        r.last_vrow = 0
         if kept > 1 {
           r.pend_pos = start
           r.pend_in = batch[0..kept]
@@ -1006,6 +1046,7 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
         mtp2.draft_accepted += (kept - 1)
         mtp2.note_all(acc)
         r.m.mtp[0] = mtp2
+        r.last_vrow = 0
         if kept > 1 {
           r.pend_feed_toks = acc[0..(kept - 1)]
           r.pend_feed_pos = start
@@ -1036,6 +1077,7 @@ fn (n: M5Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
         let empty: List[Int] = []
         return empty
       }
+      r.last_vrow = acc.len() - 1
       for j in 0..acc.len() { r.held.push(batch[j]) }
       return acc
     }
@@ -1089,7 +1131,7 @@ fn (n: M5Lm) sample_last(opts: SampleOpts) -> Int {
   } else {
     opts.seed & 0x7fffffff
   }
-  sample_buf(lg, v, opts.min_p, opts.temp, opts.top_p, Float(mixed) / 2147483648.0, opts.banned, opts.allowed, opts.allow_mask)
+  sample_buf(lg, v, 0.0, opts.temp, opts.top_p, Float(mixed) / 2147483648.0, opts.banned, opts.allowed, opts.allow_mask, opts.min_p)
 }
 
 fn (n: M5Lm) truncate(cache: Cache, k: Int) -> Cache {
@@ -1116,7 +1158,14 @@ fn (n: M5Lm) fork(cache: Cache, k: Int) -> Cache {
     r.active_slot = sid2
     r.slots.put(sid2, m5_empty_slot(r.held))
     if k < r.held.len() {
-      if !r.reconcile(k) { return -1 }
+      if !r.reconcile(k) {
+        r.slots.remove(sid2)
+        r.active_slot = -1
+        r.held = []
+        r.mark = -1
+        r.turn_mark = -1
+        return -1
+      }
     }
     sid2
   })
@@ -1129,6 +1178,7 @@ fn (n: M5Lm) mark(cache: Cache) {
   let sid = cache.keys[0]
   n.cell.with(fn(var r) {
     if r.active_slot == sid && cache.len == r.held.len() {
+      r.flush_deferred()
       if r.turn_saved.slab != 0 || !r.turn_saved.ssm.is_empty() {
         m5_copy_states(r.m, r.turn_saved, true)
         r.turn_mark = cache.len

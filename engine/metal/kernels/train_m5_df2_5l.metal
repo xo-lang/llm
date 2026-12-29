@@ -433,7 +433,7 @@ kernel void tdf5_topk_extract(device const float *logits [[buffer(0)]],
   threadgroup float sh_s[8];
   threadgroup uint picked_ids[32];
   threadgroup float picked_vs[32];
-  uint R = p[0], V = p[1], K = p[2];
+  uint R = p[0], V = p[1], K = min(p[2], 32u);
   uint row = gt.y;
   if (row >= R) return;
   const device float *lr = logits + ulong(row) * V;
@@ -470,14 +470,14 @@ kernel void tdf5_topk_extract(device const float *logits [[buffer(0)]],
     for (uint off = 16u; off > 0u; off >>= 1) {
       float ov = simd_shuffle_down(bv, off);
       uint oi = simd_shuffle_down(bi, off);
-      if (ov > bv) { bv = ov; bi = oi; }
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
     if (li == 0u) { sh_v[sg] = bv; sh_i[sg] = bi; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
       float fv = sh_v[0]; uint fi = sh_i[0];
       for (uint j = 1u; j < 8u; j++) {
-        if (sh_v[j] > fv) { fv = sh_v[j]; fi = sh_i[j]; }
+        if (sh_v[j] > fv || (sh_v[j] == fv && sh_i[j] < fi)) { fv = sh_v[j]; fi = sh_i[j]; }
       }
       picked_ids[k] = fi;
       picked_vs[k] = fv;
@@ -507,7 +507,7 @@ kernel void tdf5_sparse_kl_bwd(device const float *logits [[buffer(0)]],
   threadgroup float sh_v[8], sh_s[8];
   threadgroup uint s_ids[32];
   threadgroup float s_q[32];
-  uint R = p[0], V = p[1], K = p[2];
+  uint R = p[0], V = p[1], K = min(p[2], 32u);
   uint row = gt.y;
   if (row >= R) return;
   const device float *lr = logits + ulong(row) * V;

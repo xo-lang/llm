@@ -749,7 +749,9 @@ kernel void m5_qkvg_f16_b2(device const float *x [[buffer(0)]],
   b0 = simd_sum(b0); b1 = simd_sum(b1); b2 = simd_sum(b2); b3 = simd_sum(b3);
   if (li == 0u) {
     out[row0] = a0; out[ulong(N) + row0] = a1; out[2ul * N + row0] = a2; out[3ul * N + row0] = a3;
-    out[row1] = b0; out[ulong(N) + row1] = b1; out[2ul * N + row1] = b2; out[3ul * N + row1] = b3;
+    if (has1) {
+      out[row1] = b0; out[ulong(N) + row1] = b1; out[2ul * N + row1] = b2; out[3ul * N + row1] = b3;
+    }
   }
 }
 

@@ -281,6 +281,158 @@ pub fn muse_prompt(msgs: List[json.Value], tools: List[json.Value], effort: Str)
   sb.freeze()
 }
 
+fn muse_push_tag(tk: Tokenizer, var ids: List[Int], tag: Str) {
+  let tid = tk.special_id(tag)
+  if tid >= 0 {
+    ids.push(tid)
+  } else {
+    for id in tk.encode_plain(tag) { ids.push(id) }
+  }
+}
+
+fn muse_push_plain(tk: Tokenizer, var ids: List[Int], text: Str) {
+  if text == "" { return }
+  for id in tk.encode_plain(text) { ids.push(id) }
+}
+
+pub fn muse_prompt_tokens_with_marks(tk: Tokenizer, msgs: List[json.Value], tools: List[json.Value], effort: Str, marks: List[Int]) -> (List[Int], List[Int]) {
+  var ids: List[Int] = []
+  var stops: List[Int] = []
+  muse_push_tag(tk, ids, MUSE_BOS)
+
+  var instructions = ""
+  var start_idx = 0
+  if !msgs.is_empty() {
+    let r0 = str_field(msgs[0], "role")
+    if r0 == "system" || r0 == "developer" {
+      instructions = muse_esc(text_blocks(msgs[0].get("content"), "\n"))
+        .replace("Reasoning effort", "Reasoning strength")
+        .replace("Reasoning Effort", "Reasoning Strength")
+        .replace("reasoning effort", "reasoning strength")
+        .replace("REASONING EFFORT", "REASONING STRENGTH")
+      start_idx = 1
+    }
+  }
+
+  var sys_parts: List[Str] = [
+    "You are an open source large language model trained by Meta Superintelligence Labs",
+    "Knowledge cutoff: 2026-02-28.",
+  ]
+  if instructions != "" {
+    sys_parts.push(instructions)
+  }
+  if !tools.is_empty() {
+    sys_parts.push(muse_render_tool_defs(tools).trim())
+  }
+  if !instructions.to_lower().contains("reasoning strength:") {
+    sys_parts.push("Reasoning strength: ${muse_effort_strength(effort)}.")
+  }
+  sys_parts.push(muse_render_valid_recipients(tools).trim())
+  muse_push_tag(tk, ids, MUSE_START)
+  muse_push_plain(tk, ids, "system")
+  muse_push_tag(tk, ids, MUSE_MSG)
+  muse_push_plain(tk, ids, sys_parts.join("\n\n"))
+  muse_push_tag(tk, ids, MUSE_EOT)
+
+  for mk in marks {
+    if (mk == 0 || (start_idx == 1 && mk == 1)) && ids.len() > 0 && (stops.is_empty() || ids.len() > stops[stops.len() - 1]) {
+      stops.push(ids.len())
+    }
+  }
+
+  for i in start_idx..msgs.len() {
+    let m = msgs[i]
+    let role = str_field(m, "role")
+    let next_same = i + 1 < msgs.len() && str_field(msgs[i + 1], "role") == role
+    let end_tok = if next_same { MUSE_EOM } else { MUSE_EOT }
+
+    if role == "system" || role == "developer" {
+      let body = muse_esc(text_blocks(m.get("content"), "\n"))
+      muse_push_tag(tk, ids, MUSE_START)
+      muse_push_plain(tk, ids, role)
+      muse_push_tag(tk, ids, MUSE_MSG)
+      muse_push_plain(tk, ids, body)
+      muse_push_tag(tk, ids, MUSE_EOT)
+    } else if role == "user" {
+      let body = muse_esc(text_blocks(m.get("content"), "\n"))
+      muse_push_tag(tk, ids, MUSE_START)
+      muse_push_plain(tk, ids, "user")
+      muse_push_tag(tk, ids, MUSE_MSG)
+      muse_push_plain(tk, ids, body)
+      muse_push_tag(tk, ids, MUSE_EOT)
+    } else if role == "tool" {
+      var tname = str_field(m, "name")
+      if tname == "" {
+        tname = muse_lookup_tool_name(msgs, str_field(m, "tool_call_id"))
+      }
+      if tname == "" { tname = "tool" }
+      let body = muse_esc(text_blocks(m.get("content"), "\n"))
+      muse_push_tag(tk, ids, MUSE_START)
+      muse_push_plain(tk, ids, "tool ${muse_esc_header(tname)}")
+      muse_push_tag(tk, ids, MUSE_MSG)
+      muse_push_plain(tk, ids, "<tool_output name=\"${muse_esc_attr(tname)}\">\n${body}\n</tool_output>")
+      muse_push_tag(tk, ids, MUSE_EOT)
+    } else if role == "assistant" {
+      let reasoning = str_field(m, "reasoning_content")
+      if reasoning != "" {
+        muse_push_tag(tk, ids, MUSE_START)
+        muse_push_plain(tk, ids, "assistant to=self")
+        muse_push_tag(tk, ids, MUSE_MSG)
+        muse_push_plain(tk, ids, muse_esc(reasoning))
+        muse_push_tag(tk, ids, MUSE_EOM)
+      }
+      let body = muse_esc(text_blocks(m.get("content"), "\n"))
+      var has_tcs = false
+      match m.get("tool_calls") {
+        Some(json.Value.List(tcs)) => {
+          if !tcs.is_empty() {
+            has_tcs = true
+            if body != "" {
+              muse_push_tag(tk, ids, MUSE_START)
+              muse_push_plain(tk, ids, "assistant to=commentary")
+              muse_push_tag(tk, ids, MUSE_MSG)
+              muse_push_plain(tk, ids, body)
+              muse_push_tag(tk, ids, MUSE_EOM)
+            }
+            for (ti, tc) in tcs.indexed() {
+              let f = tc.get("function") ?? tc
+              let name = str_field(f, "name")
+              let args_v = match f.get("arguments") {
+                Some(json.Value.Str(s)) => json.parse_value(s) ?? _ => json.Value.Object([])
+                Some(v) => v
+                None => json.Value.Object([])
+              }
+              let tc_end = if ti + 1 < tcs.len() { MUSE_EOM } else { end_tok }
+              muse_push_tag(tk, ids, MUSE_START)
+              muse_push_plain(tk, ids, "assistant to=${muse_esc_header(name)}")
+              muse_push_tag(tk, ids, MUSE_MSG)
+              muse_push_plain(tk, ids, muse_render_atem(name, args_v))
+              muse_push_tag(tk, ids, tc_end)
+            }
+          }
+        }
+        _ => {}
+      }
+      if !has_tcs && (body != "" || reasoning == "") {
+        muse_push_tag(tk, ids, MUSE_START)
+        muse_push_plain(tk, ids, "assistant to=user")
+        muse_push_tag(tk, ids, MUSE_MSG)
+        muse_push_plain(tk, ids, body)
+        muse_push_tag(tk, ids, MUSE_EOT)
+      }
+    }
+    let after_n = i + 1
+    for mk in marks {
+      if mk == after_n && (stops.is_empty() || ids.len() > stops[stops.len() - 1]) {
+        stops.push(ids.len())
+      }
+    }
+  }
+  muse_push_tag(tk, ids, MUSE_START)
+  muse_push_plain(tk, ids, "assistant")
+  (ids, stops)
+}
+
 // Parse a single <atem:parameter> value string into a json.Value.
 // Lists/objects/booleans/null/numbers parse as JSON when valid; otherwise Str.
 fn muse_parse_param_val(raw: Str) -> json.Value {
@@ -299,6 +451,12 @@ fn muse_parse_param_val(raw: Str) -> json.Value {
     match Int.parse(tr) {
       Some(n) => return json.Value.Int(n)
       None => {}
+    }
+    if tr.contains(".") || tr.contains("e") || tr.contains("E") {
+      match Float.parse(tr) {
+        Some(f) => return json.Value.Num(f)
+        None => {}
+      }
     }
   }
   json.Value.Str(raw)
@@ -484,16 +642,16 @@ pub fn muse_view_live(raw: Str, whole: Bool) -> InkReply {
             let recip = muse_parse_recipient(seg[0..mi])
             let body = seg[mi + MUSE_MSG.len()..seg.len()]
             if recip == "self" {
-              let t = body.trim()
+              let t = q4_trim_leading_ws(body)
               if t != "" { think_parts.push(t) }
             } else if recip == "user" || recip == "commentary" {
               match body.find("<atem:function_calls>") {
                 Some(ai) => {
-                  let vis = body[0..ai].trim()
+                  let vis = q4_trim_leading_ws(body[0..ai])
                   if vis != "" { text_parts.push(vis) }
                 }
                 None => {
-                  let vis = body.trim()
+                  let vis = q4_trim_leading_ws(body)
                   if vis != "" { text_parts.push(vis) }
                 }
               }
