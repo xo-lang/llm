@@ -925,6 +925,20 @@ static inline float q35_unpack3(const device uint *wg, uint idx) {
   return float(q);
 }
 
+inline float q35_dot8_q3(uint bits24, float4 x0, float4 x1, float sc, float bi) {
+  float dq = float(bits24 & 7u) * x0.x + float((bits24 >> 3u) & 7u) * x0.y
+           + float((bits24 >> 6u) & 7u) * x0.z + float((bits24 >> 9u) & 7u) * x0.w
+           + float((bits24 >> 12u) & 7u) * x1.x + float((bits24 >> 15u) & 7u) * x1.y
+           + float((bits24 >> 18u) & 7u) * x1.z + float((bits24 >> 21u) & 7u) * x1.w;
+  float sx = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
+  return dq * sc + sx * bi;
+}
+
+inline uint q35_load24_q3(const device uint *wg, uint wi, uint bo) {
+  uint w0 = wg[wi];
+  return (bo <= 8u) ? (w0 >> bo) : ((w0 >> bo) | (wg[wi + 1u] << (32u - bo)));
+}
+
 kernel void q35_lin3_b(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
                        device const ushort *b [[buffer(2)]], device const float *x [[buffer(3)]],
                        device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
@@ -938,24 +952,99 @@ kernel void q35_lin3_b(device const uint *w [[buffer(0)]], device const ushort *
   const device uint *wr = w + ulong(row) * ulong(ngrp * 6u);
   const device ushort *sr = s + ulong(row) * ulong(ngrp);
   const device ushort *br = b + ulong(row) * ulong(ngrp);
-  float acc[16];
-  for (uint t = 0u; t < nb; t++) acc[t] = 0.0f;
-  for (uint g = 0u; g < ngrp; g++) {
-    const device uint *wg = wr + g * 6u;
-    float sc = q35_bf16_u16(sr[g]);
-    float bi = q35_bf16_u16(br[g]);
-    float w0 = q35_unpack3(wg, li) * sc + bi;
-    float w1 = q35_unpack3(wg, li + 32u) * sc + bi;
-    uint c0 = (g << 6) + li;
-    uint c1 = c0 + 32u;
-    for (uint t = 0u; t < nb; t++) {
-      ulong xb = ulong(t) * K;
-      acc[t] += w0 * x[xb + c0] + w1 * x[xb + c1];
+  uint sub = li >> 3u;       // 0..3 (4 groups per SIMD step = 96 B coalesced)
+  uint oct = li & 7u;        // 0..7 (8 contiguous 3-bit weights = 24 bits)
+  uint bp = oct * 24u;
+  uint wi = bp >> 5u;
+  uint bo = bp & 31u;
+  uint col_in_g = oct << 3u;
+
+  for (uint t0 = 0u; t0 < nb; t0 += 4u) {
+    uint tb = min(4u, nb - t0);
+    const device float *x0p = x + ulong(t0) * K;
+    if (tb == 1u) {
+      float a0 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint b24 = q35_load24_q3(wr + g * 6u, wi, bo);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          uint c = (g << 6) + col_in_g;
+          float4 v0 = *(const device float4 *)(x0p + c);
+          float4 v1 = *(const device float4 *)(x0p + c + 4u);
+          a0 += q35_dot8_q3(b24, v0, v1, sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0);
+      if (li == 0u) out[ulong(t0) * N + row] = r0;
+    } else if (tb == 2u) {
+      const device float *x1p = x0p + K;
+      float a0 = 0.0f, a1 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint b24 = q35_load24_q3(wr + g * 6u, wi, bo);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          uint c = (g << 6) + col_in_g;
+          a0 += q35_dot8_q3(b24, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+          a1 += q35_dot8_q3(b24, *(const device float4 *)(x1p + c), *(const device float4 *)(x1p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0), r1 = simd_sum(a1);
+      if (li == 0u) {
+        out[ulong(t0) * N + row] = r0;
+        out[ulong(t0 + 1u) * N + row] = r1;
+      }
+    } else if (tb == 3u) {
+      const device float *x1p = x0p + K;
+      const device float *x2p = x1p + K;
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint b24 = q35_load24_q3(wr + g * 6u, wi, bo);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          uint c = (g << 6) + col_in_g;
+          a0 += q35_dot8_q3(b24, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+          a1 += q35_dot8_q3(b24, *(const device float4 *)(x1p + c), *(const device float4 *)(x1p + c + 4u), sc, bi);
+          a2 += q35_dot8_q3(b24, *(const device float4 *)(x2p + c), *(const device float4 *)(x2p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0), r1 = simd_sum(a1), r2 = simd_sum(a2);
+      if (li == 0u) {
+        out[ulong(t0) * N + row] = r0;
+        out[ulong(t0 + 1u) * N + row] = r1;
+        out[ulong(t0 + 2u) * N + row] = r2;
+      }
+    } else {
+      const device float *x1p = x0p + K;
+      const device float *x2p = x1p + K;
+      const device float *x3p = x2p + K;
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint b24 = q35_load24_q3(wr + g * 6u, wi, bo);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          uint c = (g << 6) + col_in_g;
+          a0 += q35_dot8_q3(b24, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+          a1 += q35_dot8_q3(b24, *(const device float4 *)(x1p + c), *(const device float4 *)(x1p + c + 4u), sc, bi);
+          a2 += q35_dot8_q3(b24, *(const device float4 *)(x2p + c), *(const device float4 *)(x2p + c + 4u), sc, bi);
+          a3 += q35_dot8_q3(b24, *(const device float4 *)(x3p + c), *(const device float4 *)(x3p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0), r1 = simd_sum(a1), r2 = simd_sum(a2), r3 = simd_sum(a3);
+      if (li == 0u) {
+        out[ulong(t0) * N + row] = r0;
+        out[ulong(t0 + 1u) * N + row] = r1;
+        out[ulong(t0 + 2u) * N + row] = r2;
+        out[ulong(t0 + 3u) * N + row] = r3;
+      }
     }
-  }
-  for (uint t = 0u; t < nb; t++) {
-    float v = simd_sum(acc[t]);
-    if (li == 0u) out[ulong(t) * N + row] = v;
   }
 }
 
@@ -973,24 +1062,97 @@ kernel void q35_lin3_add_b(device const uint *w [[buffer(0)]], device const usho
   const device uint *wr = w + ulong(row) * ulong(ngrp * 6u);
   const device ushort *sr = s + ulong(row) * ulong(ngrp);
   const device ushort *br = b + ulong(row) * ulong(ngrp);
-  float acc[16];
-  for (uint t = 0u; t < nb; t++) acc[t] = 0.0f;
-  for (uint g = 0u; g < ngrp; g++) {
-    const device uint *wg = wr + g * 6u;
-    float sc = q35_bf16_u16(sr[g]);
-    float bi = q35_bf16_u16(br[g]);
-    float w0 = q35_unpack3(wg, li) * sc + bi;
-    float w1 = q35_unpack3(wg, li + 32u) * sc + bi;
-    uint c0 = (g << 6) + li;
-    uint c1 = c0 + 32u;
-    for (uint t = 0u; t < nb; t++) {
-      ulong xb = ulong(t) * K;
-      acc[t] += w0 * x[xb + c0] + w1 * x[xb + c1];
+  uint sub = li >> 3u;
+  uint oct = li & 7u;
+  uint bp = oct * 24u;
+  uint wi = bp >> 5u;
+  uint bo = bp & 31u;
+  uint col_in_g = oct << 3u;
+
+  for (uint t0 = 0u; t0 < nb; t0 += 4u) {
+    uint tb = min(4u, nb - t0);
+    const device float *x0p = x + ulong(t0) * K;
+    if (tb == 1u) {
+      float a0 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint b24 = q35_load24_q3(wr + g * 6u, wi, bo);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          uint c = (g << 6) + col_in_g;
+          a0 += q35_dot8_q3(b24, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0);
+      if (li == 0u) out[ulong(t0) * N + row] = res[ulong(t0) * N + row] + r0;
+    } else if (tb == 2u) {
+      const device float *x1p = x0p + K;
+      float a0 = 0.0f, a1 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint b24 = q35_load24_q3(wr + g * 6u, wi, bo);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          uint c = (g << 6) + col_in_g;
+          a0 += q35_dot8_q3(b24, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+          a1 += q35_dot8_q3(b24, *(const device float4 *)(x1p + c), *(const device float4 *)(x1p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0), r1 = simd_sum(a1);
+      if (li == 0u) {
+        out[ulong(t0) * N + row] = res[ulong(t0) * N + row] + r0;
+        out[ulong(t0 + 1u) * N + row] = res[ulong(t0 + 1u) * N + row] + r1;
+      }
+    } else if (tb == 3u) {
+      const device float *x1p = x0p + K;
+      const device float *x2p = x1p + K;
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint b24 = q35_load24_q3(wr + g * 6u, wi, bo);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          uint c = (g << 6) + col_in_g;
+          a0 += q35_dot8_q3(b24, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+          a1 += q35_dot8_q3(b24, *(const device float4 *)(x1p + c), *(const device float4 *)(x1p + c + 4u), sc, bi);
+          a2 += q35_dot8_q3(b24, *(const device float4 *)(x2p + c), *(const device float4 *)(x2p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0), r1 = simd_sum(a1), r2 = simd_sum(a2);
+      if (li == 0u) {
+        out[ulong(t0) * N + row] = res[ulong(t0) * N + row] + r0;
+        out[ulong(t0 + 1u) * N + row] = res[ulong(t0 + 1u) * N + row] + r1;
+        out[ulong(t0 + 2u) * N + row] = res[ulong(t0 + 2u) * N + row] + r2;
+      }
+    } else {
+      const device float *x1p = x0p + K;
+      const device float *x2p = x1p + K;
+      const device float *x3p = x2p + K;
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint b24 = q35_load24_q3(wr + g * 6u, wi, bo);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          uint c = (g << 6) + col_in_g;
+          a0 += q35_dot8_q3(b24, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+          a1 += q35_dot8_q3(b24, *(const device float4 *)(x1p + c), *(const device float4 *)(x1p + c + 4u), sc, bi);
+          a2 += q35_dot8_q3(b24, *(const device float4 *)(x2p + c), *(const device float4 *)(x2p + c + 4u), sc, bi);
+          a3 += q35_dot8_q3(b24, *(const device float4 *)(x3p + c), *(const device float4 *)(x3p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0), r1 = simd_sum(a1), r2 = simd_sum(a2), r3 = simd_sum(a3);
+      if (li == 0u) {
+        out[ulong(t0) * N + row] = res[ulong(t0) * N + row] + r0;
+        out[ulong(t0 + 1u) * N + row] = res[ulong(t0 + 1u) * N + row] + r1;
+        out[ulong(t0 + 2u) * N + row] = res[ulong(t0 + 2u) * N + row] + r2;
+        out[ulong(t0 + 3u) * N + row] = res[ulong(t0 + 3u) * N + row] + r3;
+      }
     }
-  }
-  for (uint t = 0u; t < nb; t++) {
-    float v = simd_sum(acc[t]);
-    if (li == 0u) out[ulong(t) * N + row] = res[ulong(t) * N + row] + v;
   }
 }
 

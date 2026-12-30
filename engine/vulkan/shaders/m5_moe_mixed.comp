@@ -1,9 +1,9 @@
 #version 450
 
-// Mistral 5 Mixed MXFP4 (Hot) + 2-bit Lloyd-Max MX2 (Cold) MoE Linear Kernel (w1 & w2_part, direct & indirect).
-// Supports BOTH pure MXFP4 (is_mixed=0) and Atlus-To-Go Mixed MXFP4/MX2 (is_mixed=1) seamlessly!
-// Dispatch: gx = out_rows, gy = active_slots (or T*topk), gz = 1. Local: 64 threads (100% subgroup-agnostic).
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+// Coalesced 4-row/workgroup Mistral 5 Mixed MXFP4 (Hot) + 2-bit Lloyd-Max MX2 (Cold) MoE Linear Kernel.
+// 32 lanes read 32 uint32 = 128 B coalesced per step (8 groups of 32 for MXFP4, 8 groups of 64 for MX2).
+// Dispatch: gx = (out_rows + 3) / 4, gy = active_slots (or T*topk), gz = 1. Local: 32x4 = 128 threads.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufWHot { uint w_hot[]; };   // OCP MXFP4 packed nibbles
 layout(set = 0, binding = 1) readonly buffer BufSHot { uint s_hot[]; };   // E8M0 bytes packed in uint32
@@ -30,7 +30,7 @@ const float FP4_LUT[16] = float[16](
 );
 const float MX2_LUT[4] = float[4]( -1.510418, -0.452780, 0.452780, 1.510418 );
 
-shared float sm[64];
+shared float sm[4][32];
 
 float load_e8m0(uint byte_idx) {
   uint u = (s_hot[byte_idx >> 2u] >> ((byte_idx & 3u) << 3u)) & 255u;
@@ -44,61 +44,86 @@ float load_f16_cold(uint idx) {
 }
 
 void main() {
-  uint row = gl_WorkGroupID.x;
-  if (row >= p.out_rows) return;
+  uint lane = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;
+  uint row = gl_WorkGroupID.x * 4u + ry;
   uint slot = (p.use_indirect != 0u) ? active_slots[gl_WorkGroupID.y] : gl_WorkGroupID.y;
   uint eid = eids[slot];
   if (eid == 0xFFFFFFFFu) return;
 
-  uint tid = gl_LocalInvocationID.x;
-  uint x_row = (p.cs_bits != 0u) ? (slot / p.topk) : slot;
-  uint x_base = x_row * p.in_cols;
-
-  uint leid = eid;
-  bool is_cold = false;
-  if (p.is_mixed != 0u) {
-    uint mp = eid_map[eid];
-    is_cold = (mp & 0x80000000u) != 0u;
-    leid = mp & 0x7FFFFFFFu;
-  }
-
+  bool valid = (row < p.out_rows);
   float acc = 0.0;
-  if (!is_cold) {
-    // 4-bit OCP MXFP4 (gs=32, 32 weights = 4 uint32s; 64 threads handle 2 blocks of 32 in parallel!)
-    uint ngrp32 = p.in_cols >> 5u;
-    uint w_u32_row = (leid * p.out_rows + row) * (p.in_cols >> 3u);
-    uint s_byte_row = (leid * p.out_rows + row) * ngrp32;
-    uint sub = tid >> 5u;      // 0 or 1
-    uint lane32 = tid & 31u;   // 0..31
-    uint w_off = lane32 >> 3u;
-    uint w_sh = (lane32 & 7u) << 2u;
-    for (uint g = sub; g < ngrp32; g += 2u) {
-      uint ww = w_hot[w_u32_row + (g << 2u) + w_off];
-      float wv = FP4_LUT[(ww >> w_sh) & 15u] * load_e8m0(s_byte_row + g);
-      acc += wv * x_buf[x_base + (g << 5u) + lane32];
+  if (valid) {
+    uint x_row = (p.cs_bits != 0u) ? (slot / p.topk) : slot;
+    uint x_base = x_row * p.in_cols;
+
+    uint leid = eid;
+    bool is_cold = false;
+    if (p.is_mixed != 0u) {
+      uint mp = eid_map[eid];
+      is_cold = (mp & 0x80000000u) != 0u;
+      leid = mp & 0x7FFFFFFFu;
     }
-  } else {
-    // 2-bit Lloyd-Max MX2 (gs=64, 64 weights = 4 uint32s; 64 threads handle 1 full group of 64!)
-    uint ngrp64 = p.in_cols >> 6u;
-    uint w_u32_row = (leid * p.out_rows + row) * (p.in_cols >> 4u);
-    uint s_f16_row = (leid * p.out_rows + row) * ngrp64;
-    uint w_off = tid >> 4u;
-    uint w_sh = (tid & 15u) << 1u;
-    for (uint g = 0u; g < ngrp64; g++) {
-      uint ww = w_cold[w_u32_row + (g << 2u) + w_off];
-      float wv = MX2_LUT[(ww >> w_sh) & 3u] * load_f16_cold(s_f16_row + g);
-      acc += wv * x_buf[x_base + (g << 6u) + tid];
+
+    if (!is_cold) {
+      // 4-bit OCP MXFP4 (gs=32, 4 uint32/group): 32 lanes read 32 uint32 = 128 B coalesced per step!
+      uint nwords = p.in_cols >> 3u;
+      uint ngrp32 = p.in_cols >> 5u;
+      uint w_u32_row = (leid * p.out_rows + row) * nwords;
+      uint s_byte_row = (leid * p.out_rows + row) * ngrp32;
+      for (uint i = lane; i < nwords; i += 32u) {
+        uint ww = w_hot[w_u32_row + i];
+        float sc = load_e8m0(s_byte_row + (i >> 2u));
+        uint xb = x_base + (i << 3u);
+        float d = FP4_LUT[ww & 15u] * x_buf[xb + 0u]
+                + FP4_LUT[(ww >> 4u) & 15u] * x_buf[xb + 1u]
+                + FP4_LUT[(ww >> 8u) & 15u] * x_buf[xb + 2u]
+                + FP4_LUT[(ww >> 12u) & 15u] * x_buf[xb + 3u]
+                + FP4_LUT[(ww >> 16u) & 15u] * x_buf[xb + 4u]
+                + FP4_LUT[(ww >> 20u) & 15u] * x_buf[xb + 5u]
+                + FP4_LUT[(ww >> 24u) & 15u] * x_buf[xb + 6u]
+                + FP4_LUT[(ww >> 28u) & 15u] * x_buf[xb + 7u];
+        acc += d * sc;
+      }
+    } else {
+      // 2-bit Lloyd-Max MX2 (gs=64, 4 uint32/group): 32 lanes read 32 uint32 = 128 B coalesced per step!
+      uint nwords = p.in_cols >> 4u;
+      uint ngrp64 = p.in_cols >> 6u;
+      uint w_u32_row = (leid * p.out_rows + row) * nwords;
+      uint s_f16_row = (leid * p.out_rows + row) * ngrp64;
+      for (uint i = lane; i < nwords; i += 32u) {
+        uint ww = w_cold[w_u32_row + i];
+        float sc = load_f16_cold(s_f16_row + (i >> 2u));
+        uint xb = x_base + (i << 4u);
+        float d = MX2_LUT[ww & 3u] * x_buf[xb + 0u]
+                + MX2_LUT[(ww >> 2u) & 3u] * x_buf[xb + 1u]
+                + MX2_LUT[(ww >> 4u) & 3u] * x_buf[xb + 2u]
+                + MX2_LUT[(ww >> 6u) & 3u] * x_buf[xb + 3u]
+                + MX2_LUT[(ww >> 8u) & 3u] * x_buf[xb + 4u]
+                + MX2_LUT[(ww >> 10u) & 3u] * x_buf[xb + 5u]
+                + MX2_LUT[(ww >> 12u) & 3u] * x_buf[xb + 6u]
+                + MX2_LUT[(ww >> 14u) & 3u] * x_buf[xb + 7u]
+                + MX2_LUT[(ww >> 16u) & 3u] * x_buf[xb + 8u]
+                + MX2_LUT[(ww >> 18u) & 3u] * x_buf[xb + 9u]
+                + MX2_LUT[(ww >> 20u) & 3u] * x_buf[xb + 10u]
+                + MX2_LUT[(ww >> 22u) & 3u] * x_buf[xb + 11u]
+                + MX2_LUT[(ww >> 24u) & 3u] * x_buf[xb + 12u]
+                + MX2_LUT[(ww >> 26u) & 3u] * x_buf[xb + 13u]
+                + MX2_LUT[(ww >> 28u) & 3u] * x_buf[xb + 14u]
+                + MX2_LUT[(ww >> 30u) & 3u] * x_buf[xb + 15u];
+        acc += d * sc;
+      }
     }
   }
 
-  sm[tid] = acc;
+  sm[ry][lane] = acc;
   barrier();
-  for (uint s = 32u; s > 0u; s >>= 1u) {
-    if (tid < s) sm[tid] += sm[tid + s];
+  for (uint s = 16u; s > 0u; s >>= 1u) {
+    if (lane < s) sm[ry][lane] += sm[ry][lane + s];
     barrier();
   }
-  if (tid == 0u) {
-    float v = sm[0];
+  if (lane == 0u && valid) {
+    float v = sm[ry][0];
     if (p.cs_bits != 0u) {
       float cs = uintBitsToFloat(p.cs_bits);
       float r = max(v, 0.0);
