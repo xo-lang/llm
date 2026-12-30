@@ -1,0 +1,192 @@
+// Fast (<1s) GPU unit tests for Track #4 ("Atlus-To-Go") MX2 quantization,
+// mixed MXFP4/MX2 MoE kernels (direct & indirect), and Q4 shortlist lm_head.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+
+test "m5_togo: MXFP4->MX2 quant + mixed MoE (hot exact, cold Lloyd-Max) + Q4 shortlist" {
+  let k_to_mx2 = mk_kernel(K_M5, "m5_mxfp4_to_mx2").or_fault("k_to_mx2")
+  let k_w1_ref = mk_kernel(K_M5, "m5_moe_mxfp4_w1_b2").or_fault("k_w1_ref")
+  let k_w1_mix = mk_kernel(K_M5, "m5_moe_mixed_w1_b2").or_fault("k_w1_mix")
+  let k_w1_mix_ind = mk_kernel(K_M5, "m5_moe_mixed_w1_b2_ind").or_fault("k_w1_mix_ind")
+  let k_w2_ref = mk_kernel(K_M5, "m5_moe_mxfp4_w2_part_b2").or_fault("k_w2_ref")
+  let k_w2_mix = mk_kernel(K_M5, "m5_moe_mixed_w2_part_b2").or_fault("k_w2_mix")
+  let k_w2_mix_ind = mk_kernel(K_M5, "m5_moe_mixed_w2_part_b2_ind").or_fault("k_w2_mix_ind")
+  let k_compact = mk_kernel(K_M5, "m5_moe_compact_slots").or_fault("k_compact")
+  let k_sl4 = mk_kernel(K_M5, "m5_lin4_f16_shortlist").or_fault("k_sl4")
+  let k_lin4 = mk_kernel(K_M5, "m5_lin4_f16_b2").or_fault("k_lin4")
+
+  // Tiny synthetic MoE: 4 experts (eid 0,2 hot MXFP4; eid 1,3 cold MX2), L=128, Eh=64, T=2, topk=2
+  let n_exp = 4
+  let k_hot = 2
+  let k_cold = 2
+  let l_dim = 128
+  let eh_dim = 64
+  let t_tok = 2
+  let topk = 2
+
+  // Deterministic pseudo-random MXFP4 weights & scales (E8M0 exponent 126 = 0.5)
+  let w1_nbytes = n_exp * eh_dim * (l_dim / 2)
+  let s1_nbytes = n_exp * eh_dim * (l_dim / 32)
+  var w1_b = BytesBuilder.with_capacity(w1_nbytes)
+  for i in 0..w1_nbytes {
+    let lo = (i * 7 + 3) % 16
+    let hi = (i * 11 + 5) % 16
+    w1_b.write_byte(UInt8(lo | (hi << 4)))
+  }
+  var s1_b = BytesBuilder.with_capacity(s1_nbytes)
+  for _ in 0..s1_nbytes { s1_b.write_byte(UInt8(126)) }
+
+  let b_w1 = mg.xg_alloc(w1_nbytes)
+  let b_s1 = mg.xg_alloc(s1_nbytes)
+  mg.xg_write_at(b_w1, 0, w1_b.freeze())
+  mg.xg_write_at(b_s1, 0, s1_b.freeze())
+
+  // Hot = [0, 2], Cold = [1, 3]
+  let exp_w_bytes = eh_dim * (l_dim / 2)
+  let exp_s_bytes = eh_dim * (l_dim / 32)
+  let b_w1_hot = mg.xg_alloc(k_hot * exp_w_bytes)
+  let b_s1_hot = mg.xg_alloc(k_hot * exp_s_bytes)
+  mg.xg_copy_at(b_w1_hot, 0, b_w1, 0 * exp_w_bytes, exp_w_bytes)
+  mg.xg_copy_at(b_w1_hot, exp_w_bytes, b_w1, 2 * exp_w_bytes, exp_w_bytes)
+  mg.xg_copy_at(b_s1_hot, 0, b_s1, 0 * exp_s_bytes, exp_s_bytes)
+  mg.xg_copy_at(b_s1_hot, exp_s_bytes, b_s1, 2 * exp_s_bytes, exp_s_bytes)
+
+  let b_cold_eids = mg.xg_alloc(k_cold * 4)
+  var cb = BytesBuilder.with_capacity(k_cold * 4)
+  cb.write_le(1, 4); cb.write_le(3, 4)
+  mg.xg_write_at(b_cold_eids, 0, cb.freeze())
+
+  let b_eid_map = mg.xg_alloc(n_exp * 4)
+  var mb = BytesBuilder.with_capacity(n_exp * 4)
+  mb.write_le(0, 4)              // eid 0 -> hot 0
+  mb.write_le(0x80000000, 4)     // eid 1 -> cold 0
+  mb.write_le(1, 4)              // eid 2 -> hot 1
+  mb.write_le(0x80000001, 4)     // eid 3 -> cold 1
+  mg.xg_write_at(b_eid_map, 0, mb.freeze())
+
+  let b_w1_cold = mg.xg_alloc(k_cold * eh_dim * (l_dim / 4))
+  let b_s1_cold = mg.xg_alloc(k_cold * eh_dim * (l_dim / 64) * 2)
+
+  // Quantize cold experts on GPU
+  let tot_g = k_cold * eh_dim * (l_dim / 64)
+  mg.xg_begin()
+  let _q = kadd(k_to_mx2, [b_w1, b_s1, b_cold_eids, b_w1_cold, b_s1_cold], 128, (tot_g + 127) / 128, 128, [u(k_cold), u(eh_dim), u(l_dim)])
+  expect(mg.xg_commit() >= 0) == true
+
+  // Activations z[T, L] and eids = [0 (hot), 1 (cold), 2 (hot), 0xFFFFFFFF (sentinel)]
+  let b_z = mg.xg_alloc(t_tok * l_dim * 4)
+  var zb: NumBuf[Float32] = NumBuf.zeroed(t_tok * l_dim)
+  for i in 0..(t_tok * l_dim) {
+    zb.set(i, Float32(((i % 13) - 6)) * Float32(0.1))
+  }
+  mg.xg_write_at(b_z, 0, zb.freeze().as_bytes())
+
+  let b_eids = mg.xg_alloc(t_tok * topk * 4)
+  var eb = BytesBuilder.with_capacity(t_tok * topk * 4)
+  eb.write_le(0, 4); eb.write_le(1, 4); eb.write_le(2, 4); eb.write_le(0xFFFFFFFF, 4)
+  mg.xg_write_at(b_eids, 0, eb.freeze())
+
+  let out_bytes = t_tok * topk * eh_dim * 4
+  let b_ref = mg.xg_alloc(out_bytes)
+  let b_mix = mg.xg_alloc(out_bytes)
+  let b_ind = mg.xg_alloc(out_bytes)
+  let b_stok = mg.xg_alloc(t_tok * topk * 4)
+  let b_gind = mg.xg_alloc(32)
+  mg.xg_zero(b_ref); mg.xg_zero(b_mix); mg.xg_zero(b_ind)
+
+  let cs = fbits(16.0)
+  mg.xg_begin()
+  let _r0 = kadd(k_w1_ref, [b_w1, b_s1, b_z, b_eids, b_ref], 128, (t_tok * topk) * ((eh_dim + 7) / 8), 128, [u(l_dim), u(eh_dim), u(topk), cs])
+  let _r1 = kadd(k_w1_mix, [b_w1_hot, b_s1_hot, b_w1_cold, b_s1_cold, b_eid_map, b_z, b_eids, b_mix], 128, (t_tok * topk) * ((eh_dim + 7) / 8), 128, [u(l_dim), u(eh_dim), u(topk), cs])
+  let _mc = kadd(k_compact, [b_eids, b_stok, b_gind], 32, 1, 32, [u(t_tok * topk), u((eh_dim + 7) / 8), u((l_dim + 7) / 8)])
+  let _r2 = mg.xg_add_indirect(k_w1_mix_ind, view_of([b_w1_hot, b_s1_hot, b_w1_cold, b_s1_cold, b_eid_map, b_z, b_eids, b_ind, b_stok]), b_gind, 0, 128, view_of([u(l_dim), u(eh_dim), u(topk), cs]))
+  expect(mg.xg_commit() >= 0) == true
+
+  let v_ref = mg.xg_read_at(b_ref, 0, out_bytes).view[Float32]()
+  let v_mix = mg.xg_read_at(b_mix, 0, out_bytes).view[Float32]()
+  let v_ind = mg.xg_read_at(b_ind, 0, out_bytes).view[Float32]()
+
+  // Hot slots (slot 0 = eid 0, slot 2 = eid 2) must be bit-exact vs MXFP4 ref!
+  // Indirect must be bit-exact vs direct mixed on all slots!
+  var max_hot_err = 0.0
+  var max_ind_err = 0.0
+  for slot in [0, 2] {
+    for r in 0..eh_dim {
+      let idx = slot * eh_dim + r
+      let e = (Float(v_ref[idx]) - Float(v_mix[idx])).abs()
+      if e > max_hot_err { max_hot_err = e }
+    }
+  }
+  for i in 0..(t_tok * topk * eh_dim) {
+    let e = (Float(v_mix[i]) - Float(v_ind[i])).abs()
+    if e > max_ind_err { max_ind_err = e }
+  }
+  expect(max_hot_err < 0.0001) == true
+  expect(max_ind_err < 0.0001) == true
+
+  // Also check w2_part mixed direct & indirect (reuse w1 shapes swapped: Eh=128, L=64)
+  let b_w2_ref = mg.xg_alloc(out_bytes)
+  let b_w2_mix = mg.xg_alloc(out_bytes)
+  let b_w2_ind = mg.xg_alloc(out_bytes)
+  mg.xg_zero(b_w2_ref); mg.xg_zero(b_w2_mix); mg.xg_zero(b_w2_ind)
+  let b_h = mg.xg_alloc(t_tok * topk * l_dim * 4)
+  var hb: NumBuf[Float32] = NumBuf.zeroed(t_tok * topk * l_dim)
+  for i in 0..(t_tok * topk * l_dim) { hb.set(i, Float32(((i % 11) - 5)) * Float32(0.1)) }
+  mg.xg_write_at(b_h, 0, hb.freeze().as_bytes())
+  mg.xg_begin()
+  let _w20 = kadd(k_w2_ref, [b_w1, b_s1, b_h, b_eids, b_w2_ref], 128, (t_tok * topk) * ((eh_dim + 7) / 8), 128, [u(l_dim), u(eh_dim), u(topk)])
+  let _w21 = kadd(k_w2_mix, [b_w1_hot, b_s1_hot, b_w1_cold, b_s1_cold, b_eid_map, b_h, b_eids, b_w2_mix], 128, (t_tok * topk) * ((eh_dim + 7) / 8), 128, [u(l_dim), u(eh_dim), u(topk)])
+  let _mc2 = kadd(k_compact, [b_eids, b_stok, b_gind], 32, 1, 32, [u(t_tok * topk), u((eh_dim + 7) / 8), u((eh_dim + 7) / 8)])
+  let _w22 = mg.xg_add_indirect(k_w2_mix_ind, view_of([b_w1_hot, b_s1_hot, b_w1_cold, b_s1_cold, b_eid_map, b_h, b_eids, b_w2_ind, b_stok]), b_gind, 16, 128, view_of([u(l_dim), u(eh_dim), u(topk)]))
+  expect(mg.xg_commit() >= 0) == true
+  let w2r = mg.xg_read_at(b_w2_ref, 0, out_bytes).view[Float32]()
+  let w2m = mg.xg_read_at(b_w2_mix, 0, out_bytes).view[Float32]()
+  let w2i = mg.xg_read_at(b_w2_ind, 0, out_bytes).view[Float32]()
+  for slot in [0, 2] {
+    for r in 0..eh_dim {
+      let idx = slot * eh_dim + r
+      expect((Float(w2r[idx]) - Float(w2m[idx])).abs() < 0.0001) == true
+    }
+  }
+  for i in 0..(t_tok * topk * eh_dim) {
+    expect((Float(w2m[i]) - Float(w2i[i])).abs() < 0.0001) == true
+  }
+
+  // Test m5_lin4_f16_shortlist vs m5_lin4_f16_b2
+  let k_dim = 128
+  let v_dim = 16
+  let b_qw = mg.xg_alloc(v_dim * (k_dim / 2))
+  let b_qs = mg.xg_alloc(v_dim * (k_dim / 64) * 2)
+  let b_qb = mg.xg_alloc(v_dim * (k_dim / 64) * 2)
+  var qwb = BytesBuilder.with_capacity(v_dim * (k_dim / 2))
+  for i in 0..(v_dim * (k_dim / 2)) { qwb.write_byte(UInt8(((i * 5) % 16) | (((i * 9) % 16) << 4))) }
+  var qsb = BytesBuilder.with_capacity(v_dim * (k_dim / 64) * 2)
+  var qbb = BytesBuilder.with_capacity(v_dim * (k_dim / 64) * 2)
+  for _ in 0..(v_dim * (k_dim / 64)) {
+    qsb.write_le(0x3800, 2) // 0.5 in FP16
+    qbb.write_le(0xBC00, 2) // -1.0 in FP16
+  }
+  mg.xg_write_at(b_qw, 0, qwb.freeze())
+  mg.xg_write_at(b_qs, 0, qsb.freeze())
+  mg.xg_write_at(b_qb, 0, qbb.freeze())
+  let sl_ids = [15, 2, 9, 0, 7]
+  let b_sl = mg.xg_alloc(sl_ids.len() * 4)
+  var slb = BytesBuilder.with_capacity(sl_ids.len() * 4)
+  for id in sl_ids { slb.write_le(id, 4) }
+  mg.xg_write_at(b_sl, 0, slb.freeze())
+  let b_yfull = mg.xg_alloc(v_dim * 4)
+  let b_ysl = mg.xg_alloc(sl_ids.len() * 4)
+  mg.xg_begin()
+  let _lf = kadd(k_lin4, [b_qw, b_qs, b_qb, b_z, b_yfull], 128, (v_dim + 7) / 8, 128, [u(k_dim), u(v_dim), u(1), u(0)])
+  let _ls = kadd(k_sl4, [b_qw, b_qs, b_qb, b_z, b_sl, b_ysl], 128, (sl_ids.len() + 3) / 4, 128, [u(k_dim), u(sl_ids.len())])
+  expect(mg.xg_commit() >= 0) == true
+  let yf = mg.xg_read_at(b_yfull, 0, v_dim * 4).view[Float32]()
+  let ys = mg.xg_read_at(b_ysl, 0, sl_ids.len() * 4).view[Float32]()
+  for (si, row) in sl_ids.indexed() {
+    expect((Float(yf[row]) - Float(ys[si])).abs() < 0.001) == true
+  }
+
+  for h in [b_w1, b_s1, b_w1_hot, b_s1_hot, b_cold_eids, b_eid_map, b_w1_cold, b_s1_cold, b_z, b_eids, b_ref, b_mix, b_ind, b_stok, b_gind, b_w2_ref, b_w2_mix, b_w2_ind, b_h, b_qw, b_qs, b_qb, b_sl, b_yfull, b_ysl] {
+    mg.xg_free(h)
+  }
+}

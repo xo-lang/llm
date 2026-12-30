@@ -3743,3 +3743,341 @@ kernel void m5_dsa_attend_sparse_split(device const float *q [[buffer(0)]], devi
     part_ml[ths * 2u + 1u] = l;
   }
 }
+
+// ===== Track #4 ("Atlus-To-Go"): Sensitivity-Tiered Mixed MXFP4 (Hot) + 2-bit MX2 (Cold) MoE =====
+// MX2 format: gs=64 weights packed as 16 bytes (uint4, 2 bits/weight) + 1 FP16 scale (2 bytes) = 2.25 bpw.
+// Optimal 4-level symmetric Lloyd-Max Gaussian centroids: {-1.510418, -0.452780, +0.452780, +1.510418}.
+constant float M5_MX2_LUT[4] = { -1.510418f, -0.452780f, 0.452780f, 1.510418f };
+
+// GPU quantizer: MXFP4 [512, rows, cols/2] (gs=32 E8M0) -> MX2 [K_cold, rows, cols/4] (gs=64 FP16).
+// 1 thread per 64-weight group. Grid: gx = 128, gy = (K_cold * rows * (cols/64) + 127) / 128, tg = 128.
+// p: [K_cold, rows, cols]
+kernel void m5_mxfp4_to_mx2(device const uchar *w_src [[buffer(0)]], device const uchar *s_src [[buffer(1)]],
+                            device const uint *cold_eids [[buffer(2)]],
+                            device uchar *w_dst [[buffer(3)]], device half *s_dst [[buffer(4)]],
+                            constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]]) {
+  uint K_cold = p[0], rows = p[1], cols = p[2];
+  uint ngrp64 = cols >> 6;
+  ulong total = ulong(K_cold) * rows * ngrp64;
+  ulong idx = ulong(gt.y) * 128u + gt.x;
+  if (idx >= total) return;
+  uint g64 = uint(idx % ngrp64);
+  ulong row_all = idx / ngrp64;
+  uint row = uint(row_all % rows);
+  uint c_idx = uint(row_all / rows);
+  uint eid = cold_eids[c_idx];
+
+  // Dequantize 2 consecutive MXFP4 blocks (64 weights)
+  uint g32 = g64 << 1;
+  uint ngrp32 = cols >> 5;
+  ulong src_rbytes = ulong(cols >> 1);
+  const device uint4 *wr = (const device uint4 *)(w_src + (ulong(eid) * rows + row) * src_rbytes);
+  const device uchar *sr = s_src + (ulong(eid) * rows + row) * ngrp32;
+
+  float v[64];
+  float sum2 = 0.0f;
+  for (uint b = 0u; b < 2u; b++) {
+    uint4 qw = wr[g32 + b];
+    float sc = m5_e8m0(sr[g32 + b]);
+    uint words[4] = { qw.x, qw.y, qw.z, qw.w };
+    for (uint wi = 0u; wi < 4u; wi++) {
+      uint ww = words[wi];
+      for (uint ni = 0u; ni < 8u; ni++) {
+        float val = M5_FP4_LUT[(ww >> (ni * 4u)) & 15u] * sc;
+        v[b * 32u + wi * 8u + ni] = val;
+        sum2 += val * val;
+      }
+    }
+  }
+  float s = sqrt(sum2 / 64.0f) * 1.0645f; // initial RMS -> Lloyd-Max scale
+  if (s < 1e-8f) {
+    device uint4 *wd = (device uint4 *)(w_dst + idx * 16u);
+    *wd = uint4(0u);
+    s_dst[idx] = half(0.0f);
+    return;
+  }
+  // 3 iterations of closed-form MSE-optimal Lloyd-Max scale & code refinement
+  for (uint it = 0u; it < 3u; it++) {
+    float thr = 0.981599f * s;
+    float num = 0.0f, den = 0.0f;
+    for (uint i = 0u; i < 64u; i++) {
+      float x = v[i];
+      uint q = (x >= 0.0f) ? ((x > thr) ? 3u : 2u) : ((-x > thr) ? 0u : 1u);
+      float c = M5_MX2_LUT[q];
+      num += x * c;
+      den += c * c;
+    }
+    if (den > 0.0f) s = max(num / den, 1e-8f);
+  }
+  float sh = float(half(s));
+  float thr = 0.981599f * sh;
+  uint packed[4] = { 0u, 0u, 0u, 0u };
+  for (uint wi = 0u; wi < 4u; wi++) {
+    uint pw = 0u;
+    for (uint k = 0u; k < 16u; k++) {
+      float x = v[wi * 16u + k];
+      uint q = (x >= 0.0f) ? ((x > thr) ? 3u : 2u) : ((-x > thr) ? 0u : 1u);
+      pw |= (q << (k * 2u));
+    }
+    packed[wi] = pw;
+  }
+  device uint4 *wd = (device uint4 *)(w_dst + idx * 16u);
+  *wd = uint4(packed[0], packed[1], packed[2], packed[3]);
+  s_dst[idx] = half(s);
+}
+
+// Helper macro: dot product of 64 MX2 weights (uint4) against 16 float4 activations (x4[base16..base16+15]).
+#define M5_MX2_DOT16(QW, X4, BASE16, ACC, SC) { \
+  uint w0 = QW.x, w1 = QW.y, w2 = QW.z, w3 = QW.w; \
+  float4 a0 = X4[(BASE16)],       a1 = X4[(BASE16) + 1u]; \
+  float4 a2 = X4[(BASE16) + 2u],  a3 = X4[(BASE16) + 3u]; \
+  float d = M5_MX2_LUT[w0 & 3u] * a0.x + M5_MX2_LUT[(w0 >> 2) & 3u] * a0.y \
+          + M5_MX2_LUT[(w0 >> 4) & 3u] * a0.z + M5_MX2_LUT[(w0 >> 6) & 3u] * a0.w \
+          + M5_MX2_LUT[(w0 >> 8) & 3u] * a1.x + M5_MX2_LUT[(w0 >> 10) & 3u] * a1.y \
+          + M5_MX2_LUT[(w0 >> 12) & 3u] * a1.z + M5_MX2_LUT[(w0 >> 14) & 3u] * a1.w \
+          + M5_MX2_LUT[(w0 >> 16) & 3u] * a2.x + M5_MX2_LUT[(w0 >> 18) & 3u] * a2.y \
+          + M5_MX2_LUT[(w0 >> 20) & 3u] * a2.z + M5_MX2_LUT[(w0 >> 22) & 3u] * a2.w \
+          + M5_MX2_LUT[(w0 >> 24) & 3u] * a3.x + M5_MX2_LUT[(w0 >> 26) & 3u] * a3.y \
+          + M5_MX2_LUT[(w0 >> 28) & 3u] * a3.z + M5_MX2_LUT[w0 >> 30] * a3.w; \
+  float4 b0 = X4[(BASE16) + 4u],  b1 = X4[(BASE16) + 5u]; \
+  float4 b2 = X4[(BASE16) + 6u],  b3 = X4[(BASE16) + 7u]; \
+  d += M5_MX2_LUT[w1 & 3u] * b0.x + M5_MX2_LUT[(w1 >> 2) & 3u] * b0.y \
+     + M5_MX2_LUT[(w1 >> 4) & 3u] * b0.z + M5_MX2_LUT[(w1 >> 6) & 3u] * b0.w \
+     + M5_MX2_LUT[(w1 >> 8) & 3u] * b1.x + M5_MX2_LUT[(w1 >> 10) & 3u] * b1.y \
+     + M5_MX2_LUT[(w1 >> 12) & 3u] * b1.z + M5_MX2_LUT[(w1 >> 14) & 3u] * b1.w \
+     + M5_MX2_LUT[(w1 >> 16) & 3u] * b2.x + M5_MX2_LUT[(w1 >> 18) & 3u] * b2.y \
+     + M5_MX2_LUT[(w1 >> 20) & 3u] * b2.z + M5_MX2_LUT[(w1 >> 22) & 3u] * b2.w \
+     + M5_MX2_LUT[(w1 >> 24) & 3u] * b3.x + M5_MX2_LUT[(w1 >> 26) & 3u] * b3.y \
+     + M5_MX2_LUT[(w1 >> 28) & 3u] * b3.z + M5_MX2_LUT[w1 >> 30] * b3.w; \
+  float4 c0 = X4[(BASE16) + 8u],  c1 = X4[(BASE16) + 9u]; \
+  float4 c2 = X4[(BASE16) + 10u], c3 = X4[(BASE16) + 11u]; \
+  d += M5_MX2_LUT[w2 & 3u] * c0.x + M5_MX2_LUT[(w2 >> 2) & 3u] * c0.y \
+     + M5_MX2_LUT[(w2 >> 4) & 3u] * c0.z + M5_MX2_LUT[(w2 >> 6) & 3u] * c0.w \
+     + M5_MX2_LUT[(w2 >> 8) & 3u] * c1.x + M5_MX2_LUT[(w2 >> 10) & 3u] * c1.y \
+     + M5_MX2_LUT[(w2 >> 12) & 3u] * c1.z + M5_MX2_LUT[(w2 >> 14) & 3u] * c1.w \
+     + M5_MX2_LUT[(w2 >> 16) & 3u] * c2.x + M5_MX2_LUT[(w2 >> 18) & 3u] * c2.y \
+     + M5_MX2_LUT[(w2 >> 20) & 3u] * c2.z + M5_MX2_LUT[(w2 >> 22) & 3u] * c2.w \
+     + M5_MX2_LUT[(w2 >> 24) & 3u] * c3.x + M5_MX2_LUT[(w2 >> 26) & 3u] * c3.y \
+     + M5_MX2_LUT[(w2 >> 28) & 3u] * c3.z + M5_MX2_LUT[w2 >> 30] * c3.w; \
+  float4 e0 = X4[(BASE16) + 12u], e1 = X4[(BASE16) + 13u]; \
+  float4 e2 = X4[(BASE16) + 14u], e3 = X4[(BASE16) + 15u]; \
+  d += M5_MX2_LUT[w3 & 3u] * e0.x + M5_MX2_LUT[(w3 >> 2) & 3u] * e0.y \
+     + M5_MX2_LUT[(w3 >> 4) & 3u] * e0.z + M5_MX2_LUT[(w3 >> 6) & 3u] * e0.w \
+     + M5_MX2_LUT[(w3 >> 8) & 3u] * e1.x + M5_MX2_LUT[(w3 >> 10) & 3u] * e1.y \
+     + M5_MX2_LUT[(w3 >> 12) & 3u] * e1.z + M5_MX2_LUT[(w3 >> 14) & 3u] * e1.w \
+     + M5_MX2_LUT[(w3 >> 16) & 3u] * e2.x + M5_MX2_LUT[(w3 >> 18) & 3u] * e2.y \
+     + M5_MX2_LUT[(w3 >> 20) & 3u] * e2.z + M5_MX2_LUT[(w3 >> 22) & 3u] * e2.w \
+     + M5_MX2_LUT[(w3 >> 24) & 3u] * e3.x + M5_MX2_LUT[(w3 >> 26) & 3u] * e3.y \
+     + M5_MX2_LUT[(w3 >> 28) & 3u] * e3.z + M5_MX2_LUT[w3 >> 30] * e3.w; \
+  ACC += d * SC; \
+}
+
+// Helper macro: 2-row mixed MXFP4/MX2 dot product body (shared by direct & indirect w1/w2 kernels).
+#define M5_MIXED_DOT_BODY(W_HOT, S_HOT, W_COLD, S_COLD, EID_MAP, X4, EID, OUT_ROWS, IN_COLS, ROW0, ROW1, LI, ACC0, ACC1) { \
+  uint mp = EID_MAP[EID]; \
+  uint leid = mp & 0x7FFFFFFFu; \
+  if ((mp & 0x80000000u) == 0u) { \
+    uint ngrp = (IN_COLS) >> 5; \
+    ulong rbytes = ulong((IN_COLS) >> 1); \
+    const device uint4 *wr0 = (const device uint4 *)((W_HOT) + (ulong(leid) * (OUT_ROWS) + (ROW0)) * rbytes); \
+    const device uint4 *wr1 = (const device uint4 *)((W_HOT) + (ulong(leid) * (OUT_ROWS) + (ROW1)) * rbytes); \
+    const device uchar *sr0 = (S_HOT) + (ulong(leid) * (OUT_ROWS) + (ROW0)) * ngrp; \
+    const device uchar *sr1 = (S_HOT) + (ulong(leid) * (OUT_ROWS) + (ROW1)) * ngrp; \
+    for (uint g = (LI); g < ngrp; g += 32u) { \
+      uint4 qw0 = wr0[g], qw1 = wr1[g]; \
+      float sc0 = m5_e8m0(sr0[g]), sc1 = m5_e8m0(sr1[g]); \
+      uint b8 = g << 3; \
+      float4 zv0 = (X4)[b8],      zv1 = (X4)[b8 + 1u]; \
+      float4 zv2 = (X4)[b8 + 2u], zv3 = (X4)[b8 + 3u]; \
+      float4 zv4 = (X4)[b8 + 4u], zv5 = (X4)[b8 + 5u]; \
+      float4 zv6 = (X4)[b8 + 6u], zv7 = (X4)[b8 + 7u]; \
+      for (uint r = 0u; r < 2u; r++) { \
+        uint4 qw = (r == 0u) ? qw0 : qw1; \
+        float sc = (r == 0u) ? sc0 : sc1; \
+        uint w0 = qw.x, w1 = qw.y, w2 = qw.z, w3 = qw.w; \
+        float d = M5_FP4_LUT[w0 & 15u] * zv0.x + M5_FP4_LUT[(w0 >> 4) & 15u] * zv0.y \
+                + M5_FP4_LUT[(w0 >> 8) & 15u] * zv0.z + M5_FP4_LUT[(w0 >> 12) & 15u] * zv0.w \
+                + M5_FP4_LUT[(w0 >> 16) & 15u] * zv1.x + M5_FP4_LUT[(w0 >> 20) & 15u] * zv1.y \
+                + M5_FP4_LUT[(w0 >> 24) & 15u] * zv1.z + M5_FP4_LUT[w0 >> 28] * zv1.w \
+                + M5_FP4_LUT[w1 & 15u] * zv2.x + M5_FP4_LUT[(w1 >> 4) & 15u] * zv2.y \
+                + M5_FP4_LUT[(w1 >> 8) & 15u] * zv2.z + M5_FP4_LUT[(w1 >> 12) & 15u] * zv2.w \
+                + M5_FP4_LUT[(w1 >> 16) & 15u] * zv3.x + M5_FP4_LUT[(w1 >> 20) & 15u] * zv3.y \
+                + M5_FP4_LUT[(w1 >> 24) & 15u] * zv3.z + M5_FP4_LUT[w1 >> 28] * zv3.w \
+                + M5_FP4_LUT[w2 & 15u] * zv4.x + M5_FP4_LUT[(w2 >> 4) & 15u] * zv4.y \
+                + M5_FP4_LUT[(w2 >> 8) & 15u] * zv4.z + M5_FP4_LUT[(w2 >> 12) & 15u] * zv4.w \
+                + M5_FP4_LUT[(w2 >> 16) & 15u] * zv5.x + M5_FP4_LUT[(w2 >> 20) & 15u] * zv5.y \
+                + M5_FP4_LUT[(w2 >> 24) & 15u] * zv5.z + M5_FP4_LUT[w2 >> 28] * zv5.w \
+                + M5_FP4_LUT[w3 & 15u] * zv6.x + M5_FP4_LUT[(w3 >> 4) & 15u] * zv6.y \
+                + M5_FP4_LUT[(w3 >> 8) & 15u] * zv6.z + M5_FP4_LUT[(w3 >> 12) & 15u] * zv6.w \
+                + M5_FP4_LUT[(w3 >> 16) & 15u] * zv7.x + M5_FP4_LUT[(w3 >> 20) & 15u] * zv7.y \
+                + M5_FP4_LUT[(w3 >> 24) & 15u] * zv7.z + M5_FP4_LUT[w3 >> 28] * zv7.w; \
+        if (r == 0u) ACC0 += d * sc; else ACC1 += d * sc; \
+      } \
+    } \
+  } else { \
+    uint ngrp64 = (IN_COLS) >> 6; \
+    ulong rbytes = ulong((IN_COLS) >> 2); \
+    const device uint4 *wr0 = (const device uint4 *)((W_COLD) + (ulong(leid) * (OUT_ROWS) + (ROW0)) * rbytes); \
+    const device uint4 *wr1 = (const device uint4 *)((W_COLD) + (ulong(leid) * (OUT_ROWS) + (ROW1)) * rbytes); \
+    const device half *sr0 = (S_COLD) + (ulong(leid) * (OUT_ROWS) + (ROW0)) * ngrp64; \
+    const device half *sr1 = (S_COLD) + (ulong(leid) * (OUT_ROWS) + (ROW1)) * ngrp64; \
+    for (uint g = (LI); g < ngrp64; g += 32u) { \
+      uint4 qw0 = wr0[g], qw1 = wr1[g]; \
+      float sc0 = float(sr0[g]), sc1 = float(sr1[g]); \
+      uint b16 = g << 4; \
+      M5_MX2_DOT16(qw0, (X4), b16, ACC0, sc0); \
+      M5_MX2_DOT16(qw1, (X4), b16, ACC1, sc1); \
+    } \
+  } \
+}
+
+// Mixed MXFP4/MX2 MoE w1 (direct, 2 rows/SG). p: L, Eh, topk, clamp_scale_bits
+kernel void m5_moe_mixed_w1_b2(device const uchar *w_hot [[buffer(0)]], device const uchar *s_hot [[buffer(1)]],
+                               device const uchar *w_cold [[buffer(2)]], device const half *s_cold [[buffer(3)]],
+                               device const uint *eid_map [[buffer(4)]], device const float *z [[buffer(5)]],
+                               device const uint *eids [[buffer(6)]], device float *out [[buffer(7)]],
+                               constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                               uint sg [[simdgroup_index_in_threadgroup]], uint li [[thread_index_in_simdgroup]]) {
+  uint L = p[0], Eh = p[1], topk = p[2];
+  float clamp_scale = as_type<float>(p[3]);
+  uint rgrps = (Eh + 7u) >> 3;
+  uint slot = gt.y / rgrps;
+  uint row0 = (gt.y % rgrps) * 8u + sg * 2u;
+  if (row0 >= Eh) return;
+  uint eid = eids[slot];
+  if (eid == 0xFFFFFFFFu) return;
+  uint row1 = min(row0 + 1u, Eh - 1u);
+  bool has1 = (row0 + 1u) < Eh;
+  uint tok = slot / topk;
+  const device float4 *z4 = (const device float4 *)(z + ulong(tok) * L);
+  float acc0 = 0.0f, acc1 = 0.0f;
+  M5_MIXED_DOT_BODY(w_hot, s_hot, w_cold, s_cold, eid_map, z4, eid, Eh, L, row0, row1, li, acc0, acc1);
+  acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
+  if (li == 0u) {
+    out[ulong(slot) * Eh + row0] = m5_clamped_relu2_val(acc0, clamp_scale);
+    if (has1) out[ulong(slot) * Eh + row1] = m5_clamped_relu2_val(acc1, clamp_scale);
+  }
+}
+
+// Mixed MXFP4/MX2 MoE w1 (indirect DTop-p, 2 rows/SG). p: L, Eh, topk, clamp_scale_bits
+kernel void m5_moe_mixed_w1_b2_ind(device const uchar *w_hot [[buffer(0)]], device const uchar *s_hot [[buffer(1)]],
+                                   device const uchar *w_cold [[buffer(2)]], device const half *s_cold [[buffer(3)]],
+                                   device const uint *eid_map [[buffer(4)]], device const float *z [[buffer(5)]],
+                                   device const uint *eids [[buffer(6)]], device float *out [[buffer(7)]],
+                                   device const uint *active_slots [[buffer(8)]],
+                                   constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                                   uint sg [[simdgroup_index_in_threadgroup]], uint li [[thread_index_in_simdgroup]]) {
+  uint L = p[0], Eh = p[1], topk = p[2];
+  float clamp_scale = as_type<float>(p[3]);
+  uint rgrps = (Eh + 7u) >> 3;
+  uint slot = active_slots[gt.y / rgrps];
+  uint row0 = (gt.y % rgrps) * 8u + sg * 2u;
+  if (row0 >= Eh) return;
+  uint eid = eids[slot];
+  if (eid == 0xFFFFFFFFu) return;
+  uint row1 = min(row0 + 1u, Eh - 1u);
+  bool has1 = (row0 + 1u) < Eh;
+  uint tok = slot / topk;
+  const device float4 *z4 = (const device float4 *)(z + ulong(tok) * L);
+  float acc0 = 0.0f, acc1 = 0.0f;
+  M5_MIXED_DOT_BODY(w_hot, s_hot, w_cold, s_cold, eid_map, z4, eid, Eh, L, row0, row1, li, acc0, acc1);
+  acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
+  if (li == 0u) {
+    out[ulong(slot) * Eh + row0] = m5_clamped_relu2_val(acc0, clamp_scale);
+    if (has1) out[ulong(slot) * Eh + row1] = m5_clamped_relu2_val(acc1, clamp_scale);
+  }
+}
+
+// Mixed MXFP4/MX2 MoE w2_part (direct, 2 rows/SG). p: Eh, L, topk
+kernel void m5_moe_mixed_w2_part_b2(device const uchar *w_hot [[buffer(0)]], device const uchar *s_hot [[buffer(1)]],
+                                    device const uchar *w_cold [[buffer(2)]], device const half *s_cold [[buffer(3)]],
+                                    device const uint *eid_map [[buffer(4)]], device const float *h [[buffer(5)]],
+                                    device const uint *eids [[buffer(6)]], device float *out_part [[buffer(7)]],
+                                    constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                                    uint sg [[simdgroup_index_in_threadgroup]], uint li [[thread_index_in_simdgroup]]) {
+  uint Eh = p[0], L = p[1], topk = p[2];
+  (void)topk;
+  uint rgrps = (L + 7u) >> 3;
+  uint slot = gt.y / rgrps;
+  uint row0 = (gt.y % rgrps) * 8u + sg * 2u;
+  if (row0 >= L) return;
+  uint eid = eids[slot];
+  if (eid == 0xFFFFFFFFu) return;
+  uint row1 = min(row0 + 1u, L - 1u);
+  bool has1 = (row0 + 1u) < L;
+  const device float4 *h4 = (const device float4 *)(h + ulong(slot) * Eh);
+  float acc0 = 0.0f, acc1 = 0.0f;
+  M5_MIXED_DOT_BODY(w_hot, s_hot, w_cold, s_cold, eid_map, h4, eid, L, Eh, row0, row1, li, acc0, acc1);
+  acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
+  if (li == 0u) {
+    out_part[ulong(slot) * L + row0] = acc0;
+    if (has1) out_part[ulong(slot) * L + row1] = acc1;
+  }
+}
+
+// Mixed MXFP4/MX2 MoE w2_part (indirect DTop-p, 2 rows/SG). p: Eh, L, topk
+kernel void m5_moe_mixed_w2_part_b2_ind(device const uchar *w_hot [[buffer(0)]], device const uchar *s_hot [[buffer(1)]],
+                                        device const uchar *w_cold [[buffer(2)]], device const half *s_cold [[buffer(3)]],
+                                        device const uint *eid_map [[buffer(4)]], device const float *h [[buffer(5)]],
+                                        device const uint *eids [[buffer(6)]], device float *out_part [[buffer(7)]],
+                                        device const uint *active_slots [[buffer(8)]],
+                                        constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                                        uint sg [[simdgroup_index_in_threadgroup]], uint li [[thread_index_in_simdgroup]]) {
+  uint Eh = p[0], L = p[1], topk = p[2];
+  (void)topk;
+  uint rgrps = (L + 7u) >> 3;
+  uint slot = active_slots[gt.y / rgrps];
+  uint row0 = (gt.y % rgrps) * 8u + sg * 2u;
+  if (row0 >= L) return;
+  uint eid = eids[slot];
+  if (eid == 0xFFFFFFFFu) return;
+  uint row1 = min(row0 + 1u, L - 1u);
+  bool has1 = (row0 + 1u) < L;
+  const device float4 *h4 = (const device float4 *)(h + ulong(slot) * Eh);
+  float acc0 = 0.0f, acc1 = 0.0f;
+  M5_MIXED_DOT_BODY(w_hot, s_hot, w_cold, s_cold, eid_map, h4, eid, L, Eh, row0, row1, li, acc0, acc1);
+  acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
+  if (li == 0u) {
+    out_part[ulong(slot) * L + row0] = acc0;
+    if (has1) out_part[ulong(slot) * L + row1] = acc1;
+  }
+}
+
+#undef M5_MIXED_DOT_BODY
+#undef M5_MX2_DOT16
+
+// Q4 affine (gs=64, FP16 s/b) shortlisted lm_head projection for MTP drafting with Q4 lm_head.
+// Grid: gx = 128, gy = (sl_n + 3) / 4, tg = 128. p: [K, sl_n]
+kernel void m5_lin4_f16_shortlist(device const uchar *w [[buffer(0)]], device const half *s [[buffer(1)]],
+                                  device const half *b [[buffer(2)]], device const float *x [[buffer(3)]],
+                                  device const uint *short_ids [[buffer(4)]], device float *y [[buffer(5)]],
+                                  constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint li [[thread_index_in_simdgroup]]) {
+  uint K = p[0], sl_n = p[1];
+  uint out_idx = gt.y * 4u + sg;
+  if (out_idx >= sl_n) return;
+  uint row = short_ids[out_idx];
+  uint ngrp = K >> 6;
+  const device uint4 *w16 = (const device uint4 *)(w + ulong(row) * (K >> 1));
+  const device half *sr = s + ulong(row) * ngrp;
+  const device half *br = b + ulong(row) * ngrp;
+  const device float4 *x4 = (const device float4 *)x;
+  uint g_sub16 = li >> 1;
+  uint l2 = li & 1u;
+  float acc = 0.0f;
+  for (uint g = g_sub16; g < ngrp; g += 16u) {
+    uint4 qw = w16[(g << 1) + l2];
+    float sc = float(sr[g]), bi = float(br[g]);
+    uint base4 = (g << 4) + (l2 << 3);
+    uint words[4] = { qw.x, qw.y, qw.z, qw.w };
+    for (uint wi = 0u; wi < 4u; wi++) {
+      uint ww = words[wi];
+      float4 lo = float4(float(ww & 15u), float((ww >> 4) & 15u), float((ww >> 8) & 15u), float((ww >> 12) & 15u)) * sc + bi;
+      float4 hi = float4(float((ww >> 16) & 15u), float((ww >> 20) & 15u), float((ww >> 24) & 15u), float(ww >> 28)) * sc + bi;
+      acc += dot(lo, x4[base4 + wi * 2u]) + dot(hi, x4[base4 + wi * 2u + 1u]);
+    }
+  }
+  acc = simd_sum(acc);
+  if (li == 0u) y[out_idx] = acc;
+}

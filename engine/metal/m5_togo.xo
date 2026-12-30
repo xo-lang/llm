@@ -1,0 +1,719 @@
+// Pure-Xo GPU "Atlus-To-Go" checkpoint packer (`xollm m5-pack-togo`, Track #4):
+// Builds a single self-contained ~32-34 GB directory (16 KB page-aligned safetensors)
+// for 48 GB Apple Silicon laptops (M5 Pro) with zero macOS swap:
+//   1. Strips vision_tower.* (~3.31 GB saved)
+//   2. Pre-folds Spine LoRA + Q4 Tier A+B spine (~1.71 GB saved)
+//   3. Quantizes lm_head to imatrix MSE Q4 gs=64 (~0.40 GB saved)
+//   4. Sensitivity-tiered Mixed MoE: top K_hot experts/layer in exact 4-bit MXFP4,
+//      cold tail (512 - K_hot) experts/layer in 2-bit Lloyd-Max MX2 (gs=64, FP16 scale,
+//      2.25 bpw) quantized on GPU via `m5_mxfp4_to_mx2` (~16-18 GB saved!)
+//   5. Strips duplicate embed/lm_head from MTP GGUF into `mtp-slim.gguf` (~3.3 GB -> ~1.80 GB)
+//
+// Usage:
+//   xollm m5-pack-togo --model BASE_DIR --out OUT_DIR \
+//     [--lora ADAPTER] [--spine-q4 SPINE_Q4.safetensors] \
+//     [--mtp MTP.gguf] [--mtp-adapter MTP_ADAPT.safetensors] \
+//     [--k-hot 128] [--no-q4-lm-head]
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+use github.com/xo-lang/x/safetensors
+use github.com/xo-lang/llm/engine/chat
+
+struct M5TogoTensor {
+  name: Str
+  dtype: Str
+  shape: List[Int]
+  size: Int
+  // Either `data` is non-empty (in-memory) OR `src_path` is non-empty (stream copy from src_off)
+  data: Bytes
+  src_path: Str
+  src_off: Int
+}
+
+fn m5_togo_stream_copy(fs: Fs, dst: File, src_path: Str, src_off: Int, size: Int) -> () ! Str uses (fs.read, fs.write) {
+  let src = fs.open(src_path) ?? e => return Err("open ${src_path}: ${e}")
+  defer { src.close().ignore_err("close ${src_path}") }
+  let chunk = 8 * 1024 * 1024
+  var done = 0
+  while done < size {
+    var want = size - done
+    if want > chunk { want = chunk }
+    let buf = (src.read_at(src_off + done, want) ?? e => return Err("read ${src_path}: ${e}")) ?? return Err("short read ${src_path}")
+    dst.write(buf) ?? e => return Err("write chunk: ${e}")
+    done += buf.len()
+    if buf.len() == 0 { return Err("unexpected EOF reading ${src_path}") }
+  }
+  Ok(())
+}
+
+fn m5_togo_write_shard(fs: Fs, out_path: Str, items: List[M5TogoTensor]) -> Int ! Str uses (fs.read, fs.write) {
+  var hdr = StrBuilder.new()
+  hdr.write("{")
+  var off = 0
+  for (idx, it) in items.indexed() {
+    if idx > 0 { hdr.write(",") }
+    let end = off + it.size
+    hdr.write("\"${it.name}\":{\"dtype\":\"${it.dtype}\",\"shape\":[")
+    for (si, dim) in it.shape.indexed() {
+      if si > 0 { hdr.write(",") }
+      hdr.write("${dim}")
+    }
+    hdr.write("],\"data_offsets\":[${off},${end}]}")
+    off = end
+  }
+  hdr.write("}")
+  let raw_hdr = hdr.freeze().bytes()
+  let rem = (8 + raw_hdr.len()) % 16384
+  let pad = if rem == 0 { 0 } else { 16384 - rem }
+  let hdr_len = raw_hdr.len() + pad
+
+  let dst = fs.create(out_path) ?? e => return Err("create ${out_path}: ${e}")
+  defer { dst.close().ignore_err("close ${out_path}") }
+  var lb = BytesBuilder.with_capacity(8 + hdr_len)
+  lb.write_le(hdr_len, 8)
+  lb.write(raw_hdr)
+  for _ in 0..pad { lb.write_byte(UInt8(32)) }
+  dst.write(lb.freeze()) ?? e => return Err("write hdr ${out_path}: ${e}")
+
+  for it in items {
+    if it.src_path != "" {
+      m5_togo_stream_copy(fs, dst, it.src_path, it.src_off, it.size)?
+    } else {
+      dst.write(it.data) ?? e => return Err("write tensor ${it.name}: ${e}")
+    }
+  }
+  Ok(8 + hdr_len + off)
+}
+
+// Strip duplicate output.weight + token_embd.weight from MTP GGUF -> slim GGUF with only blk.40.* tensors.
+fn m5_togo_pack_slim_mtp(fs: Fs, src_gguf: Str, dst_gguf: Str) -> Int ! Str uses (fs.read, fs.write) {
+  let idx = m5_gguf_parse(fs, src_gguf)?
+  let keep_names = [
+    "blk.40.nextn.enorm.weight",
+    "blk.40.nextn.hnorm.weight",
+    "blk.40.nextn.eh_proj.weight",
+    "blk.40.nextn.shared_head_norm.weight",
+    "blk.40.attn_norm.weight",
+    "blk.40.attn_q.weight",
+    "blk.40.attn_k.weight",
+    "blk.40.attn_v.weight",
+    "blk.40.attn_output.weight",
+    "blk.40.ffn_norm.weight",
+    "blk.40.ffn_pre_exp_norm.weight",
+    "blk.40.ffn_gate_inp.weight",
+    "blk.40.exp_probs_b.bias",
+    "blk.40.ffn_latent_down.weight",
+    "blk.40.ffn_up_exps.weight",
+    "blk.40.ffn_down_exps.weight",
+    "blk.40.ffn_routed_norm.weight",
+    "blk.40.ffn_latent_up.weight",
+    "blk.40.ffn_up_shexp.weight",
+    "blk.40.ffn_down_shexp.weight",
+  ]
+  var kept: List[M5GgufTensor] = []
+  var cur_off = 0
+  var dst_offs: List[Int] = []
+  for name in keep_names {
+    let t = match idx.tensors.get(name) {
+      Some(x) => x
+      None => return Err("m5-pack-togo: slim mtp missing ${name}")
+    }
+    cur_off = ((cur_off + 31) / 32) * 32
+    dst_offs.push(cur_off)
+    kept.push(t)
+    cur_off += t.nbytes
+  }
+
+  var hb = BytesBuilder.with_capacity(4096)
+  hb.write("GGUF".bytes())
+  hb.write_le(3, 4)            // GGUF v3
+  hb.write_le(kept.len(), 8)   // n_tensors
+  hb.write_le(0, 8)            // n_kv = 0 (m5_mtp.xo does not read KV pairs)
+  for (ti, t) in kept.indexed() {
+    let nb = t.name.bytes()
+    hb.write_le(nb.len(), 8)
+    hb.write(nb)
+    hb.write_le(t.dims.len(), 4)
+    for dim in t.dims {
+      hb.write_le(dim, 8)
+    }
+    hb.write_le(t.ttype, 4)
+    hb.write_le(dst_offs[ti], 8)
+  }
+  let hdr_bytes = hb.freeze()
+  let data_start = ((hdr_bytes.len() + 31) / 32) * 32
+  let pad0 = data_start - hdr_bytes.len()
+
+  let dst = fs.create(dst_gguf) ?? e => return Err("create ${dst_gguf}: ${e}")
+  defer { dst.close().ignore_err("close ${dst_gguf}") }
+  dst.write(hdr_bytes) ?? e => return Err("write ${dst_gguf} hdr: ${e}")
+  if pad0 > 0 {
+    var zb = BytesBuilder.with_capacity(pad0)
+    for _ in 0..pad0 { zb.write_byte(UInt8(0)) }
+    dst.write(zb.freeze()) ?? e => return Err("write ${dst_gguf} pad: ${e}")
+  }
+  var written = data_start
+  for (ti, t) in kept.indexed() {
+    let want_pos = data_start + dst_offs[ti]
+    if want_pos > written {
+      let gap = want_pos - written
+      var zb = BytesBuilder.with_capacity(gap)
+      for _ in 0..gap { zb.write_byte(UInt8(0)) }
+      dst.write(zb.freeze()) ?? e => return Err("write ${dst_gguf} align: ${e}")
+      written = want_pos
+    }
+    m5_togo_stream_copy(fs, dst, src_gguf, idx.data_start + t.offset, t.nbytes)?
+    written += t.nbytes
+  }
+  Ok(written)
+}
+
+// Calibration forward pass: accumulates per-layer routed expert importance `imp_e[li][eid] += ew`
+// AND final lm_head input-channel E[x_j^2] into `imp_lm`.
+fn m5_togo_cal_pass(
+  m: M5,
+  ids: List[Int],
+  imp_e: List[List[Float]],
+  imp_lm: Int,
+) -> (List[List[Float]], Bool) {
+  let n = ids.len()
+  if n == 0 || n > m.b_cap { return (imp_e, false) }
+  var out_imp = imp_e
+  var idb = BytesBuilder.with_capacity(n * 4)
+  for id in ids { idb.write_le(id, 4) }
+  mg.xg_write_at(m.b_ids, 0, idb.freeze())
+
+  let d = m.hidden
+  let s = m.n_streams
+  let eps = fbits(m.eps)
+  let mf = fbits(m.max_forget)
+  let cs = fbits(m.clamp_scale)
+  let q_dim = m.lin_h * m.lin_kd
+  let k_dim = m.lin_h * m.lin_nh * m.lin_kd
+  let v_dim = m.lin_h * m.lin_nh * m.lin_vd
+  let o_dim = m.lin_h * m.lin_vd
+  let dsa_q = m.n_heads * m.head_dim
+  let dsa_kv = m.n_kv * m.head_dim
+
+  mg.xg_begin()
+  run_plain(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, m.b_ids, m.b_streams], n * d, [u(d), u(n), u(s)])
+  if mg.xg_commit() < 0 { return (out_imp, false) }
+
+  for (li, ly) in m.layers.indexed() {
+    mg.xg_begin()
+    let _rn = kadd(m.k_wread, [m.b_streams, ly.attn_read_logit, ly.input_ln_w, m.b_x], 128, n, 128, [u(d), u(s), eps])
+    if ly.ffn_type == 2 {
+      let _sc = kadd(m.k_wread, [m.b_streams, ly.sc_read_logit, ly.sc_norm_w, m.b_sc], 128, n, 128, [u(d), u(s), eps])
+    }
+    if ly.is_linear {
+      m.lin8(ly.wq, m.b_x, m.b_q, n, q_dim, d)
+      m.lin8(ly.wk, m.b_x, m.b_k, n, k_dim, d)
+      m.lin8(ly.wv, m.b_x, m.b_v, n, v_dim, d)
+      m.lin8(ly.wo_gate, m.b_x, m.b_gate, n, o_dim, d)
+      let _wd = kadd(m.k_bflin, [ly.w_decay, m.b_x, m.b_decay], 128, n * ((m.lin_h + 3) / 4), 128, [u(d), u(m.lin_h), u(n)])
+      let _wb = kadd(m.k_bflin, [ly.w_beta, m.b_x, m.b_beta], 128, n * ((m.lin_h * m.lin_nh + 3) / 4), 128, [u(d), u(m.lin_h * m.lin_nh), u(n)])
+      if m.b_gdp_state != 0 && m.k_gdp_conv3 != 0 {
+        run_plain(m.k_gdp_conv3, [m.b_q, m.b_k, m.b_v, m.b_gdp_state, ly.q_conv_w, ly.k_conv_w, ly.v_conv_w, m.b_qc, m.b_kc, m.b_vc], q_dim + k_dim + v_dim, [u(q_dim), u(k_dim), u(v_dim), u(n), u(ly.gdp_off)])
+      } else {
+        run_plain(m.k_gdp_conv, [m.b_q, ly.q_st, ly.q_conv_w, m.b_qc], q_dim, [u(q_dim), u(n)])
+        run_plain(m.k_gdp_conv, [m.b_k, ly.k_st, ly.k_conv_w, m.b_kc], k_dim, [u(k_dim), u(n)])
+        run_plain(m.k_gdp_conv, [m.b_v, ly.v_st, ly.v_conv_w, m.b_vc], v_dim, [u(v_dim), u(n)])
+      }
+      let _ssm = kadd(m.k_gdp_ssm, [m.b_qc, m.b_kc, m.b_vc, m.b_decay, m.b_beta, ly.a_log, ly.dt_bias, ly.ssm, m.b_o], 32, m.lin_h * ((m.lin_vd + 3) / 4), 32, [u(m.lin_h), u(m.lin_kd), u(m.lin_vd), u(m.lin_nh), u(n), u(if m.has_decay_lb { 1 } else { 0 }), fbits(m.decay_lb)])
+      let _gn = kadd(m.k_gnorm, [m.b_o, m.b_gate, ly.o_norm_w, m.b_on], 32, n * m.lin_h, 32, [u(m.lin_h), u(m.lin_vd), eps])
+      m.lin8(ly.wo, m.b_on, m.b_upd, n, d, o_dim)
+    } else {
+      m.lin8(ly.dq, m.b_x, m.b_q, n, dsa_q, d)
+      m.lin8(ly.dk, m.b_x, m.b_k, n, dsa_kv, d)
+      m.lin8(ly.dv, m.b_x, m.b_v, n, dsa_kv, d)
+      run_plain(m.k_kv_write, [m.b_k, m.b_v, ly.k16, ly.v16], n * dsa_kv, [u(m.head_dim), u(0), u(n)])
+      let _att = kadd(m.k_dsa_att, [m.b_q, ly.k16, ly.v16, m.b_o], 32, n * m.n_heads, 32, [u(m.n_heads), u(m.head_dim), u(0), fbits(1.0 / Float(m.head_dim).sqrt())])
+      m.lin8(ly.do, m.b_o, m.b_upd, n, d, dsa_q)
+    }
+
+    if ly.ffn_type == 1 {
+      let _wr = kadd(m.k_wwrite_rn, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit, ly.ffn_read_logit, ly.post_ln_w, m.b_x], 128, n, 128, [u(d), u(s), eps, mf])
+      m.lin8_crelu2(ly.dw1, m.b_x, m.b_ffn, n, m.inter, d, cs)
+      m.lin8(ly.dw2, m.b_ffn, m.b_upd, n, d, m.inter)
+      run_plain(m.k_wwrite, [m.b_streams, m.b_upd, ly.ffn_write_logit, ly.ffn_ret_logit], n * d, [u(d), u(s), u(n), mf])
+    } else if ly.ffn_type == 2 {
+      let _wr = kadd(m.k_wwrite_rn, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit, ly.ffn_read_logit, ly.post_ln_w, m.b_x], 128, n, 128, [u(d), u(s), eps, mf])
+      m.lin8_crelu2(ly.sh_w1, m.b_x, m.b_shh, n, m.moe_inter, d, cs)
+      m.lin8(ly.sh_w2, m.b_shh, m.b_sho, n, d, m.moe_inter)
+      let _rg = kadd(m.k_bflin, [ly.gate_w, m.b_sc, m.b_rlog], 128, n * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(n)])
+      let _rk = kadd(m.k_router, [m.b_rlog, ly.router_bias, m.b_eids, m.b_ew], 32, n, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale), u(m.min_k), fbits(m.router_top_p)])
+      m.lin8(ly.down_proj, m.b_sc, m.b_lat, n, m.moe_latent, d)
+      let _mw1 = kadd(m.k_moe_w1_b2, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 7) / 8), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+      let _mw2p = kadd(m.k_moe_w2_part_b2, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 7) / 8), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+      let _sr = kadd(m.k_moe_w2_sum_rms, [m.b_w2part, m.b_ew, ly.routed_norm_w, m.b_ylatn], 128, n, 128, [u(m.moe_latent), u(m.top_k), eps])
+      m.lin8(ly.up_proj, m.b_ylatn, m.b_upd, n, d, m.moe_latent)
+      run_plain(m.k_wwrite_add, [m.b_streams, m.b_upd, m.b_sho, ly.ffn_write_logit, ly.ffn_ret_logit], n * d, [u(d), u(s), u(n), mf])
+    } else {
+      run_plain(m.k_wwrite, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit], n * d, [u(d), u(s), u(n), mf])
+    }
+    if mg.xg_commit() < 0 { return (out_imp, false) }
+
+    if ly.ffn_type == 2 {
+      let slots = n * m.top_k
+      let eids_v = mg.xg_read_at(m.b_eids, 0, slots * 4).view[UInt32]()
+      let ew_v = mg.xg_read_at(m.b_ew, 0, slots * 4).view[Float32]()
+      var row = out_imp[li]
+      for si in 0..slots {
+        let eid = Int(eids_v[si])
+        if eid >= 0 && eid < m.n_experts {
+          row[eid] = row[eid] + Float(ew_v[si])
+        }
+      }
+      out_imp[li] = row
+    }
+  }
+
+  if imp_lm != 0 {
+    mg.xg_begin()
+    let _fo = kadd(m.k_wread, [m.b_streams, m.wide_readout_logit, m.norm_w, m.b_x], 128, n, 128, [u(d), u(s), eps])
+    run_plain(m.k_imatrix_accum, [m.b_x, imp_lm], d, [u(n), u(d)])
+    if mg.xg_commit() < 0 { return (out_imp, false) }
+  }
+  (out_imp, true)
+}
+
+// Map spine_q4 short key (`layers.0.wq`) -> full checkpoint tensor base (`language_model.model.layers.0.self_attn.wq`)
+fn m5_togo_spine_key_map(m: M5) -> Map[Str, Str] {
+  var mp: Map[Str, Str] = {}
+  for (li, ly) in m.layers.indexed() {
+    let sp = "layers.${li}"
+    let fp = "language_model.model.layers.${li}"
+    if ly.is_linear {
+      mp.put("${fp}.self_attn.wq", "${sp}.wq")
+      mp.put("${fp}.self_attn.wk", "${sp}.wk")
+      mp.put("${fp}.self_attn.wv", "${sp}.wv")
+      mp.put("${fp}.self_attn.wo_gate", "${sp}.wo_gate")
+      mp.put("${fp}.self_attn.wo", "${sp}.wo")
+    } else {
+      mp.put("${fp}.self_attn.wq", "${sp}.dq")
+      mp.put("${fp}.self_attn.wk", "${sp}.dk")
+      mp.put("${fp}.self_attn.wv", "${sp}.dv")
+      mp.put("${fp}.self_attn.wo", "${sp}.do")
+      if ly.has_indexer {
+        mp.put("${fp}.self_attn.idx_wk", "${sp}.idx_wk")
+      }
+    }
+    if ly.ffn_type == 1 {
+      mp.put("${fp}.mlp.w1", "${sp}.dw1")
+      mp.put("${fp}.mlp.w2", "${sp}.dw2")
+    } else if ly.ffn_type == 2 {
+      mp.put("${fp}.mlp.shared_w1", "${sp}.sh_w1")
+      mp.put("${fp}.mlp.shared_w2", "${sp}.sh_w2")
+    }
+  }
+  mp
+}
+
+// Sort expert indices 0..n_experts-1 descending by importance score.
+fn m5_togo_rank_experts(scores: List[Float]) -> List[Int] {
+  let n = scores.len()
+  var order: List[Int] = []
+  for i in 0..n { order.push(i) }
+  // Simple O(n^2) selection sort for n=512 (130k ops, <0.5ms)
+  for i in 0..n {
+    var best = i
+    var bv = scores[order[i]]
+    for j in (i + 1)..n {
+      let v = scores[order[j]]
+      if v > bv {
+        bv = v
+        best = j
+      }
+    }
+    if best != i {
+      let tmp = order[i]
+      order[i] = order[best]
+      order[best] = tmp
+    }
+  }
+  order
+}
+
+fn m5_togo_pack_mx_layer(
+  m: M5,
+  mx: M5MX4,
+  rows: Int,
+  cols: Int,
+  hot_eids: List[Int],
+  cold_eids: List[Int],
+  cold_eids_gpu: Int,
+  w_cold_gpu: Int,
+  s_cold_gpu: Int,
+) -> (Bytes, Bytes, Bytes, Bytes) ! Str {
+  let k_hot = hot_eids.len()
+  let k_cold = cold_eids.len()
+  let exp_w_bytes = rows * (cols / 2)
+  let exp_s_bytes = rows * (cols / 32)
+  var hw = BytesBuilder.with_capacity(k_hot * exp_w_bytes)
+  var hs = BytesBuilder.with_capacity(k_hot * exp_s_bytes)
+  for eid in hot_eids {
+    hw.write(mg.xg_read_at(mx.w, eid * exp_w_bytes, exp_w_bytes))
+    hs.write(mg.xg_read_at(mx.s, eid * exp_s_bytes, exp_s_bytes))
+  }
+
+  let ngrp64 = cols / 64
+  let total_g = k_cold * rows * ngrp64
+  mg.xg_begin()
+  let _q = kadd(m.k_mxfp4_to_mx2, [mx.w, mx.s, cold_eids_gpu, w_cold_gpu, s_cold_gpu], 128, (total_g + 127) / 128, 128, [u(k_cold), u(rows), u(cols)])
+  if mg.xg_commit() < 0 {
+    return Err("m5-pack-togo: m5_mxfp4_to_mx2 commit failed")
+  }
+  let cw_bytes = k_cold * rows * (cols / 4)
+  let cs_bytes = k_cold * rows * ngrp64 * 2
+  let cw = mg.xg_read_at(w_cold_gpu, 0, cw_bytes)
+  let cs = mg.xg_read_at(s_cold_gpu, 0, cs_bytes)
+  Ok((hw.freeze(), hs.freeze(), cw, cs))
+}
+
+fn m5_pack_togo_cli(os: Os, args: List[Str]) -> () ! Str {
+  var model_dir = ""
+  var out_dir = ""
+  var lora_path = ""
+  var spine_q4_path = ""
+  var mtp_path = ""
+  var mtp_adapt_path = ""
+  var k_hot = 128
+  var q4_lm_head = false
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--model" && i + 1 < args.len() { model_dir = args[i + 1]; i += 2; continue }
+    if a == "--out" && i + 1 < args.len() { out_dir = args[i + 1]; i += 2; continue }
+    if a == "--lora" && i + 1 < args.len() { lora_path = args[i + 1]; i += 2; continue }
+    if a == "--spine-q4" && i + 1 < args.len() { spine_q4_path = args[i + 1]; i += 2; continue }
+    if a == "--mtp" && i + 1 < args.len() { mtp_path = args[i + 1]; i += 2; continue }
+    if a == "--mtp-adapter" && i + 1 < args.len() { mtp_adapt_path = args[i + 1]; i += 2; continue }
+    if a == "--k-hot" && i + 1 < args.len() { k_hot = Int.parse(args[i + 1]) ?? 128; i += 2; continue }
+    if a == "--q4-lm-head" { q4_lm_head = true; i += 1; continue }
+    if a == "--no-q4-lm-head" { q4_lm_head = false; i += 1; continue }
+    i += 1
+  }
+  if model_dir == "" || out_dir == "" {
+    return Err("usage: xollm m5-pack-togo --model BASE_DIR --out OUT_DIR [--lora ADAPTER] [--spine-q4 FILE] [--mtp GGUF] [--mtp-adapter FILE] [--k-hot 128] [--no-q4-lm-head]")
+  }
+  if k_hot < 1 || k_hot >= 512 {
+    return Err("m5-pack-togo: --k-hot must be in 1..511 (got ${k_hot})")
+  }
+
+  let t0 = os.clock.now()
+  os.fs.create_dir_all(out_dir) ?? e => return Err("mkdir ${out_dir}: ${e}")
+  let tok = chat.load_tokenizer(os.fs, model_dir)?
+  var m = load_m5(os.fs, model_dir, 512)?
+  m.top_k = 6
+  m.min_k = 2
+  m.router_top_p = 0.55
+  if lora_path != "" {
+    let (folded, sc) = m5_apply_lora(os.fs, m, lora_path, 0.0)?
+    os.stdio.println("m5-pack-togo: folded ${folded} spine LoRA tensors (scale=${sc})")
+  }
+  if spine_q4_path != "" {
+    let (m2, nq4) = m5_load_spine_q4(os.fs, m, spine_q4_path, lora_path, false)?
+    m = m2
+    os.stdio.println("m5-pack-togo: loaded ${nq4} Q4 spine tensors from ${spine_q4_path}")
+  }
+
+  // 1. Calibrate per-expert importance & lm_head imatrix across diverse non-benchmark prompts
+  var imp_e: List[List[Float]] = []
+  for _ in 0..m.layers.len() {
+    var row: List[Float] = []
+    for _ in 0..m.n_experts { row.push(0.0) }
+    imp_e.push(row)
+  }
+  let imp_lm = if q4_lm_head { m5_alloc_f(m.hidden)? } else { 0 }
+  if imp_lm != 0 { mg.xg_zero(imp_lm) }
+  defer { if imp_lm != 0 { mg.xg_free(imp_lm) } }
+
+  var prompts = m5_cal_prompts()
+  for extra in [
+    "```python\nclass TrieNode:\n    def __init__(self):\n        self.children = {}\n        self.is_end = False\n\nclass Trie:\n    def __init__(self):\n        self.root = TrieNode()\n    def insert(self, word: str) -> None:\n        node = self.root\n        for ch in word:\n            if ch not in node.children:\n                node.children[ch] = TrieNode()\n            node = node.children[ch]\n        node.is_end = True\n    def search(self, word: str) -> bool:\n        node = self.root\n        for ch in word:\n            if ch not in node.children:\n                return False\n            node = node.children[ch]\n        return node.is_end\n```",
+    "```go\npackage pool\n\nimport (\n\t\"context\"\n\t\"sync\"\n)\n\ntype WorkerPool struct {\n\tmu    sync.Mutex\n\tjobs  chan func()\n\twg    sync.WaitGroup\n\tclose bool\n}\n\nfunc New(workers, buf int) *WorkerPool {\n\tp := &WorkerPool{jobs: make(chan func(), buf)}\n\tfor i := 0; i < workers; i++ {\n\t\tp.wg.Add(1)\n\t\tgo func() {\n\t\t\tdefer p.wg.Done()\n\t\t\tfor fn := range p.jobs {\n\t\t\t\tfn()\n\t\t\t}\n\t\t}()\n\t}\n\treturn p\n}\n\nfunc (p *WorkerPool) Submit(ctx context.Context, fn func()) error {\n\tselect {\n\tcase p.jobs <- fn:\n\t\treturn nil\n\tcase <-ctx.Done():\n\t\treturn ctx.Err()\n\t}\n}\n```",
+    "```python\nimport heapq\n\ndef dijkstra(graph: dict[int, list[tuple[int, int]]], start: int) -> dict[int, int]:\n    dist = {start: 0}\n    pq = [(0, start)]\n    while pq:\n        d, u = heapq.heappop(pq)\n        if d > dist.get(u, float('inf')):\n            continue\n        for v, w in graph.get(u, []):\n            nd = d + w\n            if nd < dist.get(v, float('inf')):\n                dist[v] = nd\n                heapq.heappush(pq, (nd, v))\n    return dist\n```",
+    "```python\ndef parse_bool(tokens: list[str]) -> bool:\n    pos = 0\n    def parse_or() -> bool:\n        nonlocal pos\n        val = parse_and()\n        while pos < len(tokens) and tokens[pos] == 'OR':\n            pos += 1\n            val = val or parse_and()\n        return val\n    def parse_and() -> bool:\n        nonlocal pos\n        val = parse_not()\n        while pos < len(tokens) and tokens[pos] == 'AND':\n            pos += 1\n            val = val and parse_not()\n        return val\n    def parse_not() -> bool:\n        nonlocal pos\n        if tokens[pos] == 'NOT':\n            pos += 1\n            return not parse_not()\n        if tokens[pos] == '(':\n            pos += 1\n            val = parse_or()\n            pos += 1\n            return val\n        val = tokens[pos] == 'TRUE'\n        pos += 1\n        return val\n    return parse_or()\n```",
+    "Step-by-step Chinese Remainder Theorem derivation: Solve x = 2 (mod 5), x = 3 (mod 7), x = 4 (mod 11). M = 5 * 7 * 11 = 385. M1 = 77, M1^-1 mod 5 = 3 since 77*3 = 231 = 1 (mod 5). M2 = 55, M2^-1 mod 7 = 6 since 55*6 = 330 = 1 (mod 7). M3 = 35, M3^-1 mod 11 = 6 since 35*6 = 210 = 1 (mod 11). Thus x = (2*77*3 + 3*55*6 + 4*35*6) mod 385 = (462 + 990 + 840) mod 385 = 2292 mod 385 = 367.",
+    "Markov chain expected hitting time for pattern HTH with fair coin: Let E0 be start, E1 after H, E2 after HT. Equations: E0 = 1 + 0.5*E1 + 0.5*E0 -> E0 = 2 + E1. E1 = 1 + 0.5*E1 + 0.5*E2 -> E1 = 2 + E2. E2 = 1 + 0.5*0 + 0.5*E0 -> E2 = 1 + 0.5*E0. Substituting: E0 = 2 + 2 + 1 + 0.5*E0 -> 0.5*E0 = 5 -> E0 = 10 flips.",
+    "Characteristic polynomial of A = [[2, 1, 0], [1, 2, 1], [0, 1, 2]]: det(A - lambda*I) = (2 - lambda)*((2 - lambda)^2 - 2) = 0. Therefore eigenvalues are lambda = 2, 2 + sqrt(2), 2 - sqrt(2). Sum of eigenvalues = 6 = trace(A). Product = 2*(4 - 2) = 4 = det(A).",
+    "Historical milestones: The Magna Carta was sealed at Runnymede in 1215 under King John of England. The Congress of Vienna (1814-1815) reorganized Europe after the Napoleonic Wars. The Bretton Woods Conference in July 1944 established the IMF and World Bank with gold-backed USD convertibility.",
+    "Linux epoll vs macOS kqueue: epoll_create1, epoll_ctl, epoll_wait support level-triggered (default) and edge-triggered (EPOLLET) notification using an in-kernel red-black tree and ready list. On macOS/BSD, kqueue uses kevent64 with EV_ADD, EV_CLEAR, and EVFILT_READ/EVFILT_WRITE filters.",
+    "```python\nclass AVLNode:\n    def __init__(self, key: int):\n        self.key = key\n        self.left = None\n        self.right = None\n        self.height = 1\n\ndef height(n):\n    return n.height if n else 0\n\ndef rotate_right(y):\n    x = y.left\n    t2 = x.right\n    x.right = y\n    y.left = t2\n    y.height = 1 + max(height(y.left), height(y.right))\n    x.height = 1 + max(height(x.left), height(x.right))\n    return x\n```",
+  ] {
+    prompts.push(extra)
+  }
+  var cal_toks = 0
+  for pr in prompts {
+    let ids = tok.encode(pr)
+    if ids.is_empty() { continue }
+    let n = if ids.len() > 128 { 128 } else { ids.len() }
+    m.reset()
+    let (imp2, ok) = m5_togo_cal_pass(m, ids[0..n], imp_e, imp_lm)
+    if !ok { return Err("m5-pack-togo: calibration forward failed") }
+    imp_e = imp2
+    cal_toks += n
+  }
+  os.stdio.println("m5-pack-togo: calibrated expert importance + lm_head imatrix on ${prompts.len()} prompts (${cal_toks} toks) in ${os.clock.since(t0).millis()}ms")
+
+  // 2. Quantize lm_head to imatrix MSE Q4 if requested
+  var lm_q4: List[M5Q4Out] = []
+  if q4_lm_head {
+    let tq = os.clock.now()
+    let qh = m5_quant_one_gpu(m, m.lm_head, imp_lm, m.vocab, m.hidden, "language_model.lm_head")?
+    lm_q4.push(qh)
+    os.stdio.println("m5-pack-togo: quantized lm_head to Q4 (${qh.w_bytes.len() / 1048576} MB) in ${os.clock.since(tq).millis()}ms")
+  }
+
+  // 3. Open source safetensors index + optional spine_q4 safetensors for direct streaming
+  let idx_raw = os.fs.read_text("${model_dir}/model.safetensors.index.json") ?? e => return Err("read index.json: ${e}")
+  let idx_j = json.parse_value(idx_raw) ?? e => return Err("parse index.json: ${e}")
+  let wm_obj = idx_j.get("weight_map") ?? return Err("index.json missing weight_map")
+  var shard_set: Set[Str] = #{}
+  match wm_obj {
+    json.Value.Object(pairs) => {
+      for (_, v) in pairs {
+        match v {
+          json.Value.Str(sh) => shard_set.add(sh)
+          _ => {}
+        }
+      }
+    }
+    _ => return Err("index.json weight_map not object")
+  }
+  var src_files: List[(Str, safetensors.File, Int)] = []
+  for sh in shard_set {
+    let sp = "${model_dir}/${sh}"
+    let sf = safetensors.load(os.fs, sp) ?? e => return Err("load ${sp}: ${e}")
+    let fh = os.fs.open(sp) ?? e => return Err("open ${sp}: ${e}")
+    let h8 = (fh.read_at(0, 8) ?? e => return Err("hdr ${sp}: ${e}")) ?? return Err("short hdr ${sp}")
+    fh.close().ignore_err("close ${sp}")
+    let dstart = 8 + le64(h8, 0)
+    src_files.push((sp, sf, dstart))
+  }
+
+  var has_sq4 = false
+  var sq4_sf_list: List[(safetensors.File, Int)] = []
+  if spine_q4_path != "" {
+    let sf = safetensors.load(os.fs, spine_q4_path) ?? e => return Err("load ${spine_q4_path}: ${e}")
+    let fh = os.fs.open(spine_q4_path) ?? e => return Err("open ${spine_q4_path}: ${e}")
+    let h8 = (fh.read_at(0, 8) ?? e => return Err("hdr ${spine_q4_path}: ${e}")) ?? return Err("short hdr ${spine_q4_path}")
+    fh.close().ignore_err("close ${spine_q4_path}")
+    sq4_sf_list.push((sf, 8 + le64(h8, 0)))
+    has_sq4 = true
+  }
+  let spine_map = m5_togo_spine_key_map(m)
+
+  // 4. Collect all non-expert language tensors (skipping vision_tower.* & experts_w1/w2.*)
+  var shard_idx = 0
+  var total_bytes = 0
+  var weight_map: List[(Str, Str)] = []
+  var shard_files: List[Str] = []
+
+  // Map any non-Q4 folded LoRA Q8 tensors (`down_proj`, `up_proj`) directly from GPU `m`
+  // so 100% of folded LoRAs are preserved in the To-Go checkpoint!
+  var gpu_q8_map: Map[Str, M5Q8] = {}
+  for (li, ly) in m.layers.indexed() {
+    if ly.ffn_type == 2 {
+      let fp = "language_model.model.layers.${li}.mlp"
+      gpu_q8_map.put("${fp}.down_proj", ly.down_proj)
+      gpu_q8_map.put("${fp}.up_proj", ly.up_proj)
+    }
+  }
+
+  var base_items: List[M5TogoTensor] = []
+  for (sp, sf, dstart) in src_files {
+    for t in sf.tensors {
+      let tname = t.name
+      if !tname.starts_with("language_model.") { continue }
+      if tname.contains(".mlp.experts_w1.") || tname.contains(".mlp.experts_w2.") { continue }
+      if q4_lm_head && tname.starts_with("language_model.lm_head.") { continue }
+      // Check if replaced by spine_q4_tierab (which already has LoRA folded!)
+      var replaced = false
+      if tname.ends_with(".weight") || tname.ends_with(".scales") || tname.ends_with(".biases") {
+        let suf = if tname.ends_with(".weight") { ".weight" } else if tname.ends_with(".scales") { ".scales" } else { ".biases" }
+        let base_k = tname[0..(tname.len() - suf.len())]
+        if has_sq4 {
+          match spine_map.get(base_k) {
+            Some(short_k) => {
+              let (sqf, sq_off) = sq4_sf_list[0]
+              match sqf.get("${short_k}${suf}") {
+                Some(qt) => {
+                  base_items.push(M5TogoTensor{
+                    name: tname, dtype: qt.dtype, shape: qt.shape, size: qt.size,
+                    data: "".bytes(), src_path: spine_q4_path, src_off: sq_off + qt.offset,
+                  })
+                  replaced = true
+                }
+                None => {}
+              }
+            }
+            None => {}
+          }
+        }
+        if !replaced && lora_path != "" {
+          match gpu_q8_map.get(base_k) {
+            Some(gq) => {
+              let gbuf = if suf == ".weight" { gq.w } else if suf == ".scales" { gq.s } else { gq.b }
+              let gdata = mg.xg_read_at(gbuf, 0, t.size)
+              base_items.push(M5TogoTensor{
+                name: tname, dtype: t.dtype, shape: t.shape, size: t.size,
+                data: gdata, src_path: "", src_off: 0,
+              })
+              replaced = true
+            }
+            None => {}
+          }
+        }
+      }
+      if !replaced {
+        base_items.push(M5TogoTensor{
+          name: tname, dtype: t.dtype, shape: t.shape, size: t.size,
+          data: "".bytes(), src_path: sp, src_off: dstart + t.offset,
+        })
+      }
+    }
+  }
+  if q4_lm_head && !lm_q4.is_empty() {
+    let qh = lm_q4[0]
+    let ngrp = qh.d_in / 64
+    base_items.push(M5TogoTensor{name: "language_model.lm_head.weight", dtype: "U8", shape: [qh.d_out, qh.d_in / 2], size: qh.w_bytes.len(), data: qh.w_bytes, src_path: "", src_off: 0})
+    base_items.push(M5TogoTensor{name: "language_model.lm_head.scales", dtype: "F16", shape: [qh.d_out, ngrp], size: qh.s_bytes.len(), data: qh.s_bytes, src_path: "", src_off: 0})
+    base_items.push(M5TogoTensor{name: "language_model.lm_head.biases", dtype: "F16", shape: [qh.d_out, ngrp], size: qh.b_bytes.len(), data: qh.b_bytes, src_path: "", src_off: 0})
+  }
+
+  shard_idx += 1
+  let s1_name = "model-00001.safetensors"
+  let s1_bytes = m5_togo_write_shard(os.fs, "${out_dir}/${s1_name}", base_items)?
+  total_bytes += s1_bytes
+  shard_files.push(s1_name)
+  for it in base_items { weight_map.push((it.name, s1_name)) }
+  os.stdio.println("m5-pack-togo: wrote ${s1_name} (${s1_bytes / 1048576} MB, ${base_items.len()} non-expert tensors)")
+
+  // 5. Pack all 28 MoE layers into Mixed MXFP4 (K_hot) + MX2 (512 - K_hot) on GPU
+  let k_cold = m.n_experts - k_hot
+  let cold_eids_gpu = m5_alloc_f(k_cold)?
+  let w_cold_gpu = m5_alloc_b(k_cold * m.moe_inter * (m.moe_latent / 4))?
+  let s_cold_gpu = m5_alloc_b(k_cold * m.moe_inter * (m.moe_latent / 64) * 2)?
+  // For w2: [k_cold, moe_latent, moe_inter/4] has the exact same total byte count as w1!
+  // Check if s_cold_gpu needs max(w1_groups, w2_groups): both are k_cold * moe_inter * moe_latent / 64!
+  defer {
+    mg.xg_free(cold_eids_gpu)
+    mg.xg_free(w_cold_gpu)
+    mg.xg_free(s_cold_gpu)
+  }
+
+  let tm = os.clock.now()
+  var cur_items: List[M5TogoTensor] = []
+  var cur_bytes = 0
+  var sum_hot_cov = 0.0
+  var moe_cnt = 0
+  for (li, ly) in m.layers.indexed() {
+    if ly.ffn_type != 2 { continue }
+    moe_cnt += 1
+    let scores = imp_e[li]
+    let order = m5_togo_rank_experts(scores)
+    var hot_eids: List[Int] = []
+    var cold_eids: List[Int] = []
+    var hot_mass = 0.0
+    var tot_mass = 0.0
+    for s in scores { tot_mass += s }
+    var eid_map: List[Int] = []
+    for _ in 0..m.n_experts { eid_map.push(0) }
+    for (rank, eid) in order.indexed() {
+      if rank < k_hot {
+        hot_eids.push(eid)
+        eid_map[eid] = rank
+        hot_mass += scores[eid]
+      } else {
+        let ci = rank - k_hot
+        cold_eids.push(eid)
+        eid_map[eid] = ci | 0x80000000
+      }
+    }
+    if tot_mass > 0.0 { sum_hot_cov += (hot_mass / tot_mass) }
+
+    var cb = BytesBuilder.with_capacity(k_cold * 4)
+    for eid in cold_eids { cb.write_le(eid, 4) }
+    mg.xg_write_at(cold_eids_gpu, 0, cb.freeze())
+
+    var mb = BytesBuilder.with_capacity(m.n_experts * 4)
+    for v in eid_map { mb.write_le(v, 4) }
+    let map_bytes = mb.freeze()
+
+    let (w1h, s1h, w1c, s1c) = m5_togo_pack_mx_layer(m, ly.exp_w1, m.moe_inter, m.moe_latent, hot_eids, cold_eids, cold_eids_gpu, w_cold_gpu, s_cold_gpu)?
+    let (w2h, s2h, w2c, s2c) = m5_togo_pack_mx_layer(m, ly.exp_w2, m.moe_latent, m.moe_inter, hot_eids, cold_eids, cold_eids_gpu, w_cold_gpu, s_cold_gpu)?
+
+    let lp = "language_model.model.layers.${li}.mlp"
+    let layer_tensors = [
+      M5TogoTensor{name: "${lp}.experts_eid_map", dtype: "U32", shape: [m.n_experts], size: map_bytes.len(), data: map_bytes, src_path: "", src_off: 0},
+      M5TogoTensor{name: "${lp}.experts_w1_hot.weight", dtype: "U8", shape: [k_hot, m.moe_inter, m.moe_latent / 2], size: w1h.len(), data: w1h, src_path: "", src_off: 0},
+      M5TogoTensor{name: "${lp}.experts_w1_hot.scales", dtype: "U8", shape: [k_hot, m.moe_inter, m.moe_latent / 32], size: s1h.len(), data: s1h, src_path: "", src_off: 0},
+      M5TogoTensor{name: "${lp}.experts_w1_cold.weight", dtype: "U8", shape: [k_cold, m.moe_inter, m.moe_latent / 4], size: w1c.len(), data: w1c, src_path: "", src_off: 0},
+      M5TogoTensor{name: "${lp}.experts_w1_cold.scales", dtype: "F16", shape: [k_cold, m.moe_inter, m.moe_latent / 64], size: s1c.len(), data: s1c, src_path: "", src_off: 0},
+      M5TogoTensor{name: "${lp}.experts_w2_hot.weight", dtype: "U8", shape: [k_hot, m.moe_latent, m.moe_inter / 2], size: w2h.len(), data: w2h, src_path: "", src_off: 0},
+      M5TogoTensor{name: "${lp}.experts_w2_hot.scales", dtype: "U8", shape: [k_hot, m.moe_latent, m.moe_inter / 32], size: s2h.len(), data: s2h, src_path: "", src_off: 0},
+      M5TogoTensor{name: "${lp}.experts_w2_cold.weight", dtype: "U8", shape: [k_cold, m.moe_latent, m.moe_inter / 4], size: w2c.len(), data: w2c, src_path: "", src_off: 0},
+      M5TogoTensor{name: "${lp}.experts_w2_cold.scales", dtype: "F16", shape: [k_cold, m.moe_latent, m.moe_inter / 64], size: s2c.len(), data: s2c, src_path: "", src_off: 0},
+    ]
+    for it in layer_tensors {
+      cur_items.push(it)
+      cur_bytes += it.size
+    }
+    // Flush every ~3.2 GB (~3 MoE layers) to keep host RAM low and shards ~3-4 GB
+    if cur_bytes >= 3200 * 1024 * 1024 {
+      shard_idx += 1
+      let sn = if shard_idx < 10 { "model-0000${shard_idx}.safetensors" } else { "model-000${shard_idx}.safetensors" }
+      let sb = m5_togo_write_shard(os.fs, "${out_dir}/${sn}", cur_items)?
+      total_bytes += sb
+      shard_files.push(sn)
+      for it in cur_items { weight_map.push((it.name, sn)) }
+      os.stdio.println("m5-pack-togo: wrote ${sn} (${sb / 1048576} MB, through layer ${li})")
+      cur_items = []
+      cur_bytes = 0
+    }
+  }
+  if !cur_items.is_empty() {
+    shard_idx += 1
+    let sn = if shard_idx < 10 { "model-0000${shard_idx}.safetensors" } else { "model-000${shard_idx}.safetensors" }
+    let sb = m5_togo_write_shard(os.fs, "${out_dir}/${sn}", cur_items)?
+    total_bytes += sb
+    shard_files.push(sn)
+    for it in cur_items { weight_map.push((it.name, sn)) }
+    os.stdio.println("m5-pack-togo: wrote ${sn} (${sb / 1048576} MB, final MoE shard)")
+  }
+  let avg_cov = if moe_cnt > 0 { (sum_hot_cov / Float(moe_cnt)) * 100.0 } else { 0.0 }
+  os.stdio.println("m5-pack-togo: packed ${moe_cnt} MoE layers (K_hot=${k_hot}/512 MXFP4, avg calibration router mass=${avg_cov}%) in ${os.clock.since(tm).millis()}ms")
+
+  // 6. Write model.safetensors.index.json + copy config.json & tekken.json
+  var ib = StrBuilder.new()
+  ib.write("{\"metadata\":{\"total_size\":${total_bytes},\"togo_k_hot\":${k_hot}},\"weight_map\":{")
+  for (wi, (k, sh)) in weight_map.indexed() {
+    if wi > 0 { ib.write(",") }
+    ib.write("\"${k}\":\"${sh}\"")
+  }
+  ib.write("}}\n")
+  os.fs.write("${out_dir}/model.safetensors.index.json", ib.freeze().bytes()) ?? e => return Err("write index.json: ${e}")
+
+  for cfg_file in ["config.json", "tekken.json"] {
+    let raw = os.fs.read("${model_dir}/${cfg_file}") ?? e => return Err("read ${cfg_file}: ${e}")
+    os.fs.write("${out_dir}/${cfg_file}", raw) ?? e => return Err("write ${cfg_file}: ${e}")
+  }
+
+  // 7. Pack slim MTP GGUF + copy MTP adapter if provided
+  var mtp_bytes = 0
+  if mtp_path != "" {
+    let ts = os.clock.now()
+    mtp_bytes = m5_togo_pack_slim_mtp(os.fs, mtp_path, "${out_dir}/mtp-slim.gguf")?
+    os.stdio.println("m5-pack-togo: packed slim MTP (${mtp_bytes / 1048576} MB) -> ${out_dir}/mtp-slim.gguf in ${os.clock.since(ts).millis()}ms")
+  }
+  if mtp_adapt_path != "" {
+    let raw = os.fs.read(mtp_adapt_path) ?? e => return Err("read ${mtp_adapt_path}: ${e}")
+    os.fs.write("${out_dir}/mtp_adapt.safetensors", raw) ?? e => return Err("write mtp_adapt.safetensors: ${e}")
+  }
+
+  let tot_gb = Float(total_bytes + mtp_bytes) / 1073741824.0
+  os.stdio.println("m5-pack-togo: DONE ${out_dir} | model=${total_bytes / 1048576} MB + mtp=${mtp_bytes / 1048576} MB = ${tot_gb} GiB in ${os.clock.since(t0).millis()}ms")
+  Ok(())
+}
