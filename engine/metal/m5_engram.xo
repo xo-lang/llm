@@ -15,8 +15,9 @@ use github.com/xo-lang/llm/engine/chat
 use std/json
 
 const K_ENGRAM: Str = embed("kernels/engram.metal")
-const ENGRAM_DATA_OFFSET: Int = 4096 // 4 KB page-aligned DSV1EN41 header
+const ENGRAM_DATA_OFFSET: Int = 4096 // 4 KB page-aligned DSV1EN41 / DSV1MX20 header
 const ENGRAM_ROW_BYTES: Int = 264
+const ENGRAM_MX2_ROW_BYTES: Int = 72
 const ENGRAM_HEAD_DIM: Int = 256
 const ENGRAM_COLS: Int = 24
 const ENGRAM_DIM: Int = 6144 // 24 * 256
@@ -28,6 +29,24 @@ struct EngramLayerCfg {
   offsets: List[Int]
   multipliers: List[Int]
   bin_path: Str
+  row_bytes: Int = ENGRAM_ROW_BYTES
+}
+
+fn engram_detect_row_bytes(fs: Fs, bin_path: Str) -> Int uses fs.read {
+  match fs.open(bin_path) {
+    Ok(fh) => {
+      let hdr = match fh.read_at(0, 8) {
+        Ok(Some(b)) => b
+        _ => "".bytes()
+      }
+      fh.close().ignore_err("close engram hdr")
+      if hdr.len() >= 8 && (hdr[0..8].to_str() ?? "") == "DSV1MX20" {
+        return ENGRAM_MX2_ROW_BYTES
+      }
+      ENGRAM_ROW_BYTES
+    }
+    Err(_) => ENGRAM_ROW_BYTES
+  }
 }
 
 struct EngramLookup {
@@ -70,6 +89,7 @@ struct M5EngramAdapter {
   use_fp16: Bool = false
   // Kernels
   k_dequant: Int
+  k_dequant_mx2: Int = 0
   k_gate_fwd: Int
   k_gate_bwd: Int
   k_f32_t_f16: Int
@@ -160,13 +180,15 @@ fn load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str, table_idx: Int = 
       if table_idx >= 0 && table_idx < layers.len() {
         let lv = layers[table_idx]
         let lid = muse_jint(lv, "layer_id", if table_idx == 0 { 1 } else { 14 })
+        let bpath = "${engram_dir}/engram-l${lid}-r0of1.bin"
         lcfg = EngramLayerCfg{
           layer_id: lid,
           rows: muse_jint(lv, "rows", 0),
           primes: engram_jint_list(lv, "primes"),
           offsets: engram_jint_list(lv, "offsets"),
           multipliers: engram_jint_list(lv, "multipliers"),
-          bin_path: "${engram_dir}/engram-l${lid}-r0of1.bin",
+          bin_path: bpath,
+          row_bytes: engram_detect_row_bytes(fs, bpath),
         }
       } else {
         return Err("engram-token-map.bin.json: missing layer index ${table_idx}")
@@ -225,13 +247,15 @@ fn load_engram_lookup_shared(fs: Fs, engram_dir: Str, base: EngramLookup, table_
       if table_idx >= 0 && table_idx < layers.len() {
         let lv = layers[table_idx]
         let lid = muse_jint(lv, "layer_id", if table_idx == 0 { 1 } else { 14 })
+        let bpath = "${engram_dir}/engram-l${lid}-r0of1.bin"
         lcfg = EngramLayerCfg{
           layer_id: lid,
           rows: muse_jint(lv, "rows", 0),
           primes: engram_jint_list(lv, "primes"),
           offsets: engram_jint_list(lv, "offsets"),
           multipliers: engram_jint_list(lv, "multipliers"),
-          bin_path: "${engram_dir}/engram-l${lid}-r0of1.bin",
+          bin_path: bpath,
+          row_bytes: engram_detect_row_bytes(fs, bpath),
         }
       } else {
         return Err("engram-token-map.bin.json: missing layer index ${table_idx}")
@@ -318,10 +342,11 @@ fn (el: EngramLookup) pread_sequence_gpu(m5_ids: List[Int], initial_suffix: Str,
     if el.has_table {
       let rows = el.bridge_suffix_rows(suffix)
       if rows.len() == ENGRAM_COLS {
+        let rb = el.layer1.row_bytes
         for (ci, row_id) in rows.indexed() {
-          let dst_off = ci * ENGRAM_ROW_BYTES
-          let src_off = ENGRAM_DATA_OFFSET + row_id * ENGRAM_ROW_BYTES
-          mg.xg_fread_add(b_raw, dst_off, el.layer1.bin_path, src_off, ENGRAM_ROW_BYTES)
+          let dst_off = ci * rb
+          let src_off = ENGRAM_DATA_OFFSET + row_id * rb
+          mg.xg_fread_add(b_raw, dst_off, el.layer1.bin_path, src_off, rb)
           queued += 1
         }
       }
@@ -380,10 +405,11 @@ fn (el: EngramLookup) pread_sequence_gpu(m5_ids: List[Int], initial_suffix: Str,
     if ds_ptr == 0 { continue }
     let rows = el.hash_tail(ds_ids[0..ds_ptr])
     if rows.len() != ENGRAM_COLS { continue }
+    let rb = el.layer1.row_bytes
     for (ci, row_id) in rows.indexed() {
-      let dst_off = (t * ENGRAM_COLS + ci) * ENGRAM_ROW_BYTES
-      let src_off = ENGRAM_DATA_OFFSET + row_id * ENGRAM_ROW_BYTES
-      mg.xg_fread_add(b_raw, dst_off, el.layer1.bin_path, src_off, ENGRAM_ROW_BYTES)
+      let dst_off = (t * ENGRAM_COLS + ci) * rb
+      let src_off = ENGRAM_DATA_OFFSET + row_id * rb
+      mg.xg_fread_add(b_raw, dst_off, el.layer1.bin_path, src_off, rb)
       queued += 1
     }
   }
@@ -448,6 +474,7 @@ fn init_m5_engram_adapter(fs: Fs, engram_dir: Str, model_dir: Str, hidden: Int, 
     w_v_h: m5_alloc_b(w_v.n * 2)?,
     use_fp16: false,
     k_dequant: mk_kernel(K_ENGRAM, "engram_dequant_fp8")?,
+    k_dequant_mx2: mk_kernel(K_ENGRAM, "engram_dequant_mx2")?,
     k_gate_fwd: mk_kernel(K_ENGRAM, "engram_gate_fwd")?,
     k_gate_bwd: mk_kernel(K_ENGRAM, "engram_gate_bwd")?,
     k_f32_t_f16: mk_kernel(K_TRAIN_M5_DFLASH2, "tdf2_f32_t_f16")?,
@@ -562,9 +589,10 @@ fn m5_engram_start_anchor(ads: List[M5EngramAdapter], anchor_tok: Int) -> List[I
       for _ in 0..ENGRAM_COLS { prepped.push(-1) }
       continue
     }
+    let rb = el.layer1.row_bytes
     for (ci, row_id) in rows.indexed() {
       prepped.push(row_id)
-      mg.xg_fread_add(ads[ai].b_raw, ci * ENGRAM_ROW_BYTES, el.layer1.bin_path, ENGRAM_DATA_OFFSET + row_id * ENGRAM_ROW_BYTES, ENGRAM_ROW_BYTES)
+      mg.xg_fread_add(ads[ai].b_raw, ci * rb, el.layer1.bin_path, ENGRAM_DATA_OFFSET + row_id * rb, rb)
       queued += 1
     }
   }
@@ -583,7 +611,6 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
   let t_len = m5_ids.len()
   let el0 = ads[0].lookup
   let init_suf = if reset_suffix { "".bytes() } else { ads[0].suffix_bytes }
-  let row_stride = ENGRAM_COLS * ENGRAM_ROW_BYTES
   var filled: List[Bool] = []
   for _ in 0..(ads.len() * t_len) { filled.push(false) }
 
@@ -606,8 +633,9 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
           let rows = el.hash_tail(ds_ids)
           if rows.len() == ENGRAM_COLS {
             filled[ai] = true
+            let rb = el.layer1.row_bytes
             for (ci, row_id) in rows.indexed() {
-              mg.xg_fread_add(ads[ai].b_raw, ci * ENGRAM_ROW_BYTES, el.layer1.bin_path, ENGRAM_DATA_OFFSET + row_id * ENGRAM_ROW_BYTES, ENGRAM_ROW_BYTES)
+              mg.xg_fread_add(ads[ai].b_raw, ci * rb, el.layer1.bin_path, ENGRAM_DATA_OFFSET + row_id * rb, rb)
               queued += 1
             }
           }
@@ -660,8 +688,9 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
           let rows = el.hash_tail(ds_prefix)
           if rows.len() != ENGRAM_COLS { continue }
           filled[ai * t_len + t] = true
+          let rb = el.layer1.row_bytes
           for (ci, row_id) in rows.indexed() {
-            mg.xg_fread_add(ads[ai].b_raw, (t * ENGRAM_COLS + ci) * ENGRAM_ROW_BYTES, el.layer1.bin_path, ENGRAM_DATA_OFFSET + row_id * ENGRAM_ROW_BYTES, ENGRAM_ROW_BYTES)
+            mg.xg_fread_add(ads[ai].b_raw, (t * ENGRAM_COLS + ci) * rb, el.layer1.bin_path, ENGRAM_DATA_OFFSET + row_id * rb, rb)
             queued += 1
           }
         }
@@ -698,8 +727,9 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
                 }
               }
               if !already_read {
+                let rb = el.layer1.row_bytes
                 for (ci, row_id) in rows.indexed() {
-                  mg.xg_fread_add(ads[ai].b_raw, (t * ENGRAM_COLS + ci) * ENGRAM_ROW_BYTES, el.layer1.bin_path, ENGRAM_DATA_OFFSET + row_id * ENGRAM_ROW_BYTES, ENGRAM_ROW_BYTES)
+                  mg.xg_fread_add(ads[ai].b_raw, (t * ENGRAM_COLS + ci) * rb, el.layer1.bin_path, ENGRAM_DATA_OFFSET + row_id * rb, rb)
                   queued += 1
                 }
               }
@@ -710,17 +740,19 @@ fn m5_engram_prep_all(ads_in: List[M5EngramAdapter], m5_ids: List[Int], reset_su
     }
   }
   for ai in 0..ads.len() {
+    let rs = ENGRAM_COLS * ads[ai].lookup.layer1.row_bytes
     for t in 0..t_len {
       if !filled[ai * t_len + t] {
-        mg.xg_copy_at(ads[ai].b_raw, t * row_stride, ads[ai].b_zero_row, 0, row_stride)
+        mg.xg_copy_at(ads[ai].b_raw, t * rs, ads[ai].b_zero_row, 0, rs)
       }
     }
   }
   if queued > 0 {
     if mg.xg_fread_run() < 0 {
       for ai in 0..ads.len() {
+        let rs = ENGRAM_COLS * ads[ai].lookup.layer1.row_bytes
         for t in 0..t_len {
-          mg.xg_copy_at(ads[ai].b_raw, t * row_stride, ads[ai].b_zero_row, 0, row_stride)
+          mg.xg_copy_at(ads[ai].b_raw, t * rs, ads[ai].b_zero_row, 0, rs)
         }
       }
     }
@@ -766,7 +798,11 @@ fn (ad: M5EngramAdapter) mm_bwd(m: M5, x: Int, w: Int, dy: Int, dx: Int, dw: Int
 // Forward: dequantize Engram rows on GPU and inject gated residual into M5 `streams`.
 fn (ad: M5EngramAdapter) encode_fwd(m: M5, streams: Int, t_len: Int) uses ffi {
   let n_rows = t_len * ENGRAM_COLS
-  run_plain(ad.k_dequant, [ad.b_raw, ad.b_e], n_rows * ENGRAM_HEAD_DIM, [u(n_rows)])
+  if ad.lookup.layer1.row_bytes == ENGRAM_MX2_ROW_BYTES {
+    run_plain(ad.k_dequant_mx2, [ad.b_raw, ad.b_e], n_rows * ENGRAM_HEAD_DIM, [u(n_rows)])
+  } else {
+    run_plain(ad.k_dequant, [ad.b_raw, ad.b_e], n_rows * ENGRAM_HEAD_DIM, [u(n_rows)])
+  }
   if ad.use_fp16 && ad.w_down_h != 0 {
     let none: List[UInt32] = []
     run_plain(m.k_f2h4, [ad.b_e, ad.b_xh], (t_len * ad.e_dim) / 4, none)
@@ -1113,5 +1149,109 @@ fn cmd_train_m5_engram(os: Os, args: List[Str]) -> () ! Str uses (ffi, fs.read, 
     io.println("[train-m5-engram] saved joint spine LoRA to ${lora_out}")
   }
   io.println("[train-m5-engram] saved ${out_path} in ${clock.since(t0).millis()}ms")
+  Ok(())
+}
+
+// Pure-Xo streaming GPU compressor: 264 B/row FP8 Engram (189 GiB) -> 72 B/row MX2 Engram (51.4 GiB).
+// Keeps 100% of all 768M rows across both L1 & L14 with 4 KB `DSV1MX20` header auto-detected at load!
+// Usage: xollm m5-pack-engram-togo --in SRC_ENGRAM_DIR --out DST_ENGRAM_DIR
+fn m5_pack_engram_table_mx2(fs: Fs, io: Stdio, clock: Clock, src_path: Str, dst_path: Str, k_pack: Int) -> Int ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
+  let st = (fs.stat(src_path) ?? e => return Err("stat ${src_path}: ${e}")) ?? return Err("stat ${src_path}: missing")
+  let fsize = st.size
+  if fsize <= ENGRAM_DATA_OFFSET {
+    return Err("m5-pack-engram-togo: ${src_path} too small (${fsize})")
+  }
+  let n_rows = (fsize - ENGRAM_DATA_OFFSET) / ENGRAM_ROW_BYTES
+  let t0 = clock.now()
+
+  // Read original 4 KB header and patch magic bytes 0..8 -> "DSV1MX20"
+  let src_fh = fs.open(src_path) ?? e => return Err("open ${src_path}: ${e}")
+  defer { src_fh.close().ignore_err("close ${src_path}") }
+  let orig_hdr = (src_fh.read_at(0, ENGRAM_DATA_OFFSET) ?? e => return Err("hdr ${src_path}: ${e}")) ?? return Err("short hdr ${src_path}")
+  var hb = BytesBuilder.with_capacity(ENGRAM_DATA_OFFSET)
+  hb.write("DSV1MX20".bytes())
+  hb.write(orig_hdr[8..ENGRAM_DATA_OFFSET])
+
+  let dst_fh = fs.create(dst_path) ?? e => return Err("create ${dst_path}: ${e}")
+  defer { dst_fh.close().ignore_err("close ${dst_path}") }
+  dst_fh.write(hb.freeze()) ?? e => return Err("write hdr ${dst_path}: ${e}")
+
+  // Stream in 1M-row chunks (264 MB in -> 72 MB out per chunk) on GPU!
+  let chunk_rows = 1048576
+  let b_src = m5_alloc_b(chunk_rows * ENGRAM_ROW_BYTES)?
+  let b_dst = m5_alloc_b(chunk_rows * ENGRAM_MX2_ROW_BYTES)?
+  defer {
+    mg.xg_free(b_src)
+    mg.xg_free(b_dst)
+  }
+
+  var done = 0
+  var out_bytes = ENGRAM_DATA_OFFSET
+  var next_pct = 20
+  while done < n_rows {
+    var cnt = n_rows - done
+    if cnt > chunk_rows { cnt = chunk_rows }
+    let src_off = ENGRAM_DATA_OFFSET + done * ENGRAM_ROW_BYTES
+    let in_bytes = cnt * ENGRAM_ROW_BYTES
+    let cur_out = cnt * ENGRAM_MX2_ROW_BYTES
+    mg.xg_fread_add(b_src, 0, src_path, src_off, in_bytes)
+    if mg.xg_fread_run() < 0 {
+      mg.xg_fread_close_all()
+      return Err("m5-pack-engram-togo: read failed at row ${done}")
+    }
+    mg.xg_begin()
+    run_plain(k_pack, [b_src, b_dst], cnt * 8, [u(cnt)])
+    if mg.xg_commit() < 0 {
+      return Err("m5-pack-engram-togo: GPU compress failed at row ${done}")
+    }
+    let out_chunk = mg.xg_read_at(b_dst, 0, cur_out)
+    dst_fh.write(out_chunk) ?? e => return Err("write ${dst_path}: ${e}")
+    done += cnt
+    out_bytes += cur_out
+    let pct = (done * 100) / n_rows
+    if pct >= next_pct {
+      io.println("m5-pack-engram-togo: ${dst_path} ${pct}% (${done}/${n_rows} rows, ${out_bytes / 1048576} MB) in ${clock.since(t0).millis()}ms")
+      next_pct += 20
+    }
+  }
+  mg.xg_fread_close_all()
+  Ok(out_bytes)
+}
+
+fn m5_pack_engram_togo_cli(os: Os, args: List[Str]) -> () ! Str {
+  var in_dir = ""
+  var out_dir = ""
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--in" && i + 1 < args.len() { in_dir = args[i + 1]; i += 2; continue }
+    if a == "--out" && i + 1 < args.len() { out_dir = args[i + 1]; i += 2; continue }
+    i += 1
+  }
+  if in_dir == "" || out_dir == "" {
+    return Err("usage: xollm m5-pack-engram-togo --in SRC_ENGRAM_DIR --out DST_ENGRAM_DIR")
+  }
+  let t0 = os.clock.now()
+  os.fs.create_dir_all(out_dir) ?? e => return Err("mkdir ${out_dir}: ${e}")
+  let k_pack = mk_kernel(K_ENGRAM, "engram_fp8_to_mx2")?
+
+  for meta in ["engram-manifest.json", "engram-token-map.bin", "engram-token-map.bin.json", "tokenizer.json"] {
+    let sp = "${in_dir}/${meta}"
+    if os.fs.exists(sp).ok() ?? false {
+      let raw = os.fs.read(sp) ?? e => return Err("read ${sp}: ${e}")
+      os.fs.write("${out_dir}/${meta}", raw) ?? e => return Err("write ${out_dir}/${meta}: ${e}")
+    }
+  }
+
+  var total_bytes = 0
+  for tbl in ["engram-l1-r0of1.bin", "engram-l14-r0of1.bin"] {
+    let sp = "${in_dir}/${tbl}"
+    if os.fs.exists(sp).ok() ?? false {
+      let nb = m5_pack_engram_table_mx2(os.fs, os.stdio, os.clock, sp, "${out_dir}/${tbl}", k_pack)?
+      total_bytes += nb
+    }
+  }
+  let gb = Float(total_bytes) / 1073741824.0
+  os.stdio.println("m5-pack-engram-togo: DONE ${out_dir} | ${gb} GiB in ${os.clock.since(t0).millis()}ms")
   Ok(())
 }

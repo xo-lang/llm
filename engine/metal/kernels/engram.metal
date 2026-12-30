@@ -188,3 +188,131 @@ kernel void engram_gate_bwd(
     dkp[d] = k_rms * scale * (h_hat - k_hat * mean_hk);
   }
 }
+
+// ===== Compact 72 B/row 2-bit Lloyd-Max MX2 Engram (DSV1MX20: 189 GiB -> 51.4 GiB) =====
+// Layout per row (72 bytes):
+//   bytes [0..63] : 256 x 2-bit Lloyd-Max Gaussian codes (8 sub-blocks of 32 weights = 8 bytes/blk)
+//   bytes [64..71]: 8 x UE4M4 unsigned scales (bias=14 -> range 6.1e-5..3.875, 0 = exact 0.0)
+constant float EG_MX2_LUT[4] = { -1.510418f, -0.452780f, 0.452780f, 1.510418f };
+
+static inline float eg_decode_ue4m4(uchar sb) {
+  if (sb == 0u) return 0.0f;
+  int e = int(sb >> 4) - 14;
+  float m = 1.0f + float(sb & 15u) * 0.0625f;
+  return ldexp(m, e);
+}
+
+static inline uchar eg_encode_ue4m4(float s) {
+  if (s <= 1e-7f) return 0u;
+  int e = int(floor(log2(s)));
+  if (e < -14) e = -14;
+  if (e > 1) e = 1;
+  float base = ldexp(1.0f, e);
+  int m = int(rint((s / base - 1.0f) * 16.0f));
+  if (m < 0) m = 0;
+  if (m > 15) {
+    if (e < 1) { e += 1; m = 0; } else { m = 15; }
+  }
+  uint eb = uint(e + 14);
+  if (eb == 0u && m == 0) m = 1;
+  return uchar((eb << 4) | uint(m));
+}
+
+// GPU streaming compressor: N rows of 264B FP8 -> N rows of 72B MX2.
+// 1 thread per 32-weight sub-block (8 sub-blocks/row). Grid: (N * 8), p: [N]
+kernel void engram_fp8_to_mx2(
+  const device uchar *src [[buffer(0)]],
+  device uchar *dst       [[buffer(1)]],
+  constant uint *p        [[buffer(30)]],
+  uint gid                [[thread_position_in_grid]]
+) {
+  uint n_rows = p[0];
+  uint row = gid >> 3;
+  if (row >= n_rows) return;
+  uint blk = gid & 7u;
+  const device uchar *rp = src + (ulong)row * 264ul;
+  device uchar *dp = dst + (ulong)row * 72ul;
+
+  uchar eb = rp[256u + blk];
+  if (eb == 255u || eb == 0u) {
+    for (uint k = 0u; k < 8u; k++) dp[blk * 8u + k] = 0u;
+    dp[64u + blk] = 0u;
+    return;
+  }
+  float sc_in = as_type<float>(uint(eb) << 23);
+  float v[32];
+  float sum2 = 0.0f;
+  for (uint i = 0u; i < 32u; i++) {
+    uchar fb = rp[blk * 32u + i];
+    uint exp = (fb >> 3) & 15u;
+    uint mant = fb & 7u;
+    float val = 0.0f;
+    if (!(exp == 15u && mant == 7u)) {
+      float sign = (fb & 128u) ? -1.0f : 1.0f;
+      if (exp == 0u) {
+        val = sign * (float(mant) * (1.0f / 512.0f));
+      } else {
+        val = sign * ldexp(1.0f + float(mant) * 0.125f, int(exp) - 7);
+      }
+    }
+    val *= sc_in;
+    v[i] = val;
+    sum2 += val * val;
+  }
+  float s = sqrt(sum2 / 32.0f) * 1.0645f;
+  if (s <= 1e-7f) {
+    for (uint k = 0u; k < 8u; k++) dp[blk * 8u + k] = 0u;
+    dp[64u + blk] = 0u;
+    return;
+  }
+  for (uint it = 0u; it < 3u; it++) {
+    float thr = 0.981599f * s;
+    float num = 0.0f, den = 0.0f;
+    for (uint i = 0u; i < 32u; i++) {
+      float x = v[i];
+      uint q = (x >= 0.0f) ? ((x > thr) ? 3u : 2u) : ((-x > thr) ? 0u : 1u);
+      float c = EG_MX2_LUT[q];
+      num += x * c;
+      den += c * c;
+    }
+    if (den > 0.0f) s = max(num / den, 1e-7f);
+  }
+  uchar sb = eg_encode_ue4m4(s);
+  float sh = eg_decode_ue4m4(sb);
+  float thr = 0.981599f * sh;
+  for (uint k = 0u; k < 8u; k++) {
+    uchar packed = 0u;
+    for (uint j = 0u; j < 4u; j++) {
+      float x = v[k * 4u + j];
+      uint q = (x >= 0.0f) ? ((x > thr) ? 3u : 2u) : ((-x > thr) ? 0u : 1u);
+      packed |= uchar(q << (j * 2u));
+    }
+    dp[blk * 8u + k] = packed;
+  }
+  dp[64u + blk] = sb;
+}
+
+// Dequantize 72 B/row MX2 Engram rows directly on GPU.
+// Grid: (n_rows * 256), 1 thread per output element. p: [n_rows]
+kernel void engram_dequant_mx2(
+  const device uchar *raw [[buffer(0)]],
+  device float *out       [[buffer(1)]],
+  constant uint *p        [[buffer(30)]],
+  uint gid                [[thread_position_in_grid]]
+) {
+  uint n_rows = p[0];
+  uint row = gid >> 8;
+  if (row >= n_rows) return;
+  uint col = gid & 255u;
+  uint blk = col >> 5;
+  const device uchar *rp = raw + (ulong)row * 72ul;
+  uchar sb = rp[64u + blk];
+  if (sb == 0u) {
+    out[gid] = 0.0f;
+    return;
+  }
+  float sc = eg_decode_ue4m4(sb);
+  uchar packed = rp[col >> 2];
+  uint q = (packed >> ((col & 3u) * 2u)) & 3u;
+  out[gid] = EG_MX2_LUT[q] * sc;
+}

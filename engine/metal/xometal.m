@@ -1849,7 +1849,7 @@ void xg_fread_add(int64_t buffer, int64_t at, const char *path, int64_t file_off
     pthread_mutex_unlock(&fr_mu);
   }
   char *dst = (char *)b.contents + base + at;
-  if ((size_t)n == EG_ROW_BYTES) {
+  if ((size_t)n == EG_ROW_BYTES || (size_t)n == 72u || (size_t)n == 136u) {
     if (!eg_cache) {
       eg_cache = (eg_cache_slot *)calloc(EG_CACHE_SLOTS, sizeof(eg_cache_slot));
     }
@@ -1857,7 +1857,7 @@ void xg_fread_add(int64_t buffer, int64_t at, const char *path, int64_t file_off
       uint64_t tag = (((uint64_t)(uint32_t)fd + 1ULL) << 44) | ((uint64_t)file_off & ((1ULL << 44) - 1ULL));
       uint32_t slot = eg_slot_idx(tag);
       if (eg_cache[slot].tag == tag) {
-        memcpy(dst, eg_cache[slot].data, EG_ROW_BYTES);
+        memcpy(dst, eg_cache[slot].data, (size_t)n);
         return;
       }
     }
@@ -1886,11 +1886,11 @@ int64_t xg_fread_run(void) {
   });
   if (!bad && eg_cache) {
     for (size_t i = 0; i < n; i++) {
-      if (jobs[i].n == EG_ROW_BYTES) {
+      if (jobs[i].n == EG_ROW_BYTES || jobs[i].n == 72u || jobs[i].n == 136u) {
         uint64_t tag = (((uint64_t)(uint32_t)jobs[i].fd + 1ULL) << 44) | ((uint64_t)jobs[i].off & ((1ULL << 44) - 1ULL));
         uint32_t slot = eg_slot_idx(tag);
         eg_cache[slot].tag = tag;
-        memcpy(eg_cache[slot].data, jobs[i].dst, EG_ROW_BYTES);
+        memcpy(eg_cache[slot].data, jobs[i].dst, jobs[i].n);
       }
     }
   }

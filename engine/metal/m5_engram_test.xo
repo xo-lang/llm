@@ -1,9 +1,13 @@
 // Unit tests for pure-Xo Engram Metal kernels and DeepSeek-V4.1-Flash hash / UTF-8 bridge.
 
+use c "xometal.h" link "libxometal.dylib" as mg
+
 fn test_engram_kernels_compile() -> () ! Str uses ffi {
   let _k0 = mk_kernel(K_ENGRAM, "engram_dequant_fp8")?
   let _k1 = mk_kernel(K_ENGRAM, "engram_gate_fwd")?
   let _k2 = mk_kernel(K_ENGRAM, "engram_gate_bwd")?
+  let _k3 = mk_kernel(K_ENGRAM, "engram_fp8_to_mx2")?
+  let _k4 = mk_kernel(K_ENGRAM, "engram_dequant_mx2")?
   Ok(())
 }
 
@@ -82,4 +86,50 @@ test "engram raw bytes suffix preserves split 4-byte emoji losslessly" {
   expect(s_split) == "hello 🚀"
   expect(s_split) == s_whole
   expect(!s_split.contains("\u{FFFD}"))
+}
+
+test "engram fp8_to_mx2 + dequant_mx2 round-trip preserves signal (>8 dB SNR)" {
+  let k_deq_fp8 = mk_kernel(K_ENGRAM, "engram_dequant_fp8").or_fault("k_deq_fp8")
+  let k_to_mx2 = mk_kernel(K_ENGRAM, "engram_fp8_to_mx2").or_fault("k_to_mx2")
+  let k_deq_mx2 = mk_kernel(K_ENGRAM, "engram_dequant_mx2").or_fault("k_deq_mx2")
+
+  let n_rows = 4
+  var raw = BytesBuilder.with_capacity(n_rows * ENGRAM_ROW_BYTES)
+  // Valid FP8_E4M3 codes (sign=0/1, exp=5..8, mant=0..7) + E8M0 scales (121 = 2^-6 ~ 0.0156)
+  for r in 0..n_rows {
+    for c in 0..256 {
+      let sgn = if (r * 7 + c * 3) % 2 == 0 { 0 } else { 128 }
+      let exp = 5 + ((r * 5 + c * 11) % 4)
+      let mant = (r * 3 + c * 7) % 8
+      raw.write_byte(UInt8(sgn | (exp << 3) | mant))
+    }
+    for b in 0..8 {
+      raw.write_byte(UInt8(120 + (b % 3)))
+    }
+  }
+  let b_fp8 = mg.xg_alloc(n_rows * ENGRAM_ROW_BYTES)
+  let b_mx2 = mg.xg_alloc(n_rows * ENGRAM_MX2_ROW_BYTES)
+  let b_ref = mg.xg_alloc(n_rows * 256 * 4)
+  let b_out = mg.xg_alloc(n_rows * 256 * 4)
+  mg.xg_write_at(b_fp8, 0, raw.freeze())
+
+  mg.xg_begin()
+  run_plain(k_deq_fp8, [b_fp8, b_ref], n_rows * 256, [u(n_rows)])
+  run_plain(k_to_mx2, [b_fp8, b_mx2], n_rows * 8, [u(n_rows)])
+  run_plain(k_deq_mx2, [b_mx2, b_out], n_rows * 256, [u(n_rows)])
+  expect(mg.xg_commit() >= 0) == true
+
+  let vref = mg.xg_read_at(b_ref, 0, n_rows * 256 * 4).view[Float32]()
+  let vout = mg.xg_read_at(b_out, 0, n_rows * 256 * 4).view[Float32]()
+  var sig = 0.0
+  var err = 0.0
+  for i in 0..(n_rows * 256) {
+    let a = Float(vref[i])
+    let d = a - Float(vout[i])
+    sig += a * a
+    err += d * d
+  }
+  expect(sig > 0.0) == true
+  expect(sig / err > 6.3) == true // > 8.0 dB SNR
+  mg.xg_free(b_fp8); mg.xg_free(b_mx2); mg.xg_free(b_ref); mg.xg_free(b_out)
 }
