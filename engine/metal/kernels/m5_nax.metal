@@ -210,7 +210,7 @@ kernel void m5_dsa_nax_verify(device const float *q [[buffer(0)]],
   uint t_start = tg.y * 2u;
   uint nt = min(2u, n_tok - t_start);
   uint rows = nt * NH;
-  uint tot_k = p0 + n_tok;
+  uint tot_k = p0 + t_start + nt;
   uint rounds = (tot_k + 127u) >> 7;
 
   threadgroup half qt[32u * HD];

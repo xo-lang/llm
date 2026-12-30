@@ -96,6 +96,11 @@ struct M5Layer {
   sh_w2: M5Q8
 }
 
+struct M5TmplBinds {
+  params: List[(Int, Int, Int)]
+  idx_score_steps: List[Int]
+}
+
 struct M5 {
   hidden: Int
   inter: Int
@@ -168,11 +173,17 @@ struct M5 {
   tmpl_vn: Int = 0
   tmpl_v3_short: Int = 0
   tmpl_v3_split: Int = 0
+  tmpl_v3_sp: Int = 0
+  tmpl_v3_sp_steps: List[Int] = []
   tmpl_v3_r_short: Int = 0
   tmpl_v3_r_split: Int = 0
+  tmpl_v3_r_sp: Int = 0
+  tmpl_v3_r_sp_steps: List[Int] = []
   any_has_indexer: Bool = false
   tmpl_s1_short: Int = 0
   tmpl_s1_split: Int = 0
+  tmpl_s1_sp: Int = 0
+  tmpl_s1_sp_steps: List[Int] = []
   k_deq8h: Int
   k_deq4h: Int = 0
   k_imatrix_accum: Int = 0
@@ -689,7 +700,7 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int, idx_topk_override: Int = -1, skip_q8:
   // Compile Metal kernels
   let src_m5 = K_M5
   let src_qw = "${K_GEMMA}\n${K_QWEN}"
-  let b_cap = 64
+  let b_cap = 128
   let dsa_qdim = n_heads * head_dim
   let max_q = if dsa_qdim > q_dim { dsa_qdim } else { q_dim }
   let max_k = if n_kv * head_dim > k_dim { n_kv * head_dim } else { k_dim }
@@ -703,7 +714,7 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int, idx_topk_override: Int = -1, skip_q8:
   for ly in layers {
     if ly.has_indexer { any_idx = true }
   }
-  let idx_q_batch = if max_pos > 262144 { 32 } else { b_cap }
+  let idx_q_batch = if max_pos > 262144 { 32 } else { 64 }
   let idx_scores_buf = if any_idx && idx_topk > 0 && max_pos > idx_topk {
     m5_alloc_b(idx_q_batch * max_pos * 2)?
   } else {
@@ -992,13 +1003,15 @@ fn (m: M5) restore_vsnap(kept: Int) {
 }
 
 // Encode the 40-layer body into the currently open Metal command buffer (or active template).
-// Returns `(step, word_idx)` pairs for every `p0` parameter when recording a template.
+// Returns `(step, word_idx, tag)` parameter bindings (`tag 1 = p0`, `tag 3 = lim_max = p0 + n`)
+// and `idx_score_steps` (steps whose `gy` grid must be patched to `(lim_max + 3) / 4`) when recording a template.
 // When `save_snap` is true (`n <= M5_VSPEC`), GDP layers record post-step states
 // into `v_q_st/v_k_st/v_v_st/v_ssm` for zero-replay speculative rollback.
-fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> List[(Int, Int)] {
+fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> M5TmplBinds {
   let n = ids.len()
   let rec = mg.xg_tmpl_rec_len() >= 0
-  var p0_binds: List[(Int, Int)] = []
+  var p0_binds: List[(Int, Int, Int)] = []
+  var idx_score_steps: List[Int] = []
   if !rec {
     var idb = BytesBuilder.with_capacity(n * 4)
     for id in ids { idb.write_le(id, 4) }
@@ -1155,21 +1168,21 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> List[(Int, I
         } else {
           let _qkv = kadd(m.k_qkvg_b, [m.b_x, ly.dq.w, ly.dq.s, ly.dq.b, ly.dk.w, ly.dk.s, ly.dk.b, ly.dv.w, ly.dv.s, ly.dv.b, gw.w, gw.s, gw.b, m.b_q, m.b_k, m.b_v, go], 128, (tot_dsa + 3) / 4, 128, [u(d), u(dsa_q), u(dsa_kv), u(dsa_kv), u(idx_d), u(n)])
         }
-        if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 1)) }
+        if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 1, 1)) }
         run_plain(m.k_kv_write, [m.b_k, m.b_v, ly.k16, ly.v16], n * dsa_kv, [u(m.head_dim), u(p0), u(n)])
         if want_idx_k {
-          if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 1)) }
+          if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 1, 1)) }
           let _ik = kadd(m.k_dsa_idx_kw, [m.b_idx_k, ly.idx_k_norm_w, ly.idx_k_norm_b, ly.ik16], 32, n, 32, [u(m.idx_head_dim), u(p0), fbits(m.idx_eps)])
         }
       } else {
         m.lin8(ly.dq, m.b_x, m.b_q, n, dsa_q, d)
         m.lin8(ly.dk, m.b_x, m.b_k, n, dsa_kv, d)
         m.lin8(ly.dv, m.b_x, m.b_v, n, dsa_kv, d)
-        if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 1)) }
+        if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 1, 1)) }
         run_plain(m.k_kv_write, [m.b_k, m.b_v, ly.k16, ly.v16], n * dsa_kv, [u(m.head_dim), u(p0), u(n)])
         if want_idx_k {
           m.lin8(ly.idx_wk, m.b_x, m.b_idx_k, n, m.idx_head_dim, d)
-          if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 1)) }
+          if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 1, 1)) }
           let _ik = kadd(m.k_dsa_idx_kw, [m.b_idx_k, ly.idx_k_norm_w, ly.idx_k_norm_b, ly.ik16], 32, n, 32, [u(m.idx_head_dim), u(p0), fbits(m.idx_eps)])
         }
       }
@@ -1183,27 +1196,41 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> List[(Int, I
           var q_cnt = m.idx_q_batch
           if q0 + q_cnt > n { q_cnt = n - q0 }
           let lim_max = p0 + q0 + q_cnt
+          if rec {
+            let sc_st = mg.xg_tmpl_rec_len()
+            idx_score_steps.push(sc_st)
+            p0_binds.push((sc_st, 2, 1))
+            p0_binds.push((sc_st, 5, 3))
+            p0_binds.push((sc_st, 6, 3))
+          }
           let _sc = kadd(m.k_dsa_idx_score, [m.b_idx_q, m.b_idx_w, ly.ik16, m.b_idx_scores], 128, (lim_max + 3) / 4, 128, [u(m.idx_n_heads), u(m.idx_head_dim), u(p0), u(q0), u(q_cnt), u(lim_max), u(lim_max)])
+          if rec {
+            let tk_st = mg.xg_tmpl_rec_len()
+            p0_binds.push((tk_st, 0, 1))
+            p0_binds.push((tk_st, 3, 3))
+          }
           let _tk = kadd(m.k_dsa_idx_topk, [m.b_idx_scores, m.b_idx_sel], 256, q_cnt, 256, [u(p0), u(q0), u(m.idx_topk), u(lim_max)])
           q0 += q_cnt
         }
         if n <= 8 {
           let splits = 8
+          if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 2, 1)) }
           let _as = kadd(m.k_dsa_split_sp, [m.b_q, ly.k16, ly.v16, m.b_idx_sel, m.b_dsa_po, m.b_dsa_ml], 32, n * m.n_heads * splits, 32, [u(m.n_heads), u(m.head_dim), u(p0), u(m.idx_topk), u(splits), fbits(1.0 / Float(m.head_dim).sqrt())])
           run_plain(m.k_dsa_comb, [m.b_dsa_po, m.b_dsa_ml, m.b_o], n * m.n_heads * m.head_dim, [u(m.n_heads), u(m.head_dim), u(splits), u(n)])
         } else {
+          if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 2, 1)) }
           let _att = kadd(m.k_dsa_att_sp, [m.b_q, ly.k16, ly.v16, m.b_idx_sel, m.b_o], 32, n * m.n_heads, 32, [u(m.n_heads), u(m.head_dim), u(p0), u(m.idx_topk), fbits(1.0 / Float(m.head_dim).sqrt())])
         }
-      } else if m.dsa_nax && n >= 2 && n <= 8 && m.n_heads == 16 && m.n_kv == 1 && m.head_dim == 256 && p0 + n + 128 <= m.max_pos {
-        if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 1)) }
+      } else if m.dsa_nax && n >= 16 && m.n_heads == 16 && m.n_kv == 1 && m.head_dim == 256 && p0 + n + 128 <= m.max_pos {
+        if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 1, 1)) }
         let _att = kadd(m.k_dsa_nax_v, [m.b_q, ly.k16, ly.v16, m.b_o], 128, (n + 1) / 2, 128, [u(n), u(p0), fbits(1.0 / Float(m.head_dim).sqrt())])
       } else if n <= 8 && p0 >= 256 {
         let splits = 8
-        if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 2)) }
+        if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 2, 1)) }
         let _as = kadd(m.k_dsa_split, [m.b_q, ly.k16, ly.v16, m.b_dsa_po, m.b_dsa_ml], 32, n * m.n_heads * splits, 32, [u(m.n_heads), u(m.head_dim), u(p0), u(splits), fbits(1.0 / Float(m.head_dim).sqrt())])
         run_plain(m.k_dsa_comb, [m.b_dsa_po, m.b_dsa_ml, m.b_o], n * m.n_heads * m.head_dim, [u(m.n_heads), u(m.head_dim), u(splits), u(n)])
       } else {
-        if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 2)) }
+        if rec { p0_binds.push((mg.xg_tmpl_rec_len(), 2, 1)) }
         let _att = kadd(m.k_dsa_att, [m.b_q, ly.k16, ly.v16, m.b_o], 32, n * m.n_heads, 32, [u(m.n_heads), u(m.head_dim), u(p0), fbits(1.0 / Float(m.head_dim).sqrt())])
       }
       m.lin8(ly.do, m.b_o, m.b_upd, n, d, dsa_q)
@@ -1348,7 +1375,7 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> List[(Int, I
   if !m.mtp.is_empty() {
     let _hr = kadd(m.k_wread, [m.b_streams, m.wide_readout_logit, m.norm_w, m.b_hraw], 128, n, 128, [u(d), u(s), eps])
   }
-  p0_binds
+  M5TmplBinds{ params: p0_binds, idx_score_steps: idx_score_steps }
 }
 
 fn (m: M5) has_last_layer_tap() -> Bool {
@@ -1368,12 +1395,13 @@ fn (var m: M5) forward(ids: List[Int], p0: Int, want_tok: Bool) -> Int {
     m.engram = m5_engram_prep_all(m.engram, ids, p0 == 0)
   }
 
-  if m.use_tmpl && n == 1 && want_tok && m.train_taps_buf == 0 && (m.idx_topk == 0 || p0 + 1 <= m.idx_topk) {
+  if m.use_tmpl && n == 1 && want_tok && m.train_taps_buf == 0 {
     var idb = BytesBuilder.with_capacity(4)
     idb.write_le(ids[0], 4)
     mg.xg_write_at(m.b_ids, 0, idb.freeze())
-    let is_split = p0 >= 256
-    var tmpl = if is_split { m.tmpl_s1_split } else { m.tmpl_s1_short }
+    let is_sparse = m.any_has_indexer && m.idx_topk > 0 && p0 + 1 > m.idx_topk
+    let is_split = !is_sparse && p0 >= 256
+    var tmpl = if is_sparse { m.tmpl_s1_sp } else if is_split { m.tmpl_s1_split } else { m.tmpl_s1_short }
     if tmpl == 0 {
       mg.xg_tmpl_begin()
       let binds = m.encode_body(ids, p0, false)
@@ -1385,15 +1413,29 @@ fn (var m: M5) forward(ids: List[Int], p0: Int, want_tok: Bool) -> Int {
       let _ar = kadd(m.k_argr, [m.arg_part, m.arg_pick], 32, 1, 32, [u(64)])
       tmpl = mg.xg_tmpl_end()
       if tmpl != 0 {
-        for (st, wi) in binds {
-          let _ = mg.xg_tmpl_bind_param(tmpl, st, wi, 1)
+        for (st, wi, tg) in binds.params {
+          let _ = mg.xg_tmpl_bind_param(tmpl, st, wi, tg)
         }
-        if is_split { m.tmpl_s1_split = tmpl } else { m.tmpl_s1_short = tmpl }
+        if is_sparse {
+          m.tmpl_s1_sp = tmpl
+          m.tmpl_s1_sp_steps = binds.idx_score_steps
+        } else if is_split {
+          m.tmpl_s1_split = tmpl
+        } else {
+          m.tmpl_s1_short = tmpl
+        }
       }
     }
     if tmpl != 0 {
       mg.xg_begin()
       let _ = mg.xg_tmpl_set_tag(tmpl, 1, p0)
+      if is_sparse {
+        let lim_max = p0 + 1
+        let _ = mg.xg_tmpl_set_tag(tmpl, 3, lim_max)
+        for st in m.tmpl_s1_sp_steps {
+          let _ = mg.xg_tmpl_patch_grid(tmpl, st, 128, (lim_max + 3) / 4)
+        }
+      }
       let _ = mg.xg_tmpl_replay(tmpl)
       if mg.xg_commit() < 0 { return -1 }
       m.gpu_us += mg.xg_last_gpu_us()
@@ -1621,23 +1663,28 @@ fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int, restore_kept: I
   }
 
   let has_slab_r = restore_kept > 0 && m.b_gdp_state != 0 && m.b_gdp_vsnap != 0 && m.gdp_total_n4 > 0
-  let can_tmpl_v3 = m.use_tmpl && n >= 2 && n <= M5_VSPEC && (restore_kept == 0 || has_slab_r) && (m.dflash2.is_empty() || m.dflash2[0].pend_ingest_n == 0) && (!m.any_has_indexer || m.idx_topk == 0 || p0 + n <= m.idx_topk)
+  let can_tmpl_v3 = m.use_tmpl && n >= 2 && n <= M5_VSPEC && (restore_kept == 0 || has_slab_r) && (m.dflash2.is_empty() || m.dflash2[0].pend_ingest_n == 0)
   if can_tmpl_v3 {
     if m.tmpl_vn != n {
       if m.tmpl_v3_short != 0 { mg.xg_tmpl_free(m.tmpl_v3_short); m.tmpl_v3_short = 0 }
       if m.tmpl_v3_split != 0 { mg.xg_tmpl_free(m.tmpl_v3_split); m.tmpl_v3_split = 0 }
+      if m.tmpl_v3_sp != 0 { mg.xg_tmpl_free(m.tmpl_v3_sp); m.tmpl_v3_sp = 0 }
+      m.tmpl_v3_sp_steps = []
       if m.tmpl_v3_r_short != 0 { mg.xg_tmpl_free(m.tmpl_v3_r_short); m.tmpl_v3_r_short = 0 }
       if m.tmpl_v3_r_split != 0 { mg.xg_tmpl_free(m.tmpl_v3_r_split); m.tmpl_v3_r_split = 0 }
+      if m.tmpl_v3_r_sp != 0 { mg.xg_tmpl_free(m.tmpl_v3_r_sp); m.tmpl_v3_r_sp = 0 }
+      m.tmpl_v3_r_sp_steps = []
       m.tmpl_vn = n
     }
     var idb = BytesBuilder.with_capacity(n * 4)
     for id in batch { idb.write_le(id, 4) }
     mg.xg_write_at(m.b_ids, 0, idb.freeze())
-    let is_split = p0 >= 256
+    let is_sparse = m.any_has_indexer && m.idx_topk > 0 && p0 + n > m.idx_topk
+    let is_split = !is_sparse && p0 >= 256
     var tmpl = if has_slab_r {
-      if is_split { m.tmpl_v3_r_split } else { m.tmpl_v3_r_short }
+      if is_sparse { m.tmpl_v3_r_sp } else if is_split { m.tmpl_v3_r_split } else { m.tmpl_v3_r_short }
     } else {
-      if is_split { m.tmpl_v3_split } else { m.tmpl_v3_short }
+      if is_sparse { m.tmpl_v3_sp } else if is_split { m.tmpl_v3_split } else { m.tmpl_v3_short }
     }
     if tmpl == 0 {
       mg.xg_tmpl_begin()
@@ -1653,14 +1700,28 @@ fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int, restore_kept: I
       let _ar = kadd(m.k_argr_rows, [m.arg_part, m.arg_vpicks], 32, n, 32, [u(64)])
       tmpl = mg.xg_tmpl_end()
       if tmpl != 0 {
-        for (st, wi) in binds {
-          let _ = mg.xg_tmpl_bind_param(tmpl, st, wi, 1)
+        for (st, wi, tg) in binds.params {
+          let _ = mg.xg_tmpl_bind_param(tmpl, st, wi, tg)
         }
         if has_slab_r {
           let _ = mg.xg_tmpl_bind_param(tmpl, 0, 1, 2)
-          if is_split { m.tmpl_v3_r_split = tmpl } else { m.tmpl_v3_r_short = tmpl }
+          if is_sparse {
+            m.tmpl_v3_r_sp = tmpl
+            m.tmpl_v3_r_sp_steps = binds.idx_score_steps
+          } else if is_split {
+            m.tmpl_v3_r_split = tmpl
+          } else {
+            m.tmpl_v3_r_short = tmpl
+          }
         } else {
-          if is_split { m.tmpl_v3_split = tmpl } else { m.tmpl_v3_short = tmpl }
+          if is_sparse {
+            m.tmpl_v3_sp = tmpl
+            m.tmpl_v3_sp_steps = binds.idx_score_steps
+          } else if is_split {
+            m.tmpl_v3_split = tmpl
+          } else {
+            m.tmpl_v3_short = tmpl
+          }
         }
       }
     }
@@ -1669,6 +1730,14 @@ fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int, restore_kept: I
       let _ = mg.xg_tmpl_set_tag(tmpl, 1, p0)
       if has_slab_r {
         let _ = mg.xg_tmpl_set_tag(tmpl, 2, (restore_kept - 1) * m.gdp_total_n4)
+      }
+      if is_sparse {
+        let lim_max = p0 + n
+        let _ = mg.xg_tmpl_set_tag(tmpl, 3, lim_max)
+        let sp_steps = if has_slab_r { m.tmpl_v3_r_sp_steps } else { m.tmpl_v3_sp_steps }
+        for st in sp_steps {
+          let _ = mg.xg_tmpl_patch_grid(tmpl, st, 128, (lim_max + 3) / 4)
+        }
       }
       let _ = mg.xg_tmpl_replay(tmpl)
       if mg.xg_commit() < 0 { return ([], 0) }
