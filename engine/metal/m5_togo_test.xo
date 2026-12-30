@@ -190,3 +190,85 @@ test "m5_togo: MXFP4->MX2 quant + mixed MoE (hot exact, cold Lloyd-Max) + Q4 sho
     mg.xg_free(h)
   }
 }
+
+test "m5_togo: GGUF->MLX MTP conversion parity (MXFP4 bit-exact & Q8_0 affine)" {
+  let k_g_mx4 = mk_kernel(K_M5, "m5_moe_gguf_mxfp4_w1").or_fault("k_g_mx4")
+  let k_c_mx4 = mk_kernel(K_M5, "m5_gguf_mxfp4_to_mlx").or_fault("k_c_mx4")
+  let k_m_mx4 = mk_kernel(K_M5, "m5_moe_mxfp4_w1_b2").or_fault("k_m_mx4")
+  let k_g_q8 = mk_kernel(K_M5, "m5_lin_q8_0").or_fault("k_g_q8")
+  let k_c_q8 = mk_kernel(K_M5, "m5_gguf_q8_0_to_mlx_q8").or_fault("k_c_q8")
+  let k_m_q8 = mk_kernel(K_M5, "m5_lin8_f16").or_fault("k_m_q8")
+
+  // 1. GGUF block_mxfp4 (split-half qs) -> MLX OCP MXFP4 (sequential nibbles) exact parity
+  let l_dim = 128
+  let eh_dim = 16
+  let n_blk = (eh_dim * l_dim) / 32
+  var g_mx = BytesBuilder.with_capacity(n_blk * 17)
+  for b in 0..n_blk {
+    g_mx.write_byte(UInt8(125 + (b % 3))) // E8M0 scale
+    for j in 0..16 {
+      let lo = (b * 5 + j * 3 + 1) % 16
+      let hi = (b * 7 + j * 5 + 2) % 16
+      g_mx.write_byte(UInt8(lo | (hi << 4)))
+    }
+  }
+  let b_gmx = mg.xg_alloc(n_blk * 17)
+  let b_mw = mg.xg_alloc(n_blk * 16)
+  let b_ms = mg.xg_alloc(n_blk)
+  let b_z = mg.xg_alloc(l_dim * 4)
+  let b_eids = mg.xg_alloc(4)
+  let b_yg = mg.xg_alloc(eh_dim * 4)
+  let b_ym = mg.xg_alloc(eh_dim * 4)
+  mg.xg_write_at(b_gmx, 0, g_mx.freeze())
+  var zb: NumBuf[Float32] = NumBuf.zeroed(l_dim)
+  for i in 0..l_dim { zb.set(i, Float32(((i % 17) - 8)) * Float32(0.1)) }
+  mg.xg_write_at(b_z, 0, zb.freeze().as_bytes())
+  var eb = BytesBuilder.with_capacity(4); eb.write_le(0, 4)
+  mg.xg_write_at(b_eids, 0, eb.freeze())
+
+  let cs = fbits(16.0)
+  mg.xg_begin()
+  let _cm = kadd(k_c_mx4, [b_gmx, b_mw, b_ms], 128, (n_blk + 127) / 128, 128, [u(n_blk)])
+  let _rg = kadd(k_g_mx4, [b_gmx, b_z, b_eids, b_yg], 128, (eh_dim + 3) / 4, 128, [u(l_dim), u(eh_dim), u(1), cs])
+  let _rm = kadd(k_m_mx4, [b_mw, b_ms, b_z, b_eids, b_ym], 128, (eh_dim + 7) / 8, 128, [u(l_dim), u(eh_dim), u(1), cs])
+  expect(mg.xg_commit() >= 0) == true
+  let yg = mg.xg_read_at(b_yg, 0, eh_dim * 4).view[Float32]()
+  let ym = mg.xg_read_at(b_ym, 0, eh_dim * 4).view[Float32]()
+  for i in 0..eh_dim {
+    expect((Float(yg[i]) - Float(ym[i])).abs() < 0.0001) == true
+  }
+
+  // 2. GGUF Q8_0 (34B blocks) -> MLX affine Q8 (gs=64) parity
+  let n_g64 = (eh_dim * l_dim) / 64
+  var g_q8 = BytesBuilder.with_capacity(n_g64 * 2 * 34)
+  for blk in 0..(n_g64 * 2) {
+    // FP16 scale = 0.015625 (0x2400) or 0.03125 (0x2800)
+    let sh = if blk % 2 == 0 { 0x2400 } else { 0x2800 }
+    g_q8.write_le(sh, 2)
+    for i in 0..32 {
+      let v = ((blk * 13 + i * 7) % 200) - 100
+      g_q8.write_byte(UInt8(v & 0xFF))
+    }
+  }
+  let b_gq8 = mg.xg_alloc(n_g64 * 2 * 34)
+  let b_qw = mg.xg_alloc(eh_dim * l_dim)
+  let b_qs = mg.xg_alloc(n_g64 * 2)
+  let b_qb = mg.xg_alloc(n_g64 * 2)
+  let b_qg = mg.xg_alloc(eh_dim * 4)
+  let b_qm = mg.xg_alloc(eh_dim * 4)
+  mg.xg_write_at(b_gq8, 0, g_q8.freeze())
+  mg.xg_begin()
+  let _cq = kadd(k_c_q8, [b_gq8, b_qw, b_qs, b_qb], 128, (n_g64 + 127) / 128, 128, [u(n_g64)])
+  let _lq0 = kadd(k_g_q8, [b_gq8, b_z, b_qg], 128, (eh_dim + 3) / 4, 128, [u(l_dim), u(eh_dim), u(1)])
+  let _lq1 = kadd(k_m_q8, [b_qw, b_qs, b_qb, b_z, b_qm], 128, (eh_dim + 3) / 4, 128, [u(l_dim), u(eh_dim)])
+  expect(mg.xg_commit() >= 0) == true
+  let qg = mg.xg_read_at(b_qg, 0, eh_dim * 4).view[Float32]()
+  let qm = mg.xg_read_at(b_qm, 0, eh_dim * 4).view[Float32]()
+  for i in 0..eh_dim {
+    expect((Float(qg[i]) - Float(qm[i])).abs() < 0.15) == true
+  }
+
+  for h in [b_gmx, b_mw, b_ms, b_z, b_eids, b_yg, b_ym, b_gq8, b_qw, b_qs, b_qb, b_qg, b_qm] {
+    mg.xg_free(h)
+  }
+}

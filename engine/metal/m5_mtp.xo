@@ -8,6 +8,7 @@
 // shortlisted `lm_head` projection.
 
 use c "xometal.h" link "libxometal.dylib" as mg
+use github.com/xo-lang/x/safetensors
 
 struct M5GgufTensor {
   name: Str
@@ -174,11 +175,24 @@ struct M5MTP {
   draft_steps: Int
   draft_accepted: Int
   draft_proposed: Int
-  // Optional low-rank post-norm output residual adapter (XO_M5_MTP_ADAPTER)
+  // Optional low-rank post-norm output residual adapter (XO_M5_MTP_ADAPTER or bundled in mtp.safetensors)
   adapt_r: Int
   adapt_wa: Int
   adapt_wb: Int
   b_adapt_u: Int
+  // Native 16B-aligned MLX safetensors mode (uses M5's fast uint4 2-row kernels!)
+  is_mlx: Bool = false
+  q_eh: M5Q8 = M5Q8{w: 0, s: 0, b: 0}
+  q_q: M5Q8 = M5Q8{w: 0, s: 0, b: 0}
+  q_k: M5Q8 = M5Q8{w: 0, s: 0, b: 0}
+  q_v: M5Q8 = M5Q8{w: 0, s: 0, b: 0}
+  q_o: M5Q8 = M5Q8{w: 0, s: 0, b: 0}
+  q_ld: M5Q8 = M5Q8{w: 0, s: 0, b: 0}
+  q_lu: M5Q8 = M5Q8{w: 0, s: 0, b: 0}
+  q_s1: M5Q8 = M5Q8{w: 0, s: 0, b: 0}
+  q_s2: M5Q8 = M5Q8{w: 0, s: 0, b: 0}
+  mx_w1: M5MX4 = M5MX4{w: 0, s: 0}
+  mx_w2: M5MX4 = M5MX4{w: 0, s: 0}
 }
 
 fn m5_gguf_load_buf(idx: M5GgufIndex, path: Str, name: Str) -> Int ! Str {
@@ -197,7 +211,149 @@ fn m5_gguf_load_buf(idx: M5GgufIndex, path: Str, name: Str) -> Int ! Str {
   Ok(h)
 }
 
+fn m5_sf_load_buf(sf: safetensors.File, path: Str, dstart: Int, name: Str) -> Int ! Str {
+  let t = sf.get(name) ?? return Err("m5_mtp_mlx: missing tensor ${name}")
+  let h = mg.xg_alloc(t.size)
+  if h == 0 {
+    return Err("m5_mtp_mlx: alloc ${name} (${t.size} B) failed: ${mg.xg_last_error()}")
+  }
+  mg.xg_fread_add(h, 0, path, dstart + t.offset, t.size)
+  Ok(h)
+}
+
+fn m5_sf_load_q8(sf: safetensors.File, path: Str, dstart: Int, name: Str) -> M5Q8 ! Str {
+  let w = m5_sf_load_buf(sf, path, dstart, "${name}.weight")?
+  let s = m5_sf_load_buf(sf, path, dstart, "${name}.scales")?
+  let b = m5_sf_load_buf(sf, path, dstart, "${name}.biases")?
+  Ok(M5Q8{w: w, s: s, b: b})
+}
+
+fn m5_sf_load_mx4(sf: safetensors.File, path: Str, dstart: Int, name: Str) -> M5MX4 ! Str {
+  let w = m5_sf_load_buf(sf, path, dstart, "${name}.weight")?
+  let s = m5_sf_load_buf(sf, path, dstart, "${name}.scales")?
+  Ok(M5MX4{w: w, s: s})
+}
+
+fn load_m5_mtp_mlx(fs: Fs, m: M5, sf_path: Str, shortlist_n: Int) -> M5MTP ! Str {
+  let sf = safetensors.load(fs, sf_path) ?? e => return Err("m5_mtp_mlx load ${sf_path}: ${e}")
+  let fh = fs.open(sf_path) ?? e => return Err("m5_mtp_mlx open ${sf_path}: ${e}")
+  let h8 = (fh.read_at(0, 8) ?? e => return Err("m5_mtp_mlx hdr: ${e}")) ?? return Err("m5_mtp_mlx short hdr")
+  fh.close().ignore_err("close ${sf_path}")
+  let dstart = 8 + le64(h8, 0)
+
+  let enorm = m5_sf_load_buf(sf, sf_path, dstart, "mtp.enorm")?
+  let hnorm = m5_sf_load_buf(sf, sf_path, dstart, "mtp.hnorm")?
+  let shared_head_norm = m5_sf_load_buf(sf, sf_path, dstart, "mtp.shared_head_norm")?
+  let attn_norm = m5_sf_load_buf(sf, sf_path, dstart, "mtp.attn_norm")?
+  let ffn_norm = m5_sf_load_buf(sf, sf_path, dstart, "mtp.ffn_norm")?
+  let ffn_pre_exp_norm = m5_sf_load_buf(sf, sf_path, dstart, "mtp.ffn_pre_exp_norm")?
+  let ffn_gate_inp = m5_sf_load_buf(sf, sf_path, dstart, "mtp.ffn_gate_inp")?
+  let exp_probs_b = m5_sf_load_buf(sf, sf_path, dstart, "mtp.exp_probs_b")?
+  let ffn_routed_norm = m5_sf_load_buf(sf, sf_path, dstart, "mtp.ffn_routed_norm")?
+
+  let q_eh = m5_sf_load_q8(sf, sf_path, dstart, "mtp.eh_proj")?
+  let q_q = m5_sf_load_q8(sf, sf_path, dstart, "mtp.attn_q")?
+  let q_k = m5_sf_load_q8(sf, sf_path, dstart, "mtp.attn_k")?
+  let q_v = m5_sf_load_q8(sf, sf_path, dstart, "mtp.attn_v")?
+  let q_o = m5_sf_load_q8(sf, sf_path, dstart, "mtp.attn_o")?
+  let q_ld = m5_sf_load_q8(sf, sf_path, dstart, "mtp.ffn_latent_down")?
+  let q_lu = m5_sf_load_q8(sf, sf_path, dstart, "mtp.ffn_latent_up")?
+  let q_s1 = m5_sf_load_q8(sf, sf_path, dstart, "mtp.ffn_up_shexp")?
+  let q_s2 = m5_sf_load_q8(sf, sf_path, dstart, "mtp.ffn_down_shexp")?
+  let mx_w1 = m5_sf_load_mx4(sf, sf_path, dstart, "mtp.ffn_up_exps")?
+  let mx_w2 = m5_sf_load_mx4(sf, sf_path, dstart, "mtp.ffn_down_exps")?
+
+  if mg.xg_fread_run() < 0 {
+    return Err("m5_mtp_mlx: parallel read failed: ${mg.xg_last_error()}")
+  }
+  mg.xg_fread_close_all()
+
+  let kv_bytes = m.max_pos * m.n_kv * m.head_dim * 2
+  let k16 = mg.xg_alloc(kv_bytes)
+  let v16 = mg.xg_alloc(kv_bytes)
+  if k16 == 0 || v16 == 0 {
+    return Err("m5_mtp_mlx: KV alloc failed: ${mg.xg_last_error()}")
+  }
+
+  let d = m.hidden
+  let b_cap = m.b_cap
+  let b_emb = m5_alloc_f(b_cap * d)?
+  let b_en = m5_alloc_f(b_cap * d)?
+  let b_hn = m5_alloc_f(b_cap * d)?
+  let b_eh = m5_alloc_f(b_cap * 2 * d)?
+  let b_x = m5_alloc_f(b_cap * d)?
+  let b_x2 = m5_alloc_f(b_cap * d)?
+  let b_sc = m5_alloc_f(b_cap * d)?
+  let b_an = m5_alloc_f(b_cap * d)?
+  let b_fn = m5_alloc_f(b_cap * d)?
+  let b_draft_ids = m5_alloc_f(16)?
+
+  let ring_cap = 1024
+  var short_ids = 0
+  var short_n = 0
+  var short_cap = 0
+  var short_static_n = 0
+  var ring_buf: List[Int] = []
+  var in_short: List[Bool] = []
+  if shortlist_n > 0 && shortlist_n < m.vocab {
+    short_static_n = shortlist_n
+    short_cap = shortlist_n + ring_cap
+    if short_cap > m.vocab { short_cap = m.vocab }
+    short_n = short_static_n
+    short_ids = m5_alloc_f(short_cap)?
+    var sb = BytesBuilder.with_capacity(short_static_n * 4)
+    for i in 0..short_static_n { sb.write_le(i, 4) }
+    mg.xg_write_at(short_ids, 0, sb.freeze())
+    for _ in 0..ring_cap { ring_buf.push(-1) }
+    for i in 0..m.vocab { in_short.push(i < short_static_n) }
+  }
+
+  var mtp = M5MTP{
+    enorm: enorm, hnorm: hnorm, eh_proj: 0, shared_head_norm: shared_head_norm,
+    attn_norm: attn_norm, attn_q: 0, attn_k: 0, attn_v: 0, attn_o: 0,
+    ffn_norm: ffn_norm, ffn_pre_exp_norm: ffn_pre_exp_norm,
+    ffn_gate_inp: ffn_gate_inp, exp_probs_b: exp_probs_b,
+    ffn_latent_down: 0, ffn_up_exps: 0, ffn_down_exps: 0,
+    ffn_routed_norm: ffn_routed_norm, ffn_latent_up: 0,
+    ffn_up_shexp: 0, ffn_down_shexp: 0,
+    k16: k16, v16: v16,
+    b_emb: b_emb, b_en: b_en, b_hn: b_hn, b_eh: b_eh,
+    b_x: b_x, b_x2: b_x2, b_sc: b_sc, b_an: b_an, b_fn: b_fn, b_draft_ids: b_draft_ids,
+    k_emb_buf: mk_kernel(K_M5, "m5_emb8_f16_buf")?,
+    k_rms_f32: mk_kernel(K_M5, "m5_rms_f32")?,
+    k_concat: mk_kernel(K_M5, "m5_concat_f32")?,
+    k_lin_q8: 0,
+    k_f32_lin: mk_kernel(K_M5, "m5_f32_lin")?,
+    k_moe_w1: 0,
+    k_moe_w2p: 0,
+    k_lin8_sl: mk_kernel(K_M5, "m5_lin8_f16_shortlist")?,
+    k_lin4_sl: mk_kernel(K_M5, "m5_lin4_f16_shortlist")?,
+    k_argr_at: mk_kernel(K_M5, "m5_argr_at")?,
+    k_argr_map_at: mk_kernel(K_M5, "m5_argr_map_at")?,
+    short_ids: short_ids, short_n: short_n, short_cap: short_cap,
+    short_static_n: short_static_n, ring_cap: ring_cap,
+    ring_head: 0, ring_len: 0, ring_buf: ring_buf, in_short: in_short,
+    draft_steps: 0, draft_accepted: 0, draft_proposed: 0,
+    adapt_r: 0, adapt_wa: 0, adapt_wb: 0, b_adapt_u: 0,
+    is_mlx: true,
+    q_eh: q_eh, q_q: q_q, q_k: q_k, q_v: q_v, q_o: q_o,
+    q_ld: q_ld, q_lu: q_lu, q_s1: q_s1, q_s2: q_s2,
+    mx_w1: mx_w1, mx_w2: mx_w2,
+  }
+  // Auto-load bundled residual adapter if present inside `mtp.safetensors`!
+  match sf.get("mtp.adapt.wa") {
+    Some(_) => {
+      mtp = load_m5_mtp_adapter(fs, mtp, sf_path, m.hidden)?
+    }
+    None => {}
+  }
+  Ok(mtp)
+}
+
 fn load_m5_mtp(fs: Fs, m: M5, gguf_path: Str, shortlist_n: Int) -> M5MTP ! Str {
+  if gguf_path.ends_with(".safetensors") {
+    return load_m5_mtp_mlx(fs, m, gguf_path, shortlist_n)
+  }
   let idx = m5_gguf_parse(fs, gguf_path)?
   let enorm = m5_gguf_load_buf(idx, gguf_path, "blk.40.nextn.enorm.weight")?
   let hnorm = m5_gguf_load_buf(idx, gguf_path, "blk.40.nextn.hnorm.weight")?
@@ -374,16 +530,31 @@ fn (mtp: M5MTP) encode_layer(
   let _en = kadd(mtp.k_rms_f32, [emb_buf, mtp.enorm, mtp.b_en], 128, n, 128, [u(d), eps])
   let _hn = kadd(mtp.k_rms_f32, [h_in_buf, mtp.hnorm, mtp.b_hn], 128, n, 128, [u(d), eps])
   run_plain(mtp.k_concat, [mtp.b_en, mtp.b_hn, mtp.b_eh], n * d, [u(d), u(n)])
-  let _eh = kadd(mtp.k_lin_q8, [mtp.eh_proj, mtp.b_eh, out_h_buf], 128, n * ((d + 3) / 4), 128, [u(2 * d), u(d), u(n)])
+  if mtp.is_mlx {
+    m.lin8(mtp.q_eh, mtp.b_eh, out_h_buf, n, d, 2 * d)
+  } else {
+    let _eh = kadd(mtp.k_lin_q8, [mtp.eh_proj, mtp.b_eh, out_h_buf], 128, n * ((d + 3) / 4), 128, [u(2 * d), u(d), u(n)])
+  }
 
   // 2. Pre-attention shortcut norm (for MoE router & latent down) + attn_norm
   let _sc = kadd(mtp.k_rms_f32, [out_h_buf, mtp.ffn_pre_exp_norm, mtp.b_sc], 128, n, 128, [u(d), eps])
   let _an = kadd(mtp.k_rms_f32, [out_h_buf, mtp.attn_norm, mtp.b_an], 128, n, 128, [u(d), eps])
 
   // 3. NoPE MQA DSA attention + residual
-  let _aq = kadd(mtp.k_lin_q8, [mtp.attn_q, mtp.b_an, m.b_q], 128, n * ((dsa_q + 3) / 4), 128, [u(d), u(dsa_q), u(n)])
-  let _ak = kadd(mtp.k_lin_q8, [mtp.attn_k, mtp.b_an, m.b_k], 128, n * ((dsa_kv + 3) / 4), 128, [u(d), u(dsa_kv), u(n)])
-  let _av = kadd(mtp.k_lin_q8, [mtp.attn_v, mtp.b_an, m.b_v], 128, n * ((dsa_kv + 3) / 4), 128, [u(d), u(dsa_kv), u(n)])
+  if mtp.is_mlx {
+    if n == 1 || n == 3 || n == 4 || n == 5 || n == 6 || n == 8 {
+      let tot_qkv = dsa_q + dsa_kv + dsa_kv
+      let _qkv = kadd(m.k_qkvg_b, [mtp.b_an, mtp.q_q.w, mtp.q_q.s, mtp.q_q.b, mtp.q_k.w, mtp.q_k.s, mtp.q_k.b, mtp.q_v.w, mtp.q_v.s, mtp.q_v.b, mtp.q_v.w, mtp.q_v.s, mtp.q_v.b, m.b_q, m.b_k, m.b_v, m.b_v], 128, (tot_qkv + 3) / 4, 128, [u(d), u(dsa_q), u(dsa_kv), u(dsa_kv), u(0), u(n)])
+    } else {
+      m.lin8(mtp.q_q, mtp.b_an, m.b_q, n, dsa_q, d)
+      m.lin8(mtp.q_k, mtp.b_an, m.b_k, n, dsa_kv, d)
+      m.lin8(mtp.q_v, mtp.b_an, m.b_v, n, dsa_kv, d)
+    }
+  } else {
+    let _aq = kadd(mtp.k_lin_q8, [mtp.attn_q, mtp.b_an, m.b_q], 128, n * ((dsa_q + 3) / 4), 128, [u(d), u(dsa_q), u(n)])
+    let _ak = kadd(mtp.k_lin_q8, [mtp.attn_k, mtp.b_an, m.b_k], 128, n * ((dsa_kv + 3) / 4), 128, [u(d), u(dsa_kv), u(n)])
+    let _av = kadd(mtp.k_lin_q8, [mtp.attn_v, mtp.b_an, m.b_v], 128, n * ((dsa_kv + 3) / 4), 128, [u(d), u(dsa_kv), u(n)])
+  }
   run_plain(m.k_kv_write, [m.b_k, m.b_v, mtp.k16, mtp.v16], n * dsa_kv, [u(m.head_dim), u(p0), u(n)])
   if n <= 8 && p0 >= 256 {
     let splits = 8
@@ -392,24 +563,47 @@ fn (mtp: M5MTP) encode_layer(
   } else {
     let _att = kadd(m.k_dsa_att, [m.b_q, mtp.k16, mtp.v16, m.b_o], 32, n * m.n_heads, 32, [u(m.n_heads), u(m.head_dim), u(p0), fbits(1.0 / Float(m.head_dim).sqrt())])
   }
-  let _ao = kadd(mtp.k_lin_q8, [mtp.attn_o, m.b_o, m.b_upd], 128, n * ((d + 3) / 4), 128, [u(dsa_q), u(d), u(n)])
+  if mtp.is_mlx {
+    m.lin8(mtp.q_o, m.b_o, m.b_upd, n, d, dsa_q)
+  } else {
+    let _ao = kadd(mtp.k_lin_q8, [mtp.attn_o, m.b_o, m.b_upd], 128, n * ((d + 3) / 4), 128, [u(dsa_q), u(d), u(n)])
+  }
   run_plain(m.k_add, [out_h_buf, m.b_upd], n * d, [u(n * d)])
 
   // 4. Post-attention norm -> shared expert
   let _fn = kadd(mtp.k_rms_f32, [out_h_buf, mtp.ffn_norm, mtp.b_fn], 128, n, 128, [u(d), eps])
-  let _s1 = kadd(mtp.k_lin_q8, [mtp.ffn_up_shexp, mtp.b_fn, m.b_shh], 128, n * ((m.moe_inter + 3) / 4), 128, [u(d), u(m.moe_inter), u(n)])
-  run_plain(m.k_crelu2, [m.b_shh], n * m.moe_inter, [u(n * m.moe_inter), cs])
-  let _s2 = kadd(mtp.k_lin_q8, [mtp.ffn_down_shexp, m.b_shh, m.b_sho], 128, n * ((d + 3) / 4), 128, [u(m.moe_inter), u(d), u(n)])
+  if mtp.is_mlx {
+    m.lin8_crelu2(mtp.q_s1, mtp.b_fn, m.b_shh, n, m.moe_inter, d, cs)
+    m.lin8(mtp.q_s2, m.b_shh, m.b_sho, n, d, m.moe_inter)
+  } else {
+    let _s1 = kadd(mtp.k_lin_q8, [mtp.ffn_up_shexp, mtp.b_fn, m.b_shh], 128, n * ((m.moe_inter + 3) / 4), 128, [u(d), u(m.moe_inter), u(n)])
+    run_plain(m.k_crelu2, [m.b_shh], n * m.moe_inter, [u(n * m.moe_inter), cs])
+    let _s2 = kadd(mtp.k_lin_q8, [mtp.ffn_down_shexp, m.b_shh, m.b_sho], 128, n * ((d + 3) / 4), 128, [u(m.moe_inter), u(d), u(n)])
+  }
 
-  // 5. Routed Latent MoE on b_sc (GGUF F32 router + Q8_0 latent + MXFP4 experts)
+  // 5. Routed Latent MoE on b_sc (F32 router + MLX/GGUF latent + MXFP4 experts)
   let _rg = kadd(mtp.k_f32_lin, [mtp.ffn_gate_inp, mtp.b_sc, m.b_rlog], 128, n * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(n)])
   let _rk = kadd(m.k_router, [m.b_rlog, mtp.exp_probs_b, m.b_eids, m.b_ew], 32, n, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale), u(m.top_k), fbits(1.0)])
-  let _ld = kadd(mtp.k_lin_q8, [mtp.ffn_latent_down, mtp.b_sc, m.b_lat], 128, n * ((m.moe_latent + 3) / 4), 128, [u(d), u(m.moe_latent), u(n)])
-  let _mw1 = kadd(mtp.k_moe_w1, [mtp.ffn_up_exps, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 3) / 4), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
-  let _mw2 = kadd(mtp.k_moe_w2p, [mtp.ffn_down_exps, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
-  run_plain(m.k_moe_w2_sum, [m.b_w2part, m.b_ew, m.b_ylat], n * m.moe_latent, [u(m.moe_latent), u(m.top_k), u(n)])
-  let _rn = kadd(mtp.k_rms_f32, [m.b_ylat, mtp.ffn_routed_norm, m.b_ylatn], 128, n, 128, [u(m.moe_latent), eps])
-  let _lu = kadd(mtp.k_lin_q8, [mtp.ffn_latent_up, m.b_ylatn, m.b_upd], 128, n * ((d + 3) / 4), 128, [u(m.moe_latent), u(d), u(n)])
+  if mtp.is_mlx {
+    m.lin8(mtp.q_ld, mtp.b_sc, m.b_lat, n, m.moe_latent, d)
+    if m.moe_2row && m.k_moe_w1_b2 != 0 && m.k_moe_w2_part_b2 != 0 {
+      let _mw1 = kadd(m.k_moe_w1_b2, [mtp.mx_w1.w, mtp.mx_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 7) / 8), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+      let _mw2 = kadd(m.k_moe_w2_part_b2, [mtp.mx_w2.w, mtp.mx_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 7) / 8), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+    } else {
+      let _mw1 = kadd(m.k_moe_w1, [mtp.mx_w1.w, mtp.mx_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 3) / 4), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+      let _mw2 = kadd(m.k_moe_w2_part, [mtp.mx_w2.w, mtp.mx_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+    }
+    run_plain(m.k_moe_w2_sum, [m.b_w2part, m.b_ew, m.b_ylat], n * m.moe_latent, [u(m.moe_latent), u(m.top_k), u(n)])
+    let _rn = kadd(mtp.k_rms_f32, [m.b_ylat, mtp.ffn_routed_norm, m.b_ylatn], 128, n, 128, [u(m.moe_latent), eps])
+    m.lin8(mtp.q_lu, m.b_ylatn, m.b_upd, n, d, m.moe_latent)
+  } else {
+    let _ld = kadd(mtp.k_lin_q8, [mtp.ffn_latent_down, mtp.b_sc, m.b_lat], 128, n * ((m.moe_latent + 3) / 4), 128, [u(d), u(m.moe_latent), u(n)])
+    let _mw1 = kadd(mtp.k_moe_w1, [mtp.ffn_up_exps, m.b_lat, m.b_eids, m.b_mh], 128, (n * m.top_k) * ((m.moe_inter + 3) / 4), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+    let _mw2 = kadd(mtp.k_moe_w2p, [mtp.ffn_down_exps, m.b_mh, m.b_eids, m.b_w2part], 128, (n * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+    run_plain(m.k_moe_w2_sum, [m.b_w2part, m.b_ew, m.b_ylat], n * m.moe_latent, [u(m.moe_latent), u(m.top_k), u(n)])
+    let _rn = kadd(mtp.k_rms_f32, [m.b_ylat, mtp.ffn_routed_norm, m.b_ylatn], 128, n, 128, [u(m.moe_latent), eps])
+    let _lu = kadd(mtp.k_lin_q8, [mtp.ffn_latent_up, m.b_ylatn, m.b_upd], 128, n * ((d + 3) / 4), 128, [u(m.moe_latent), u(d), u(n)])
+  }
   run_plain(m.k_add, [m.b_upd, m.b_sho], n * d, [u(n * d)])
   run_plain(m.k_add, [out_h_buf, m.b_upd], n * d, [u(n * d)])
 

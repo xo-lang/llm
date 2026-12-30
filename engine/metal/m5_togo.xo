@@ -701,19 +701,155 @@ fn m5_pack_togo_cli(os: Os, args: List[Str]) -> () ! Str {
     os.fs.write("${out_dir}/${cfg_file}", raw) ?? e => return Err("write ${cfg_file}: ${e}")
   }
 
-  // 7. Pack slim MTP GGUF + copy MTP adapter if provided
+  // 7. Convert MTP GGUF -> native 16 KB-aligned MLX `mtp.safetensors` (with adapter bundled!)
   var mtp_bytes = 0
   if mtp_path != "" {
     let ts = os.clock.now()
-    mtp_bytes = m5_togo_pack_slim_mtp(os.fs, mtp_path, "${out_dir}/mtp-slim.gguf")?
-    os.stdio.println("m5-pack-togo: packed slim MTP (${mtp_bytes / 1048576} MB) -> ${out_dir}/mtp-slim.gguf in ${os.clock.since(ts).millis()}ms")
-  }
-  if mtp_adapt_path != "" {
-    let raw = os.fs.read(mtp_adapt_path) ?? e => return Err("read ${mtp_adapt_path}: ${e}")
-    os.fs.write("${out_dir}/mtp_adapt.safetensors", raw) ?? e => return Err("write mtp_adapt.safetensors: ${e}")
+    mtp_bytes = m5_convert_mtp_mlx(os.fs, mtp_path, "${out_dir}/mtp.safetensors", mtp_adapt_path)?
+    os.stdio.println("m5-pack-togo: converted native MLX MTP (${mtp_bytes / 1048576} MB) -> ${out_dir}/mtp.safetensors in ${os.clock.since(ts).millis()}ms")
   }
 
   let tot_gb = Float(total_bytes + mtp_bytes) / 1073741824.0
   os.stdio.println("m5-pack-togo: DONE ${out_dir} | model=${total_bytes / 1048576} MB + mtp=${mtp_bytes / 1048576} MB = ${tot_gb} GiB in ${os.clock.since(t0).millis()}ms")
+  Ok(())
+}
+
+// Convert GGUF blk.40 MTP weights (+ optional BF16 adapter) -> native 16 KB-aligned MLX `mtp.safetensors`.
+// Runs lossless GGUF MXFP4 -> MLX OCP MXFP4 and GGUF Q8_0 -> MLX affine Q8 (gs=64) on GPU!
+fn m5_convert_mtp_mlx(fs: Fs, src_gguf: Str, dst_sf: Str, adapt_path: Str = "") -> Int ! Str uses (fs.read, fs.write, ffi) {
+  let idx = m5_gguf_parse(fs, src_gguf)?
+  let k_mx4 = mk_kernel(K_M5, "m5_gguf_mxfp4_to_mlx")?
+  let k_q8 = mk_kernel(K_M5, "m5_gguf_q8_0_to_mlx_q8")?
+
+  var items: List[M5TogoTensor] = []
+
+  // 1. Copy the 9 F32 norm/router tensors directly
+  let f32_map = [
+    ("blk.40.nextn.enorm.weight", "mtp.enorm"),
+    ("blk.40.nextn.hnorm.weight", "mtp.hnorm"),
+    ("blk.40.nextn.shared_head_norm.weight", "mtp.shared_head_norm"),
+    ("blk.40.attn_norm.weight", "mtp.attn_norm"),
+    ("blk.40.ffn_norm.weight", "mtp.ffn_norm"),
+    ("blk.40.ffn_pre_exp_norm.weight", "mtp.ffn_pre_exp_norm"),
+    ("blk.40.ffn_gate_inp.weight", "mtp.ffn_gate_inp"),
+    ("blk.40.exp_probs_b.bias", "mtp.exp_probs_b"),
+    ("blk.40.ffn_routed_norm.weight", "mtp.ffn_routed_norm"),
+  ]
+  for (gname, mname) in f32_map {
+    let t = idx.tensors.get(gname) ?? return Err("m5_convert_mtp_mlx: missing ${gname}")
+    let shape = if t.dims.len() >= 2 && t.dims[1] > 1 { [t.dims[1], t.dims[0]] } else { [t.dims[0]] }
+    items.push(M5TogoTensor{
+      name: mname, dtype: "F32", shape: shape, size: t.nbytes,
+      data: "".bytes(), src_path: src_gguf, src_off: idx.data_start + t.offset,
+    })
+  }
+
+  // 2. Convert the 9 Q8_0 matrices -> MLX affine Q8 (gs=64, U32 weight + F16 scales + F16 biases)
+  let q8_map = [
+    ("blk.40.nextn.eh_proj.weight", "mtp.eh_proj"),
+    ("blk.40.attn_q.weight", "mtp.attn_q"),
+    ("blk.40.attn_k.weight", "mtp.attn_k"),
+    ("blk.40.attn_v.weight", "mtp.attn_v"),
+    ("blk.40.attn_output.weight", "mtp.attn_o"),
+    ("blk.40.ffn_latent_down.weight", "mtp.ffn_latent_down"),
+    ("blk.40.ffn_latent_up.weight", "mtp.ffn_latent_up"),
+    ("blk.40.ffn_up_shexp.weight", "mtp.ffn_up_shexp"),
+    ("blk.40.ffn_down_shexp.weight", "mtp.ffn_down_shexp"),
+  ]
+  let src_fh = fs.open(src_gguf) ?? e => return Err("open ${src_gguf}: ${e}")
+  defer { src_fh.close().ignore_err("close ${src_gguf}") }
+  for (gname, mname) in q8_map {
+    let t = idx.tensors.get(gname) ?? return Err("m5_convert_mtp_mlx: missing ${gname}")
+    let d_in = t.dims[0]
+    let d_out = t.dims[1]
+    let n_g64 = (d_out * d_in) / 64
+    let raw = (src_fh.read_at(idx.data_start + t.offset, t.nbytes) ?? e => return Err("read ${gname}: ${e}")) ?? return Err("short read ${gname}")
+    let b_src = m5_alloc_b(t.nbytes)?
+    let b_w = m5_alloc_b(d_out * d_in)?
+    let b_s = m5_alloc_b(n_g64 * 2)?
+    let b_b = m5_alloc_b(n_g64 * 2)?
+    mg.xg_write_at(b_src, 0, raw)
+    mg.xg_begin()
+    let _c = kadd(k_q8, [b_src, b_w, b_s, b_b], 128, (n_g64 + 127) / 128, 128, [u(n_g64)])
+    let ok = mg.xg_commit() >= 0
+    let wb = if ok { mg.xg_read_at(b_w, 0, d_out * d_in) } else { "".bytes() }
+    let sb = if ok { mg.xg_read_at(b_s, 0, n_g64 * 2) } else { "".bytes() }
+    let bb = if ok { mg.xg_read_at(b_b, 0, n_g64 * 2) } else { "".bytes() }
+    mg.xg_free(b_src); mg.xg_free(b_w); mg.xg_free(b_s); mg.xg_free(b_b)
+    if !ok { return Err("m5_convert_mtp_mlx: Q8_0 GPU convert failed for ${gname}") }
+    items.push(M5TogoTensor{name: "${mname}.weight", dtype: "U32", shape: [d_out, d_in / 4], size: wb.len(), data: wb, src_path: "", src_off: 0})
+    items.push(M5TogoTensor{name: "${mname}.scales", dtype: "F16", shape: [d_out, d_in / 64], size: sb.len(), data: sb, src_path: "", src_off: 0})
+    items.push(M5TogoTensor{name: "${mname}.biases", dtype: "F16", shape: [d_out, d_in / 64], size: bb.len(), data: bb, src_path: "", src_off: 0})
+  }
+
+  // 3. Convert the 2 MXFP4 expert stacks -> lossless MLX OCP MXFP4 (U32 weight + U8 scales)
+  let mx4_map = [
+    ("blk.40.ffn_up_exps.weight", "mtp.ffn_up_exps"),
+    ("blk.40.ffn_down_exps.weight", "mtp.ffn_down_exps"),
+  ]
+  for (gname, mname) in mx4_map {
+    let t = idx.tensors.get(gname) ?? return Err("m5_convert_mtp_mlx: missing ${gname}")
+    let d_in = t.dims[0]
+    let d_out = t.dims[1]
+    let n_exp = t.dims[2]
+    let n_blk = (n_exp * d_out * d_in) / 32
+    let b_src = m5_alloc_b(t.nbytes)?
+    let b_w = m5_alloc_b(n_blk * 16)?
+    let b_s = m5_alloc_b(n_blk)?
+    mg.xg_fread_add(b_src, 0, src_gguf, idx.data_start + t.offset, t.nbytes)
+    let rd_ok = mg.xg_fread_run() >= 0
+    mg.xg_fread_close_all()
+    if !rd_ok {
+      mg.xg_free(b_src); mg.xg_free(b_w); mg.xg_free(b_s)
+      return Err("m5_convert_mtp_mlx: read ${gname} failed")
+    }
+    mg.xg_begin()
+    let _c = kadd(k_mx4, [b_src, b_w, b_s], 128, (n_blk + 127) / 128, 128, [u(n_blk)])
+    let ok = mg.xg_commit() >= 0
+    let wb = if ok { mg.xg_read_at(b_w, 0, n_blk * 16) } else { "".bytes() }
+    let sb = if ok { mg.xg_read_at(b_s, 0, n_blk) } else { "".bytes() }
+    mg.xg_free(b_src); mg.xg_free(b_w); mg.xg_free(b_s)
+    if !ok { return Err("m5_convert_mtp_mlx: MXFP4 GPU convert failed for ${gname}") }
+    items.push(M5TogoTensor{name: "${mname}.weight", dtype: "U32", shape: [n_exp, d_out, d_in / 8], size: wb.len(), data: wb, src_path: "", src_off: 0})
+    items.push(M5TogoTensor{name: "${mname}.scales", dtype: "U8", shape: [n_exp, d_out, d_in / 32], size: sb.len(), data: sb, src_path: "", src_off: 0})
+  }
+
+  // 4. Bundle optional BF16 MTP residual adapter (`mtp.adapt.wa`, `mtp.adapt.wb`) directly inside!
+  if adapt_path != "" {
+    let sf = safetensors.load(fs, adapt_path) ?? e => return Err("load ${adapt_path}: ${e}")
+    let afh = fs.open(adapt_path) ?? e => return Err("open ${adapt_path}: ${e}")
+    let h8 = (afh.read_at(0, 8) ?? e => return Err("hdr ${adapt_path}: ${e}")) ?? return Err("short hdr ${adapt_path}")
+    afh.close().ignore_err("close ${adapt_path}")
+    let ds = 8 + le64(h8, 0)
+    for aname in ["mtp.adapt.wa", "mtp.adapt.wb"] {
+      let t = sf.get(aname) ?? return Err("${adapt_path}: missing ${aname}")
+      items.push(M5TogoTensor{
+        name: aname, dtype: t.dtype, shape: t.shape, size: t.size,
+        data: "".bytes(), src_path: adapt_path, src_off: ds + t.offset,
+      })
+    }
+  }
+
+  m5_togo_write_shard(fs, dst_sf, items)
+}
+
+fn m5_convert_mtp_mlx_cli(os: Os, args: List[Str]) -> () ! Str {
+  var gguf_path = ""
+  var out_path = ""
+  var adapt_path = ""
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--gguf" && i + 1 < args.len() { gguf_path = args[i + 1]; i += 2; continue }
+    if a == "--out" && i + 1 < args.len() { out_path = args[i + 1]; i += 2; continue }
+    if a == "--adapter" && i + 1 < args.len() { adapt_path = args[i + 1]; i += 2; continue }
+    i += 1
+  }
+  if gguf_path == "" || out_path == "" {
+    return Err("usage: xollm m5-convert-mtp-mlx --gguf MTP.gguf --out mtp.safetensors [--adapter mtp_adapt.safetensors]")
+  }
+  let t0 = os.clock.now()
+  let nb = m5_convert_mtp_mlx(os.fs, gguf_path, out_path, adapt_path)?
+  os.stdio.println("m5-convert-mtp-mlx: wrote ${out_path} (${nb / 1048576} MB) in ${os.clock.since(t0).millis()}ms")
   Ok(())
 }

@@ -4081,3 +4081,65 @@ kernel void m5_lin4_f16_shortlist(device const uchar *w [[buffer(0)]], device co
   acc = simd_sum(acc);
   if (li == 0u) y[out_idx] = acc;
 }
+
+// ===== Native MLX MTP Converter Kernels (GGUF blk.40 -> 16B-aligned MLX safetensors) =====
+// Bit-for-bit lossless GGUF block_mxfp4 (17B: 1B e8m0 + 16B split-half qs[0..15])
+// -> MLX OCP MXFP4 (separate 16B sequential-nibble w[0..15] + 1B e8m0 s).
+// 1 thread per 32-weight block. Grid: gx = 128, gy = (n_blocks + 127) / 128, tg = 128. p: [n_blocks]
+kernel void m5_gguf_mxfp4_to_mlx(device const uchar *src [[buffer(0)]],
+                                 device uchar *w_dst [[buffer(1)]],
+                                 device uchar *s_dst [[buffer(2)]],
+                                 constant uint *p [[buffer(30)]],
+                                 uint2 gt [[thread_position_in_grid]]) {
+  uint n_blocks = p[0];
+  ulong b = ulong(gt.y) * 128ul + gt.x;
+  if (b >= n_blocks) return;
+  const device uchar *bp = src + b * 17ul;
+  s_dst[b] = bp[0];
+  device uchar *wp = w_dst + b * 16ul;
+  for (uint k = 0u; k < 8u; k++) {
+    uchar q0 = bp[1u + 2u * k];
+    uchar q1 = bp[1u + 2u * k + 1u];
+    wp[k]      = (q0 & 15u) | ((q1 & 15u) << 4);
+    wp[8u + k] = (q0 >> 4)  | ((q1 >> 4) << 4);
+  }
+}
+
+// GGUF Q8_0 (2 consecutive 34B blocks = 64 weights) -> MLX affine Q8 (gs=64, U8 w + F16 s + F16 b).
+// 1 thread per 64-weight group. Grid: gx = 128, gy = (n_groups64 + 127) / 128, tg = 128. p: [n_groups64]
+kernel void m5_gguf_q8_0_to_mlx_q8(device const uchar *src [[buffer(0)]],
+                                   device uchar *w_dst [[buffer(1)]],
+                                   device half *s_dst [[buffer(2)]],
+                                   device half *b_dst [[buffer(3)]],
+                                   constant uint *p [[buffer(30)]],
+                                   uint2 gt [[thread_position_in_grid]]) {
+  uint n_groups64 = p[0];
+  ulong g = ulong(gt.y) * 128ul + gt.x;
+  if (g >= n_groups64) return;
+  float v[64];
+  float mn = INFINITY, mx = -INFINITY;
+  for (uint blk = 0u; blk < 2u; blk++) {
+    const device uchar *bp = src + (g * 2ul + blk) * 34ul;
+    ushort dbits = ushort(bp[0]) | (ushort(bp[1]) << 8);
+    float d = float(as_type<half>(dbits));
+    const device char *qs = (const device char *)(bp + 2u);
+    for (uint i = 0u; i < 32u; i++) {
+      float val = float(qs[i]) * d;
+      v[blk * 32u + i] = val;
+      if (val < mn) mn = val;
+      if (val > mx) mx = val;
+    }
+  }
+  float span = mx - mn;
+  float sc = (span > 1e-12f) ? (span / 255.0f) : 0.0f;
+  float inv_sc = (sc > 0.0f) ? (1.0f / float(half(sc))) : 0.0f;
+  float bh = float(half(mn));
+  device uchar *wp = w_dst + g * 64ul;
+  for (uint i = 0u; i < 64u; i++) {
+    float qf = (sc > 0.0f) ? rint((v[i] - bh) * inv_sc) : 0.0f;
+    qf = clamp(qf, 0.0f, 255.0f);
+    wp[i] = uchar(uint(qf));
+  }
+  s_dst[g] = half(sc);
+  b_dst[g] = half(mn);
+}
