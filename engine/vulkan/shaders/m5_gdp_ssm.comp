@@ -1,0 +1,97 @@
+#version 450
+
+// Mistral 5 GDP Householder (nh=3) linear attention recurrence + optional snapshot save for MTP rollback.
+// Dispatch: gx = lin_h * lin_vd, gy = 1, gz = 1. Local: 128 threads (= lin_kd = 128, 100% subgroup-agnostic).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float qc[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { float kc[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { float vc[]; };
+layout(set = 0, binding = 3) readonly buffer BufDec { float decay[]; };
+layout(set = 0, binding = 4) readonly buffer BufBeta { float beta[]; };
+layout(set = 0, binding = 5) readonly buffer BufALog { float a_log[]; };
+layout(set = 0, binding = 6) readonly buffer BufDtB { uint dt_bias[]; }; // BF16
+layout(set = 0, binding = 7) buffer BufSSM { float ssm[]; };            // [H, Vd, Kd]
+layout(set = 0, binding = 8) writeonly buffer BufOut { float out_buf[]; };
+layout(set = 0, binding = 9) writeonly buffer BufSnap { float vsnap[]; }; // [n_tok, H, Vd, Kd]
+
+layout(push_constant) uniform Params {
+  uint H;
+  uint Kd;
+  uint Vd;
+  uint Nh;
+  uint n_tok;
+  uint has_dlb;
+  uint dlb_bits;
+  uint save_snap;
+} p;
+
+shared float sm[128];
+
+float load_dtb(uint i) {
+  uint u = (i & 1u) == 0u ? (dt_bias[i >> 1u] & 0xFFFFu) : (dt_bias[i >> 1u] >> 16u);
+  return uintBitsToFloat(u << 16u);
+}
+
+float wg_sum(float v, uint tid) {
+  sm[tid] = v;
+  barrier();
+  for (uint s = 64u; s > 0u; s >>= 1u) {
+    if (tid < s) sm[tid] += sm[tid + s];
+    barrier();
+  }
+  float res = sm[0];
+  barrier();
+  return res;
+}
+
+void main() {
+  uint wg = gl_WorkGroupID.x;
+  uint h = wg / p.Vd;
+  uint vd = wg % p.Vd;
+  if (h >= p.H) return;
+  uint tid = gl_LocalInvocationID.x;
+  if (tid >= p.Kd) return;
+
+  uint s_base = (h * p.Vd + vd) * p.Kd;
+  float st = ssm[s_base + tid];
+  float neg_exp_a = -exp(a_log[h]);
+  float db = load_dtb(h);
+  float dlb = uintBitsToFloat(p.dlb_bits);
+  float q_scale = inversesqrt(float(p.Kd));
+
+  for (uint t = 0u; t < p.n_tok; t++) {
+    // 1. Decay gate g (lower bound applied in log space, matching Metal m5_gdp_ssm)
+    float a_in = decay[t * p.H + h] + db;
+    float sp = (a_in > 20.0) ? a_in : log(1.0 + exp(a_in));
+    float g_log = neg_exp_a * sp;
+    if (p.has_dlb != 0u && g_log < dlb) g_log = dlb;
+    float g = exp(g_log);
+    st *= g;
+
+    // 2. Nh Householder rank-1 updates (each with L2-normalized k)
+    for (uint hh = 0u; hh < p.Nh; hh++) {
+      uint kh_idx = (t * p.H + h) * p.Nh + hh;
+      float kv = kc[kh_idx * p.Kd + tid];
+      float kn2 = wg_sum(kv * kv, tid);
+      float kn = kv * inversesqrt(kn2 + 1e-12);
+      float b = 1.0 / (1.0 + exp(-beta[kh_idx]));
+      float sk = wg_sum(st * kn, tid);
+      float vv = vc[kh_idx * p.Vd + vd];
+      st += b * (vv - sk) * kn;
+    }
+
+    // 3. Readout with L2-normalized q * rsqrt(Kd)
+    float qv = qc[(t * p.H + h) * p.Kd + tid];
+    float qn2 = wg_sum(qv * qv, tid);
+    float qn = qv * inversesqrt(qn2 + 1e-12) * q_scale;
+    float y = wg_sum(st * qn, tid);
+    if (tid == 0u) {
+      out_buf[(t * p.H + h) * p.Vd + vd] = y;
+    }
+    if (p.save_snap != 0u) {
+      vsnap[(t * p.H * p.Vd + h * p.Vd + vd) * p.Kd + tid] = st;
+    }
+  }
+  ssm[s_base + tid] = st;
+}

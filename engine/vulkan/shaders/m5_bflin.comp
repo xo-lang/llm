@@ -1,0 +1,39 @@
+#version 450
+
+// Mistral 5 BF16 linear projection: Y[tok, row] = dot(W_bf16[row, 0..K-1], X[tok, 0..K-1]).
+// Dispatch: gx = N, gy = n_tok, gz = 1. Local: 64 threads (100% subgroup-agnostic).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 2) writeonly buffer BufY { float Y[]; };
+
+layout(push_constant) uniform Params {
+  uint K;
+  uint N;
+} p;
+
+shared float sm[64];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint tok = gl_WorkGroupID.y;
+  if (row >= p.N) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint w_base = row * p.K;
+  uint x_base = tok * p.K;
+
+  float acc = 0.0;
+  for (uint k = tid; k < p.K; k += 64u) {
+    uint wi = w_base + k;
+    uint u = (wi & 1u) == 0u ? (W[wi >> 1u] & 0xFFFFu) : (W[wi >> 1u] >> 16u);
+    acc += uintBitsToFloat(u << 16u) * X[x_base + k];
+  }
+  sm[tid] = acc;
+  barrier();
+  for (uint s = 32u; s > 0u; s >>= 1u) {
+    if (tid < s) sm[tid] += sm[tid + s];
+    barrier();
+  }
+  if (tid == 0u) Y[tok * p.N + row] = sm[0];
+}

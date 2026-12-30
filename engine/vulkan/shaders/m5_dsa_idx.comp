@@ -1,0 +1,185 @@
+#version 450
+
+// Mistral 5 DSA Sparse Indexer:
+//   mode=0 (idx_k_write): LayerNorm(BF16 w/b) on idx_k[tok, hd] -> write F16 pairs into ik16[p0+tok, hd/2]. gx = n_tok, local = 64.
+//   mode=1 (ln_bf16):     LayerNorm(BF16 w/b) on x[tok, D] -> out[tok, D]. gx = n_tok, local = 128.
+//   mode=2 (idx_score):   Compute sparse indexer scores[q, j] = sum_h w[q,h] * relu(dot(iq[q,h], ik16[j])). gx = lim_max, gy = n_tok, local = 64.
+//   mode=3 (idx_topk):    Deterministic top-K selection (2-pass radix/threshold) -> sel[q, 0..topk-1]. gx = n_tok, local = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { float buf_a[]; }; // idx_k / x / idx_q / scores
+layout(set = 0, binding = 1) readonly buffer BufB { uint buf_b[]; };  // w_bf16 / idx_w (floatbits)
+layout(set = 0, binding = 2) readonly buffer BufC { uint buf_c[]; };  // b_bf16 / ik16
+layout(set = 0, binding = 3) buffer BufOut { uint buf_out[]; };       // ik16 / qn (floatbits) / scores (floatbits) / sel
+
+layout(push_constant) uniform Params {
+  uint d0;       // hd / D / idx_nh / p0
+  uint d1;       // p0 / eps_bits / idx_hd / topk
+  uint d2;       // eps_bits / 0 / p0 / lim_max
+  uint d3;       // 0 / 0 / lim_max / 0
+  uint mode;
+} p;
+
+shared float sm1[128];
+shared float sm2[128];
+shared uint hist[256];
+shared uint out_cnt;
+
+float load_bf16_b(uint i) {
+  uint u = (i & 1u) == 0u ? (buf_b[i >> 1u] & 0xFFFFu) : (buf_b[i >> 1u] >> 16u);
+  return uintBitsToFloat(u << 16u);
+}
+
+float load_bf16_c(uint i) {
+  uint u = (i & 1u) == 0u ? (buf_c[i >> 1u] & 0xFFFFu) : (buf_c[i >> 1u] >> 16u);
+  return uintBitsToFloat(u << 16u);
+}
+
+uint float_to_ord16(float x) {
+  uint b = floatBitsToUint(x);
+  uint o = ((b & 0x80000000u) != 0u) ? ((~b) >> 16u) : ((b ^ 0x80000000u) >> 16u);
+  return (o == 0u) ? 1u : o;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+
+  if (p.mode == 0u || p.mode == 1u) {
+    uint tok = gl_WorkGroupID.x;
+    uint D = p.d0;
+    float eps = uintBitsToFloat(p.mode == 0u ? p.d2 : p.d1);
+    uint base = tok * D;
+    float s1 = 0.0, s2 = 0.0;
+    for (uint i = tid; i < D; i += 128u) {
+      float v = buf_a[base + i];
+      s1 += v;
+      s2 += v * v;
+    }
+    sm1[tid] = s1; sm2[tid] = s2;
+    barrier();
+    for (uint st = 64u; st > 0u; st >>= 1u) {
+      if (tid < st) { sm1[tid] += sm1[tid + st]; sm2[tid] += sm2[tid + st]; }
+      barrier();
+    }
+    float mean = sm1[0] / float(D);
+    float var = max(sm2[0] / float(D) - mean * mean, 0.0);
+    float inv = inversesqrt(var + eps);
+    if (p.mode == 1u) {
+      for (uint i = tid; i < D; i += 128u) {
+        float y = (buf_a[base + i] - mean) * inv * load_bf16_b(i) + load_bf16_c(i);
+        buf_out[base + i] = floatBitsToUint(y);
+      }
+    } else {
+      uint pos = p.d1 + tok;
+      uint half_d = D >> 1u;
+      for (uint i = tid; i < half_d; i += 128u) {
+        uint c0 = i * 2u, c1 = c0 + 1u;
+        float y0 = (buf_a[base + c0] - mean) * inv * load_bf16_b(c0) + load_bf16_c(c0);
+        float y1 = (buf_a[base + c1] - mean) * inv * load_bf16_b(c1) + load_bf16_c(c1);
+        buf_out[pos * half_d + i] = packHalf2x16(vec2(y0, y1));
+      }
+    }
+    return;
+  }
+
+  if (p.mode == 2u) {
+    uint j = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint nh = p.d0, hd = p.d1, p0 = p.d2, lim_max = p.d3;
+    if (j >= lim_max) return;
+    uint lim = p0 + tok + 1u;
+    if (j >= lim) {
+      if (tid == 0u) buf_out[tok * lim_max + j] = floatBitsToUint(-1e30);
+      return;
+    }
+    uint half_hd = hd >> 1u;
+    float total = 0.0;
+    for (uint h = 0u; h < nh; h++) {
+      float acc = 0.0;
+      uint qb = (tok * nh + h) * hd;
+      for (uint i = tid; i < half_hd; i += 128u) {
+        vec2 kv = unpackHalf2x16(buf_c[j * half_hd + i]);
+        acc += buf_a[qb + i * 2u] * kv.x + buf_a[qb + i * 2u + 1u] * kv.y;
+      }
+      sm1[tid] = acc;
+      barrier();
+      for (uint st = 64u; st > 0u; st >>= 1u) {
+        if (tid < st) sm1[tid] += sm1[tid + st];
+        barrier();
+      }
+      if (tid == 0u) {
+        float w = uintBitsToFloat(buf_b[tok * nh + h]);
+        total += w * max(sm1[0], 0.0);
+      }
+      barrier();
+    }
+    if (tid == 0u) buf_out[tok * lim_max + j] = floatBitsToUint(total);
+    return;
+  }
+
+  // mode == 3: 2-pass 8-bit radix histogram top-K selection (deterministic!)
+  uint tok = gl_WorkGroupID.x;
+  uint p0 = p.d0, topk = p.d1, lim_max = p.d2;
+  uint lim = p0 + tok + 1u;
+  if (lim <= topk) {
+    for (uint i = tid; i < lim; i += 128u) buf_out[tok * topk + i] = i;
+    return;
+  }
+  uint sbase = tok * lim_max;
+  for (uint i = tid; i < 256u; i += 128u) hist[i] = 0u;
+  barrier();
+  for (uint j = tid; j < lim; j += 128u) {
+    uint o = float_to_ord16(buf_a[sbase + j]);
+    atomicAdd(hist[o >> 8u], 1u);
+  }
+  barrier();
+  if (tid == 0u) {
+    uint acc = 0u;
+    uint hi_b = 0u;
+    for (int b = 255; b >= 0; b--) {
+      if (acc + hist[b] >= topk) { hi_b = uint(b); break; }
+      acc += hist[b];
+    }
+    sm1[0] = uintBitsToFloat(hi_b);
+    sm1[1] = uintBitsToFloat(topk - acc);
+  }
+  barrier();
+  uint hi_b = floatBitsToUint(sm1[0]);
+  uint rem = floatBitsToUint(sm1[1]);
+
+  for (uint i = tid; i < 256u; i += 128u) hist[i] = 0u;
+  barrier();
+  for (uint j = tid; j < lim; j += 128u) {
+    uint o = float_to_ord16(buf_a[sbase + j]);
+    if ((o >> 8u) == hi_b) atomicAdd(hist[o & 255u], 1u);
+  }
+  barrier();
+  if (tid == 0u) {
+    uint acc = 0u;
+    uint lo_b = 0u;
+    for (int b = 255; b >= 0; b--) {
+      if (acc + hist[b] >= rem) { lo_b = uint(b); break; }
+      acc += hist[b];
+    }
+    sm1[2] = uintBitsToFloat((hi_b << 8u) | lo_b);
+    out_cnt = 0u;
+  }
+  barrier();
+  uint thr = floatBitsToUint(sm1[2]);
+
+  for (uint j = tid; j < lim; j += 128u) {
+    uint o = float_to_ord16(buf_a[sbase + j]);
+    if (o > thr) {
+      uint idx = atomicAdd(out_cnt, 1u);
+      if (idx < topk) buf_out[tok * topk + idx] = j;
+    }
+  }
+  barrier();
+  for (uint j = tid; j < lim; j += 128u) {
+    uint o = float_to_ord16(buf_a[sbase + j]);
+    if (o == thr) {
+      uint idx = atomicAdd(out_cnt, 1u);
+      if (idx < topk) buf_out[tok * topk + idx] = j;
+    }
+  }
+}

@@ -22,8 +22,10 @@
 #endif
 #else
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <time.h>
+#include <unistd.h>
 #define XV_VKCALL
 #endif
 
@@ -89,6 +91,9 @@ typedef uint64_t VkSemaphore;
 #define VK_STRUCTURE_TYPE_MEMORY_BARRIER 46
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 1000059000
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 1000059001
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 1000059006
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT 1000237000
+#define VK_MEMORY_HEAP_DEVICE_LOCAL_BIT 0x00000001u
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES 1000082000
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES 1000083000
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES 1000094000
@@ -117,6 +122,9 @@ typedef uint64_t VkSemaphore;
 #define VK_BUFFER_USAGE_TRANSFER_SRC_BIT 0x00000001u
 #define VK_BUFFER_USAGE_TRANSFER_DST_BIT 0x00000002u
 #define VK_BUFFER_USAGE_STORAGE_BUFFER_BIT 0x00000020u
+#define VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT 0x00000100u
+#define VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT 0x00000002u
+#define VK_ACCESS_INDIRECT_COMMAND_READ_BIT 0x00000001u
 
 #define VK_SHARING_MODE_EXCLUSIVE 0
 #define VK_DESCRIPTOR_TYPE_STORAGE_BUFFER 7
@@ -641,6 +649,7 @@ typedef void (XV_VKCALL *PFN_vkCmdBindPipeline)(VkCommandBuffer, uint32_t, VkPip
 typedef void (XV_VKCALL *PFN_vkCmdBindDescriptorSets)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *);
 typedef void (XV_VKCALL *PFN_vkCmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void *);
 typedef void (XV_VKCALL *PFN_vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+typedef void (XV_VKCALL *PFN_vkCmdDispatchIndirect)(VkCommandBuffer, VkBuffer, VkDeviceSize);
 typedef void (XV_VKCALL *PFN_vkCmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const VkMemoryBarrier *, uint32_t, const void *, uint32_t, const void *);
 typedef void (XV_VKCALL *PFN_vkCmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *);
 typedef void (XV_VKCALL *PFN_vkCmdFillBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t);
@@ -752,6 +761,7 @@ static struct {
   PFN_vkCmdBindDescriptorSets vkCmdBindDescriptorSets;
   PFN_vkCmdPushConstants vkCmdPushConstants;
   PFN_vkCmdDispatch vkCmdDispatch;
+  PFN_vkCmdDispatchIndirect vkCmdDispatchIndirect;
   PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier;
   PFN_vkCmdCopyBuffer vkCmdCopyBuffer;
   PFN_vkCmdFillBuffer vkCmdFillBuffer;
@@ -768,6 +778,11 @@ static struct {
   uint32_t queue_family;
   VkQueue queue;
   VkPhysicalDeviceMemoryProperties mem_props;
+  int is_discrete;
+  int64_t vram_total_bytes;
+  int64_t vram_avail_bytes;
+  int64_t auto_vram_budget;
+  int vram_budget_explicit;
 
   // Device capabilities
   int64_t max_buffer;
@@ -825,6 +840,9 @@ static struct {
   int64_t live_buffers;
   int64_t cur_gpu_bytes;
   int64_t peak_gpu_bytes;
+  int64_t vram_budget;
+  int64_t cur_vram_bytes;
+  int64_t cur_host_bytes;
 
   // DEVICE_LOCAL memory slab sub-allocator (huge-page friendly, cuts WDDM residency overhead)
   XvSlab slabs[XV_MAX_SLABS];
@@ -1014,6 +1032,16 @@ static int xv_init(void) {
   }
   G.lib = (void *)mod;
   G.vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(mod, "vkGetInstanceProcAddr");
+#elif defined(__APPLE__)
+  void *mod = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
+  if (!mod) mod = dlopen("/opt/homebrew/lib/libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
+  if (!mod) mod = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
+  if (!mod) {
+    set_err("dlopen(libvulkan.1.dylib / libMoltenVK.dylib) failed");
+    return 0;
+  }
+  G.lib = mod;
+  G.vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(mod, "vkGetInstanceProcAddr");
 #else
   void *mod = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
   if (!mod) mod = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
@@ -1179,6 +1207,16 @@ static int xv_init(void) {
   }
 
   G.vkGetPhysicalDeviceMemoryProperties(G.phys, &G.mem_props);
+  G.is_discrete = (best_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 1 : 0;
+
+  // Compute total DEVICE_LOCAL heap size.
+  int64_t dev_local_total = 0;
+  for (uint32_t h = 0; h < G.mem_props.memoryHeapCount && h < 16; h++) {
+    if (G.mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+      dev_local_total += (int64_t)G.mem_props.memoryHeaps[h].size;
+    }
+  }
+  G.vram_total_bytes = dev_local_total;
 
   // Enumerate device extensions.
   uint32_t ext_count = 0;
@@ -1192,7 +1230,7 @@ static int xv_init(void) {
       ext_count = 0;
     }
   }
-  int ext_16bit = 0, ext_8bit = 0, ext_f16i8 = 0, ext_vmm = 0, ext_coop = 0, ext_intdot = 0, ext_sgsc = 0;
+  int ext_16bit = 0, ext_8bit = 0, ext_f16i8 = 0, ext_vmm = 0, ext_coop = 0, ext_intdot = 0, ext_sgsc = 0, ext_mem_budget = 0;
   for (uint32_t i = 0; i < ext_count; i++) {
     if (strcmp(exts[i].extensionName, "VK_KHR_16bit_storage") == 0) ext_16bit = 1;
     else if (strcmp(exts[i].extensionName, "VK_KHR_8bit_storage") == 0) ext_8bit = 1;
@@ -1201,8 +1239,60 @@ static int xv_init(void) {
     else if (strcmp(exts[i].extensionName, "VK_KHR_cooperative_matrix") == 0) ext_coop = 1;
     else if (strcmp(exts[i].extensionName, "VK_KHR_shader_integer_dot_product") == 0) ext_intdot = 1;
     else if (strcmp(exts[i].extensionName, "VK_EXT_subgroup_size_control") == 0) ext_sgsc = 1;
+    else if (strcmp(exts[i].extensionName, "VK_EXT_memory_budget") == 0) ext_mem_budget = 1;
   }
   free(exts);
+
+  // Query VK_EXT_memory_budget when available so Windows WDDM DWM headroom is respected.
+  G.vram_avail_bytes = 0;
+  if (ext_mem_budget) {
+    typedef struct {
+      uint32_t sType;
+      void *pNext;
+      VkDeviceSize heapBudget[16];
+      VkDeviceSize heapUsage[16];
+    } XvMemBudgetProps;
+    typedef struct {
+      uint32_t sType;
+      void *pNext;
+      VkPhysicalDeviceMemoryProperties memoryProperties;
+    } XvMemProps2;
+    typedef void (XV_VKCALL *PFN_vkGetPhysicalDeviceMemoryProperties2)(VkPhysicalDevice, XvMemProps2 *);
+    PFN_vkGetPhysicalDeviceMemoryProperties2 pfn_mp2 =
+        (PFN_vkGetPhysicalDeviceMemoryProperties2)
+            G.vkGetInstanceProcAddr(G.instance, "vkGetPhysicalDeviceMemoryProperties2");
+    if (pfn_mp2) {
+      XvMemBudgetProps mb;
+      memset(&mb, 0, sizeof(mb));
+      mb.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+      XvMemProps2 mp2;
+      memset(&mp2, 0, sizeof(mp2));
+      mp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+      mp2.pNext = &mb;
+      pfn_mp2(G.phys, &mp2);
+      int64_t avail = 0;
+      for (uint32_t h = 0; h < mp2.memoryProperties.memoryHeapCount && h < 16; h++) {
+        if (mp2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+          int64_t bud = (int64_t)mb.heapBudget[h];
+          int64_t use = (int64_t)mb.heapUsage[h];
+          if (bud > use) avail += (bud - use);
+        }
+      }
+      G.vram_avail_bytes = avail;
+    }
+  }
+  int64_t pct82 = (G.vram_total_bytes * 82LL) / 100LL;
+  if (G.vram_avail_bytes > 0) {
+    int64_t safe = G.vram_avail_bytes - (1536LL << 20); // leave ~1.5 GiB extra headroom for DWM + KV/activations
+    if (safe < (512LL << 20)) safe = G.vram_avail_bytes / 2;
+    if (pct82 > 0 && safe > pct82) safe = pct82;
+    G.auto_vram_budget = safe;
+  } else {
+    G.auto_vram_budget = pct82;
+  }
+  if (!G.vram_budget_explicit && G.is_discrete && G.auto_vram_budget > 0) {
+    G.vram_budget = G.auto_vram_budget;
+  }
 
   // Query 16-bit/8-bit/float16/int8/memory-model/cooperative-matrix/int-dot/subgroup-size features.
   VkPhysicalDevice16BitStorageFeatures f16s;
@@ -1494,6 +1584,7 @@ static int xv_init(void) {
   LOAD_DPFN(vkCmdBindDescriptorSets);
   LOAD_DPFN(vkCmdPushConstants);
   LOAD_DPFN(vkCmdDispatch);
+  LOAD_DPFN(vkCmdDispatchIndirect);
   LOAD_DPFN(vkCmdPipelineBarrier);
   LOAD_DPFN(vkCmdCopyBuffer);
   LOAD_DPFN(vkCmdFillBuffer);
@@ -1957,7 +2048,7 @@ static int create_vk_buffer_slab(int64_t byte_size, VkFlags usage,
   return 1;
 }
 
-static int64_t alloc_gpu_buf(int64_t n, int zero_it, int dedicated) {
+static int64_t alloc_gpu_buf(int64_t n, int zero_it, int dedicated, int force_host) {
   if (!xv_init()) return 0;
   if (n < 0) {
     set_err("negative buffer size %lld", (long long)n);
@@ -1971,28 +2062,35 @@ static int64_t alloc_gpu_buf(int64_t n, int zero_it, int dedicated) {
 
   VkFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                  VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                  VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                  VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 
   VkBuffer buf = VK_NULL_HANDLE;
   VkDeviceMemory mem = VK_NULL_HANDLE;
   void *mapped = NULL;
   int slab_idx = -1;
 
-  // Prefer slab-suballocated DEVICE_LOCAL for long-lived model buffers, or dedicated
-  // DEVICE_LOCAL for transient / hot-swappable LoRA buffers so xv_free immediately
-  // reclaims VRAM without fragmenting slabs.
+  // Prefer DEVICE_LOCAL up to vram_budget (if configured), then gracefully spill to
+  // pinned HOST_VISIBLE | HOST_COHERENT system RAM (for 16 GB VRAM + 32 GB RAM PCs!).
   int got_dev_local = 0;
-  if (dedicated) {
-    got_dev_local = create_vk_buffer(alloc_len, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &buf, &mem);
-  } else {
-    got_dev_local = create_vk_buffer_slab(alloc_len, usage, &buf, &mem, &slab_idx);
+  int allow_vram = !force_host && (G.vram_budget <= 0 || (G.cur_vram_bytes + alloc_len <= G.vram_budget));
+  if (allow_vram) {
+    if (dedicated) {
+      got_dev_local = create_vk_buffer(alloc_len, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &buf, &mem);
+    } else {
+      got_dev_local = create_vk_buffer_slab(alloc_len, usage, &buf, &mem, &slab_idx);
+    }
   }
   if (!got_dev_local) {
-    // Fallback to HOST_VISIBLE | HOST_COHERENT.
+    // Fallback to pinned HOST_VISIBLE | HOST_COHERENT (prefer HOST_CACHED when coherent).
     if (!create_vk_buffer(alloc_len, usage,
-                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                           0, &buf, &mem)) {
-      return 0;
+      if (!create_vk_buffer(alloc_len, usage,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                            0, &buf, &mem)) {
+        return 0;
+      }
     }
     G.vkMapMemory(G.dev, mem, 0, (VkDeviceSize)alloc_len, 0, &mapped);
   }
@@ -2023,6 +2121,8 @@ static int64_t alloc_gpu_buf(int64_t n, int zero_it, int dedicated) {
 
   G.live_buffers++;
   G.cur_gpu_bytes += alloc_len;
+  if (mapped) G.cur_host_bytes += alloc_len;
+  else G.cur_vram_bytes += alloc_len;
   if (G.cur_gpu_bytes > G.peak_gpu_bytes) G.peak_gpu_bytes = G.cur_gpu_bytes;
 
   if (zero_it) {
@@ -2044,16 +2144,43 @@ static int64_t alloc_gpu_buf(int64_t n, int zero_it, int dedicated) {
   return h;
 }
 
+void xv_set_vram_budget(int64_t bytes) {
+  G.vram_budget_explicit = 1;
+  G.vram_budget = bytes > 0 ? bytes : 0;
+}
+
+int64_t xv_vram_budget(void) {
+  if (!xv_init()) return 0;
+  return G.vram_budget;
+}
+
+int64_t xv_vram_total(void) {
+  if (!xv_init()) return 0;
+  return G.vram_total_bytes;
+}
+
+int64_t xv_auto_vram_budget(void) {
+  if (!xv_init()) return 0;
+  return G.auto_vram_budget;
+}
+
+int64_t xv_vram_used(void) { return G.cur_vram_bytes; }
+int64_t xv_host_used(void) { return G.cur_host_bytes; }
+
 int64_t xv_alloc(int64_t n) {
-  return alloc_gpu_buf(n, 1, 0);
+  return alloc_gpu_buf(n, 1, 0, 0);
 }
 
 int64_t xv_alloc_dedicated(int64_t n) {
-  return alloc_gpu_buf(n, 1, 1);
+  return alloc_gpu_buf(n, 1, 1, 0);
+}
+
+int64_t xv_alloc_host(int64_t n) {
+  return alloc_gpu_buf(n, 1, 1, 1);
 }
 
 int64_t xv_buffer(const unsigned char *data, int64_t n) {
-  int64_t h = alloc_gpu_buf(n, 0, 0);
+  int64_t h = alloc_gpu_buf(n, 0, 0, 0);
   if (h == 0) return 0;
   if (data && n > 0) {
     xv_write_at(h, 0, data, n);
@@ -2066,7 +2193,7 @@ int64_t xv_buffer(const unsigned char *data, int64_t n) {
 }
 
 int64_t xv_buffer_dedicated(const unsigned char *data, int64_t n) {
-  int64_t h = alloc_gpu_buf(n, 0, 1);
+  int64_t h = alloc_gpu_buf(n, 0, 1, 0);
   if (h == 0) return 0;
   if (data && n > 0) {
     xv_write_at(h, 0, data, n);
@@ -2182,7 +2309,7 @@ xv_bytes xv_file_read(const char *path, int64_t file_offset, int64_t n) {
   return r;
 }
 
-int64_t xv_buffer_from_file(const char *path, int64_t file_offset, int64_t n) {
+static int64_t xv_buffer_from_file_impl(const char *path, int64_t file_offset, int64_t n, int force_host) {
   if (!xv_init()) return 0;
   if (n <= 0 || file_offset < 0) {
     set_err("xv_buffer_from_file: invalid range offset=%lld n=%lld",
@@ -2191,7 +2318,7 @@ int64_t xv_buffer_from_file(const char *path, int64_t file_offset, int64_t n) {
   }
   if (!ensure_cached_file(path)) return 0;
 
-  int64_t h = alloc_gpu_buf(n, 0, 0);
+  int64_t h = alloc_gpu_buf(n, 0, force_host ? 1 : 0, force_host);
   if (h == 0) return 0;
   XvSlot *s = get_slot(h);
   if (!s) return 0;
@@ -2238,6 +2365,192 @@ int64_t xv_buffer_from_file(const char *path, int64_t file_offset, int64_t n) {
   return h;
 }
 
+int64_t xv_buffer_from_file(const char *path, int64_t file_offset, int64_t n) {
+  return xv_buffer_from_file_impl(path, file_offset, n, 0);
+}
+
+int64_t xv_buffer_from_file_host(const char *path, int64_t file_offset, int64_t n) {
+  return xv_buffer_from_file_impl(path, file_offset, n, 1);
+}
+
+// ===== Portable 64-bit random-offset batch file reader + 262K-slot Engram RAM cache =====
+#define XV_EG_CACHE_BITS 18
+#define XV_EG_CACHE_SLOTS (1u << XV_EG_CACHE_BITS)
+#define XV_EG_CACHE_MASK (XV_EG_CACHE_SLOTS - 1u)
+#define XV_EG_ROW_MAX 264u
+typedef struct {
+  uint64_t tag;
+  unsigned char data[XV_EG_ROW_MAX];
+} XvEgCacheSlot;
+static XvEgCacheSlot *xv_eg_cache = NULL;
+
+#define XV_FR_MAX_FILES 8
+static char xv_fr_paths[XV_FR_MAX_FILES][1024];
+#if defined(_WIN32)
+static HANDLE xv_fr_handles[XV_FR_MAX_FILES];
+#else
+static int xv_fr_fds[XV_FR_MAX_FILES];
+#endif
+static int xv_fr_nfiles = 0;
+
+typedef struct {
+  int64_t dst_buf;
+  int64_t dst_off;
+  int file_idx;
+  int64_t file_off;
+  int64_t n;
+} XvFrJob;
+static XvFrJob *xv_fr_jobs = NULL;
+static int64_t xv_fr_njobs = 0;
+static int64_t xv_fr_cap = 0;
+
+static inline uint32_t xv_eg_slot(uint64_t tag) {
+  uint64_t h = tag * 0x9e3779b97f4a7c15ULL;
+  return (uint32_t)((h >> (64 - XV_EG_CACHE_BITS)) & XV_EG_CACHE_MASK);
+}
+
+static int xv_fr_open(const char *path) {
+  for (int i = 0; i < xv_fr_nfiles; i++) {
+    if (strcmp(xv_fr_paths[i], path) == 0) return i;
+  }
+  if (xv_fr_nfiles >= XV_FR_MAX_FILES) {
+    xv_fread_close_all();
+  }
+  int idx = xv_fr_nfiles;
+#if defined(_WIN32)
+  HANDLE fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, NULL);
+  if (fh == INVALID_HANDLE_VALUE) {
+    set_err("xv_fread: CreateFileA(%s) failed: %lu", path, (unsigned long)GetLastError());
+    return -1;
+  }
+  xv_fr_handles[idx] = fh;
+#else
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    set_err("xv_fread: open(%s) failed", path);
+    return -1;
+  }
+  xv_fr_fds[idx] = fd;
+#endif
+  snprintf(xv_fr_paths[idx], sizeof(xv_fr_paths[idx]), "%s", path);
+  xv_fr_nfiles++;
+  return idx;
+}
+
+static int xv_fr_pread_exact(int file_idx, unsigned char *dst, int64_t off, int64_t n) {
+#if defined(_WIN32)
+  HANDLE fh = xv_fr_handles[file_idx];
+  int64_t done = 0;
+  while (done < n) {
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    uint64_t pos = (uint64_t)(off + done);
+    ov.Offset = (DWORD)(pos & 0xFFFFFFFFULL);
+    ov.OffsetHigh = (DWORD)(pos >> 32);
+    DWORD want = (n - done) > 0x40000000LL ? 0x40000000u : (DWORD)(n - done);
+    DWORD got = 0;
+    if (!ReadFile(fh, dst + done, want, &got, &ov) || got == 0) return -1;
+    done += (int64_t)got;
+  }
+  return 0;
+#else
+  int fd = xv_fr_fds[file_idx];
+  int64_t done = 0;
+  while (done < n) {
+    ssize_t got = pread(fd, dst + done, (size_t)(n - done), (off_t)(off + done));
+    if (got <= 0) return -1;
+    done += (int64_t)got;
+  }
+  return 0;
+#endif
+}
+
+void xv_fread_add(int64_t dst_buf, int64_t dst_off, const char *path, int64_t file_off, int64_t n) {
+  if (!xv_init() || !path || n <= 0 || file_off < 0) return;
+  int fidx = xv_fr_open(path);
+  if (fidx < 0) return;
+  int is_eg = (n == 72 || n == 136 || n == 264);
+  if (is_eg) {
+    if (!xv_eg_cache) {
+      xv_eg_cache = (XvEgCacheSlot *)calloc(XV_EG_CACHE_SLOTS, sizeof(XvEgCacheSlot));
+    }
+    if (xv_eg_cache) {
+      uint64_t tag = (((uint64_t)(uint32_t)fidx + 1ULL) << 44) | ((uint64_t)file_off & ((1ULL << 44) - 1ULL));
+      uint32_t sl = xv_eg_slot(tag);
+      if (xv_eg_cache[sl].tag == tag) {
+        xv_write_at(dst_buf, dst_off, xv_eg_cache[sl].data, n);
+        return;
+      }
+    }
+  }
+  if (xv_fr_njobs >= xv_fr_cap) {
+    int64_t ncap = xv_fr_cap ? xv_fr_cap * 2 : 1024;
+    XvFrJob *nj = (XvFrJob *)realloc(xv_fr_jobs, (size_t)ncap * sizeof(XvFrJob));
+    if (!nj) return;
+    xv_fr_jobs = nj;
+    xv_fr_cap = ncap;
+  }
+  xv_fr_jobs[xv_fr_njobs].dst_buf = dst_buf;
+  xv_fr_jobs[xv_fr_njobs].dst_off = dst_off;
+  xv_fr_jobs[xv_fr_njobs].file_idx = fidx;
+  xv_fr_jobs[xv_fr_njobs].file_off = file_off;
+  xv_fr_jobs[xv_fr_njobs].n = n;
+  xv_fr_njobs++;
+}
+
+int64_t xv_fread_run(void) {
+  int64_t nj = xv_fr_njobs;
+  xv_fr_njobs = 0;
+  if (nj <= 0) return 0;
+  for (int64_t i = 0; i < nj; i++) {
+    XvFrJob *j = &xv_fr_jobs[i];
+    int64_t base_off = 0;
+    XvSlot *s = resolve_buf(j->dst_buf, &base_off);
+    if (!s) return -1;
+    unsigned char tmp[XV_EG_ROW_MAX];
+    unsigned char *dst_ptr = NULL;
+    if (s->mapped) {
+      dst_ptr = (unsigned char *)s->mapped + base_off + j->dst_off;
+      if (xv_fr_pread_exact(j->file_idx, dst_ptr, j->file_off, j->n) != 0) return -1;
+    } else if (j->n <= (int64_t)XV_EG_ROW_MAX) {
+      if (xv_fr_pread_exact(j->file_idx, tmp, j->file_off, j->n) != 0) return -1;
+      xv_write_at(j->dst_buf, j->dst_off, tmp, j->n);
+      dst_ptr = tmp;
+    } else {
+      unsigned char *hb = (unsigned char *)malloc((size_t)j->n);
+      if (!hb) return -1;
+      int rc = xv_fr_pread_exact(j->file_idx, hb, j->file_off, j->n);
+      if (rc == 0) xv_write_at(j->dst_buf, j->dst_off, hb, j->n);
+      free(hb);
+      if (rc != 0) return -1;
+    }
+    if (dst_ptr && xv_eg_cache && (j->n == 72 || j->n == 136 || j->n == 264)) {
+      uint64_t tag = (((uint64_t)(uint32_t)j->file_idx + 1ULL) << 44) | ((uint64_t)j->file_off & ((1ULL << 44) - 1ULL));
+      uint32_t sl = xv_eg_slot(tag);
+      xv_eg_cache[sl].tag = tag;
+      memcpy(xv_eg_cache[sl].data, dst_ptr, (size_t)j->n);
+    }
+  }
+  return 0;
+}
+
+void xv_fread_close_all(void) {
+  for (int i = 0; i < xv_fr_nfiles; i++) {
+#if defined(_WIN32)
+    if (xv_fr_handles[i] && xv_fr_handles[i] != INVALID_HANDLE_VALUE) CloseHandle(xv_fr_handles[i]);
+    xv_fr_handles[i] = INVALID_HANDLE_VALUE;
+#else
+    if (xv_fr_fds[i] >= 0) close(xv_fr_fds[i]);
+    xv_fr_fds[i] = -1;
+#endif
+    xv_fr_paths[i][0] = '\0';
+  }
+  xv_fr_nfiles = 0;
+  xv_fr_njobs = 0;
+  if (xv_eg_cache) memset(xv_eg_cache, 0, XV_EG_CACHE_SLOTS * sizeof(XvEgCacheSlot));
+}
+
 void xv_free(int64_t handle) {
   XvSlot *s = get_slot(handle);
   if (!s) return;
@@ -2256,6 +2569,8 @@ void xv_free(int64_t handle) {
     }
     G.live_buffers--;
     G.cur_gpu_bytes -= s->alloc_len;
+    if (s->mapped) G.cur_host_bytes -= s->alloc_len;
+    else G.cur_vram_bytes -= s->alloc_len;
   } else if (s->kind == XV_KIND_PIPELINE) {
     if (s->pipe) G.vkDestroyPipeline(G.dev, s->pipe, NULL);
     if (s->layout) G.vkDestroyPipelineLayout(G.dev, s->layout, NULL);
@@ -2668,6 +2983,98 @@ int64_t xv_dispatch_nb(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
                        int64_t gx, int64_t gy, int64_t gz,
                        const uint32_t *params, int64_t count) {
   return xv_dispatch_impl(pipeline, bufs, buf_count, gx, gy, gz, params, count, 0);
+}
+
+int64_t xv_dispatch_indirect(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
+                             int64_t indirect_buf, int64_t indirect_offset,
+                             const uint32_t *params, int64_t count) {
+  if (!G.in_batch) {
+    set_err("xv_dispatch_indirect called outside xv_begin..xv_commit");
+    return -1;
+  }
+  XvSlot *p = get_slot(pipeline);
+  if (!p || p->kind != XV_KIND_PIPELINE) {
+    set_err("xv_dispatch_indirect: invalid pipeline handle %lld", (long long)pipeline);
+    return -1;
+  }
+  if (buf_count != p->num_bufs) {
+    set_err("xv_dispatch_indirect: buffer count %lld != pipeline num_bufs %lld",
+            (long long)buf_count, (long long)p->num_bufs);
+    return -1;
+  }
+  int64_t ioff = 0;
+  XvSlot *ibs = resolve_buf(indirect_buf, &ioff);
+  if (!ibs) {
+    set_err("xv_dispatch_indirect: invalid indirect buffer %lld", (long long)indirect_buf);
+    return -1;
+  }
+
+  // Barrier: prior compute/transfer writes -> shader read/write AND indirect command read!
+  if (G.batch_dispatches > 0 || G.batch_dirty_transfer) {
+    VkMemoryBarrier mb;
+    memset(&mb, 0, sizeof(mb));
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    VkFlags src_stage = 0;
+    if (G.batch_dispatches > 0) {
+      src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      mb.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    if (G.batch_dirty_transfer) {
+      src_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+      mb.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    }
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    G.vkCmdPipelineBarrier(G.batch_cmd, src_stage,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                           0, 1, &mb, 0, NULL, 0, NULL);
+    G.batch_dirty_transfer = 0;
+  }
+
+  VkDescriptorSet ds = alloc_desc_set(p->dsl);
+  if (ds == VK_NULL_HANDLE) return -1;
+
+  if (buf_count > 0) {
+    VkDescriptorBufferInfo dbis[XV_MAX_BINDINGS];
+    VkWriteDescriptorSet writes[XV_MAX_BINDINGS];
+    for (int64_t i = 0; i < buf_count; i++) {
+      int64_t off = 0;
+      XvSlot *bs = resolve_buf(bufs[i], &off);
+      if (!bs) {
+        set_err("xv_dispatch_indirect: invalid buffer handle %lld at binding %lld",
+                (long long)bufs[i], (long long)i);
+        return -1;
+      }
+      dbis[i].buffer = bs->buf;
+      dbis[i].offset = (VkDeviceSize)off;
+      dbis[i].range = (VkDeviceSize)(bs->alloc_len - off);
+      memset(&writes[i], 0, sizeof(VkWriteDescriptorSet));
+      writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      writes[i].dstSet = ds;
+      writes[i].dstBinding = (uint32_t)i;
+      writes[i].descriptorCount = 1;
+      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[i].pBufferInfo = &dbis[i];
+    }
+    G.vkUpdateDescriptorSets(G.dev, (uint32_t)buf_count, writes, 0, NULL);
+  }
+
+  G.vkCmdBindPipeline(G.batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+  G.vkCmdBindDescriptorSets(G.batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout,
+                            0, 1, &ds, 0, NULL);
+  if (count > 0 && params && p->push_bytes > 0) {
+    int64_t bytes = count * 4;
+    if (bytes > p->push_bytes) {
+      set_err("xv_dispatch_indirect: push constant bytes %lld > pipeline push_bytes %lld",
+              (long long)bytes, (long long)p->push_bytes);
+      return -1;
+    }
+    G.vkCmdPushConstants(G.batch_cmd, p->layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                         0, (uint32_t)bytes, params);
+  }
+
+  G.vkCmdDispatchIndirect(G.batch_cmd, ibs->buf, (VkDeviceSize)(ioff + indirect_offset));
+  G.batch_dispatches++;
+  return 0;
 }
 
 int64_t xv_commit(void) {

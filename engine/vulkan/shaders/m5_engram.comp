@@ -1,0 +1,104 @@
+#version 450
+
+// Mistral 5 SSD Engram Dequantizer (mode=0: 72B MX2 DSV1MX20, mode=1: 264B FP8 DSV1EN41)
+// + Context-Aware Gated WideResidual Injection (mode=2).
+// mode=0/1: gx = (n_rows * 256 + 63) / 64, local = 64.
+// mode=2:   gx = n_tok, local = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BufA { uint buf_a[]; };     // raw bytes (mode 0/1) or streams floatbits (mode 2)
+layout(set = 0, binding = 1) readonly buffer BufK { float k_in[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { float v_in[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float out_buf[]; };
+
+layout(push_constant) uniform Params {
+  uint p0;   // n_rows (mode 0/1) or S (mode 2)
+  uint p1;   // 0 (mode 0/1) or D (mode 2)
+  uint p2;   // 0 (mode 0/1) or eps_bits (mode 2)
+  uint mode; // 0 = dequant_mx2 (72B), 1 = dequant_fp8 (264B), 2 = gate_fwd
+} p;
+
+const float EG_MX2_LUT[4] = float[4]( -1.510418, -0.452780, 0.452780, 1.510418 );
+
+shared float sm_h[128];
+shared float sm_k[128];
+shared float sm_d[128];
+
+uint load_u8(uint byte_idx) {
+  return (buf_a[byte_idx >> 2u] >> ((byte_idx & 3u) << 3u)) & 255u;
+}
+
+void main() {
+  if (p.mode == 0u || p.mode == 1u) {
+    uint gid = gl_GlobalInvocationID.x;
+    uint n_rows = p.p0;
+    uint row = gid >> 8u;
+    if (row >= n_rows) return;
+    uint col = gid & 255u;
+    uint blk = col >> 5u;
+    if (p.mode == 0u) {
+      uint rb = row * 72u;
+      uint sb = load_u8(rb + 64u + blk);
+      if (sb == 0u) { out_buf[gid] = 0.0; return; }
+      int e = int(sb >> 4u) - 14;
+      float sc = ldexp(1.0 + float(sb & 15u) * 0.0625, e);
+      uint packed = load_u8(rb + (col >> 2u));
+      uint q = (packed >> ((col & 3u) << 1u)) & 3u;
+      out_buf[gid] = EG_MX2_LUT[q] * sc;
+    } else {
+      uint rb = row * 264u;
+      uint eb = load_u8(rb + 256u + blk);
+      if (eb == 255u || eb == 0u) { out_buf[gid] = 0.0; return; }
+      float sc = uintBitsToFloat(eb << 23u);
+      uint fb = load_u8(rb + col);
+      uint ex = (fb >> 3u) & 15u;
+      uint ma = fb & 7u;
+      float v = 0.0;
+      if (!(ex == 15u && ma == 7u)) {
+        float sgn = ((fb & 128u) != 0u) ? -1.0 : 1.0;
+        v = (ex == 0u) ? (sgn * float(ma) * (1.0 / 512.0)) : (sgn * ldexp(1.0 + float(ma) * 0.125, int(ex) - 7));
+      }
+      out_buf[gid] = v * sc;
+    }
+    return;
+  }
+
+  // mode == 2: context-aware gated WideResidual injection
+  uint tok = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint S = p.p0, D = p.p1;
+  float eps = uintBitsToFloat(p.p2);
+  uint st_base = tok * S * D;
+  uint kv_base = tok * D;
+  float inv_s = 1.0 / float(S);
+
+  float sh = 0.0, sk = 0.0, dhk = 0.0;
+  for (uint d = tid; d < D; d += 128u) {
+    float h = 0.0;
+    for (uint s = 0u; s < S; s++) h += uintBitsToFloat(buf_a[st_base + s * D + d]);
+    h *= inv_s;
+    float kv = k_in[kv_base + d];
+    sh += h * h; sk += kv * kv; dhk += h * kv;
+  }
+  sm_h[tid] = sh; sm_k[tid] = sk; sm_d[tid] = dhk;
+  barrier();
+  for (uint st = 64u; st > 0u; st >>= 1u) {
+    if (tid < st) {
+      sm_h[tid] += sm_h[tid + st];
+      sm_k[tid] += sm_k[tid + st];
+      sm_d[tid] += sm_d[tid + st];
+    }
+    barrier();
+  }
+  float h_rms = inversesqrt(sm_h[0] / float(D) + eps);
+  float k_rms = inversesqrt(sm_k[0] / float(D) + eps);
+  float z = (sm_d[0] * h_rms * k_rms) / sqrt(float(D));
+  float alpha = 1.0 / (1.0 + exp(-z));
+  for (uint d = tid; d < D; d += 128u) {
+    float add_v = alpha * v_in[kv_base + d];
+    for (uint s = 0u; s < S; s++) {
+      uint idx = st_base + s * D + d;
+      buf_a[idx] = floatBitsToUint(uintBitsToFloat(buf_a[idx]) + add_v);
+    }
+  }
+}

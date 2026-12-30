@@ -58,6 +58,9 @@ const SPV_ARGMAX: Bytes = embed("shaders/argmax.spv")
 const SPV_LORA_A: Bytes = embed("shaders/lora_a.spv")
 const SPV_LORA_B: Bytes = embed("shaders/lora_b.spv")
 const SPV_BWD_RMSNORM: Bytes = embed("shaders/bwd_rmsnorm.spv")
+const SPV_MLX_Q4_LIN: Bytes = embed("shaders/mlx_q4_lin.spv")
+const SPV_MLX_Q8_LIN: Bytes = embed("shaders/mlx_q8_lin.spv")
+const SPV_MLX_EMB: Bytes = embed("shaders/mlx_emb.spv")
 
 // GGML tensor quantization type IDs
 const GGML_F32 = 0
@@ -68,12 +71,17 @@ const GGML_Q4_K = 12
 const GGML_Q5_K = 13
 const GGML_Q6_K = 14
 const GGML_BF16 = 30
+const MLX_Q4_BF16 = 101
+const MLX_Q4_F16 = 102
+const MLX_Q8_F16 = 103
 
 struct QWeight {
   handle: Int
   kind: Int
   rows: Int
   cols: Int
+  scales: Int = 0
+  biases: Int = 0
 }
 
 struct CoreKernels {
@@ -137,6 +145,9 @@ struct CoreKernels {
   lora_a: Int
   lora_b: Int
   bwd_rmsnorm: Int
+  mlx_q4_lin: Int
+  mlx_q8_lin: Int
+  mlx_emb: Int
 }
 
 /// @kernel_word: uint
@@ -153,7 +164,6 @@ fn div_ceil(a: Int, b: Int) -> Int {
   (a + b - 1) / b
 }
 
-/// @kernel_new
 fn load_pipe(name: Str, spv: Bytes, num_bufs: Int, push_words: Int) -> Int ! Str uses ffi {
   let h = vk.xv_load_pipeline(spv, num_bufs, push_words * 4)
   if h == 0 {
@@ -256,6 +266,9 @@ fn load_core_kernels() -> CoreKernels ! Str uses ffi {
     lora_a: load_pipe_opt(SPV_LORA_A, 3, 3),
     lora_b: load_pipe_opt(SPV_LORA_B, 3, 5),
     bwd_rmsnorm: load_pipe_opt(SPV_BWD_RMSNORM, 4, 4),
+    mlx_q4_lin: load_pipe_opt(SPV_MLX_Q4_LIN, 5, 7),
+    mlx_q8_lin: load_pipe_opt(SPV_MLX_Q8_LIN, 5, 6),
+    mlx_emb: load_pipe_opt(SPV_MLX_EMB, 5, 5),
   }
   let required = [
     ("rmsnorm", ck.rmsnorm),
@@ -285,6 +298,9 @@ fn load_core_kernels() -> CoreKernels ! Str uses ffi {
     ("lora_a", ck.lora_a),
     ("lora_b", ck.lora_b),
     ("bwd_rmsnorm", ck.bwd_rmsnorm),
+    ("mlx_q4_lin", ck.mlx_q4_lin),
+    ("mlx_q8_lin", ck.mlx_q8_lin),
+    ("mlx_emb", ck.mlx_emb),
   ]
   for req in required {
     if req.1 == 0 {
@@ -379,6 +395,9 @@ fn free_core_kernels(ks: CoreKernels) uses ffi {
   vk.xv_free(ks.lora_a)
   vk.xv_free(ks.lora_b)
   vk.xv_free(ks.bwd_rmsnorm)
+  vk.xv_free(ks.mlx_q4_lin)
+  vk.xv_free(ks.mlx_q8_lin)
+  vk.xv_free(ks.mlx_emb)
 }
 
 fn matvec_pipe(ks: CoreKernels, kind: Int) -> Int {
@@ -496,11 +515,18 @@ fn dispatch_act_q8(ks: CoreKernels, a: Int, b: Int, out_buf: Int, dim: Int, n_to
 }
 
 fn dispatch_linear_impl(ks: CoreKernels, w: QWeight, x: Int, qx_src: Int, y: Int, n_toks: Int, x_off: Int, out_off: Int, add_to_y: Bool, barrier: Bool, prequant: Bool) -> Int uses ffi {
+  let flags = if add_to_y { 1 } else { 0 }
+  if w.kind == MLX_Q4_BF16 || w.kind == MLX_Q4_F16 {
+    let is_bf16 = if w.kind == MLX_Q4_BF16 { 1 } else { 0 }
+    return dispatch_opt(ks.mlx_q4_lin, [w.handle, w.scales, w.biases, x, y], w.rows, n_toks, 1, [u32(w.cols), u32(w.rows), u32(is_bf16), u32(0), u32(x_off), u32(out_off), u32(flags)], barrier)
+  }
+  if w.kind == MLX_Q8_F16 {
+    return dispatch_opt(ks.mlx_q8_lin, [w.handle, w.scales, w.biases, x, y], w.rows, n_toks, 1, [u32(w.cols), u32(w.rows), u32(0), u32(x_off), u32(out_off), u32(flags)], barrier)
+  }
   let pipe = matvec_pipe(ks, w.kind)
   if pipe == 0 {
     return -1
   }
-  let flags = if add_to_y { 1 } else { 0 }
   let gp = gemm_pipe(ks, w.kind)
   if gp != 0 {
     if n_toks >= 8 {
@@ -673,6 +699,11 @@ fn dispatch_attention_kv(ks: CoreKernels, q: Int, k: Int, v: Int, out: Int, head
 fn dispatch_embed(ks: CoreKernels, emb: QWeight, ids_buf: Int, x: Int, n_toks: Int, scale: Float) -> Int uses ffi {
   let h = emb.cols
   let gx = div_ceil(n_toks * h, 64)
+  if emb.kind == MLX_Q4_BF16 || emb.kind == MLX_Q4_F16 || emb.kind == MLX_Q8_F16 {
+    let is_q4 = if emb.kind == MLX_Q8_F16 { 0 } else { 1 }
+    let is_bf16 = if emb.kind == MLX_Q4_BF16 { 1 } else { 0 }
+    return dispatch(ks.mlx_emb, [emb.handle, emb.scales, emb.biases, ids_buf, x], gx, 1, 1, [u32(h), u32(n_toks), u32(1), u32(is_q4), u32(is_bf16)])
+  }
   if emb.kind == GGML_Q4_K {
     return dispatch(ks.embed_q4_k, [emb.handle, ids_buf, x], gx, 1, 1, [u32(h), u32(n_toks), f32_bits(scale)])
   }
@@ -723,17 +754,14 @@ fn alloc_f16(n: Int) -> Int ! Str uses ffi {
   Ok(h)
 }
 
-/// @kernel_call: k bufs ps
 fn dispatch(k: Int, bufs: List[Int], gx: Int, gy: Int, gz: Int, ps: List[UInt32]) -> Int uses ffi {
   vk.xv_dispatch(k, view_of(bufs), gx, gy, gz, view_of(ps))
 }
 
-/// @kernel_call: k bufs ps
 fn dispatch_nb(k: Int, bufs: List[Int], gx: Int, gy: Int, gz: Int, ps: List[UInt32]) -> Int uses ffi {
   vk.xv_dispatch_nb(k, view_of(bufs), gx, gy, gz, view_of(ps))
 }
 
-/// @kernel_call: k bufs ps
 fn dispatch_opt(k: Int, bufs: List[Int], gx: Int, gy: Int, gz: Int, ps: List[UInt32], barrier: Bool) -> Int uses ffi {
   if barrier {
     vk.xv_dispatch(k, view_of(bufs), gx, gy, gz, view_of(ps))
@@ -742,7 +770,6 @@ fn dispatch_opt(k: Int, bufs: List[Int], gx: Int, gy: Int, gz: Int, ps: List[UIn
   }
 }
 
-/// @kernel_call: k bufs ps
 fn run_one(k: Int, bufs: List[Int], gx: Int, gy: Int, gz: Int, ps: List[UInt32]) -> Int uses ffi {
   vk.xv_run(k, view_of(bufs), gx, gy, gz, view_of(ps))
 }

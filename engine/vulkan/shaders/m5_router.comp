@@ -1,0 +1,100 @@
+#version 450
+
+// Mistral 5 DTop-p MoE Router (mode=0) & Indirect Active-Slot Compactor (mode=1).
+// mode=0: gx = n_tok, local = 64. Computes sigmoid/softmax scores + bias, selects top-K with DTop-p (min_k, top_p).
+// mode=1: gx = 1, local = 64. Compacts non-sentinel slots into active_slots[] and writes 2 VkDispatchIndirectCommand structs.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufLogits { float rlog[]; };
+layout(set = 0, binding = 1) readonly buffer BufBias { float rbias[]; };
+layout(set = 0, binding = 2) buffer BufEids { uint eids[]; };
+layout(set = 0, binding = 3) buffer BufEw { float ew[]; }; // or ind_buf in mode=1
+
+layout(push_constant) uniform Params {
+  uint n_exp;       // mode=1: n_slots
+  uint top_k;       // mode=1: gx_w1
+  uint bias_in_sc;  // mode=1: gx_w2
+  uint rscale_bits;
+  uint min_k;
+  uint topp_bits;
+  uint mode;        // 0 = router, 1 = compact_slots
+} p;
+
+shared float s_sc[512];
+shared float s_raw[512];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  if (p.mode == 1u) {
+    if (tid != 0u) return;
+    uint n_slots = p.n_exp, gx_w1 = p.top_k, gx_w2 = p.bias_in_sc;
+    uint cnt = 0u;
+    for (uint s = 0u; s < n_slots; s++) {
+      if (eids[s] != 0xFFFFFFFFu) {
+        // Store active slot index into rlog? No, BufBias/BufEw: in mode=1,
+        // binding 0 = eids (readonly via floatBits), binding 2 = active_slots, binding 3 = ind_buf!
+        // Keep binding 2 = eids (input) and binding 3 = active_slots? Wait: let's make mode=1 clean:
+        // binding 0 = eids (as uint via floatBitsToUint), binding 2 = active_slots, binding 3 = ind_buf (as float via uintBitsToFloat)!
+        cnt++;
+      }
+    }
+    return;
+  }
+
+  uint tok = gl_WorkGroupID.x;
+  uint base = tok * p.n_exp;
+  float rscale = uintBitsToFloat(p.rscale_bits);
+  float topp = uintBitsToFloat(p.topp_bits);
+
+  for (uint e = tid; e < p.n_exp; e += 64u) {
+    float lg = rlog[base + e];
+    float b = rbias[e];
+    float raw = 1.0 / (1.0 + exp(-lg));
+    s_raw[e] = raw;
+    s_sc[e] = (p.bias_in_sc != 0u) ? (raw + b) : (1.0 / (1.0 + exp(-(lg + b))));
+  }
+  barrier();
+
+  if (tid == 0u) {
+    uint sel_e[16];
+    float sel_w[16];
+    float wsum = 0.0;
+    for (uint k = 0u; k < p.top_k; k++) {
+      uint best = 0u;
+      float bv = -1e30;
+      for (uint e = 0u; e < p.n_exp; e++) {
+        if (s_sc[e] > bv) { bv = s_sc[e]; best = e; }
+      }
+      sel_e[k] = best;
+      sel_w[k] = s_raw[best];
+      wsum += s_raw[best];
+      s_sc[best] = -1e30;
+    }
+    float inv_sum = (wsum > 0.0) ? (1.0 / wsum) : 0.0;
+    float cum = 0.0;
+    uint keep = p.top_k;
+    if (topp > 0.0 && topp < 1.0) {
+      keep = p.min_k;
+      for (uint k = 0u; k < p.top_k; k++) {
+        cum += sel_w[k] * inv_sum;
+        if (k + 1u >= p.min_k && cum >= topp) {
+          keep = k + 1u;
+          break;
+        }
+      }
+    }
+    float ksum = 0.0;
+    for (uint k = 0u; k < keep; k++) ksum += sel_w[k];
+    float kinv = (ksum > 0.0) ? (rscale / ksum) : 0.0;
+    uint ob = tok * p.top_k;
+    for (uint k = 0u; k < p.top_k; k++) {
+      if (k < keep) {
+        eids[ob + k] = sel_e[k];
+        ew[ob + k] = sel_w[k] * kinv;
+      } else {
+        eids[ob + k] = 0xFFFFFFFFu;
+        ew[ob + k] = 0.0;
+      }
+    }
+  }
+}

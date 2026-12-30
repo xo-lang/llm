@@ -5,9 +5,52 @@
 //   xo-vulkan gen PATH [PROMPT [MAX]]     run greedy generation (safetensors dir or .gguf file)
 //   xo-vulkan serve PATH [ADDR [SESSIONS]] serve OpenAI + Anthropic endpoints via engine/chat
 use c "xovulkan.h" link "libxovulkan.a" as vk
+use std/json
 use github.com/xo-lang/llm/engine/chat
 
 const SYSTEM = "You are a helpful AI assistant named SmolLM, trained by Hugging Face"
+
+struct VkCliOpts {
+  pos: List[Str]
+  vram_gb: Int
+  engram_dir: Str
+  engram_adapter: Str
+  ctx: Int
+  no_mtp: Bool
+}
+
+fn parse_vk_cli_opts(args: List[Str]) -> VkCliOpts {
+  var pos: List[Str] = []
+  var vram_gb = 0
+  var engram_dir = ""
+  var engram_adapter = ""
+  var ctx = 0
+  var no_mtp = false
+  var i = 1
+  while i < args.len() {
+    let a = args[i]
+    if a == "--vram-budget" && i + 1 < args.len() {
+      vram_gb = Int.parse(args[i + 1]) ?? 0
+      i += 2
+    } else if a == "--engram" && i + 1 < args.len() {
+      engram_dir = args[i + 1]
+      i += 2
+    } else if a == "--engram-adapter" && i + 1 < args.len() {
+      engram_adapter = args[i + 1]
+      i += 2
+    } else if a == "--ctx" && i + 1 < args.len() {
+      ctx = Int.parse(args[i + 1]) ?? 0
+      i += 2
+    } else if a == "--no-mtp" {
+      no_mtp = true
+      i += 1
+    } else {
+      pos.push(a)
+      i += 1
+    }
+  }
+  VkCliOpts{pos: pos, vram_gb: vram_gb, engram_dir: engram_dir, engram_adapter: engram_adapter, ctx: ctx, no_mtp: no_mtp}
+}
 
 fn cmd_info(os: Os) {
   let dev = vk.xv_device()
@@ -18,6 +61,9 @@ fn cmd_info(os: Os) {
   os.stdio.println("device:       ${dev}")
   os.stdio.println("subgroup:     ${vk.xv_subgroup_size()}")
   os.stdio.println("max_buffer:   ${vk.xv_max_buffer()} bytes")
+  os.stdio.println("vram_total:   ${vk.xv_vram_total() / 1048576} MiB")
+  os.stdio.println("vram_auto:    ${vk.xv_auto_vram_budget() / 1048576} MiB")
+  os.stdio.println("vram_budget:  ${vk.xv_vram_budget() / 1048576} MiB")
   os.stdio.println("fp16:         ${vk.xv_has_fp16() != 0}")
   os.stdio.println("int8:         ${vk.xv_has_int8() != 0}")
   os.stdio.println("int_dot:      ${vk.xv_has_int_dot() != 0}")
@@ -42,9 +88,31 @@ fn cmd_kcheck(os: Os) {
       return
     }
   }
+  let m5ks = match load_m5_vk_kernels() {
+    Ok(k) => k
+    Err(e) => {
+      os.stdio.println("kcheck FAIL (m5): ${e}")
+      os.proc.exit(1)
+      return
+    }
+  }
   let us = os.clock.since(t0).micros()
   let n_opt = (if ks.core.matvec_f16 != 0 { 1 } else { 0 }) + (if ks.core.matvec_q4_k_f16 != 0 { 4 } else { 0 }) + (if ks.core.fused_ffn_q4_k_f16 != 0 { 1 } else { 0 }) + (if ks.core.quant_q8_1 != 0 { 14 } else { 0 }) + (if ks.gnorm_q8_1 != 0 { 2 } else { 0 }) + (if ks.core.attention_f16 != 0 { 2 } else { 0 }) + (if ks.qkv_prep_f16 != 0 { 1 } else { 0 }) + (if gks.qkv_prep_f16 != 0 { 1 } else { 0 }) + (if ks.core.gemm_q4_k_f16 != 0 { 4 } else { 0 }) + (if ks.core.gemm_q4_k_coop != 0 { 4 } else { 0 })
-  os.stdio.println("kcheck OK: loaded ${35 + n_opt} SPIR-V pipelines on ${vk.xv_device()} in ${us} us (fp16=${ks.core.matvec_f16 != 0}, int_dot=${ks.core.quant_q8_1 != 0}, f16_kv=${ks.core.attention_f16 != 0}, f16_gemm=${ks.core.gemm_q4_k_f16 != 0}, coop_gemm=${ks.core.gemm_q4_k_coop != 0})")
+  os.stdio.println("kcheck OK: loaded ${51 + n_opt} SPIR-V pipelines (incl. 3 MLX + 13 Mistral-5) on ${vk.xv_device()} in ${us} us (fp16=${ks.core.matvec_f16 != 0}, int_dot=${ks.core.quant_q8_1 != 0}, f16_kv=${ks.core.attention_f16 != 0}, f16_gemm=${ks.core.gemm_q4_k_f16 != 0}, coop_gemm=${ks.core.gemm_q4_k_coop != 0})")
+  free_core_kernels(m5ks.core)
+  vk.xv_free(m5ks.wide)
+  vk.xv_free(m5ks.gdp_conv)
+  vk.xv_free(m5ks.gdp_ssm)
+  vk.xv_free(m5ks.gnorm)
+  vk.xv_free(m5ks.bflin)
+  vk.xv_free(m5ks.dsa)
+  vk.xv_free(m5ks.dsa_idx)
+  vk.xv_free(m5ks.router)
+  vk.xv_free(m5ks.moe_compact)
+  vk.xv_free(m5ks.moe_mixed)
+  vk.xv_free(m5ks.moe_sum_rms)
+  vk.xv_free(m5ks.engram)
+  vk.xv_free(m5ks.util)
   free_core_kernels(ks.core)
   vk.xv_free(ks.conv)
   vk.xv_free(ks.qk_norm)
@@ -304,12 +372,170 @@ fn cmd_gen_gguf(os: Os, path: Str, prompt: Str, max_tokens: Int) -> () ! Str {
   Err("unsupported GGUF architecture: ${arch}")
 }
 
-fn cmd_gen(os: Os, path: Str, prompt: Str, max_tokens: Int) -> () ! Str {
+fn cmd_gen(os: Os, path: Str, prompt: Str, max_tokens: Int, opts: VkCliOpts) -> () ! Str {
+  let eff_vram_gb = if opts.vram_gb > 0 { opts.vram_gb } else { Int.parse(os.env.get("XO_VK_VRAM_GB") ?? "0") ?? 0 }
+  if eff_vram_gb > 0 {
+    vk.xv_set_vram_budget(eff_vram_gb * 1024 * 1024 * 1024)
+  }
   if path.ends_with(".gguf") {
     return cmd_gen_gguf(os, path, prompt, max_tokens)
   }
   let t0 = os.clock.now()
   let tk = chat.load_tokenizer(os.fs, path)?
+  let cfg_txt = os.fs.read_text("${path}/config.json") ?? e => return Err("${e}")
+  let cfg_j = json.parse_value(cfg_txt) ?? e => return Err("config.json: ${e}")
+  let mtype = match cfg_j.get("model_type") {
+    Some(json.Value.Str(s)) => s
+    _ => ""
+  }
+  let eff_ctx = if opts.ctx > 0 { opts.ctx } else { Int.parse(os.env.get("XO_VULKAN_CTX") ?? "8192") ?? 8192 }
+
+  if mtype == "qwen3_5" {
+    let m = load_qwen35_mlx(os.fs, path, eff_ctx)?
+    let load = os.clock.since(t0)
+    let think = (os.env.get("XO_VULKAN_THINK") ?? "0") == "1"
+    let text = if think {
+      "<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    } else {
+      "<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    }
+    let ids = tk.encode(text)
+    let t1 = os.clock.now()
+    var tok = q35_read_lora(m, empty_q35_lora(), ids, 0, true)
+    if tok < 0 { return Err("qwen35-mlx prefill failed: ${vk.xv_last_error()}") }
+    let prefill = os.clock.since(t1)
+    var pos = ids.len()
+    var out: List[Int] = []
+    var gpu_us = 0
+    let t2 = os.clock.now()
+    while tok >= 0 && !m.eos_ids.contains(tok) && out.len() < max_tokens && pos < m.max_pos {
+      out.push(tok)
+      os.stdio.print(tk.decode([tok]))
+      if out.len() >= max_tokens || pos >= m.max_pos { break }
+      let (next, us) = q35_step_lora(m, empty_q35_lora(), [tok], pos, true)
+      tok = next
+      gpu_us += us
+      pos += 1
+    }
+    let decode = os.clock.since(t2)
+    os.stdio.println("")
+    if tok < 0 { return Err("qwen35-mlx decode failed: ${vk.xv_last_error()}") }
+    os.stdio.println("IDS ${out}")
+    let n = if out.len() > 1 { out.len() - 1 } else { 1 }
+    let tps = if decode.micros() > 0 { Float(out.len()) * 1000000.0 / Float(decode.micros()) } else { 0.0 }
+    let ptps = if prefill.micros() > 0 { Float(ids.len()) * 1000000.0 / Float(prefill.micros()) } else { 0.0 }
+    os.stdio.println("device: ${vk.xv_device()}")
+    os.stdio.println("qwen35-mlx load ${load.millis()} ms (vram=${vk.xv_vram_used() / 1048576} MiB, host=${vk.xv_host_used() / 1048576} MiB); prefill ${ids.len()} tok in ${prefill.millis()} ms (${ptps.to_fixed(1)} tok/s); decode ${out.len()} tok at ${tps.to_fixed(1)} tok/s (avg batch ${gpu_us / n} us)")
+    return Ok(())
+  }
+
+  if mtype == "mistral_large5" || mtype == "mistral5" || mtype == "mistral3" {
+    let eg_dir = if opts.engram_dir != "" { opts.engram_dir } else { os.env.get("XO_M5_ENGRAM_DIR") ?? "" }
+    let eg_ad = if opts.engram_adapter != "" { opts.engram_adapter } else { os.env.get("XO_M5_ENGRAM_ADAPTER") ?? "" }
+    let tk_ov = Int.parse(os.env.get("XO_M5_TOPK") ?? "0") ?? 0
+    let mk_ov = Int.parse(os.env.get("XO_M5_MINK") ?? "0") ?? 0
+    let tp_ov = Float.parse(os.env.get("XO_M5_TOPP") ?? "0.0") ?? 0.0
+    var m = load_m5_vk(os.fs, path, eff_ctx, eff_vram_gb, eg_dir, eg_ad, tk_ov, mk_ov, tp_ov)?
+    let load = os.clock.since(t0)
+    let text = "<s>[INST]${prompt}[/INST]"
+    let ids = tk.encode(text)
+    let t1 = os.clock.now()
+    let (m1, pre_us) = m5_vk_run_chunked(m, ids, 0, true)
+    m = m1
+    if pre_us < 0 { return Err("mistral5 prefill failed: ${vk.xv_last_error()}") }
+    var tok = m5_vk_argmax_logits(m, 0)
+    if (os.env.get("XO_VULKAN_DEBUG") ?? "") != "" {
+      let lv = vk.xv_read_at(m.b_logits, 0, m.vocab * 4).view[Float32]()
+      var lmax = Float32(-1e30)
+      var lmin = Float32(1e30)
+      var nans = 0
+      var zeros = 0
+      for v in lv {
+        if Float(v).is_nan() { nans += 1 }
+        if v == Float32(0.0) { zeros += 1 }
+        if v > lmax { lmax = v }
+        if v < lmin { lmin = v }
+      }
+      let hv = vk.xv_read_at(m.b_hraw, 0, 16).view[Float32]()
+      os.stdio.println("M5_DEBUG ids=${ids} hraw[0..4]=[${hv[0]},${hv[1]},${hv[2]},${hv[3]}] logits min=${lmin} max=${lmax} nans=${nans} zeros=${zeros} top=${tok}")
+    }
+    let prefill = os.clock.since(t1)
+
+    let use_mtp = !opts.no_mtp && !m.mtp.is_empty() && ids.len() <= m.b_cap
+    if use_mtp && ids.len() > 1 {
+      let _ = m5_vk_mtp_feed_true(m, ids[1..ids.len()], m.b_hraw, 0)
+    }
+
+    var pos = ids.len()
+    var out: List[Int] = []
+    var gpu_us = 0
+    var mtp_accepted = 0
+    var mtp_proposed = 0
+    let t2 = os.clock.now()
+    var last_h_row = (ids.len() - 1) % m.b_cap
+    while tok >= 0 && tok != 2 && out.len() < max_tokens && pos < m.max_pos {
+      out.push(tok)
+      os.stdio.print(tk.decode([tok]))
+      if out.len() >= max_tokens || pos >= m.max_pos { break }
+      if use_mtp && pos + 3 < m.max_pos && out.len() + 2 <= max_tokens {
+        let drafts = m5_vk_mtp_draft(m, tok, last_h_row, pos - 1, 2)
+        if drafts.len() == 2 {
+          var v_ids: List[Int] = [tok, drafts[0], drafts[1]]
+          let (m2, vus) = m5_vk_forward(m, v_ids, pos, false, true, true)
+          m = m2
+          if vus < 0 { return Err("mistral5 verify failed: ${vk.xv_last_error()}") }
+          gpu_us += vus
+          let p0_tok = m5_vk_argmax_logits(m, 0)
+          let p1_tok = m5_vk_argmax_logits(m, 1)
+          let p2_tok = m5_vk_argmax_logits(m, 2)
+          mtp_proposed += 2
+          var kept = 1
+          if p0_tok == drafts[0] {
+            kept = 2
+            mtp_accepted += 1
+            out.push(p0_tok)
+            os.stdio.print(tk.decode([p0_tok]))
+            if p1_tok == drafts[1] && out.len() < max_tokens {
+              kept = 3
+              mtp_accepted += 1
+              out.push(p1_tok)
+              os.stdio.print(tk.decode([p1_tok]))
+              tok = p2_tok
+            } else {
+              tok = p1_tok
+            }
+          } else {
+            tok = p0_tok
+          }
+          if kept < 3 {
+            m5_vk_restore_vsnap(m, kept)
+          }
+          if kept > 1 {
+            let _ = m5_vk_mtp_feed_true(m, v_ids[1..kept], m.b_hraw, pos)
+          }
+          pos += kept
+          last_h_row = kept - 1
+          continue
+        }
+      }
+      let (m2, us) = m5_vk_forward(m, [tok], pos, true, false, false)
+      m = m2
+      if us < 0 { return Err("mistral5 decode failed: ${vk.xv_last_error()}") }
+      tok = m5_vk_argmax_logits(m, 0)
+      gpu_us += us
+      pos += 1
+      last_h_row = 0
+    }
+    let decode = os.clock.since(t2)
+    os.stdio.println("")
+    os.stdio.println("IDS ${out}")
+    let tps = if decode.micros() > 0 { Float(out.len()) * 1000000.0 / Float(decode.micros()) } else { 0.0 }
+    let ptps = if prefill.micros() > 0 { Float(ids.len()) * 1000000.0 / Float(prefill.micros()) } else { 0.0 }
+    os.stdio.println("device: ${vk.xv_device()}")
+    os.stdio.println("mistral5 load ${load.millis()} ms (vram=${vk.xv_vram_used() / 1048576} MiB, host=${vk.xv_host_used() / 1048576} MiB, mtp=${use_mtp} acc=${mtp_accepted}/${mtp_proposed}, engram=${m.engram.len()}); prefill ${ids.len()} tok in ${prefill.millis()} ms (${ptps.to_fixed(1)} tok/s); decode ${out.len()} tok at ${tps.to_fixed(1)} tok/s (gpu ${gpu_us / 1000} ms)")
+    return Ok(())
+  }
+
   let m = load_llama(os.fs, path, 1)?
   let load = os.clock.since(t0)
 
@@ -352,14 +578,14 @@ fn cmd_gen(os: Os, path: Str, prompt: Str, max_tokens: Int) -> () ! Str {
   Ok(())
 }
 
-fn cmd_serve(os: Os, path: Str, addr: Str, sessions: Int, slots: Int) -> () ! Str {
-  let (m, tk) = load_lm_and_tok(os, path, slots)?
+fn cmd_serve(os: Os, path: Str, addr: Str, sessions: Int, slots: Int, opts: VkCliOpts) -> () ! Str {
+  let (m, tk) = load_lm_and_tok(os, path, slots, opts.vram_gb, opts.engram_dir, opts.engram_adapter, opts.ctx)?
   let eff_sessions = match m {
-    Lm.Qwen35(_, _, _) => 1
+    Lm.Qwen35(_, _, _) | Lm.Mistral5(_, _, _) => 1
     Lm.Llama(_) | Lm.Gemma4(_, _) => sessions
   }
   os.stdio.println("vulkan device: ${vk.xv_device()}")
-  os.stdio.println("model=${m.id()}, sessions=${eff_sessions}, slots=${slots}, warm-up ${m.warm() / 1000} ms")
+  os.stdio.println("model=${m.id()}, sessions=${eff_sessions}, slots=${slots}, vram=${vk.xv_vram_used() / 1048576} MiB, host=${vk.xv_host_used() / 1048576} MiB, warm-up ${m.warm() / 1000} ms")
   chat.serve(os, m, tk, path, addr, eff_sessions, CHUNK, "")
 }
 
@@ -395,10 +621,11 @@ fn main(os: Os) {
       }
     }
   } else if cmd == "gen" {
-    let dir = args.get(1) ?? "."
-    let prompt = args.get(2) ?? "What is the capital of France? Answer in one sentence."
-    let max_tok = Int.parse(args.get(3) ?? "64") ?? 64
-    match cmd_gen(os, dir, prompt, max_tok) {
+    let opts = parse_vk_cli_opts(args)
+    let dir = opts.pos.get(0) ?? "."
+    let prompt = opts.pos.get(1) ?? "What is the capital of France? Answer in one sentence."
+    let max_tok = Int.parse(opts.pos.get(2) ?? "64") ?? 64
+    match cmd_gen(os, dir, prompt, max_tok, opts) {
       Ok(_) => {}
       Err(e) => {
         os.stdio.println("gen: ${e}")
@@ -414,11 +641,12 @@ fn main(os: Os) {
       }
     }
   } else if cmd == "serve" {
-    let dir = args.get(1) ?? "."
-    let addr = args.get(2) ?? "127.0.0.1:8089"
-    let sessions = Int.parse(args.get(3) ?? "4") ?? 4
-    let slots = Int.parse(args.get(4) ?? "${DEFAULT_SLOTS}") ?? DEFAULT_SLOTS
-    match cmd_serve(os, dir, addr, sessions, slots) {
+    let opts = parse_vk_cli_opts(args)
+    let dir = opts.pos.get(0) ?? "."
+    let addr = opts.pos.get(1) ?? "127.0.0.1:8089"
+    let sessions = Int.parse(opts.pos.get(2) ?? "4") ?? 4
+    let slots = Int.parse(opts.pos.get(3) ?? "${DEFAULT_SLOTS}") ?? DEFAULT_SLOTS
+    match cmd_serve(os, dir, addr, sessions, slots, opts) {
       Ok(_) => {}
       Err(e) => {
         os.stdio.println("serve: ${e}")

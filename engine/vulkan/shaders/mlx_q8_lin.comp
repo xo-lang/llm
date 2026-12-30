@@ -1,0 +1,69 @@
+#version 450
+
+// MLX affine 8-bit (gs=64, F16 scales/biases) linear projection with optional clamped_relu2 epilogue.
+// Dispatch: gx = out_dim, gy = n_tok, gz = 1. Local: 64 threads (100% subgroup-agnostic).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufS { uint S[]; };
+layout(set = 0, binding = 2) readonly buffer BufB { uint B[]; };
+layout(set = 0, binding = 3) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 4) buffer BufY { float Y[]; };
+
+layout(push_constant) uniform Params {
+  uint K;
+  uint N;
+  uint cs_bits; // 0 = linear, else floatBitsToUint(clamp_scale) for clamped_relu2
+  uint x_off;
+  uint out_off;
+  uint flags;   // bit 0: add_to_y
+} p;
+
+shared float sm[64];
+
+float load_f16(uint word, uint idx) {
+  uint u = (idx & 1u) == 0u ? (word & 0xFFFFu) : (word >> 16u);
+  return unpackHalf2x16(u).x;
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint tok = gl_WorkGroupID.y;
+  if (row >= p.N) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint ngrp = p.K >> 6u;
+  uint w_row = row * (p.K >> 2u); // 4 weights per uint32
+  uint sb_row = row * ngrp;
+  uint x_base = p.x_off + tok * p.K;
+  uint w_off = tid >> 2u;
+  uint w_sh = (tid & 3u) << 3u;
+
+  float acc = 0.0;
+  for (uint g = 0u; g < ngrp; g++) {
+    uint wword = W[w_row + (g << 4u) + w_off];
+    float q = float((wword >> w_sh) & 255u);
+    uint si = sb_row + g;
+    float sc = load_f16(S[si >> 1u], si);
+    float bi = load_f16(B[si >> 1u], si);
+    acc += (q * sc + bi) * X[x_base + (g << 6u) + tid];
+  }
+
+  sm[tid] = acc;
+  barrier();
+  for (uint s = 32u; s > 0u; s >>= 1u) {
+    if (tid < s) sm[tid] += sm[tid + s];
+    barrier();
+  }
+  if (tid == 0u) {
+    float v = sm[0];
+    if (p.cs_bits != 0u) {
+      float cs = uintBitsToFloat(p.cs_bits);
+      float r = max(v, 0.0);
+      v = cs * tanh(min((r * r) / cs, 20.0));
+    }
+    uint yi = p.out_off + tok * p.N + row;
+    if ((p.flags & 1u) != 0u) Y[yi] += v;
+    else Y[yi] = v;
+  }
+}

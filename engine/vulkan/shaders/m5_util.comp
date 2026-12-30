@@ -1,0 +1,54 @@
+#version 450
+
+// Mistral 5 utility kernel:
+//   mode=0 (concat_f32): out[t, 0..D-1] = a[t, d], out[t, D..2D-1] = b[t, d]. gx = (n_tok * D + 63)/64.
+//   mode=1 (copy_f32):   dst[i] = src[src_off + i]. gx = (n_floats + 63)/64.
+//   mode=2 (f32_lin):    Y[tok, row] = dot(W_f32[row, 0..K-1], X[tok, 0..K-1]). gx = N, gy = n_tok, local = 64.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { float buf_a[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float buf_b[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float buf_out[]; };
+
+layout(push_constant) uniform Params {
+  uint p0;   // D (mode 0), n_floats (mode 1), K (mode 2)
+  uint p1;   // n_tok (mode 0), src_off (mode 1), N (mode 2)
+  uint mode;
+} p;
+
+shared float sm[64];
+
+void main() {
+  if (p.mode == 0u) {
+    uint gid = gl_GlobalInvocationID.x;
+    uint D = p.p0, n_tok = p.p1;
+    if (gid >= n_tok * D) return;
+    uint t = gid / D, d = gid % D;
+    buf_out[t * 2u * D + d] = buf_a[gid];
+    buf_out[t * 2u * D + D + d] = buf_b[gid];
+    return;
+  }
+  if (p.mode == 1u) {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= p.p0) return;
+    buf_out[gid] = buf_a[p.p1 + gid];
+    return;
+  }
+  // mode == 2: F32 matrix-vector/matrix multiply
+  uint row = gl_WorkGroupID.x;
+  uint tok = gl_WorkGroupID.y;
+  uint K = p.p0, N = p.p1;
+  if (row >= N) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint wb = row * K;
+  uint xb = tok * K;
+  float acc = 0.0;
+  for (uint k = tid; k < K; k += 64u) acc += buf_a[wb + k] * buf_b[xb + k];
+  sm[tid] = acc;
+  barrier();
+  for (uint s = 32u; s > 0u; s >>= 1u) {
+    if (tid < s) sm[tid] += sm[tid + s];
+    barrier();
+  }
+  if (tid == 0u) buf_out[tok * N + row] = sm[0];
+}

@@ -1,0 +1,90 @@
+#version 450
+
+// Mistral 5 NoPE DSA KV write (F16 packed in uint32) & Dense/Sparse MQA Attention.
+// mode=0 (kv_write): gx = (n_tok * (hd/2) + 63) / 64, local = 64.
+// mode=1 (attend):   gx = n_tok * n_heads, local = 64 (each thread handles 4 dims of hd=256).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float q_buf[]; };
+layout(set = 0, binding = 1) buffer BufK16 { uint k16[]; }; // packed F16 pairs (hd/2 uints per pos)
+layout(set = 0, binding = 2) buffer BufV16 { uint v16[]; };
+layout(set = 0, binding = 3) readonly buffer BufSel { uint sel[]; }; // [n_tok, topk] when sparse=1; or b_k/b_v in mode=0
+layout(set = 0, binding = 4) writeonly buffer BufOut { float out_buf[]; };
+
+layout(push_constant) uniform Params {
+  uint nh;
+  uint hd;
+  uint p0;
+  uint n_tok;
+  uint topk;       // >0 and p0+tok+1 > topk -> sparse
+  uint scale_bits;
+  uint mode;       // 0 = kv_write (BufQ=b_k, BufSel=b_v), 1 = attend
+} p;
+
+shared float sm[64];
+
+float wg_sum(float v, uint tid) {
+  sm[tid] = v;
+  barrier();
+  for (uint s = 32u; s > 0u; s >>= 1u) {
+    if (tid < s) sm[tid] += sm[tid + s];
+    barrier();
+  }
+  float res = sm[0];
+  barrier();
+  return res;
+}
+
+void main() {
+  if (p.mode == 0u) {
+    uint gid = gl_GlobalInvocationID.x;
+    uint half_hd = p.hd >> 1u;
+    if (gid >= p.n_tok * half_hd) return;
+    uint tok = gid / half_hd;
+    uint d2 = gid % half_hd;
+    uint pos = p.p0 + tok;
+    uint src = tok * p.hd + d2 * 2u;
+    k16[pos * half_hd + d2] = packHalf2x16(vec2(q_buf[src], q_buf[src + 1u]));
+    v16[pos * half_hd + d2] = packHalf2x16(vec2(uintBitsToFloat(sel[src]), uintBitsToFloat(sel[src + 1u])));
+    return;
+  }
+
+  uint th = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint tok = th / p.nh;
+  uint lim = p.p0 + tok + 1u;
+  bool sparse = (p.topk > 0u) && (lim > p.topk);
+  uint cnt = sparse ? p.topk : lim;
+  float scale = uintBitsToFloat(p.scale_bits);
+  uint half_hd = p.hd >> 1u;
+
+  // Each of 64 threads owns 4 elements (2 F16 pairs) when hd=256
+  uint d0 = tid * 4u;
+  vec4 qv = vec4(q_buf[th * p.hd + d0], q_buf[th * p.hd + d0 + 1u],
+                 q_buf[th * p.hd + d0 + 2u], q_buf[th * p.hd + d0 + 3u]);
+  vec4 acc = vec4(0.0);
+  float m = -1e30;
+  float l = 0.0;
+
+  for (uint si = 0u; si < cnt; si++) {
+    uint j = sparse ? sel[tok * p.topk + si] : si;
+    uint kb = j * half_hd + tid * 2u;
+    vec2 k0 = unpackHalf2x16(k16[kb]);
+    vec2 k1 = unpackHalf2x16(k16[kb + 1u]);
+    float sc = wg_sum(dot(qv.xy, k0) + dot(qv.zw, k1), tid) * scale;
+    float mn = max(m, sc);
+    float alpha = exp(m - mn);
+    float w = exp(sc - mn);
+    vec2 v0 = unpackHalf2x16(v16[kb]);
+    vec2 v1 = unpackHalf2x16(v16[kb + 1u]);
+    acc = acc * alpha + vec4(v0, v1) * w;
+    l = l * alpha + w;
+    m = mn;
+  }
+  float inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+  acc *= inv_l;
+  out_buf[th * p.hd + d0 + 0u] = acc.x;
+  out_buf[th * p.hd + d0 + 1u] = acc.y;
+  out_buf[th * p.hd + d0 + 2u] = acc.z;
+  out_buf[th * p.hd + d0 + 3u] = acc.w;
+}

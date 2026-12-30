@@ -1,0 +1,267 @@
+// Shared sharded safetensors loader for Vulkan MLX models (Qwen 3.8 27B & Mistral 5 / Atlus-To-Go).
+// Supports tiered VRAM (`xv_buffer_from_file`) vs Pinned Host RAM (`xv_buffer_from_file_host`) loading.
+
+use c "xovulkan.h" link "libxovulkan.a" as vk
+use std/json
+
+struct VkSfTensor {
+  dtype: Str
+  shape: List[Int]
+  offset: Int
+  size: Int
+}
+
+struct VkSfHeader {
+  data_start: Int
+  tensors: Map[Str, VkSfTensor]
+}
+
+fn vk_parse_sf_header(fs: Fs, path: Str) -> VkSfHeader ! Str uses fs.read {
+  let fh = fs.open(path) ?? e => return Err("open ${path}: ${e}")
+  let h8 = (fh.read_at(0, 8) ?? e => return Err("hdr ${path}: ${e}")) ?? return Err("short hdr ${path}")
+  let hlen = vk_le64(h8, 0)
+  let hbytes = (fh.read_at(8, hlen) ?? e => return Err("hdr json ${path}: ${e}")) ?? return Err("short hdr json ${path}")
+  fh.close().ignore_err("close ${path}")
+  let j = json.parse_value(hbytes.to_str() ?? "") ?? e => return Err("parse hdr ${path}: ${e}")
+  var tmap: Map[Str, VkSfTensor] = {}
+  match j {
+    json.Value.Object(pairs) => {
+      for (k, v) in pairs {
+        if k == "__metadata__" { continue }
+        let dt = match v.get("dtype") {
+          Some(json.Value.Str(s)) => s
+          _ => ""
+        }
+        var sh: List[Int] = []
+        match v.get("shape") {
+          Some(json.Value.List(items)) => {
+            for it in items {
+              match it {
+                json.Value.Int(x) => sh.push(x)
+                json.Value.Num(x) => sh.push(Int(x))
+                _ => {}
+              }
+            }
+          }
+          _ => {}
+        }
+        var off0 = 0
+        var off1 = 0
+        match v.get("data_offsets") {
+          Some(json.Value.List(offs)) => {
+            if offs.len() >= 2 {
+              off0 = match offs[0] { json.Value.Int(x) => x; json.Value.Num(x) => Int(x); _ => 0 }
+              off1 = match offs[1] { json.Value.Int(x) => x; json.Value.Num(x) => Int(x); _ => 0 }
+            }
+          }
+          _ => {}
+        }
+        tmap.put(k, VkSfTensor{dtype: dt, shape: sh, offset: off0, size: off1 - off0})
+      }
+    }
+    _ => return Err("hdr ${path}: not a JSON object")
+  }
+  Ok(VkSfHeader{data_start: 8 + hlen, tensors: tmap})
+}
+
+struct VkSfLoader {
+  fs: Fs
+  files: List[VkSfHeader]
+  paths: List[Str]
+  starts: List[Int]
+  bytes: Int
+}
+
+fn vk_le64(b: Bytes, off: Int) -> Int {
+  var v = 0
+  for i in 0..8 {
+    v = v | (Int(b[off + i]) << (i * 8))
+  }
+  v
+}
+
+fn vk_open_sf_dir(fs: Fs, dir: Str) -> VkSfLoader ! Str uses fs.read {
+  var paths: List[Str] = []
+  let idx_path = "${dir}/model.safetensors.index.json"
+  if fs.exists(idx_path).ok() ?? false {
+    let raw = fs.read_text(idx_path) ?? e => return Err("read ${idx_path}: ${e}")
+    let j = json.parse_value(raw) ?? e => return Err("parse ${idx_path}: ${e}")
+    let wm = j.get("weight_map") ?? return Err("${idx_path}: missing weight_map")
+    var seen: Set[Str] = #{}
+    match wm {
+      json.Value.Object(pairs) => {
+        for (_, v) in pairs {
+          match v {
+            json.Value.Str(sh) => {
+              if !seen.contains(sh) {
+                seen.add(sh)
+                paths.push("${dir}/${sh}")
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+      _ => return Err("${idx_path}: weight_map not object")
+    }
+  } else {
+    paths.push("${dir}/model.safetensors")
+  }
+  var files: List[VkSfHeader] = []
+  var starts: List[Int] = []
+  for p in paths {
+    let sf = vk_parse_sf_header(fs, p)?
+    files.push(sf)
+    starts.push(sf.data_start)
+  }
+  Ok(VkSfLoader{fs: fs, files: files, paths: paths, starts: starts, bytes: 0})
+}
+
+fn (l: VkSfLoader) has(name: Str) -> Bool {
+  for f in l.files {
+    match f.tensors.get(name) {
+      Some(_) => return true
+      None => {}
+    }
+  }
+  false
+}
+
+fn (l: VkSfLoader) dtype(name: Str) -> Str {
+  for f in l.files {
+    match f.tensors.get(name) {
+      Some(t) => return t.dtype
+      None => {}
+    }
+  }
+  ""
+}
+
+fn (l: VkSfLoader) shape(name: Str) -> List[Int] {
+  for f in l.files {
+    match f.tensors.get(name) {
+      Some(t) => return t.shape
+      None => {}
+    }
+  }
+  []
+}
+
+fn (var l: VkSfLoader) buf(name: Str, host_only: Bool = false) -> (Int, Int) ! Str uses ffi {
+  for (fi, f) in l.files.indexed() {
+    match f.tensors.get(name) {
+      Some(t) => {
+        let foff = l.starts[fi] + t.offset
+        let h = if host_only {
+          vk.xv_buffer_from_file_host(l.paths[fi], foff, t.size)
+        } else {
+          vk.xv_buffer_from_file(l.paths[fi], foff, t.size)
+        }
+        if h == 0 {
+          return Err("vk load ${name} (${t.size}B): ${vk.xv_last_error()}")
+        }
+        l.bytes += t.size
+        return Ok((h, t.size))
+      }
+      None => {}
+    }
+  }
+  Err("missing safetensors tensor ${name}")
+}
+
+fn (l: VkSfLoader) read_raw(name: Str) -> (Bytes, Str, List[Int]) ! Str uses fs.read {
+  for (fi, f) in l.files.indexed() {
+    match f.tensors.get(name) {
+      Some(t) => {
+        let fh = l.fs.open(l.paths[fi]) ?? e => return Err("open ${l.paths[fi]}: ${e}")
+        let raw = (fh.read_at(l.starts[fi] + t.offset, t.size) ?? e => return Err("read ${name}: ${e}")) ?? return Err("short read ${name}")
+        fh.close().ignore_err("close ${l.paths[fi]}")
+        return Ok((raw, t.dtype, t.shape))
+      }
+      None => {}
+    }
+  }
+  Err("missing safetensors tensor ${name}")
+}
+
+// Convert a small BF16/F16/F32 tensor to an F32 Vulkan buffer, optionally applying `-exp(x)` (for Qwen A_log).
+fn (var l: VkSfLoader) f32_buf(name: Str, neg_exp: Bool = false) -> (Int, Int) ! Str uses (fs.read, ffi) {
+  let (raw, dt, _) = l.read_raw(name)?
+  if dt == "F32" && !neg_exp {
+    let h = vk.xv_buffer(raw)
+    if h == 0 { return Err("vk f32_buf ${name}: ${vk.xv_last_error()}") }
+    l.bytes += raw.len()
+    return Ok((h, raw.len()))
+  }
+  if dt == "F32" {
+    let n = raw.len() / 4
+    let v = raw.view[Float32]()
+    var out: NumBuf[Float32] = NumBuf.zeroed(n)
+    for i in 0..n {
+      out.set(i, Float32(-Float(v[i]).exp()))
+    }
+    let bs = out.freeze().as_bytes()
+    let h = vk.xv_buffer(bs)
+    if h == 0 { return Err("vk f32_buf ${name}: ${vk.xv_last_error()}") }
+    l.bytes += bs.len()
+    return Ok((h, bs.len()))
+  }
+  if dt == "BF16" {
+    let n = raw.len() / 2
+    var out: NumBuf[UInt32] = NumBuf.zeroed(n)
+    for i in 0..n {
+      let bits = (UInt32(raw[i * 2]) | (UInt32(raw[i * 2 + 1]) << 8)) << 16
+      if neg_exp {
+        let fv = Float(Float32.from_bits(bits))
+        out.set(i, Float32(-fv.exp()).to_bits())
+      } else {
+        out.set(i, bits)
+      }
+    }
+    let bs = out.freeze().as_bytes()
+    let h = vk.xv_buffer(bs)
+    if h == 0 { return Err("vk f32_buf ${name}: ${vk.xv_last_error()}") }
+    l.bytes += bs.len()
+    return Ok((h, bs.len()))
+  }
+  Err("vk f32_buf ${name}: unsupported dtype ${dt}")
+}
+
+// Load MLX affine Q4 (BF16 or F16 scales/biases) or Q8 (F16 scales/biases) linear matrix.
+fn (var l: VkSfLoader) mlx_mat(name: Str, rows: Int, cols: Int, host_only: Bool = false) -> (QWeight, Int) ! Str uses ffi {
+  let wdt = l.dtype("${name}.weight")
+  let sdt = l.dtype("${name}.scales")
+  let (w, bw) = l.buf("${name}.weight", host_only)?
+  let (s, bs) = l.buf("${name}.scales", host_only)?
+  let (b, bb) = l.buf("${name}.biases", host_only)?
+  let is_q4 = (wdt == "U8" && bw == rows * (cols / 2)) || (wdt == "U32" && bw == rows * (cols / 2))
+  let kind = if is_q4 {
+    if sdt == "BF16" { MLX_Q4_BF16 } else { MLX_Q4_F16 }
+  } else {
+    MLX_Q8_F16
+  }
+  Ok((QWeight{handle: w, kind: kind, rows: rows, cols: cols, scales: s, biases: b}, bw + bs + bb))
+}
+
+fn vk_jint(obj: json.Value, key: Str, def: Int) -> Int {
+  match obj.get(key) {
+    Some(json.Value.Int(x)) => x
+    Some(json.Value.Num(x)) => Int(x)
+    _ => def
+  }
+}
+
+fn vk_jfloat(obj: json.Value, key: Str, def: Float) -> Float {
+  match obj.get(key) {
+    Some(json.Value.Num(x)) => x
+    Some(json.Value.Int(x)) => Float(x)
+    _ => def
+  }
+}
+
+fn vk_jstr(obj: json.Value, key: Str, def: Str) -> Str {
+  match obj.get(key) {
+    Some(json.Value.Str(s)) => s
+    _ => def
+  }
+}

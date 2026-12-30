@@ -1,0 +1,51 @@
+#version 450
+
+// Mistral 5 GDP gated RMSNorm: v = o * silu(gate); out = RMSNorm(v) * w[h * Vd + d].
+// Dispatch: gx = n_tok * H, gy = 1, gz = 1. Local: 64 threads (= Vd = 64, 100% subgroup-agnostic).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufO { float o_buf[]; };
+layout(set = 0, binding = 1) readonly buffer BufG { float g_buf[]; };
+layout(set = 0, binding = 2) readonly buffer BufW { uint w_bf16[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float out_buf[]; };
+
+layout(push_constant) uniform Params {
+  uint H;
+  uint Vd;
+  uint eps_bits;
+} p;
+
+shared float sm[64];
+
+float load_bf16(uint i) {
+  uint u = (i & 1u) == 0u ? (w_bf16[i >> 1u] & 0xFFFFu) : (w_bf16[i >> 1u] >> 16u);
+  return uintBitsToFloat(u << 16u);
+}
+
+void main() {
+  uint th = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint h = th % p.H;
+  float eps = uintBitsToFloat(p.eps_bits);
+  uint base = th * p.Vd;
+  uint wbase = h * p.Vd;
+
+  float ss = 0.0;
+  for (uint i = tid; i < p.Vd; i += 64u) {
+    float gv = g_buf[base + i];
+    float v = o_buf[base + i] * (gv / (1.0 + exp(-gv)));
+    ss += v * v;
+  }
+  sm[tid] = ss;
+  barrier();
+  for (uint s = 32u; s > 0u; s >>= 1u) {
+    if (tid < s) sm[tid] += sm[tid + s];
+    barrier();
+  }
+  float inv = inversesqrt(sm[0] / float(p.Vd) + eps);
+  for (uint i = tid; i < p.Vd; i += 64u) {
+    float gv = g_buf[base + i];
+    float v = o_buf[base + i] * (gv / (1.0 + exp(-gv)));
+    out_buf[base + i] = v * inv * load_bf16(wbase + i);
+  }
+}

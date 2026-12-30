@@ -32,12 +32,23 @@ int64_t xv_load_pipeline(const unsigned char *spv, int64_t n, int64_t num_bufs, 
 int64_t xv_load_pipeline_w32(const unsigned char *spv, int64_t n, int64_t num_bufs, int64_t push_bytes);
 
 // Buffer allocation, upload, readback, copy, zero, and free.
+void xv_set_vram_budget(int64_t bytes);
+int64_t xv_vram_budget(void);
+int64_t xv_vram_total(void);
+int64_t xv_auto_vram_budget(void);
+int64_t xv_vram_used(void);
+int64_t xv_host_used(void);
 int64_t xv_alloc(int64_t n);
 int64_t xv_alloc_dedicated(int64_t n);
+int64_t xv_alloc_host(int64_t n);
 int64_t xv_buffer(const unsigned char *data, int64_t n);
 int64_t xv_buffer_dedicated(const unsigned char *data, int64_t n);
 int64_t xv_buffer_from_file(const char *path, int64_t file_offset, int64_t n);
+int64_t xv_buffer_from_file_host(const char *path, int64_t file_offset, int64_t n);
 xv_bytes xv_file_read(const char *path, int64_t file_offset, int64_t n);
+void xv_fread_add(int64_t dst_buf, int64_t dst_off, const char *path, int64_t file_off, int64_t n);
+int64_t xv_fread_run(void);
+void xv_fread_close_all(void);
 void xv_free(int64_t handle);
 int64_t xv_len(int64_t handle);
 
@@ -63,6 +74,9 @@ int64_t xv_dispatch(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
 int64_t xv_dispatch_nb(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
                        int64_t gx, int64_t gy, int64_t gz,
                        const uint32_t *params, int64_t count);
+int64_t xv_dispatch_indirect(int64_t pipeline, const int64_t *bufs, int64_t buf_count,
+                             int64_t indirect_buf, int64_t indirect_offset,
+                             const uint32_t *params, int64_t count);
 int64_t xv_commit(void);
 void xv_abort(void);
 int64_t xv_run(int64_t pipeline, const int64_t *bufs, int64_t buf_count,

@@ -1,0 +1,1128 @@
+// Native Vulkan Mistral 5 Nano / Atlus-To-Go engine (`engine/vulkan`).
+// Supports:
+//   - 40-layer hybrid architecture: 32 GDP linear_attention (nh=3, k=4 conv) + 8 NoPE DSA MQA (n_kv=1, hd=256)
+//   - Native >2048 sparse DSA indexer (BF16 LayerNorm + idx_score + deterministic radix top-K)
+//   - 3-stream WideResidual, 4 dense clamped-relu2 FFNs, 28 Shortcut Latent MoE layers (E=512, L=768)
+//   - Pure OCP MXFP4 and Atlus-To-Go mixed MXFP4 (hot) + 2-bit MX2 (cold) MoE with DTop-p + vkCmdDispatchIndirect
+//   - Native MLX `mtp.safetensors` K=2 speculative decoding (with auto-loaded bundled adapter + GDP snapshot/rollback)
+//   - Portable SSD-backed Engram (`DSV1MX20` 72B MX2 / `DSV1EN41` 264B FP8) via `m5_engram.xo`
+//   - Tiered DEVICE_LOCAL VRAM + pinned HOST_VISIBLE|HOST_COHERENT System RAM allocator (`--vram-budget`)
+
+use c "xovulkan.h" link "libxovulkan.a" as vk
+use std/json
+
+const SPV_M5_WIDE: Bytes = embed("shaders/m5_wide.spv")
+const SPV_M5_GDP_CONV: Bytes = embed("shaders/m5_gdp_conv.spv")
+const SPV_M5_GDP_SSM: Bytes = embed("shaders/m5_gdp_ssm.spv")
+const SPV_M5_GNORM: Bytes = embed("shaders/m5_gnorm.spv")
+const SPV_M5_BFLIN: Bytes = embed("shaders/m5_bflin.spv")
+const SPV_M5_DSA: Bytes = embed("shaders/m5_dsa.spv")
+const SPV_M5_DSA_IDX: Bytes = embed("shaders/m5_dsa_idx.spv")
+const SPV_M5_ROUTER: Bytes = embed("shaders/m5_router.spv")
+const SPV_M5_MOE_COMPACT: Bytes = embed("shaders/m5_moe_compact.spv")
+const SPV_M5_MOE_MIXED: Bytes = embed("shaders/m5_moe_mixed.spv")
+const SPV_M5_MOE_SUM_RMS: Bytes = embed("shaders/m5_moe_sum_rms.spv")
+const SPV_M5_ENGRAM: Bytes = embed("shaders/m5_engram.spv")
+const SPV_M5_UTIL: Bytes = embed("shaders/m5_util.spv")
+
+const M5_VK_VSPEC: Int = 4
+
+struct M5VkKernels {
+  core: CoreKernels
+  wide: Int
+  gdp_conv: Int
+  gdp_ssm: Int
+  gnorm: Int
+  bflin: Int
+  dsa: Int
+  dsa_idx: Int
+  router: Int
+  moe_compact: Int
+  moe_mixed: Int
+  moe_sum_rms: Int
+  engram: Int
+  util: Int
+}
+
+struct M5VkQMat {
+  w: Int
+  s: Int
+  b: Int
+  is_q4: Bool
+  sb_is_bf16: Bool
+}
+
+struct M5VkMX {
+  w_hot: Int
+  s_hot: Int
+  w_cold: Int
+  s_cold: Int
+  eid_map: Int
+}
+
+fn m5_vk_none_qmat() -> M5VkQMat { M5VkQMat{w: 0, s: 0, b: 0, is_q4: false, sb_is_bf16: false} }
+fn m5_vk_none_mx() -> M5VkMX { M5VkMX{w_hot: 0, s_hot: 0, w_cold: 0, s_cold: 0, eid_map: 0} }
+
+struct M5VkLayer {
+  is_linear: Bool
+  ffn_type: Int // 0=none, 1=dense, 2=moe
+  attn_read_logit: Int
+  attn_write_logit: Int
+  attn_ret_logit: Int
+  input_ln_w: Int
+  ffn_read_logit: Int
+  ffn_write_logit: Int
+  ffn_ret_logit: Int
+  post_ln_w: Int
+  // GDP linear attention
+  wq: M5VkQMat
+  wk: M5VkQMat
+  wv: M5VkQMat
+  wo_gate: M5VkQMat
+  wo: M5VkQMat
+  w_decay: Int
+  w_beta: Int
+  q_conv_w: Int
+  k_conv_w: Int
+  v_conv_w: Int
+  a_log: Int   // F32
+  dt_bias: Int // BF16
+  o_norm_w: Int
+  q_st: Int
+  k_st: Int
+  v_st: Int
+  ssm: Int
+  v_q_st: Int
+  v_k_st: Int
+  v_v_st: Int
+  v_ssm: Int
+  // NoPE DSA MQA attention
+  dq: M5VkQMat
+  dk: M5VkQMat
+  dv: M5VkQMat
+  do_p: M5VkQMat
+  k16: Int
+  v16: Int
+  has_indexer: Bool
+  idx_q_norm_w: Int
+  idx_q_norm_b: Int
+  idx_wq_b: M5VkQMat
+  idx_wk: M5VkQMat
+  idx_k_norm_w: Int
+  idx_k_norm_b: Int
+  idx_weights_proj: Int
+  ik16: Int
+  // Dense FFN
+  dw1: M5VkQMat
+  dw2: M5VkQMat
+  // Shortcut Latent MoE
+  sc_read_logit: Int
+  sc_norm_w: Int
+  gate_w: Int
+  router_bias: Int
+  down_proj: M5VkQMat
+  routed_norm_w: Int
+  up_proj: M5VkQMat
+  exp_w1: M5VkMX
+  exp_w2: M5VkMX
+  sh_w1: M5VkQMat
+  sh_w2: M5VkQMat
+}
+
+struct M5VkMTP {
+  enorm: Int
+  hnorm: Int
+  shared_head_norm: Int
+  attn_norm: Int
+  ffn_norm: Int
+  ffn_pre_exp_norm: Int
+  ffn_gate_inp: Int
+  exp_probs_b: Int
+  ffn_routed_norm: Int
+  q_eh: M5VkQMat
+  q_q: M5VkQMat
+  q_k: M5VkQMat
+  q_v: M5VkQMat
+  q_o: M5VkQMat
+  q_ld: M5VkQMat
+  q_lu: M5VkQMat
+  q_s1: M5VkQMat
+  q_s2: M5VkQMat
+  mx_w1: M5VkMX
+  mx_w2: M5VkMX
+  // Optional bundled low-rank residual adapter (F32)
+  adapt_r: Int
+  adapt_wa: Int
+  adapt_wb: Int
+  b_adapt_u: Int
+  // KV cache + scratch
+  k16: Int
+  v16: Int
+  b_emb: Int
+  b_en: Int
+  b_hn: Int
+  b_eh: Int
+  b_x: Int
+  b_x2: Int
+  b_sc: Int
+  b_an: Int
+  b_fn: Int
+}
+
+struct M5VkModel {
+  dir: Str
+  hidden: Int
+  inter: Int
+  head_dim: Int
+  n_heads: Int
+  n_kv: Int
+  eps: Float
+  vocab: Int
+  clamp_scale: Float
+  n_streams: Int
+  max_forget: Float
+  lin_h: Int
+  lin_kd: Int
+  lin_vd: Int
+  lin_conv_k: Int
+  lin_nh: Int
+  has_decay_lb: Bool
+  decay_lb: Float
+  n_experts: Int
+  top_k: Int
+  min_k: Int
+  router_top_p: Float
+  routed_scale: Float
+  moe_inter: Int
+  moe_latent: Int
+  bias_in_score: Bool
+  idx_topk: Int
+  idx_n_heads: Int
+  idx_head_dim: Int
+  idx_eps: Float
+  max_pos: Int
+  b_cap: Int
+  embed: M5VkQMat
+  layers: List[M5VkLayer]
+  wide_readout_logit: Int
+  norm_w: Int
+  lm_head: M5VkQMat
+  ks: M5VkKernels
+  // Scratch buffers
+  b_ids: Int
+  b_streams: Int
+  b_x: Int
+  b_sc: Int
+  b_upd: Int
+  b_q: Int
+  b_k: Int
+  b_v: Int
+  b_qc: Int
+  b_kc: Int
+  b_vc: Int
+  b_gate: Int
+  b_decay: Int
+  b_beta: Int
+  b_o: Int
+  b_on: Int
+  b_ffn: Int
+  b_rlog: Int
+  b_eids: Int
+  b_ew: Int
+  b_lat: Int
+  b_mh: Int
+  b_w2part: Int
+  b_ylatn: Int
+  b_active: Int
+  b_ind: Int
+  b_shh: Int
+  b_sho: Int
+  b_idx_qn: Int
+  b_idx_q: Int
+  b_idx_k: Int
+  b_idx_w: Int
+  b_idx_scores: Int
+  b_idx_sel: Int
+  b_hraw: Int
+  b_logits: Int
+  b_dummy: Int
+  // Optional MTP K=2 head & SSD Engram adapters
+  mtp: List[M5VkMTP]
+  engram: List[VkM5Engram]
+}
+
+fn load_m5_vk_kernels() -> M5VkKernels ! Str uses ffi {
+  let core = load_core_kernels()?
+  Ok(M5VkKernels{
+    core: core,
+    wide: load_pipe("m5_wide", SPV_M5_WIDE, 5, 6)?,
+    gdp_conv: load_pipe("m5_gdp_conv", SPV_M5_GDP_CONV, 5, 3)?,
+    gdp_ssm: load_pipe("m5_gdp_ssm", SPV_M5_GDP_SSM, 10, 8)?,
+    gnorm: load_pipe("m5_gnorm", SPV_M5_GNORM, 4, 3)?,
+    bflin: load_pipe("m5_bflin", SPV_M5_BFLIN, 3, 2)?,
+    dsa: load_pipe("m5_dsa", SPV_M5_DSA, 5, 7)?,
+    dsa_idx: load_pipe("m5_dsa_idx", SPV_M5_DSA_IDX, 4, 5)?,
+    router: load_pipe("m5_router", SPV_M5_ROUTER, 4, 7)?,
+    moe_compact: load_pipe("m5_moe_compact", SPV_M5_MOE_COMPACT, 3, 3)?,
+    moe_mixed: load_pipe("m5_moe_mixed", SPV_M5_MOE_MIXED, 9, 6)?,
+    moe_sum_rms: load_pipe("m5_moe_sum_rms", SPV_M5_MOE_SUM_RMS, 4, 4)?,
+    engram: load_pipe("m5_engram", SPV_M5_ENGRAM, 4, 4)?,
+    util: load_pipe("m5_util", SPV_M5_UTIL, 3, 3)?,
+  })
+}
+
+fn m5_vk_alloc_f(n_floats: Int) -> Int ! Str uses ffi {
+  let h = vk.xv_alloc(n_floats * 4)
+  if h == 0 { return Err("vulkan alloc ${n_floats * 4}B: ${vk.xv_last_error()}") }
+  Ok(h)
+}
+
+fn m5_vk_alloc_b(n_bytes: Int) -> Int ! Str uses ffi {
+  let h = vk.xv_alloc(n_bytes)
+  if h == 0 { return Err("vulkan alloc ${n_bytes}B: ${vk.xv_last_error()}") }
+  Ok(h)
+}
+
+fn m5_vk_jint(obj: json.Value, key: Str, def: Int) -> Int {
+  match obj.get(key) {
+    Some(json.Value.Int(x)) => x
+    Some(json.Value.Num(x)) => Int(x)
+    _ => def
+  }
+}
+
+fn m5_vk_jfloat(obj: json.Value, key: Str, def: Float) -> Float {
+  match obj.get(key) {
+    Some(json.Value.Num(x)) => x
+    Some(json.Value.Int(x)) => Float(x)
+    _ => def
+  }
+}
+
+fn m5_vk_jstr(obj: json.Value, key: Str, def: Str) -> Str {
+  match obj.get(key) {
+    Some(json.Value.Str(s)) => s
+    _ => def
+  }
+}
+
+fn (var l: VkSfLoader) raw_buf(name: Str, host_only: Bool = false) -> Int ! Str uses ffi {
+  let (h, _) = l.buf(name, host_only)?
+  Ok(h)
+}
+
+fn (var l: VkSfLoader) f32_handle(name: Str) -> Int ! Str uses (fs.read, ffi) {
+  let (h, _) = l.f32_buf(name, false)?
+  Ok(h)
+}
+
+fn (var l: VkSfLoader) m5_qmat(name: Str, host_only: Bool = false) -> M5VkQMat ! Str uses ffi {
+  let dt = l.dtype("${name}.weight")
+  let sdt = l.dtype("${name}.scales")
+  let is_q4 = dt == "U8" || (dt == "U32" && l.shape("${name}.weight").len() == 2 && l.shape("${name}.scales").len() == 2 && l.shape("${name}.weight")[1] * 8 == l.shape("${name}.scales")[1] * 64)
+  let w = l.raw_buf("${name}.weight", host_only)?
+  let s = l.raw_buf("${name}.scales", host_only)?
+  let b = l.raw_buf("${name}.biases", host_only)?
+  Ok(M5VkQMat{w: w, s: s, b: b, is_q4: is_q4, sb_is_bf16: sdt == "BF16"})
+}
+
+fn m5_vk_sf_raw(sf: VkSfHeader, path: Str, dstart: Int, name: Str, host_only: Bool) -> Int ! Str uses ffi {
+  let t = sf.tensors.get(name) ?? return Err("mtp: missing ${name}")
+  let h = if host_only {
+    vk.xv_buffer_from_file_host(path, dstart + t.offset, t.size)
+  } else {
+    vk.xv_buffer_from_file(path, dstart + t.offset, t.size)
+  }
+  if h == 0 { return Err("mtp load ${name}: ${vk.xv_last_error()}") }
+  Ok(h)
+}
+
+fn m5_vk_sf_qmat(sf: VkSfHeader, path: Str, dstart: Int, name: Str) -> M5VkQMat ! Str uses ffi {
+  let wt = sf.tensors.get("${name}.weight") ?? return Err("mtp: missing ${name}.weight")
+  let st = sf.tensors.get("${name}.scales") ?? return Err("mtp: missing ${name}.scales")
+  let is_q4 = wt.dtype == "U8" || (wt.shape.len() == 2 && st.shape.len() == 2 && wt.shape[1] * 8 == st.shape[1] * 64)
+  let w = m5_vk_sf_raw(sf, path, dstart, "${name}.weight", false)?
+  let s = m5_vk_sf_raw(sf, path, dstart, "${name}.scales", false)?
+  let b = m5_vk_sf_raw(sf, path, dstart, "${name}.biases", false)?
+  Ok(M5VkQMat{w: w, s: s, b: b, is_q4: is_q4, sb_is_bf16: st.dtype == "BF16"})
+}
+
+fn load_m5_vk_mtp(fs: Fs, sf_path: Str, hidden: Int, n_kv: Int, head_dim: Int, max_pos: Int, b_cap: Int) -> M5VkMTP ! Str uses (fs.read, ffi) {
+  let sf = vk_parse_sf_header(fs, sf_path)?
+  let dstart = sf.data_start
+
+  let enorm = m5_vk_sf_raw(sf, sf_path, dstart, "mtp.enorm", false)?
+  let hnorm = m5_vk_sf_raw(sf, sf_path, dstart, "mtp.hnorm", false)?
+  let shared_head_norm = m5_vk_sf_raw(sf, sf_path, dstart, "mtp.shared_head_norm", false)?
+  let attn_norm = m5_vk_sf_raw(sf, sf_path, dstart, "mtp.attn_norm", false)?
+  let ffn_norm = m5_vk_sf_raw(sf, sf_path, dstart, "mtp.ffn_norm", false)?
+  let ffn_pre_exp_norm = m5_vk_sf_raw(sf, sf_path, dstart, "mtp.ffn_pre_exp_norm", false)?
+  let ffn_gate_inp = m5_vk_sf_raw(sf, sf_path, dstart, "mtp.ffn_gate_inp", false)?
+  let exp_probs_b = m5_vk_sf_raw(sf, sf_path, dstart, "mtp.exp_probs_b", false)?
+  let ffn_routed_norm = m5_vk_sf_raw(sf, sf_path, dstart, "mtp.ffn_routed_norm", false)?
+
+  let q_eh = m5_vk_sf_qmat(sf, sf_path, dstart, "mtp.eh_proj")?
+  let q_q = m5_vk_sf_qmat(sf, sf_path, dstart, "mtp.attn_q")?
+  let q_k = m5_vk_sf_qmat(sf, sf_path, dstart, "mtp.attn_k")?
+  let q_v = m5_vk_sf_qmat(sf, sf_path, dstart, "mtp.attn_v")?
+  let q_o = m5_vk_sf_qmat(sf, sf_path, dstart, "mtp.attn_o")?
+  let q_ld = m5_vk_sf_qmat(sf, sf_path, dstart, "mtp.ffn_latent_down")?
+  let q_lu = m5_vk_sf_qmat(sf, sf_path, dstart, "mtp.ffn_latent_up")?
+  let q_s1 = m5_vk_sf_qmat(sf, sf_path, dstart, "mtp.ffn_up_shexp")?
+  let q_s2 = m5_vk_sf_qmat(sf, sf_path, dstart, "mtp.ffn_down_shexp")?
+  let mx_w1 = M5VkMX{
+    w_hot: m5_vk_sf_raw(sf, sf_path, dstart, "mtp.ffn_up_exps.weight", false)?,
+    s_hot: m5_vk_sf_raw(sf, sf_path, dstart, "mtp.ffn_up_exps.scales", false)?,
+    w_cold: 0, s_cold: 0, eid_map: 0,
+  }
+  let mx_w2 = M5VkMX{
+    w_hot: m5_vk_sf_raw(sf, sf_path, dstart, "mtp.ffn_down_exps.weight", false)?,
+    s_hot: m5_vk_sf_raw(sf, sf_path, dstart, "mtp.ffn_down_exps.scales", false)?,
+    w_cold: 0, s_cold: 0, eid_map: 0,
+  }
+
+  // Optional bundled low-rank residual adapter (BF16 or F32)
+  var adapt_r = 0
+  var adapt_wa = 0
+  var adapt_wb = 0
+  var b_adapt_u = 0
+  match sf.tensors.get("mtp.adapt.wa") {
+    Some(t_wa) => {
+      if t_wa.shape.len() >= 1 && (t_wa.dtype == "BF16" || t_wa.dtype == "F32") {
+        adapt_r = t_wa.shape[0]
+        adapt_wa = m5_vk_sf_raw(sf, sf_path, dstart, "mtp.adapt.wa", false)?
+        adapt_wb = m5_vk_sf_raw(sf, sf_path, dstart, "mtp.adapt.wb", false)?
+        b_adapt_u = m5_vk_alloc_f(adapt_r)?
+      }
+    }
+    None => {}
+  }
+
+  let kv_bytes = max_pos * n_kv * head_dim * 2
+  Ok(M5VkMTP{
+    enorm: enorm, hnorm: hnorm, shared_head_norm: shared_head_norm,
+    attn_norm: attn_norm, ffn_norm: ffn_norm, ffn_pre_exp_norm: ffn_pre_exp_norm,
+    ffn_gate_inp: ffn_gate_inp, exp_probs_b: exp_probs_b, ffn_routed_norm: ffn_routed_norm,
+    q_eh: q_eh, q_q: q_q, q_k: q_k, q_v: q_v, q_o: q_o,
+    q_ld: q_ld, q_lu: q_lu, q_s1: q_s1, q_s2: q_s2,
+    mx_w1: mx_w1, mx_w2: mx_w2,
+    adapt_r: adapt_r, adapt_wa: adapt_wa, adapt_wb: adapt_wb, b_adapt_u: b_adapt_u,
+    k16: m5_vk_alloc_b(kv_bytes)?, v16: m5_vk_alloc_b(kv_bytes)?,
+    b_emb: m5_vk_alloc_f(b_cap * hidden)?,
+    b_en: m5_vk_alloc_f(b_cap * hidden)?,
+    b_hn: m5_vk_alloc_f(b_cap * hidden)?,
+    b_eh: m5_vk_alloc_f(b_cap * 2 * hidden)?,
+    b_x: m5_vk_alloc_f(b_cap * hidden)?,
+    b_x2: m5_vk_alloc_f(b_cap * hidden)?,
+    b_sc: m5_vk_alloc_f(b_cap * hidden)?,
+    b_an: m5_vk_alloc_f(b_cap * hidden)?,
+    b_fn: m5_vk_alloc_f(b_cap * hidden)?,
+  })
+}
+
+fn load_m5_vk(
+  fs: Fs,
+  dir: Str,
+  max_pos: Int,
+  vram_budget_gb: Int = 0,
+  engram_dir: Str = "",
+  engram_adapter: Str = "",
+  top_k_override: Int = 0,
+  min_k_override: Int = 0,
+  top_p_override: Float = 0.0,
+) -> M5VkModel ! Str uses (fs.read, ffi) {
+  if vram_budget_gb > 0 {
+    vk.xv_set_vram_budget(vram_budget_gb * 1024 * 1024 * 1024)
+  }
+  let raw_cfg = fs.read_text("${dir}/config.json") ?? e => return Err("config.json: ${e}")
+  let root = json.parse_value(raw_cfg) ?? e => return Err("config.json: ${e}")
+  let tc = match root.get("text_config") {
+    Some(v) => v
+    None => root
+  }
+
+  let hidden = m5_vk_jint(tc, "hidden_size", 3072)
+  let inter = m5_vk_jint(tc, "intermediate_size", 12288)
+  let head_dim = m5_vk_jint(tc, "head_dim", 256)
+  let n_heads = m5_vk_jint(tc, "num_attention_heads", 16)
+  let n_kv = m5_vk_jint(tc, "num_key_value_heads", 1)
+  let eps = m5_vk_jfloat(tc, "rms_norm_eps", 0.00001)
+  let vocab = m5_vk_jint(tc, "vocab_size", 262144)
+  let clamp_scale = m5_vk_jfloat(tc, "activation_tanh_clamp_scale", 16.0)
+  let n_streams = m5_vk_jint(tc, "num_residual_streams", 3)
+  let max_forget = m5_vk_jfloat(tc, "wide_residual_max_forget", 0.1)
+  let lin_h = m5_vk_jint(tc, "linear_num_key_heads", 24)
+  let lin_kd = m5_vk_jint(tc, "linear_key_head_dim", 128)
+  let lin_vd = m5_vk_jint(tc, "linear_value_head_dim", 64)
+  let lin_conv_k = m5_vk_jint(tc, "linear_conv_kernel_dim", 4)
+  let lin_nh = m5_vk_jint(tc, "linear_num_householder", 3)
+  var has_decay_lb = false
+  var decay_lb = 0.0
+  match tc.get("linear_decay_lower_bound") {
+    Some(json.Value.Num(v)) => { has_decay_lb = true; decay_lb = v }
+    _ => {}
+  }
+  let n_experts = m5_vk_jint(tc, "n_routed_experts", 512)
+  let cfg_top_k = m5_vk_jint(tc, "num_experts_per_tok", 10)
+  let top_k = if top_k_override > 0 { top_k_override } else { cfg_top_k }
+  let min_k = if min_k_override > 0 { min_k_override } else { 0 }
+  let router_top_p = top_p_override
+  let routed_scale = m5_vk_jfloat(tc, "routed_scaling_factor", 3.16)
+  let moe_inter = m5_vk_jint(tc, "moe_intermediate_size", 4096)
+  let moe_latent = m5_vk_jint(tc, "moe_latent_size", 768)
+  let bias_in_score = m5_vk_jstr(tc, "router_bias_space", "logit") == "score"
+  let idx_topk = m5_vk_jint(tc, "index_topk", 2048)
+  let idx_n_heads = m5_vk_jint(tc, "index_n_heads", 4)
+  let idx_head_dim = m5_vk_jint(tc, "index_head_dim", 128)
+  let idx_eps = m5_vk_jfloat(tc, "indexer_norm_eps", 0.000001)
+  let pat = m5_vk_jstr(tc, "hybrid_layer_pattern", "")
+
+  var layer_is_lin: List[Bool] = []
+  var layer_ffn: List[Int] = []
+  for r in pat.runes() {
+    if r == 'M' {
+      layer_is_lin.push(true)
+      layer_ffn.push(0)
+    } else if r == '*' {
+      layer_is_lin.push(false)
+      layer_ffn.push(0)
+    } else if r == '-' {
+      if !layer_ffn.is_empty() { layer_ffn[layer_ffn.len() - 1] = 1 }
+    } else if r == 'E' {
+      if !layer_ffn.is_empty() { layer_ffn[layer_ffn.len() - 1] = 2 }
+    }
+  }
+  if layer_is_lin.is_empty() {
+    return Err("config.json: empty hybrid_layer_pattern")
+  }
+
+  let ks = load_m5_vk_kernels()?
+  var loader = vk_open_sf_dir(fs, dir)?
+
+  // --- PRIORITY 1 (DEVICE_LOCAL VRAM): Activations, KV cache, GDP state + vsnap, Spine, MTP, Engram ---
+  let b_cap = 32
+  let q_dim = lin_h * lin_kd
+  let k_dim = lin_h * lin_nh * lin_kd
+  let v_dim = lin_h * lin_nh * lin_vd
+  let o_dim = lin_h * lin_vd
+  let dsa_qdim = n_heads * head_dim
+  let max_q = if dsa_qdim > q_dim { dsa_qdim } else { q_dim }
+  let max_k = if n_kv * head_dim > k_dim { n_kv * head_dim } else { k_dim }
+  let max_v = if n_kv * head_dim > v_dim { n_kv * head_dim } else { v_dim }
+  let max_o = if dsa_qdim > o_dim { dsa_qdim } else { o_dim }
+  let conv_st = lin_conv_k - 1
+
+  let b_ids = m5_vk_alloc_f(b_cap)?
+  let b_streams = m5_vk_alloc_f(b_cap * n_streams * hidden)?
+  let b_x = m5_vk_alloc_f(b_cap * hidden)?
+  let b_sc = m5_vk_alloc_f(b_cap * hidden)?
+  let b_upd = m5_vk_alloc_f(b_cap * hidden)?
+  let b_q = m5_vk_alloc_f(b_cap * max_q)?
+  let b_k = m5_vk_alloc_f(b_cap * max_k)?
+  let b_v = m5_vk_alloc_f(b_cap * max_v)?
+  let b_qc = m5_vk_alloc_f(b_cap * q_dim)?
+  let b_kc = m5_vk_alloc_f(b_cap * k_dim)?
+  let b_vc = m5_vk_alloc_f(b_cap * v_dim)?
+  let b_gate = m5_vk_alloc_f(b_cap * o_dim)?
+  let b_decay = m5_vk_alloc_f(b_cap * lin_h)?
+  let b_beta = m5_vk_alloc_f(b_cap * lin_h * lin_nh)?
+  let b_o = m5_vk_alloc_f(b_cap * max_o)?
+  let b_on = m5_vk_alloc_f(b_cap * o_dim)?
+  let b_ffn = m5_vk_alloc_f(b_cap * inter)?
+  let b_rlog = m5_vk_alloc_f(b_cap * n_experts)?
+  let b_eids = m5_vk_alloc_f(b_cap * top_k)?
+  let b_ew = m5_vk_alloc_f(b_cap * top_k)?
+  let b_lat = m5_vk_alloc_f(b_cap * moe_latent)?
+  let b_mh = m5_vk_alloc_f(b_cap * top_k * moe_inter)?
+  let b_w2part = m5_vk_alloc_f(b_cap * top_k * moe_latent)?
+  let b_ylatn = m5_vk_alloc_f(b_cap * moe_latent)?
+  let b_active = m5_vk_alloc_f(b_cap * top_k)?
+  let b_ind = m5_vk_alloc_f(8)?
+  let b_shh = m5_vk_alloc_f(b_cap * moe_inter)?
+  let b_sho = m5_vk_alloc_f(b_cap * hidden)?
+  let b_idx_qn = m5_vk_alloc_f(b_cap * hidden)?
+  let b_idx_q = m5_vk_alloc_f(b_cap * idx_n_heads * idx_head_dim)?
+  let b_idx_k = m5_vk_alloc_f(b_cap * idx_head_dim)?
+  let b_idx_w = m5_vk_alloc_f(b_cap * idx_n_heads)?
+  let b_idx_scores = if idx_topk > 0 && max_pos > idx_topk { m5_vk_alloc_f(b_cap * max_pos)? } else { m5_vk_alloc_f(4)? }
+  let b_idx_sel = if idx_topk > 0 { m5_vk_alloc_f(b_cap * idx_topk)? } else { m5_vk_alloc_f(4)? }
+  let b_hraw = m5_vk_alloc_f(b_cap * hidden)?
+  let b_logits = m5_vk_alloc_f(M5_VK_VSPEC * vocab)?
+  let b_dummy = m5_vk_alloc_f(4)?
+
+  let embed = loader.m5_qmat("language_model.model.embed_tokens")?
+  let wide_readout_logit = loader.raw_buf("language_model.wide_readout_logit")?
+  let norm_w = loader.raw_buf("language_model.norm_weight")?
+  let lm_head = loader.m5_qmat("language_model.lm_head")?
+
+  // Load spine weights of all 40 layers FIRST (experts deferred to Priority 2/3!)
+  var layers: List[M5VkLayer] = []
+  for i in 0..layer_is_lin.len() {
+    let p = "language_model.model.layers.${i}"
+    let is_lin = layer_is_lin[i]
+    let ffn_t = layer_ffn[i]
+
+    let arl = loader.raw_buf("${p}.attn_read_logit")?
+    let awl = loader.raw_buf("${p}.attn_write_logit")?
+    let art = loader.raw_buf("${p}.attn_ret_logit")?
+    let iln = loader.raw_buf("${p}.input_layernorm_weight")?
+
+    var frl = 0
+    var fwl = 0
+    var frt = 0
+    var pln = 0
+    if ffn_t != 0 {
+      frl = loader.raw_buf("${p}.ffn_read_logit")?
+      fwl = loader.raw_buf("${p}.ffn_write_logit")?
+      frt = loader.raw_buf("${p}.ffn_ret_logit")?
+      pln = loader.raw_buf("${p}.post_attention_layernorm_weight")?
+    }
+
+    var wq = m5_vk_none_qmat()
+    var wk = m5_vk_none_qmat()
+    var wv = m5_vk_none_qmat()
+    var wo_gate = m5_vk_none_qmat()
+    var wo = m5_vk_none_qmat()
+    var w_decay = 0
+    var w_beta = 0
+    var q_conv_w = 0
+    var k_conv_w = 0
+    var v_conv_w = 0
+    var a_log = 0
+    var dt_bias = 0
+    var o_norm_w = 0
+    var q_st = 0
+    var k_st = 0
+    var v_st = 0
+    var ssm = 0
+    var v_q_st = 0
+    var v_k_st = 0
+    var v_v_st = 0
+    var v_ssm = 0
+    var dq = m5_vk_none_qmat()
+    var dk = m5_vk_none_qmat()
+    var dv = m5_vk_none_qmat()
+    var do_p = m5_vk_none_qmat()
+    var k16 = 0
+    var v16 = 0
+    var has_idx = false
+    var idx_qn_w = 0
+    var idx_qn_b = 0
+    var idx_wq_b = m5_vk_none_qmat()
+    var idx_wk = m5_vk_none_qmat()
+    var idx_kn_w = 0
+    var idx_kn_b = 0
+    var idx_wp = 0
+    var ik16 = 0
+
+    if is_lin {
+      wq = loader.m5_qmat("${p}.self_attn.wq")?
+      wk = loader.m5_qmat("${p}.self_attn.wk")?
+      wv = loader.m5_qmat("${p}.self_attn.wv")?
+      wo_gate = loader.m5_qmat("${p}.self_attn.wo_gate")?
+      wo = loader.m5_qmat("${p}.self_attn.wo")?
+      w_decay = loader.raw_buf("${p}.self_attn.w_decay.weight")?
+      w_beta = loader.raw_buf("${p}.self_attn.w_beta.weight")?
+      q_conv_w = loader.raw_buf("${p}.self_attn.q_conv1d_weight")?
+      k_conv_w = loader.raw_buf("${p}.self_attn.k_conv1d_weight")?
+      v_conv_w = loader.raw_buf("${p}.self_attn.v_conv1d_weight")?
+      a_log = loader.f32_handle("${p}.self_attn.A_log")?
+      dt_bias = loader.raw_buf("${p}.self_attn.dt_bias")?
+      o_norm_w = loader.raw_buf("${p}.self_attn.o_norm_weight")?
+      q_st = m5_vk_alloc_f(conv_st * q_dim)?
+      k_st = m5_vk_alloc_f(conv_st * k_dim)?
+      v_st = m5_vk_alloc_f(conv_st * v_dim)?
+      ssm = m5_vk_alloc_f(lin_h * lin_vd * lin_kd)?
+      v_q_st = m5_vk_alloc_f(M5_VK_VSPEC * conv_st * q_dim)?
+      v_k_st = m5_vk_alloc_f(M5_VK_VSPEC * conv_st * k_dim)?
+      v_v_st = m5_vk_alloc_f(M5_VK_VSPEC * conv_st * v_dim)?
+      v_ssm = m5_vk_alloc_f(M5_VK_VSPEC * lin_h * lin_vd * lin_kd)?
+    } else {
+      dq = loader.m5_qmat("${p}.self_attn.wq")?
+      dk = loader.m5_qmat("${p}.self_attn.wk")?
+      dv = loader.m5_qmat("${p}.self_attn.wv")?
+      do_p = loader.m5_qmat("${p}.self_attn.wo")?
+      k16 = m5_vk_alloc_b(max_pos * n_kv * head_dim * 2)?
+      v16 = m5_vk_alloc_b(max_pos * n_kv * head_dim * 2)?
+      if loader.has("${p}.self_attn.idx_wq_b.weight") {
+        has_idx = true
+        idx_qn_w = loader.raw_buf("${p}.self_attn.idx_q_norm_w")?
+        idx_qn_b = loader.raw_buf("${p}.self_attn.idx_q_norm_b")?
+        idx_wq_b = loader.m5_qmat("${p}.self_attn.idx_wq_b")?
+        idx_wk = loader.m5_qmat("${p}.self_attn.idx_wk")?
+        idx_kn_w = loader.raw_buf("${p}.self_attn.idx_k_norm_w")?
+        idx_kn_b = loader.raw_buf("${p}.self_attn.idx_k_norm_b")?
+        idx_wp = loader.raw_buf("${p}.self_attn.idx_weights_proj.weight")?
+        ik16 = m5_vk_alloc_b(max_pos * idx_head_dim * 2)?
+      }
+    }
+
+    var dw1 = m5_vk_none_qmat()
+    var dw2 = m5_vk_none_qmat()
+    var sc_rl = 0
+    var sc_nw = 0
+    var gate_w = 0
+    var rbias = 0
+    var down_p = m5_vk_none_qmat()
+    var rn_w = 0
+    var up_p = m5_vk_none_qmat()
+    var sh_w1 = m5_vk_none_qmat()
+    var sh_w2 = m5_vk_none_qmat()
+
+    if ffn_t == 1 {
+      dw1 = loader.m5_qmat("${p}.mlp.w1")?
+      dw2 = loader.m5_qmat("${p}.mlp.w2")?
+    } else if ffn_t == 2 {
+      sc_rl = loader.raw_buf("${p}.mlp.shortcut_read_logit")?
+      sc_nw = loader.raw_buf("${p}.mlp.shortcut_norm_weight")?
+      gate_w = loader.raw_buf("${p}.mlp.gate_weight")?
+      rbias = loader.raw_buf("${p}.mlp.router_biases")?
+      down_p = loader.m5_qmat("${p}.mlp.down_proj")?
+      rn_w = loader.raw_buf("${p}.mlp.routed_norm_weight")?
+      up_p = loader.m5_qmat("${p}.mlp.up_proj")?
+      sh_w1 = loader.m5_qmat("${p}.mlp.shared_w1")?
+      sh_w2 = loader.m5_qmat("${p}.mlp.shared_w2")?
+    }
+
+    layers.push(M5VkLayer{
+      is_linear: is_lin, ffn_type: ffn_t,
+      attn_read_logit: arl, attn_write_logit: awl, attn_ret_logit: art, input_ln_w: iln,
+      ffn_read_logit: frl, ffn_write_logit: fwl, ffn_ret_logit: frt, post_ln_w: pln,
+      wq: wq, wk: wk, wv: wv, wo_gate: wo_gate, wo: wo,
+      w_decay: w_decay, w_beta: w_beta, q_conv_w: q_conv_w, k_conv_w: k_conv_w, v_conv_w: v_conv_w,
+      a_log: a_log, dt_bias: dt_bias, o_norm_w: o_norm_w,
+      q_st: q_st, k_st: k_st, v_st: v_st, ssm: ssm,
+      v_q_st: v_q_st, v_k_st: v_k_st, v_v_st: v_v_st, v_ssm: v_ssm,
+      dq: dq, dk: dk, dv: dv, do_p: do_p, k16: k16, v16: v16,
+      has_indexer: has_idx, idx_q_norm_w: idx_qn_w, idx_q_norm_b: idx_qn_b,
+      idx_wq_b: idx_wq_b, idx_wk: idx_wk, idx_k_norm_w: idx_kn_w, idx_k_norm_b: idx_kn_b,
+      idx_weights_proj: idx_wp, ik16: ik16,
+      dw1: dw1, dw2: dw2,
+      sc_read_logit: sc_rl, sc_norm_w: sc_nw, gate_w: gate_w, router_bias: rbias,
+      down_proj: down_p, routed_norm_w: rn_w, up_proj: up_p,
+      exp_w1: m5_vk_none_mx(), exp_w2: m5_vk_none_mx(),
+      sh_w1: sh_w1, sh_w2: sh_w2,
+    })
+  }
+
+  // Auto-discover & load `mtp.safetensors` into Priority 1 VRAM if present!
+  var mtp_list: List[M5VkMTP] = []
+  let mtp_path = "${dir}/mtp.safetensors"
+  if fs.exists(mtp_path).ok() ?? false {
+    mtp_list.push(load_m5_vk_mtp(fs, mtp_path, hidden, n_kv, head_dim, max_pos, b_cap)?)
+  }
+
+  // Optional SSD-backed Engram adapters into Priority 1 VRAM!
+  var engram_list: List[VkM5Engram] = []
+  if engram_dir != "" {
+    let apath = if engram_adapter != "" { engram_adapter } else { "${dir}/engram-adapter.safetensors" }
+    if fs.exists(apath).ok() ?? false {
+      engram_list = vk_load_m5_engram_adapters(fs, engram_dir, apath, dir, hidden, b_cap)?
+    }
+  }
+
+  // --- PRIORITY 2 (fill remaining VRAM, then spill to pinned Host RAM): Hot MXFP4 experts ---
+  for i in 0..layers.len() {
+    if layers[i].ffn_type != 2 { continue }
+    let p = "language_model.model.layers.${i}"
+    var ly = layers[i]
+    if loader.has("${p}.mlp.experts_eid_map") {
+      let em = loader.raw_buf("${p}.mlp.experts_eid_map", false)?
+      let w1_h = loader.raw_buf("${p}.mlp.experts_w1_hot.weight", false)?
+      let s1_h = loader.raw_buf("${p}.mlp.experts_w1_hot.scales", false)?
+      let w2_h = loader.raw_buf("${p}.mlp.experts_w2_hot.weight", false)?
+      let s2_h = loader.raw_buf("${p}.mlp.experts_w2_hot.scales", false)?
+      ly.exp_w1 = M5VkMX{w_hot: w1_h, s_hot: s1_h, w_cold: 0, s_cold: 0, eid_map: em}
+      ly.exp_w2 = M5VkMX{w_hot: w2_h, s_hot: s2_h, w_cold: 0, s_cold: 0, eid_map: em}
+    } else {
+      let w1_h = loader.raw_buf("${p}.mlp.experts_w1.weight", false)?
+      let s1_h = loader.raw_buf("${p}.mlp.experts_w1.scales", false)?
+      let w2_h = loader.raw_buf("${p}.mlp.experts_w2.weight", false)?
+      let s2_h = loader.raw_buf("${p}.mlp.experts_w2.scales", false)?
+      ly.exp_w1 = M5VkMX{w_hot: w1_h, s_hot: s1_h, w_cold: 0, s_cold: 0, eid_map: 0}
+      ly.exp_w2 = M5VkMX{w_hot: w2_h, s_hot: s2_h, w_cold: 0, s_cold: 0, eid_map: 0}
+    }
+    layers[i] = ly
+  }
+
+  // --- PRIORITY 3 (ALWAYS pinned HOST_VISIBLE|HOST_COHERENT Host RAM): Cold 2-bit MX2 experts ---
+  for i in 0..layers.len() {
+    if layers[i].ffn_type != 2 { continue }
+    let p = "language_model.model.layers.${i}"
+    if !loader.has("${p}.mlp.experts_eid_map") { continue }
+    var ly = layers[i]
+    ly.exp_w1.w_cold = loader.raw_buf("${p}.mlp.experts_w1_cold.weight", true)?
+    ly.exp_w1.s_cold = loader.raw_buf("${p}.mlp.experts_w1_cold.scales", true)?
+    ly.exp_w2.w_cold = loader.raw_buf("${p}.mlp.experts_w2_cold.weight", true)?
+    ly.exp_w2.s_cold = loader.raw_buf("${p}.mlp.experts_w2_cold.scales", true)?
+    layers[i] = ly
+  }
+
+  Ok(M5VkModel{
+    dir: dir,
+    hidden: hidden, inter: inter, head_dim: head_dim, n_heads: n_heads, n_kv: n_kv,
+    eps: eps, vocab: vocab, clamp_scale: clamp_scale, n_streams: n_streams, max_forget: max_forget,
+    lin_h: lin_h, lin_kd: lin_kd, lin_vd: lin_vd, lin_conv_k: lin_conv_k, lin_nh: lin_nh,
+    has_decay_lb: has_decay_lb, decay_lb: decay_lb,
+    n_experts: n_experts, top_k: top_k, min_k: min_k, router_top_p: router_top_p,
+    routed_scale: routed_scale, moe_inter: moe_inter, moe_latent: moe_latent, bias_in_score: bias_in_score,
+    idx_topk: idx_topk, idx_n_heads: idx_n_heads, idx_head_dim: idx_head_dim, idx_eps: idx_eps,
+    max_pos: max_pos, b_cap: b_cap,
+    embed: embed, layers: layers, wide_readout_logit: wide_readout_logit, norm_w: norm_w, lm_head: lm_head,
+    ks: ks,
+    b_ids: b_ids, b_streams: b_streams, b_x: b_x, b_sc: b_sc, b_upd: b_upd,
+    b_q: b_q, b_k: b_k, b_v: b_v, b_qc: b_qc, b_kc: b_kc, b_vc: b_vc,
+    b_gate: b_gate, b_decay: b_decay, b_beta: b_beta, b_o: b_o, b_on: b_on,
+    b_ffn: b_ffn, b_rlog: b_rlog, b_eids: b_eids, b_ew: b_ew, b_lat: b_lat,
+    b_mh: b_mh, b_w2part: b_w2part, b_ylatn: b_ylatn, b_active: b_active, b_ind: b_ind,
+    b_shh: b_shh, b_sho: b_sho,
+    b_idx_qn: b_idx_qn, b_idx_q: b_idx_q, b_idx_k: b_idx_k, b_idx_w: b_idx_w,
+    b_idx_scores: b_idx_scores, b_idx_sel: b_idx_sel,
+    b_hraw: b_hraw, b_logits: b_logits, b_dummy: b_dummy,
+    mtp: mtp_list, engram: engram_list,
+  })
+}
+
+fn m5_vk_reset(m: M5VkModel) uses ffi {
+  for ly in m.layers {
+    if ly.is_linear {
+      vk.xv_zero(ly.q_st)
+      vk.xv_zero(ly.k_st)
+      vk.xv_zero(ly.v_st)
+      vk.xv_zero(ly.ssm)
+    }
+  }
+}
+
+fn m5_vk_lin(ks: M5VkKernels, q: M5VkQMat, x: Int, y: Int, n_tok: Int, out_dim: Int, in_dim: Int, cs_bits: UInt32 = u32(0), x_off: Int = 0, out_off: Int = 0, flags: Int = 0) uses ffi {
+  if q.is_q4 {
+    dispatch(ks.core.mlx_q4_lin, [q.w, q.s, q.b, x, y], out_dim, n_tok, 1, [u32(in_dim), u32(out_dim), u32(if q.sb_is_bf16 { 1 } else { 0 }), cs_bits, u32(x_off), u32(out_off), u32(flags)])
+  } else {
+    dispatch(ks.core.mlx_q8_lin, [q.w, q.s, q.b, x, y], out_dim, n_tok, 1, [u32(in_dim), u32(out_dim), cs_bits, u32(x_off), u32(out_off), u32(flags)])
+  }
+}
+
+fn m5_vk_emb(ks: M5VkKernels, emb: M5VkQMat, ids_buf: Int, out_buf: Int, d: Int, n_tok: Int, n_streams: Int) uses ffi {
+  dispatch(ks.core.mlx_emb, [emb.w, emb.s, emb.b, ids_buf, out_buf], div_ceil(n_tok * d, 64), 1, 1, [u32(d), u32(n_tok), u32(n_streams), u32(if emb.is_q4 { 1 } else { 0 }), u32(if emb.sb_is_bf16 { 1 } else { 0 })])
+}
+
+fn m5_vk_encode_engram(m: M5VkModel, ad: VkM5Engram, n_tok: Int) uses ffi {
+  let n_rows = n_tok * VK_ENGRAM_COLS
+  let mode_deq = if ad.lookup.layer.row_bytes == VK_ENGRAM_MX2_ROW_BYTES { 0 } else { 1 }
+  dispatch(m.ks.engram, [ad.b_raw, m.b_dummy, m.b_dummy, ad.b_e], div_ceil(n_rows * 256, 128), 1, 1, [u32(n_rows), u32(0), u32(0), u32(mode_deq)])
+  dispatch(m.ks.bflin, [ad.w_down, ad.b_e, ad.b_u], ad.rank, n_tok, 1, [u32(ad.e_dim), u32(ad.rank)])
+  dispatch(m.ks.bflin, [ad.w_k, ad.b_u, ad.b_k], ad.hidden, n_tok, 1, [u32(ad.rank), u32(ad.hidden)])
+  dispatch(m.ks.bflin, [ad.w_v, ad.b_u, ad.b_v], ad.hidden, n_tok, 1, [u32(ad.rank), u32(ad.hidden)])
+  dispatch(m.ks.engram, [m.b_streams, ad.b_k, ad.b_v, m.b_dummy], n_tok, 1, 1, [u32(m.n_streams), u32(m.hidden), f32_bits(m.eps), u32(2)])
+}
+
+fn m5_vk_encode_body(m: M5VkModel, n: Int, p0: Int, save_snap: Bool) uses ffi {
+  let d = m.hidden
+  let s = m.n_streams
+  let eps = f32_bits(m.eps)
+  let mf = f32_bits(m.max_forget)
+  let cs = f32_bits(m.clamp_scale)
+  let q_dim = m.lin_h * m.lin_kd
+  let k_dim = m.lin_h * m.lin_nh * m.lin_kd
+  let v_dim = m.lin_h * m.lin_nh * m.lin_vd
+  let o_dim = m.lin_h * m.lin_vd
+  let dsa_q = m.n_heads * m.head_dim
+  let dsa_kv = m.n_kv * m.head_dim
+  let snap_flag = if save_snap { 1 } else { 0 }
+
+  m5_vk_emb(m.ks, m.embed, m.b_ids, m.b_streams, d, n, s)
+
+  for (li, ly) in m.layers.indexed() {
+    for ad in m.engram {
+      if li == ad.layer_idx {
+        m5_vk_encode_engram(m, ad, n)
+      }
+    }
+
+    // 1. WideResidual read + input layernorm
+    dispatch(m.ks.wide, [m.b_streams, ly.attn_read_logit, ly.input_ln_w, m.b_x, m.b_dummy], n, 1, 1, [u32(d), u32(s), u32(n), u32(0), u32(0), eps])
+    if ly.ffn_type == 2 {
+      dispatch(m.ks.wide, [m.b_streams, ly.sc_read_logit, ly.sc_norm_w, m.b_sc, m.b_dummy], n, 1, 1, [u32(d), u32(s), u32(n), u32(0), u32(0), eps])
+    }
+
+    // 2. Mixer (GDP linear attention or NoPE DSA MQA)
+    if ly.is_linear {
+      m5_vk_lin(m.ks, ly.wq, m.b_x, m.b_q, n, q_dim, d)
+      m5_vk_lin(m.ks, ly.wk, m.b_x, m.b_k, n, k_dim, d)
+      m5_vk_lin(m.ks, ly.wv, m.b_x, m.b_v, n, v_dim, d)
+      m5_vk_lin(m.ks, ly.wo_gate, m.b_x, m.b_gate, n, o_dim, d)
+      dispatch(m.ks.bflin, [ly.w_decay, m.b_x, m.b_decay], m.lin_h, n, 1, [u32(d), u32(m.lin_h)])
+      dispatch(m.ks.bflin, [ly.w_beta, m.b_x, m.b_beta], m.lin_h * m.lin_nh, n, 1, [u32(d), u32(m.lin_h * m.lin_nh)])
+
+      dispatch(m.ks.gdp_conv, [m.b_q, ly.q_st, ly.q_conv_w, m.b_qc, ly.v_q_st], div_ceil(q_dim, 64), 1, 1, [u32(q_dim), u32(n), u32(snap_flag)])
+      dispatch(m.ks.gdp_conv, [m.b_k, ly.k_st, ly.k_conv_w, m.b_kc, ly.v_k_st], div_ceil(k_dim, 64), 1, 1, [u32(k_dim), u32(n), u32(snap_flag)])
+      dispatch(m.ks.gdp_conv, [m.b_v, ly.v_st, ly.v_conv_w, m.b_vc, ly.v_v_st], div_ceil(v_dim, 64), 1, 1, [u32(v_dim), u32(n), u32(snap_flag)])
+
+      dispatch(m.ks.gdp_ssm, [m.b_qc, m.b_kc, m.b_vc, m.b_decay, m.b_beta, ly.a_log, ly.dt_bias, ly.ssm, m.b_o, ly.v_ssm], m.lin_h * m.lin_vd, 1, 1, [u32(m.lin_h), u32(m.lin_kd), u32(m.lin_vd), u32(m.lin_nh), u32(n), u32(if m.has_decay_lb { 1 } else { 0 }), f32_bits(m.decay_lb), u32(snap_flag)])
+      dispatch(m.ks.gnorm, [m.b_o, m.b_gate, ly.o_norm_w, m.b_on], n * m.lin_h, 1, 1, [u32(m.lin_h), u32(m.lin_vd), eps])
+      m5_vk_lin(m.ks, ly.wo, m.b_on, m.b_upd, n, d, o_dim)
+    } else {
+      m5_vk_lin(m.ks, ly.dq, m.b_x, m.b_q, n, dsa_q, d)
+      m5_vk_lin(m.ks, ly.dk, m.b_x, m.b_k, n, dsa_kv, d)
+      m5_vk_lin(m.ks, ly.dv, m.b_x, m.b_v, n, dsa_kv, d)
+      dispatch(m.ks.dsa, [m.b_k, ly.k16, ly.v16, m.b_v, m.b_dummy], div_ceil(n * (m.head_dim / 2), 64), 1, 1, [u32(m.n_heads), u32(m.head_dim), u32(p0), u32(n), u32(0), u32(0), u32(0)])
+
+      let want_idx_k = ly.has_indexer && m.idx_topk > 0 && m.max_pos > m.idx_topk
+      if want_idx_k {
+        m5_vk_lin(m.ks, ly.idx_wk, m.b_x, m.b_idx_k, n, m.idx_head_dim, d)
+        dispatch(m.ks.dsa_idx, [m.b_idx_k, ly.idx_k_norm_w, ly.idx_k_norm_b, ly.ik16], n, 1, 1, [u32(m.idx_head_dim), u32(p0), f32_bits(m.idx_eps), u32(0), u32(1)])
+      }
+      let use_sparse = ly.has_indexer && m.idx_topk > 0 && p0 + n > m.idx_topk
+      if use_sparse {
+        let lim_max = p0 + n
+        dispatch(m.ks.dsa_idx, [m.b_x, ly.idx_q_norm_w, ly.idx_q_norm_b, m.b_idx_qn], n, 1, 1, [u32(d), f32_bits(m.idx_eps), u32(0), u32(0), u32(0)])
+        m5_vk_lin(m.ks, ly.idx_wq_b, m.b_idx_qn, m.b_idx_q, n, m.idx_n_heads * m.idx_head_dim, d)
+        dispatch(m.ks.bflin, [ly.idx_weights_proj, m.b_x, m.b_idx_w], m.idx_n_heads, n, 1, [u32(d), u32(m.idx_n_heads)])
+        dispatch(m.ks.dsa_idx, [m.b_idx_q, m.b_idx_w, ly.ik16, m.b_idx_scores], lim_max, n, 1, [u32(m.idx_n_heads), u32(m.idx_head_dim), u32(p0), u32(lim_max), u32(2)])
+        dispatch(m.ks.dsa_idx, [m.b_idx_scores, m.b_dummy, m.b_dummy, m.b_idx_sel], n, 1, 1, [u32(p0), u32(m.idx_topk), u32(lim_max), u32(0), u32(3)])
+      }
+      let sc = f32_bits(1.0 / Float(m.head_dim).sqrt())
+      dispatch(m.ks.dsa, [m.b_q, ly.k16, ly.v16, m.b_idx_sel, m.b_o], n * m.n_heads, 1, 1, [u32(m.n_heads), u32(m.head_dim), u32(p0), u32(n), u32(if use_sparse { m.idx_topk } else { 0 }), sc, u32(1)])
+      m5_vk_lin(m.ks, ly.do_p, m.b_o, m.b_upd, n, d, dsa_q)
+    }
+
+    // Write mixer output into WideResidual streams
+    dispatch(m.ks.wide, [m.b_streams, ly.attn_write_logit, ly.attn_ret_logit, m.b_upd, m.b_dummy], div_ceil(n * d, 128), 1, 1, [u32(d), u32(s), u32(n), u32(1), u32(0), mf])
+
+    // 3. FFN (none, dense, or shortcut Latent MoE)
+    if ly.ffn_type == 1 {
+      dispatch(m.ks.wide, [m.b_streams, ly.ffn_read_logit, ly.post_ln_w, m.b_x, m.b_dummy], n, 1, 1, [u32(d), u32(s), u32(n), u32(0), u32(0), eps])
+      m5_vk_lin(m.ks, ly.dw1, m.b_x, m.b_ffn, n, m.inter, d, cs)
+      m5_vk_lin(m.ks, ly.dw2, m.b_ffn, m.b_upd, n, d, m.inter)
+      dispatch(m.ks.wide, [m.b_streams, ly.ffn_write_logit, ly.ffn_ret_logit, m.b_upd, m.b_dummy], div_ceil(n * d, 128), 1, 1, [u32(d), u32(s), u32(n), u32(1), u32(0), mf])
+    } else if ly.ffn_type == 2 {
+      dispatch(m.ks.wide, [m.b_streams, ly.ffn_read_logit, ly.post_ln_w, m.b_x, m.b_dummy], n, 1, 1, [u32(d), u32(s), u32(n), u32(0), u32(0), eps])
+      // Shared expert
+      m5_vk_lin(m.ks, ly.sh_w1, m.b_x, m.b_shh, n, m.moe_inter, d, cs)
+      m5_vk_lin(m.ks, ly.sh_w2, m.b_shh, m.b_sho, n, d, m.moe_inter)
+      // Routed Latent MoE on pre-mixer b_sc
+      dispatch(m.ks.bflin, [ly.gate_w, m.b_sc, m.b_rlog], m.n_experts, n, 1, [u32(d), u32(m.n_experts)])
+      dispatch(m.ks.router, [m.b_rlog, ly.router_bias, m.b_eids, m.b_ew], n, 1, 1, [u32(m.n_experts), u32(m.top_k), u32(if m.bias_in_score { 1 } else { 0 }), f32_bits(m.routed_scale), u32(m.min_k), f32_bits(m.router_top_p), u32(0)])
+      m5_vk_lin(m.ks, ly.down_proj, m.b_sc, m.b_lat, n, m.moe_latent, d)
+
+      let is_mixed = if ly.exp_w1.eid_map != 0 { 1 } else { 0 }
+      let wc1 = if is_mixed != 0 { ly.exp_w1.w_cold } else { m.b_dummy }
+      let sc1 = if is_mixed != 0 { ly.exp_w1.s_cold } else { m.b_dummy }
+      let em1 = if is_mixed != 0 { ly.exp_w1.eid_map } else { m.b_dummy }
+      let wc2 = if is_mixed != 0 { ly.exp_w2.w_cold } else { m.b_dummy }
+      let sc2 = if is_mixed != 0 { ly.exp_w2.s_cold } else { m.b_dummy }
+      let em2 = if is_mixed != 0 { ly.exp_w2.eid_map } else { m.b_dummy }
+
+      let use_ind = m.router_top_p > 0.0 && m.router_top_p < 1.0
+      if use_ind {
+        dispatch(m.ks.moe_compact, [m.b_eids, m.b_active, m.b_ind], 1, 1, 1, [u32(n * m.top_k), u32(m.moe_inter), u32(m.moe_latent)])
+        let b1 = [ly.exp_w1.w_hot, ly.exp_w1.s_hot, wc1, sc1, em1, m.b_lat, m.b_eids, m.b_mh, m.b_active]
+        let p1 = [u32(m.moe_latent), u32(m.moe_inter), u32(m.top_k), cs, u32(is_mixed), u32(1)]
+        let _ = vk.xv_dispatch_indirect(m.ks.moe_mixed, view_of(b1), m.b_ind, 0, view_of(p1))
+        let b2 = [ly.exp_w2.w_hot, ly.exp_w2.s_hot, wc2, sc2, em2, m.b_mh, m.b_eids, m.b_w2part, m.b_active]
+        let p2 = [u32(m.moe_inter), u32(m.moe_latent), u32(m.top_k), u32(0), u32(is_mixed), u32(1)]
+        let _ = vk.xv_dispatch_indirect(m.ks.moe_mixed, view_of(b2), m.b_ind, 16, view_of(p2))
+      } else {
+        dispatch(m.ks.moe_mixed, [ly.exp_w1.w_hot, ly.exp_w1.s_hot, wc1, sc1, em1, m.b_lat, m.b_eids, m.b_mh, m.b_active], m.moe_inter, n * m.top_k, 1, [u32(m.moe_latent), u32(m.moe_inter), u32(m.top_k), cs, u32(is_mixed), u32(0)])
+        dispatch(m.ks.moe_mixed, [ly.exp_w2.w_hot, ly.exp_w2.s_hot, wc2, sc2, em2, m.b_mh, m.b_eids, m.b_w2part, m.b_active], m.moe_latent, n * m.top_k, 1, [u32(m.moe_inter), u32(m.moe_latent), u32(m.top_k), u32(0), u32(is_mixed), u32(0)])
+      }
+      dispatch(m.ks.moe_sum_rms, [m.b_w2part, m.b_ew, ly.routed_norm_w, m.b_ylatn], n, 1, 1, [u32(m.moe_latent), u32(m.top_k), eps, u32(0)])
+      m5_vk_lin(m.ks, ly.up_proj, m.b_ylatn, m.b_upd, n, d, m.moe_latent)
+      dispatch(m.ks.wide, [m.b_streams, ly.ffn_write_logit, ly.ffn_ret_logit, m.b_upd, m.b_sho], div_ceil(n * d, 128), 1, 1, [u32(d), u32(s), u32(n), u32(1), u32(1), mf])
+    }
+
+    // Flush periodically so Windows 2s WDDM GPU TDR never fires on low-CU iGPUs or PCIe Host-RAM spill.
+    let flush_every = if n > 8 { 1 } else if n > 1 { 2 } else { 4 }
+    if (li + 1) % flush_every == 0 && (li + 1) < m.layers.len() {
+      if vk.xv_commit() < 0 { return }
+      if vk.xv_begin() < 0 { return }
+    }
+  }
+
+  // Final WideResidual readout + norm_w -> b_hraw (used by lm_head & MTP!)
+  dispatch(m.ks.wide, [m.b_streams, m.wide_readout_logit, m.norm_w, m.b_hraw, m.b_dummy], n, 1, 1, [u32(d), u32(s), u32(n), u32(0), u32(0), eps])
+}
+
+fn m5_vk_restore_vsnap(m: M5VkModel, kept: Int) uses ffi {
+  if kept <= 0 || kept >= M5_VK_VSPEC { return }
+  let slot = kept - 1
+  let conv_st = m.lin_conv_k - 1
+  let q_n = conv_st * m.lin_h * m.lin_kd
+  let k_n = conv_st * m.lin_h * m.lin_nh * m.lin_kd
+  let v_n = conv_st * m.lin_h * m.lin_nh * m.lin_vd
+  let s_n = m.lin_h * m.lin_vd * m.lin_kd
+  let _ = vk.xv_begin()
+  for ly in m.layers {
+    if ly.is_linear {
+      dispatch(m.ks.util, [ly.v_q_st, m.b_dummy, ly.q_st], div_ceil(q_n, 64), 1, 1, [u32(q_n), u32(slot * q_n), u32(1)])
+      dispatch(m.ks.util, [ly.v_k_st, m.b_dummy, ly.k_st], div_ceil(k_n, 64), 1, 1, [u32(k_n), u32(slot * k_n), u32(1)])
+      dispatch(m.ks.util, [ly.v_v_st, m.b_dummy, ly.v_st], div_ceil(v_n, 64), 1, 1, [u32(v_n), u32(slot * v_n), u32(1)])
+      dispatch(m.ks.util, [ly.v_ssm, m.b_dummy, ly.ssm], div_ceil(s_n, 64), 1, 1, [u32(s_n), u32(slot * s_n), u32(1)])
+    }
+  }
+  let _ = vk.xv_commit()
+}
+
+// Forward `ids` starting at `p0`. If `want_all_logits` is true, computes logits for all `n` tokens
+// into `m.b_logits[0..n*vocab]`; if `want_last_logits` is true, computes logits for the last token
+// into `m.b_logits[0..vocab]`. Returns GPU time in microseconds or -1 on error.
+fn m5_vk_forward(var m: M5VkModel, ids: List[Int], p0: Int, want_last_logits: Bool, want_all_logits: Bool, save_snap: Bool) -> (M5VkModel, Int) uses ffi {
+  let n = ids.len()
+  if n == 0 || n > m.b_cap || p0 < 0 || p0 + n > m.max_pos {
+    return (m, -1)
+  }
+  if !m.engram.is_empty() {
+    m.engram = vk_m5_engram_prep_all(m.engram, ids, p0 == 0)
+  }
+  var idb = BytesBuilder.with_capacity(n * 4)
+  for id in ids { idb.write_le(id, 4) }
+  vk.xv_write_at(m.b_ids, 0, idb.freeze())
+
+  if vk.xv_begin() != 0 { return (m, -1) }
+  m5_vk_encode_body(m, n, p0, save_snap)
+  if want_all_logits {
+    m5_vk_lin(m.ks, m.lm_head, m.b_hraw, m.b_logits, n, m.vocab, m.hidden)
+  } else if want_last_logits {
+    m5_vk_lin(m.ks, m.lm_head, m.b_hraw, m.b_logits, 1, m.vocab, m.hidden, u32(0), (n - 1) * m.hidden, 0, 0)
+  }
+  if vk.xv_commit() < 0 { return (m, -1) }
+  (m, vk.xv_last_gpu_us())
+}
+
+// Encode one native MLX MTP layer pass into the active Vulkan command buffer.
+fn m5_vk_mtp_encode_layer(m: M5VkModel, mtp: M5VkMTP, emb_buf: Int, h_in_buf: Int, out_h_buf: Int, n: Int, p0: Int, want_logits: Bool) uses ffi {
+  let d = m.hidden
+  let eps = f32_bits(m.eps)
+  let cs = f32_bits(m.clamp_scale)
+  let dsa_q = m.n_heads * m.head_dim
+  let dsa_kv = m.n_kv * m.head_dim
+
+  // 1. enorm(e), hnorm(h) -> concat -> eh_proj -> out_h_buf
+  dispatch(m.ks.core.rmsnorm, [emb_buf, mtp.enorm, mtp.b_en], 1, n, 1, [u32(d), eps, u32(n)])
+  dispatch(m.ks.core.rmsnorm, [h_in_buf, mtp.hnorm, mtp.b_hn], 1, n, 1, [u32(d), eps, u32(n)])
+  dispatch(m.ks.util, [mtp.b_en, mtp.b_hn, mtp.b_eh], div_ceil(n * d, 64), 1, 1, [u32(d), u32(n), u32(0)])
+  m5_vk_lin(m.ks, mtp.q_eh, mtp.b_eh, out_h_buf, n, d, 2 * d)
+
+  // 2. Pre-attention shortcut norm + attn_norm
+  dispatch(m.ks.core.rmsnorm, [out_h_buf, mtp.ffn_pre_exp_norm, mtp.b_sc], 1, n, 1, [u32(d), eps, u32(n)])
+  dispatch(m.ks.core.rmsnorm, [out_h_buf, mtp.attn_norm, mtp.b_an], 1, n, 1, [u32(d), eps, u32(n)])
+
+  // 3. NoPE MQA DSA attention + residual
+  m5_vk_lin(m.ks, mtp.q_q, mtp.b_an, m.b_q, n, dsa_q, d)
+  m5_vk_lin(m.ks, mtp.q_k, mtp.b_an, m.b_k, n, dsa_kv, d)
+  m5_vk_lin(m.ks, mtp.q_v, mtp.b_an, m.b_v, n, dsa_kv, d)
+  dispatch(m.ks.dsa, [m.b_k, mtp.k16, mtp.v16, m.b_v, m.b_dummy], div_ceil(n * (m.head_dim / 2), 64), 1, 1, [u32(m.n_heads), u32(m.head_dim), u32(p0), u32(n), u32(0), u32(0), u32(0)])
+  let sc = f32_bits(1.0 / Float(m.head_dim).sqrt())
+  dispatch(m.ks.dsa, [m.b_q, mtp.k16, mtp.v16, m.b_dummy, m.b_o], n * m.n_heads, 1, 1, [u32(m.n_heads), u32(m.head_dim), u32(p0), u32(n), u32(0), sc, u32(1)])
+  m5_vk_lin(m.ks, mtp.q_o, m.b_o, m.b_upd, n, d, dsa_q)
+  dispatch(m.ks.core.add, [out_h_buf, m.b_upd], div_ceil(n * d, 256), 1, 1, [u32(n * d)])
+
+  // 4. Shared expert
+  dispatch(m.ks.core.rmsnorm, [out_h_buf, mtp.ffn_norm, mtp.b_fn], 1, n, 1, [u32(d), eps, u32(n)])
+  m5_vk_lin(m.ks, mtp.q_s1, mtp.b_fn, m.b_shh, n, m.moe_inter, d, cs)
+  m5_vk_lin(m.ks, mtp.q_s2, m.b_shh, m.b_sho, n, d, m.moe_inter)
+
+  // 5. Routed Latent MoE (F32 gate + pure MXFP4 experts)
+  dispatch(m.ks.util, [mtp.ffn_gate_inp, mtp.b_sc, m.b_rlog], m.n_experts, n, 1, [u32(d), u32(m.n_experts), u32(2)])
+  dispatch(m.ks.router, [m.b_rlog, mtp.exp_probs_b, m.b_eids, m.b_ew], n, 1, 1, [u32(m.n_experts), u32(m.top_k), u32(if m.bias_in_score { 1 } else { 0 }), f32_bits(m.routed_scale), u32(m.top_k), f32_bits(1.0), u32(0)])
+  m5_vk_lin(m.ks, mtp.q_ld, mtp.b_sc, m.b_lat, n, m.moe_latent, d)
+  dispatch(m.ks.moe_mixed, [mtp.mx_w1.w_hot, mtp.mx_w1.s_hot, m.b_dummy, m.b_dummy, m.b_dummy, m.b_lat, m.b_eids, m.b_mh, m.b_active], m.moe_inter, n * m.top_k, 1, [u32(m.moe_latent), u32(m.moe_inter), u32(m.top_k), cs, u32(0), u32(0)])
+  dispatch(m.ks.moe_mixed, [mtp.mx_w2.w_hot, mtp.mx_w2.s_hot, m.b_dummy, m.b_dummy, m.b_dummy, m.b_mh, m.b_eids, m.b_w2part, m.b_active], m.moe_latent, n * m.top_k, 1, [u32(m.moe_inter), u32(m.moe_latent), u32(m.top_k), u32(0), u32(0), u32(0)])
+  dispatch(m.ks.moe_sum_rms, [m.b_w2part, m.b_ew, mtp.ffn_routed_norm, m.b_ylatn], n, 1, 1, [u32(m.moe_latent), u32(m.top_k), eps, u32(1)])
+  m5_vk_lin(m.ks, mtp.q_lu, m.b_ylatn, m.b_upd, n, d, m.moe_latent)
+  dispatch(m.ks.core.add, [m.b_upd, m.b_sho], div_ceil(n * d, 256), 1, 1, [u32(n * d)])
+  dispatch(m.ks.core.add, [out_h_buf, m.b_upd], div_ceil(n * d, 256), 1, 1, [u32(n * d)])
+
+  // 6. Optional head projection + bundled adapter -> m.b_logits[0..vocab]
+  if want_logits {
+    dispatch(m.ks.core.rmsnorm, [out_h_buf, mtp.shared_head_norm, mtp.b_fn], 1, 1, 1, [u32(d), eps, u32(1)])
+    var head_in = mtp.b_fn
+    if mtp.adapt_r > 0 && mtp.adapt_wa != 0 && mtp.adapt_wb != 0 {
+      dispatch(m.ks.bflin, [mtp.adapt_wa, mtp.b_fn, mtp.b_adapt_u], mtp.adapt_r, 1, 1, [u32(d), u32(mtp.adapt_r)])
+      dispatch(m.ks.bflin, [mtp.adapt_wb, mtp.b_adapt_u, mtp.b_an], d, 1, 1, [u32(mtp.adapt_r), u32(d)])
+      dispatch(m.ks.core.add, [mtp.b_an, mtp.b_fn], div_ceil(d, 256), 1, 1, [u32(d)])
+      head_in = mtp.b_an
+    }
+    m5_vk_lin(m.ks, m.lm_head, head_in, m.b_logits, 1, m.vocab, d)
+  }
+}
+
+fn m5_vk_argmax_logits(m: M5VkModel, row: Int) -> Int uses ffi {
+  let raw = vk.xv_read_at(m.b_logits, row * m.vocab * 4, m.vocab * 4)
+  if raw.len() < m.vocab * 4 { return 0 }
+  var best_i = 0
+  var best_v = -1e30
+  for i in 0..m.vocab {
+    let v = Float(Float32.from_bits(u32(Int(raw[i * 4]) | (Int(raw[i * 4 + 1]) << 8) | (Int(raw[i * 4 + 2]) << 16) | (Int(raw[i * 4 + 3]) << 24))))
+    if v > best_v {
+      best_v = v
+      best_i = i
+    }
+  }
+  best_i
+}
+
+fn m5_vk_mtp_feed_true(m: M5VkModel, next_toks: List[Int], h_src: Int, p0: Int) -> Bool uses ffi {
+  if m.mtp.is_empty() || next_toks.is_empty() { return true }
+  let mtp = m.mtp[0]
+  let n = next_toks.len()
+  var idb = BytesBuilder.with_capacity(n * 4)
+  for id in next_toks { idb.write_le(id, 4) }
+  vk.xv_write_at(m.b_ids, 0, idb.freeze())
+  if vk.xv_begin() != 0 { return false }
+  m5_vk_emb(m.ks, m.embed, m.b_ids, mtp.b_emb, m.hidden, n, 1)
+  m5_vk_mtp_encode_layer(m, mtp, mtp.b_emb, h_src, mtp.b_x, n, p0, false)
+  vk.xv_commit() >= 0
+}
+
+// Draft `k_steps` tokens (typically K=2) from `anchor_tok` and main model's last hidden state `m.b_hraw[h_row]`.
+fn m5_vk_mtp_draft(m: M5VkModel, anchor_tok: Int, h_row: Int, p0: Int, k_steps: Int) -> List[Int] uses ffi {
+  if m.mtp.is_empty() || k_steps <= 0 { return [] }
+  let mtp = m.mtp[0]
+  let d = m.hidden
+  var cur_tok = anchor_tok
+  var drafted: List[Int] = []
+  for step in 0..k_steps {
+    var idb = BytesBuilder.with_capacity(4)
+    idb.write_le(cur_tok, 4)
+    vk.xv_write_at(m.b_ids, 0, idb.freeze())
+    if vk.xv_begin() != 0 { break }
+    m5_vk_emb(m.ks, m.embed, m.b_ids, mtp.b_emb, d, 1, 1)
+    let h_in = if step == 0 {
+      if h_row == 0 {
+        m.b_hraw
+      } else {
+        dispatch(m.ks.util, [m.b_hraw, m.b_dummy, mtp.b_x2], div_ceil(d, 64), 1, 1, [u32(d), u32(h_row * d), u32(1)])
+        mtp.b_x2
+      }
+    } else {
+      mtp.b_x
+    }
+    let h_out = if step % 2 == 0 { mtp.b_x } else { mtp.b_x2 }
+    m5_vk_mtp_encode_layer(m, mtp, mtp.b_emb, h_in, h_out, 1, p0 + step, true)
+    if vk.xv_commit() < 0 { break }
+    let next_id = m5_vk_argmax_logits(m, 0)
+    drafted.push(next_id)
+    cur_tok = next_id
+  }
+  drafted
+}
+
+// Chunked forward for arbitrary prompt lengths (up to max_pos), computing last-token logits
+// on the final chunk when `want_last_logits` is true.
+fn m5_vk_run_chunked(var m: M5VkModel, ids: List[Int], p0: Int, want_last_logits: Bool) -> (M5VkModel, Int) uses ffi {
+  var total_us = 0
+  var off = 0
+  while off < ids.len() {
+    var cnt = m.b_cap
+    if off + cnt > ids.len() { cnt = ids.len() - off }
+    let is_last = off + cnt == ids.len()
+    let (m2, us) = m5_vk_forward(m, ids[off..off + cnt], p0 + off, want_last_logits && is_last, false, false)
+    m = m2
+    if us < 0 { return (m, -1) }
+    total_us += us
+    off += cnt
+  }
+  (m, total_us)
+}
+

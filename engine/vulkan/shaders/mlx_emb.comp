@@ -1,0 +1,57 @@
+#version 450
+
+// MLX affine Q4 (BF16/F16) or Q8 (F16) embedding lookup.
+// Supports both standard 1-stream (n_streams=1, Qwen 3.8) and WideResidual multi-stream (n_streams=3, Mistral 5).
+// Dispatch: gx = (n_tok * D + 63) / 64, gy = 1, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufS { uint S[]; };
+layout(set = 0, binding = 2) readonly buffer BufB { uint B[]; };
+layout(set = 0, binding = 3) readonly buffer BufIds { uint ids[]; };
+layout(set = 0, binding = 4) writeonly buffer BufOut { float out_buf[]; };
+
+layout(push_constant) uniform Params {
+  uint D;
+  uint n_tok;
+  uint n_streams;  // 1 for Qwen, 3 for Mistral 5 WideResidual
+  uint is_q4;      // 1 = Q4, 0 = Q8
+  uint sb_is_bf16; // 1 = BF16 scales/biases, 0 = F16 scales/biases
+} p;
+
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  uint total = p.n_tok * p.D;
+  if (gid >= total) return;
+
+  uint tok = gid / p.D;
+  uint col = gid % p.D;
+  uint id = ids[tok];
+  uint ngrp = p.D >> 6u;
+  uint g = col >> 6u;
+  uint si = id * ngrp + g;
+
+  uint sw = S[si >> 1u];
+  uint bw = B[si >> 1u];
+  uint su = (si & 1u) == 0u ? (sw & 0xFFFFu) : (sw >> 16u);
+  uint bu = (si & 1u) == 0u ? (bw & 0xFFFFu) : (bw >> 16u);
+  float sc = (p.sb_is_bf16 != 0u) ? uintBitsToFloat(su << 16u) : unpackHalf2x16(su).x;
+  float bi = (p.sb_is_bf16 != 0u) ? uintBitsToFloat(bu << 16u) : unpackHalf2x16(bu).x;
+
+  float q = 0.0;
+  if (p.is_q4 != 0u) {
+    uint wword = W[id * (p.D >> 3u) + (col >> 3u)];
+    q = float((wword >> ((col & 7u) << 2u)) & 15u);
+  } else {
+    uint wword = W[id * (p.D >> 2u) + (col >> 2u)];
+    q = float((wword >> ((col & 3u) << 3u)) & 255u);
+  }
+  float v = q * sc + bi;
+  if (p.n_streams <= 1u) {
+    out_buf[tok * p.D + col] = v;
+  } else {
+    for (uint s = 0u; s < p.n_streams; s++) {
+      out_buf[(tok * p.n_streams + s) * p.D + col] = v;
+    }
+  }
+}

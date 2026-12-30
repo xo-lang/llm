@@ -19,10 +19,16 @@ struct Q35State {
   lora: Q35Lora
 }
 
+struct M5State {
+  m: M5VkModel
+  held: List[Int]
+}
+
 enum Lm {
   Llama(m: LlamaModel)
   Qwen35(m: Q35Model, st: Mutex[Q35State], think: Bool)
   Gemma4(m: G4Model, lora: Mutex[G4Lora])
+  Mistral5(st: Mutex[M5State], max_pos: Int, vocab: Int)
 }
 
 fn parse_prefill_mode(s: Str) -> Int {
@@ -32,14 +38,19 @@ fn parse_prefill_mode(s: Str) -> Int {
   0
 }
 
-fn load_lm_and_tok(os: Os, path: Str, slots: Int) -> (Lm, chat.Tokenizer) ! Str {
+fn load_lm_and_tok(os: Os, path: Str, slots: Int, vram_gb: Int = 0, engram_dir: Str = "", engram_adapter: Str = "", ctx_override: Int = 0) -> (Lm, chat.Tokenizer) ! Str {
+  let eff_vram_gb = if vram_gb > 0 { vram_gb } else { Int.parse(os.env.get("XO_VK_VRAM_GB") ?? "0") ?? 0 }
+  if eff_vram_gb > 0 {
+    vk.xv_set_vram_budget(eff_vram_gb * 1024 * 1024 * 1024)
+  }
+  let eff_ctx = if ctx_override > 0 { ctx_override } else { Int.parse(os.env.get("XO_VULKAN_CTX") ?? "8192") ?? 8192 }
   let lora_dir = os.env.get("XO_VULKAN_LORA") ?? (os.env.get("XO_Q35_LORA") ?? "")
   let pmode = parse_prefill_mode(os.env.get("XO_VULKAN_PREFILL") ?? "")
   if path.ends_with(".gguf") {
     let f = open_gguf(path)?
     let arch = gguf_str(f, "general.architecture", "")
     let tk = gguf_tokenizer(f)?
-    let ctx = Int.parse(os.env.get("XO_VULKAN_CTX") ?? "8192") ?? 8192
+    let ctx = eff_ctx
     if arch == "qwen35" {
       var m = load_qwen35_gguf(f, ctx)?
       m.ks.core.prefill_mode = pmode
@@ -78,7 +89,28 @@ fn load_lm_and_tok(os: Os, path: Str, slots: Int) -> (Lm, chat.Tokenizer) ! Str 
       if s == "llama" {
         return Ok((Lm.Llama(m: load_llama(os.fs, path, slots)?), tk))
       }
-      Err("model_type ${s}: safetensors path supports llama; pass a .gguf file for qwen35/gemma4")
+      if s == "qwen3_5" {
+        var m = load_qwen35_mlx(os.fs, path, eff_ctx)?
+        m.ks.core.prefill_mode = pmode
+        let think = (os.env.get("XO_VULKAN_THINK") ?? "0") == "1"
+        let st = Mutex.new(Q35State{held: [], mark_len: -1, lora: empty_q35_lora()})
+        os.stdio.eprintln("vulkan qwen35-mlx: vram=${vk.xv_vram_used() / 1048576} MiB, host=${vk.xv_host_used() / 1048576} MiB")
+        return Ok((Lm.Qwen35(m: m, st: st, think: think), tk))
+      }
+      if s == "mistral_large5" || s == "mistral5" || s == "mistral3" {
+        let eg_dir = if engram_dir != "" { engram_dir } else { os.env.get("XO_M5_ENGRAM_DIR") ?? "" }
+        let eg_ad = if engram_adapter != "" { engram_adapter } else { os.env.get("XO_M5_ENGRAM_ADAPTER") ?? "" }
+        let tk_ov = Int.parse(os.env.get("XO_M5_TOPK") ?? "0") ?? 0
+        let mk_ov = Int.parse(os.env.get("XO_M5_MINK") ?? "0") ?? 0
+        let tp_ov = Float.parse(os.env.get("XO_M5_TOPP") ?? "0.0") ?? 0.0
+        let m = load_m5_vk(os.fs, path, eff_ctx, eff_vram_gb, eg_dir, eg_ad, tk_ov, mk_ov, tp_ov)?
+        let max_p = m.max_pos
+        let voc = m.vocab
+        os.stdio.eprintln("vulkan mistral5: vram=${vk.xv_vram_used() / 1048576} MiB, host=${vk.xv_host_used() / 1048576} MiB, mtp=${!m.mtp.is_empty()}, engram=${m.engram.len()}")
+        let st = Mutex.new(M5State{m: m, held: []})
+        return Ok((Lm.Mistral5(st: st, max_pos: max_p, vocab: voc), tk))
+      }
+      Err("model_type ${s}: unsupported safetensors architecture")
     }
     _ => Err("config.json: missing model_type")
   }
@@ -89,6 +121,7 @@ fn (n: Lm) max_pos() -> Int {
     Lm.Llama(_) => MAX_POS
     Lm.Qwen35(m, _, _) => m.max_pos
     Lm.Gemma4(m, _) => m.max_pos
+    Lm.Mistral5(_, max_p, _) => max_p
   }
 }
 
@@ -117,7 +150,7 @@ fn (n: Lm) kv_slots() -> (List[Int], List[Int], List[Int], List[Int]) {
         va.push(ly.values)
       }
     }
-    Lm.Qwen35(_, _, _) => {}
+    Lm.Qwen35(_, _, _) | Lm.Mistral5(_, _, _) => {}
   }
   (rb, cap, ka, va)
 }
@@ -136,7 +169,7 @@ fn (n: Lm) take_slot() -> Int {
       l = l[0..l.len() - 1]
       s
     })
-    Lm.Qwen35(_, _, _) => 0
+    Lm.Qwen35(_, _, _) | Lm.Mistral5(_, _, _) => 0
   }
 }
 
@@ -177,8 +210,41 @@ fn (n: Lm) warm() -> Int uses ffi {
       let lora = lcell.with(fn(var l) { l })
       g4_step_lora(m, lora, [m.bos_id], 0, true)
     }
+    Lm.Mistral5(st, _, _) => {
+      st.with(fn(var s) {
+        let (m2, us) = m5_vk_forward(s.m, [1], 0, true, false, false)
+        m5_vk_reset(m2)
+        s.m = m2
+        s.held = []
+        (0, us)
+      })
+    }
   }
   us
+}
+
+fn m5_sync_and_run(st: Mutex[M5State], ids: List[Int], target_pos: Int, want: Bool) -> Int uses ffi {
+  st.with(fn(var s) {
+    var replay: List[Int] = []
+    var cur_pos = s.held.len()
+    if target_pos != cur_pos {
+      m5_vk_reset(s.m)
+      cur_pos = 0
+      if target_pos > 0 && target_pos <= s.held.len() {
+        replay = s.held[0..target_pos]
+      }
+    }
+    var to_run: List[Int] = List.with_capacity(replay.len() + ids.len())
+    for id in replay { to_run.push(id) }
+    for id in ids { to_run.push(id) }
+    let (m2, us) = m5_vk_run_chunked(s.m, to_run, cur_pos, want)
+    s.m = m2
+    if us < 0 { return -1 }
+    var next_held: List[Int] = if target_pos <= s.held.len() { s.held[0..target_pos] } else { [] }
+    for id in ids { next_held.push(id) }
+    s.held = next_held
+    if want { m5_vk_argmax_logits(s.m, 0) } else { 0 }
+  })
 }
 
 // Reconciles Qwen 3.5's recurrent DeltaNet GPU state to match `target_pos` before
@@ -269,6 +335,10 @@ fn (n: Lm) read(ids: List[Int], cache: Cache) -> (Int, Cache) uses ffi {
       let tok = g4_read_lora(m, lora, ids, c.len, true)
       (tok, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
     }
+    Lm.Mistral5(st, _, _) => {
+      let tok = m5_sync_and_run(st, ids, cache.len, true)
+      (tok, Cache{keys: [0], values: [], len: cache.len + ids.len()})
+    }
   }
 }
 
@@ -292,6 +362,10 @@ fn (n: Lm) step(ids: List[Int], cache: Cache) -> (Int, Cache) uses ffi {
       let lora = lcell.with(fn(var l) { l })
       let (tok, _) = g4_step_lora(m, lora, ids, c.len, true)
       (tok, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
+    }
+    Lm.Mistral5(st, _, _) => {
+      let tok = m5_sync_and_run(st, ids, cache.len, true)
+      (tok, Cache{keys: [0], values: [], len: cache.len + ids.len()})
     }
   }
 }
@@ -317,6 +391,10 @@ fn (n: Lm) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) uses ffi {
       let tok = g4_read_lora(m, lora, ids, c.len, false)
       (tok >= 0, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
     }
+    Lm.Mistral5(st, _, _) => {
+      let tok = m5_sync_and_run(st, ids, cache.len, false)
+      (tok >= 0, Cache{keys: [0], values: [], len: cache.len + ids.len()})
+    }
   }
 }
 
@@ -327,8 +405,7 @@ fn (n: Lm) snapshot(_ids: List[Int], _cache: Cache, _part: Int) -> Bytes uses ff
 fn (n: Lm) key() -> Int uses ffi {
   match n {
     Lm.Llama(m) => m.kv_key
-    Lm.Qwen35(_, _, _) => 0
-    Lm.Gemma4(_, _) => 0
+    Lm.Qwen35(_, _, _) | Lm.Gemma4(_, _) | Lm.Mistral5(_, _, _) => 0
   }
 }
 
@@ -625,6 +702,10 @@ fn (n: Lm) sample_last(opts: SampleOpts) -> Int uses ffi {
     Lm.Llama(m) => sample_logits(m.logits, m.cfg.vocab, 0.0, opts)
     Lm.Qwen35(m, _, _) => sample_logits(m.logits, m.vocab, 0.0, opts)
     Lm.Gemma4(m, _) => sample_logits(m.logits, m.vocab, m.softcap, opts)
+    Lm.Mistral5(st, _, vocab) => {
+      let buf = st.with(fn(var s) { s.m.b_logits })
+      sample_logits(buf, vocab, 0.0, opts)
+    }
   }
 }
 
@@ -634,7 +715,7 @@ fn (n: Lm) truncate(cache: Cache, k: Int) -> Cache uses ffi {
 
 fn (n: Lm) fork(cache: Cache, k: Int) -> Cache uses ffi {
   match n {
-    Lm.Qwen35(_, _, _) => Cache{keys: [0], values: [], len: 0}
+    Lm.Qwen35(_, _, _) | Lm.Mistral5(_, _, _) => Cache{keys: [0], values: [], len: 0}
     Lm.Llama(_) | Lm.Gemma4(_, _) => {
       let s = n.take_slot()
       if s < 0 || cache.keys.is_empty() {
@@ -668,7 +749,7 @@ fn (n: Lm) free(cache: Cache) uses ffi {
   match n {
     Lm.Llama(m) => m.free.with(fn(var l) { l.push(s) })
     Lm.Gemma4(m, _) => m.free.with(fn(var l) { l.push(s) })
-    Lm.Qwen35(_, _, _) => {}
+    Lm.Qwen35(_, _, _) | Lm.Mistral5(_, _, _) => {}
   }
 }
 
@@ -683,19 +764,20 @@ fn (n: Lm) is_eos(tok: Int) -> Bool {
     Lm.Llama(m) => tok == m.cfg.eos
     Lm.Qwen35(m, _, _) => m.eos_ids.contains(tok)
     Lm.Gemma4(m, _) => m.eos_ids.contains(tok)
+    Lm.Mistral5(_, _, _) => tok == 2
   }
 }
 
 fn (n: Lm) is_gemma() -> Bool {
   match n {
     Lm.Gemma4(_, _) => true
-    Lm.Llama(_) | Lm.Qwen35(_, _, _) => false
+    Lm.Llama(_) | Lm.Qwen35(_, _, _) | Lm.Mistral5(_, _, _) => false
   }
 }
 
 fn (n: Lm) adapted() -> Bool {
   match n {
-    Lm.Llama(_) => false
+    Lm.Llama(_) | Lm.Mistral5(_, _, _) => false
     Lm.Qwen35(_, st, _) => st.with(fn(var s) { s.lora.rank > 0 })
     Lm.Gemma4(_, lcell) => lcell.with(fn(var l) { l.rank > 0 })
   }
@@ -705,11 +787,11 @@ fn (n: Lm) last_error() -> Str uses ffi { vk.xv_last_error() }
 
 fn (n: Lm) stats() -> Str uses ffi {
   let (lr, ldir) = match n {
-    Lm.Llama(_) => (0, "")
+    Lm.Llama(_) | Lm.Mistral5(_, _, _) => (0, "")
     Lm.Qwen35(_, st, _) => st.with(fn(var s) { (s.lora.rank, s.lora.dir) })
     Lm.Gemma4(_, lcell) => lcell.with(fn(var l) { (l.rank, l.dir) })
   }
-  "\"live_handles\":${vk.xv_live()},\"peak_bytes\":${vk.xv_peak_footprint()},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)}"
+  "\"live_handles\":${vk.xv_live()},\"peak_bytes\":${vk.xv_peak_footprint()},\"vram_bytes\":${vk.xv_vram_used()},\"host_bytes\":${vk.xv_host_used()},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)}"
 }
 
 fn (n: Lm) id() -> Str {
@@ -717,6 +799,7 @@ fn (n: Lm) id() -> Str {
     Lm.Llama(_) => "xo-vulkan"
     Lm.Qwen35(_, _, think) => if think { "qwen3-think" } else { "qwen3-vulkan" }
     Lm.Gemma4(_, _) => "gemma4-vulkan"
+    Lm.Mistral5(_, _, _) => "xo-atlus-vulkan"
   }
 }
 
@@ -724,7 +807,7 @@ fn (n: Lm) room() -> Int { n.max_pos() }
 
 fn (n: Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str uses (ffi, fs.read) {
   match n {
-    Lm.Llama(_) => Err("dynamic LoRA hot-swap is supported on Qwen 3.5 and Gemma 4")
+    Lm.Llama(_) | Lm.Mistral5(_, _, _) => Err("dynamic LoRA hot-swap is supported on Qwen 3.5 and Gemma 4")
     Lm.Qwen35(m, st, _) => {
       let (new_lora, loaded) = load_q35_lora(fs, dir, m.layers)?
       let old_lora = st.with(fn(var s) {

@@ -1,0 +1,53 @@
+#version 450
+
+// Mistral 5 MoE weighted sum across top-K + RMSNorm (BF16 or F32 norm weight).
+// Dispatch: gx = n_tok, gy = 1, gz = 1. Local: 128 threads.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufPart { float w2part[]; }; // [T * topk, L]
+layout(set = 0, binding = 1) readonly buffer BufEw { float ew[]; };       // [T * topk]
+layout(set = 0, binding = 2) readonly buffer BufW { uint norm_w[]; };     // [L] BF16 (w_is_f32=0) or F32 (w_is_f32=1)
+layout(set = 0, binding = 3) buffer BufOut { float out_buf[]; };// [T, L]
+
+layout(push_constant) uniform Params {
+  uint L;
+  uint topk;
+  uint eps_bits;
+  uint w_is_f32;
+} p;
+
+shared float sm[128];
+
+float load_nw(uint i) {
+  if (p.w_is_f32 != 0u) return uintBitsToFloat(norm_w[i]);
+  uint u = (i & 1u) == 0u ? (norm_w[i >> 1u] & 0xFFFFu) : (norm_w[i >> 1u] >> 16u);
+  return uintBitsToFloat(u << 16u);
+}
+
+void main() {
+  uint tok = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  float eps = uintBitsToFloat(p.eps_bits);
+
+  float ss = 0.0;
+  for (uint d = tid; d < p.L; d += 128u) {
+    float acc = 0.0;
+    for (uint k = 0u; k < p.topk; k++) {
+      uint sl = tok * p.topk + k;
+      float w = ew[sl];
+      if (w != 0.0) acc += w * w2part[sl * p.L + d];
+    }
+    out_buf[tok * p.L + d] = acc;
+    ss += acc * acc;
+  }
+  sm[tid] = ss;
+  barrier();
+  for (uint s = 64u; s > 0u; s >>= 1u) {
+    if (tid < s) sm[tid] += sm[tid + s];
+    barrier();
+  }
+  float inv = inversesqrt(sm[0] / float(p.L) + eps);
+  for (uint d = tid; d < p.L; d += 128u) {
+    out_buf[tok * p.L + d] = out_buf[tok * p.L + d] * inv * load_nw(d);
+  }
+}

@@ -1,0 +1,79 @@
+#version 450
+
+// Mistral 5 WideResidual read+RMSNorm (mode=0) & write/write_add (mode=1).
+// mode=0: gx = n_tok, local = 128. Reads streams[tok, 0..S-1, D], softmax(read_logit), RMSNorm(ln_w BF16) -> out[tok, D].
+// mode=1: gx = (n_tok * D + 127) / 128, local = 128. Updates streams[tok, s, d] = ret_s * streams[tok, s, d] + w_s * (upd + has_upd2*upd2).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BufStreams { float streams[]; };
+layout(set = 0, binding = 1) readonly buffer BufLogitA { uint logit_a[]; }; // BF16 read_logit or write_logit
+layout(set = 0, binding = 2) readonly buffer BufLogitB { uint logit_b[]; }; // BF16 ln_w (mode=0) or ret_logit (mode=1)
+layout(set = 0, binding = 3) buffer BufIO { float io_buf[]; };              // out (mode=0) or upd (mode=1)
+layout(set = 0, binding = 4) readonly buffer BufUpd2 { float upd2[]; };     // optional sho (mode=1, has_upd2=1)
+
+layout(push_constant) uniform Params {
+  uint D;
+  uint S;
+  uint n_tok;
+  uint mode;       // 0 = read_norm, 1 = write(_add)
+  uint has_upd2;   // mode=1: 1 to add upd2
+  uint param_bits; // mode=0: eps_bits; mode=1: max_forget_bits
+} p;
+
+shared float sm[128];
+
+float load_bf16_a(uint i) {
+  uint u = (i & 1u) == 0u ? (logit_a[i >> 1u] & 0xFFFFu) : (logit_a[i >> 1u] >> 16u);
+  return uintBitsToFloat(u << 16u);
+}
+
+float load_bf16_b(uint i) {
+  uint u = (i & 1u) == 0u ? (logit_b[i >> 1u] & 0xFFFFu) : (logit_b[i >> 1u] >> 16u);
+  return uintBitsToFloat(u << 16u);
+}
+
+void main() {
+  if (p.mode == 0u) {
+    uint tok = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    float eps = uintBitsToFloat(p.param_bits);
+    float w[8];
+    for (uint s = 0u; s < p.S; s++) {
+      w[s] = 1.0 / (1.0 + exp(-load_bf16_a(s)));
+    }
+
+    uint base = tok * p.S * p.D;
+    float ss = 0.0;
+    for (uint d = tid; d < p.D; d += 128u) {
+      float acc = 0.0;
+      for (uint s = 0u; s < p.S; s++) acc += w[s] * streams[base + s * p.D + d];
+      io_buf[tok * p.D + d] = acc;
+      ss += acc * acc;
+    }
+    sm[tid] = ss;
+    barrier();
+    for (uint st = 64u; st > 0u; st >>= 1u) {
+      if (tid < st) sm[tid] += sm[tid + st];
+      barrier();
+    }
+    float inv = inversesqrt(sm[0] / float(p.D) + eps);
+    for (uint d = tid; d < p.D; d += 128u) {
+      io_buf[tok * p.D + d] = io_buf[tok * p.D + d] * inv * load_bf16_b(d);
+    }
+  } else {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = p.n_tok * p.D;
+    if (gid >= total) return;
+    uint tok = gid / p.D;
+    uint d = gid % p.D;
+    float mf = uintBitsToFloat(p.param_bits);
+    float uval = io_buf[gid] + ((p.has_upd2 != 0u) ? upd2[gid] : 0.0);
+    uint base = tok * p.S * p.D + d;
+    for (uint s = 0u; s < p.S; s++) {
+      float alpha = 2.0 / (1.0 + exp(-load_bf16_a(s)));
+      float rl = load_bf16_b(s);
+      float ret = 1.0 - mf / (1.0 + exp(rl));
+      streams[base + s * p.D] = ret * streams[base + s * p.D] + alpha * uval;
+    }
+  }
+}
