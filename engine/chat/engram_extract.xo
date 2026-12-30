@@ -1,0 +1,251 @@
+// Pure-Xo streaming FP8 Engram extractor (`xollm m5-extract-engram-fp8`).
+// Converts DeepSeek-V4.1-Flash-1214 safetensors shards (model-00047-of-00048.safetensors for L1,
+// model-00048-of-00048.safetensors for L14) into DSV1EN41 4KB-header + 264-byte interleaved rows
+// (256B FP8_E4M3 weights + 8B FP8_E8M0 scales) using <40 MiB RAM and 64-bit streaming I/O
+// (works identically on macOS, Linux, and Windows).
+
+use std/json
+
+const ENGRAM_FP8_MAGIC: Str = "DSV1EN41"
+const ENGRAM_FP8_HDR_BYTES: Int = 4096
+const ENGRAM_FP8_W_BYTES: Int = 256
+const ENGRAM_FP8_S_BYTES: Int = 8
+const ENGRAM_FP8_ROW_BYTES: Int = 264
+const ENGRAM_FP8_BATCH_ROWS: Int = 65536 // 16 MiB weights + 0.5 MiB scales + 16.5 MiB out
+
+struct EngramTensorSpan {
+  rows: Int
+  cols: Int
+  off: Int
+  size: Int
+}
+
+fn eg_le64(b: Bytes, off: Int) -> Int {
+  var v = 0
+  for i in 0..8 {
+    v = v | (Int(b[off + i]) << (i * 8))
+  }
+  v
+}
+
+fn eg_jint(v: json.Value) -> Int {
+  match v {
+    json.Value.Int(x) => x
+    json.Value.Num(x) => Int(x)
+    _ => -1
+  }
+}
+
+fn eg_parse_tensor_span(root: json.Value, name: Str) -> Option[EngramTensorSpan] {
+  match root.get(name) {
+    Some(tv) => {
+      let shape = match tv.get("shape") {
+        Some(json.Value.List(xs)) => xs
+        _ => return None
+      }
+      let offs = match tv.get("data_offsets") {
+        Some(json.Value.List(xs)) => xs
+        _ => return None
+      }
+      if shape.len() != 2 || offs.len() != 2 { return None }
+      let rows = eg_jint(shape[0])
+      let cols = eg_jint(shape[1])
+      let o0 = eg_jint(offs[0])
+      let o1 = eg_jint(offs[1])
+      if rows <= 0 || cols <= 0 || o0 < 0 || o1 <= o0 { return None }
+      Some(EngramTensorSpan{rows: rows, cols: cols, off: o0, size: o1 - o0})
+    }
+    None => None
+  }
+}
+
+fn eg_read_exact(fh: File, off: Int, n: Int) -> Bytes ! Str uses fs.read {
+  let b = match fh.read_at(off, n) {
+    Ok(Some(d)) => d
+    Ok(None) => return Err("unexpected EOF at offset ${off}")
+    Err(e) => return Err("read_at(${off}, ${n}): ${e}")
+  }
+  if b.len() != n {
+    return Err("short read at offset ${off}: got ${b.len()} want ${n}")
+  }
+  Ok(b)
+}
+
+fn eg_write_all(fh: File, data: Bytes) -> () ! Str uses fs.write {
+  match fh.write(data) {
+    Ok(_) => Ok(())
+    Err(e) => Err("write failed: ${e}")
+  }
+}
+
+// Build the exact 4096-byte DSV1EN41 header:
+//   [0..8]   "DSV1EN41"
+//   [8..16]  u64_le(layer_id)   (1 or 14)
+//   [16..24] u64_le(0)          (rank / start_row)
+//   [24..32] u64_le(num_rows)
+//   [32..40] u64_le(total_rows)
+//   [40..48] u64_le(264)        (row stride: 256B FP8_E4M3 + 8B FP8_E8M0)
+//   [48..4096] zeros
+pub fn build_dsv1en41_header(layer_id: Int, num_rows: Int) -> Bytes {
+  var bb = BytesBuilder.with_capacity(ENGRAM_FP8_HDR_BYTES)
+  bb.write(ENGRAM_FP8_MAGIC.bytes())
+  bb.write_le(layer_id, 8)
+  bb.write_le(0, 8)
+  bb.write_le(num_rows, 8)
+  bb.write_le(num_rows, 8)
+  bb.write_le(ENGRAM_FP8_ROW_BYTES, 8)
+  for _ in 0..((ENGRAM_FP8_HDR_BYTES - 48) / 8) {
+    bb.write_le(0, 8)
+  }
+  bb.freeze()
+}
+
+fn eg_find_layer_in_shard(fs: Fs, shard_path: Str, layer_id: Int) -> (Int, EngramTensorSpan, EngramTensorSpan) ! Str uses fs.read {
+  let fh = fs.open(shard_path) ?? e => return Err("open ${shard_path}: ${e}")
+  let hlen_b = eg_read_exact(fh, 0, 8)?
+  let hlen = eg_le64(hlen_b, 0)
+  if hlen <= 0 || hlen > 64 * 1024 * 1024 {
+    return Err("invalid safetensors header length ${hlen} in ${shard_path}")
+  }
+  let hdr_b = eg_read_exact(fh, 8, hlen)?
+  let root = json.parse_value(hdr_b.to_str() ?? "") ?? e => return Err("json parse ${shard_path}: ${e}")
+  let prefixes = [
+    "layers.${layer_id}.engram.embed.",
+    "model.layers.${layer_id}.engram.embed.",
+  ]
+  for pfx in prefixes {
+    match (eg_parse_tensor_span(root, pfx + "weight"), eg_parse_tensor_span(root, pfx + "scale")) {
+      (Some(ws), Some(ss)) => {
+        if ws.cols != ENGRAM_FP8_W_BYTES {
+          return Err("${pfx}weight cols=${ws.cols}, want ${ENGRAM_FP8_W_BYTES}")
+        }
+        if ss.cols != ENGRAM_FP8_S_BYTES {
+          return Err("${pfx}scale cols=${ss.cols}, want ${ENGRAM_FP8_S_BYTES}")
+        }
+        if ws.rows != ss.rows {
+          return Err("${pfx} row mismatch: weight=${ws.rows} scale=${ss.rows}")
+        }
+        if ws.size != ws.rows * ENGRAM_FP8_W_BYTES || ss.size != ss.rows * ENGRAM_FP8_S_BYTES {
+          return Err("${pfx} byte size mismatch: weight=${ws.size} scale=${ss.size}")
+        }
+        return Ok((8 + hlen, ws, ss))
+      }
+      _ => {}
+    }
+  }
+  Err("layer ${layer_id} engram tensors not found in ${shard_path}")
+}
+
+pub fn extract_engram_fp8_layer(fs: Fs, stdio: Stdio, clock: Clock, shard_path: Str, out_path: Str, layer_id: Int) -> Int ! Str uses (clock, fs.read, fs.write, stdio) {
+  let (data_start, ws, ss) = eg_find_layer_in_shard(fs, shard_path, layer_id)?
+  let n_rows = ws.rows
+  let src = fs.open(shard_path) ?? e => return Err("open ${shard_path}: ${e}")
+  let dst = fs.create(out_path) ?? e => return Err("create ${out_path}: ${e}")
+
+  eg_write_all(dst, build_dsv1en41_header(layer_id, n_rows))?
+
+  let t0 = clock.now()
+  var next_pct = 5
+  var row0 = 0
+  while row0 < n_rows {
+    var cnt = ENGRAM_FP8_BATCH_ROWS
+    if row0 + cnt > n_rows { cnt = n_rows - row0 }
+    let wb = eg_read_exact(src, data_start + ws.off + row0 * ENGRAM_FP8_W_BYTES, cnt * ENGRAM_FP8_W_BYTES)?
+    let sb = eg_read_exact(src, data_start + ss.off + row0 * ENGRAM_FP8_S_BYTES, cnt * ENGRAM_FP8_S_BYTES)?
+    var bb = BytesBuilder.with_capacity(cnt * ENGRAM_FP8_ROW_BYTES)
+    for i in 0..cnt {
+      let wo = i * ENGRAM_FP8_W_BYTES
+      let so = i * ENGRAM_FP8_S_BYTES
+      bb.write(wb[wo..wo + ENGRAM_FP8_W_BYTES])
+      bb.write(sb[so..so + ENGRAM_FP8_S_BYTES])
+    }
+    eg_write_all(dst, bb.freeze())?
+    row0 += cnt
+    let pct = (row0 * 100) / n_rows
+    if pct >= next_pct || row0 == n_rows {
+      let elapsed_ms = Int(clock.since(t0).millis())
+      let written_mb = (row0 * ENGRAM_FP8_ROW_BYTES) / (1024 * 1024)
+      let mb_s = if elapsed_ms > 0 { (written_mb * 1000) / elapsed_ms } else { 0 }
+      stdio.println("  [engram-l${layer_id}] ${pct}% (${row0}/${n_rows} rows, ${written_mb} MiB, ${mb_s} MiB/s)")
+      while next_pct <= pct { next_pct += 5 }
+    }
+  }
+  Ok(n_rows)
+}
+
+fn eg_join(dir: Str, name: Str) -> Str {
+  if dir.ends_with("/") || dir.ends_with("\\") { dir + name } else { "${dir}/${name}" }
+}
+
+fn eg_locate_shard(fs: Fs, shards_dir: Str, preferred: Str, layer_id: Int) -> Option[Str] uses fs.read {
+  let pref = eg_join(shards_dir, preferred)
+  if fs.exists(pref).ok() ?? false {
+    match eg_find_layer_in_shard(fs, pref, layer_id) {
+      Ok(_) => return Some(pref)
+      Err(_) => {}
+    }
+  }
+  let entries = fs.read_dir(shards_dir).ok() ?? []
+  for ent in entries {
+    if ent.name.ends_with(".safetensors") {
+      let p = eg_join(shards_dir, ent.name)
+      match eg_find_layer_in_shard(fs, p, layer_id) {
+        Ok(_) => return Some(p)
+        Err(_) => {}
+      }
+    }
+  }
+  None
+}
+
+pub fn extract_engram_fp8_with(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (clock, fs.read, fs.write, stdio) {
+  var shards_dir = ""
+  var out_dir = ""
+  var i = 0
+  var pos: List[Str] = []
+  while i < args.len() {
+    let a = args[i]
+    if a == "--shards" && i + 1 < args.len() {
+      shards_dir = args[i + 1]
+      i += 2
+    } else if a == "--out" && i + 1 < args.len() {
+      out_dir = args[i + 1]
+      i += 2
+    } else {
+      pos.push(a)
+      i += 1
+    }
+  }
+  if shards_dir == "" && pos.len() >= 1 { shards_dir = pos[0] }
+  if out_dir == "" && pos.len() >= 2 { out_dir = pos[1] }
+  if shards_dir == "" || out_dir == "" {
+    return Err("usage: m5-extract-engram-fp8 --shards <SHARDS_DIR> --out <OUT_DIR>")
+  }
+  fs.create_dir_all(out_dir) ?? e => return Err("mkdir ${out_dir}: ${e}")
+
+  let targets = [
+    (1, "model-00047-of-00048.safetensors", "engram-l1-r0of1.bin"),
+    (14, "model-00048-of-00048.safetensors", "engram-l14-r0of1.bin"),
+  ]
+  var extracted = 0
+  for (lid, pref, out_name) in targets {
+    match eg_locate_shard(fs, shards_dir, pref, lid) {
+      Some(sp) => {
+        let op = eg_join(out_dir, out_name)
+        stdio.println("m5-extract-engram-fp8: extracting L${lid} from ${sp} -> ${op}")
+        let rows = extract_engram_fp8_layer(fs, stdio, clock, sp, op, lid)?
+        stdio.println("m5-extract-engram-fp8: wrote ${op} (${ENGRAM_FP8_HDR_BYTES + rows * ENGRAM_FP8_ROW_BYTES} bytes)")
+        extracted += 1
+      }
+      None => {}
+    }
+  }
+  if extracted == 0 {
+    return Err("no DeepSeek-V4.1-Flash-1214 engram shards (layers.{1,14}.engram.embed.{weight,scale}) found in ${shards_dir}")
+  }
+  Ok(())
+}
+
+pub fn extract_engram_fp8_cli(os: Os, args: List[Str]) -> () ! Str uses (clock, fs.read, fs.write, stdio) {
+  extract_engram_fp8_with(os.fs, os.stdio, os.clock, args)
+}
