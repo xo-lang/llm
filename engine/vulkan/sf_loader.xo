@@ -184,10 +184,11 @@ fn (l: VkSfLoader) read_raw(name: Str) -> (Bytes, Str, List[Int]) ! Str uses fs.
   Err("missing safetensors tensor ${name}")
 }
 
-// Convert a small BF16/F16/F32 tensor to an F32 Vulkan buffer, optionally applying `-exp(x)` (for Qwen A_log).
-fn (var l: VkSfLoader) f32_buf(name: Str, neg_exp: Bool = false) -> (Int, Int) ! Str uses (fs.read, ffi) {
+// Convert a small BF16/F16/F32 tensor to an F32 Vulkan buffer, optionally applying `-exp(x)` (for Qwen A_log)
+// or `1.0 + x` (for Qwen 3.5/3.8 zero-centered MTP norms).
+fn (var l: VkSfLoader) f32_buf(name: Str, neg_exp: Bool = false, add_one: Bool = false) -> (Int, Int) ! Str uses (fs.read, ffi) {
   let (raw, dt, _) = l.read_raw(name)?
-  if dt == "F32" && !neg_exp {
+  if dt == "F32" && !neg_exp && !add_one {
     let h = vk.xv_buffer(raw)
     if h == 0 { return Err("vk f32_buf ${name}: ${vk.xv_last_error()}") }
     l.bytes += raw.len()
@@ -198,7 +199,9 @@ fn (var l: VkSfLoader) f32_buf(name: Str, neg_exp: Bool = false) -> (Int, Int) !
     let v = raw.view[Float32]()
     var out: NumBuf[Float32] = NumBuf.zeroed(n)
     for i in 0..n {
-      out.set(i, Float32(-Float(v[i]).exp()))
+      let fv = Float(v[i])
+      let y = if neg_exp { -fv.exp() } else if add_one { 1.0 + fv } else { fv }
+      out.set(i, Float32(y))
     }
     let bs = out.freeze().as_bytes()
     let h = vk.xv_buffer(bs)
@@ -211,9 +214,10 @@ fn (var l: VkSfLoader) f32_buf(name: Str, neg_exp: Bool = false) -> (Int, Int) !
     var out: NumBuf[UInt32] = NumBuf.zeroed(n)
     for i in 0..n {
       let bits = (UInt32(raw[i * 2]) | (UInt32(raw[i * 2 + 1]) << 8)) << 16
-      if neg_exp {
+      if neg_exp || add_one {
         let fv = Float(Float32.from_bits(bits))
-        out.set(i, Float32(-fv.exp()).to_bits())
+        let y = if neg_exp { -fv.exp() } else { 1.0 + fv }
+        out.set(i, Float32(y).to_bits())
       } else {
         out.set(i, bits)
       }
@@ -227,15 +231,18 @@ fn (var l: VkSfLoader) f32_buf(name: Str, neg_exp: Bool = false) -> (Int, Int) !
   Err("vk f32_buf ${name}: unsupported dtype ${dt}")
 }
 
-// Load MLX affine Q4 (BF16 or F16 scales/biases) or Q8 (F16 scales/biases) linear matrix.
+// Load MLX affine Q3/Q4 (BF16 or F16 scales/biases) or Q8 (F16 scales/biases) linear matrix.
 fn (var l: VkSfLoader) mlx_mat(name: Str, rows: Int, cols: Int, host_only: Bool = false) -> (QWeight, Int) ! Str uses ffi {
   let wdt = l.dtype("${name}.weight")
   let sdt = l.dtype("${name}.scales")
   let (w, bw) = l.buf("${name}.weight", host_only)?
   let (s, bs) = l.buf("${name}.scales", host_only)?
   let (b, bb) = l.buf("${name}.biases", host_only)?
+  let is_q3 = bw == rows * ((cols / 64) * 24)
   let is_q4 = (wdt == "U8" && bw == rows * (cols / 2)) || (wdt == "U32" && bw == rows * (cols / 2))
-  let kind = if is_q4 {
+  let kind = if is_q3 {
+    if sdt == "BF16" { MLX_Q3_BF16 } else { MLX_Q3_F16 }
+  } else if is_q4 {
     if sdt == "BF16" { MLX_Q4_BF16 } else { MLX_Q4_F16 }
   } else {
     MLX_Q8_F16

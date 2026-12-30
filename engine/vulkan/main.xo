@@ -12,31 +12,42 @@ const SYSTEM = "You are a helpful AI assistant named SmolLM, trained by Hugging 
 
 struct VkCliOpts {
   pos: List[Str]
-  vram_gb: Int
+  vram_mb: Int
   engram_dir: Str
   engram_adapter: Str
+  mtp_path: Str
   ctx: Int
   no_mtp: Bool
 }
 
+fn parse_vram_mb(s: Str) -> Int {
+  let f = Float.parse(s) ?? 0.0
+  if f <= 0.0 { return 0 }
+  Int(f * 1024.0)
+}
+
 fn parse_vk_cli_opts(args: List[Str]) -> VkCliOpts {
   var pos: List[Str] = []
-  var vram_gb = 0
+  var vram_mb = 0
   var engram_dir = ""
   var engram_adapter = ""
+  var mtp_path = ""
   var ctx = 0
   var no_mtp = false
   var i = 1
   while i < args.len() {
     let a = args[i]
     if a == "--vram-budget" && i + 1 < args.len() {
-      vram_gb = Int.parse(args[i + 1]) ?? 0
+      vram_mb = parse_vram_mb(args[i + 1])
       i += 2
     } else if a == "--engram" && i + 1 < args.len() {
       engram_dir = args[i + 1]
       i += 2
     } else if a == "--engram-adapter" && i + 1 < args.len() {
       engram_adapter = args[i + 1]
+      i += 2
+    } else if a == "--mtp" && i + 1 < args.len() {
+      mtp_path = args[i + 1]
       i += 2
     } else if a == "--ctx" && i + 1 < args.len() {
       ctx = Int.parse(args[i + 1]) ?? 0
@@ -49,7 +60,7 @@ fn parse_vk_cli_opts(args: List[Str]) -> VkCliOpts {
       i += 1
     }
   }
-  VkCliOpts{pos: pos, vram_gb: vram_gb, engram_dir: engram_dir, engram_adapter: engram_adapter, ctx: ctx, no_mtp: no_mtp}
+  VkCliOpts{pos: pos, vram_mb: vram_mb, engram_dir: engram_dir, engram_adapter: engram_adapter, mtp_path: mtp_path, ctx: ctx, no_mtp: no_mtp}
 }
 
 fn cmd_info(os: Os) {
@@ -373,9 +384,9 @@ fn cmd_gen_gguf(os: Os, path: Str, prompt: Str, max_tokens: Int) -> () ! Str {
 }
 
 fn cmd_gen(os: Os, path: Str, prompt: Str, max_tokens: Int, opts: VkCliOpts) -> () ! Str {
-  let eff_vram_gb = if opts.vram_gb > 0 { opts.vram_gb } else { Int.parse(os.env.get("XO_VK_VRAM_GB") ?? "0") ?? 0 }
-  if eff_vram_gb > 0 {
-    vk.xv_set_vram_budget(eff_vram_gb * 1024 * 1024 * 1024)
+  let eff_vram_mb = if opts.vram_mb > 0 { opts.vram_mb } else { parse_vram_mb(os.env.get("XO_VK_VRAM_GB") ?? "0") }
+  if eff_vram_mb > 0 {
+    vk.xv_set_vram_budget(eff_vram_mb * 1048576)
   }
   if path.ends_with(".gguf") {
     return cmd_gen_gguf(os, path, prompt, max_tokens)
@@ -392,6 +403,15 @@ fn cmd_gen(os: Os, path: Str, prompt: Str, max_tokens: Int, opts: VkCliOpts) -> 
 
   if mtype == "qwen3_5" {
     let m = load_qwen35_mlx(os.fs, path, eff_ctx)?
+    // Auto-discover mtp.safetensors inside model dir (or --mtp PATH)
+    var mtp_opt: List[VkQ35Mtp] = []
+    if !opts.no_mtp {
+      let mp = if opts.mtp_path != "" { opts.mtp_path } else { "${path}/mtp.safetensors" }
+      if os.fs.exists(mp).ok() ?? false {
+        mtp_opt.push(load_vk_q35_mtp(os.fs, m, mp)?)
+      }
+    }
+    let mtp_k = Int.parse(os.env.get("XO_Q35_MTP_K") ?? "2") ?? 2
     let load = os.clock.since(t0)
     let think = (os.env.get("XO_VULKAN_THINK") ?? "0") == "1"
     let text = if think {
@@ -401,18 +421,89 @@ fn cmd_gen(os: Os, path: Str, prompt: Str, max_tokens: Int, opts: VkCliOpts) -> 
     }
     let ids = tk.encode(text)
     let t1 = os.clock.now()
-    var tok = q35_read_lora(m, empty_q35_lora(), ids, 0, true)
-    if tok < 0 { return Err("qwen35-mlx prefill failed: ${vk.xv_last_error()}") }
+    var tok = -1
+    let use_mtp = !mtp_opt.is_empty() && mtp_k > 0
+    if use_mtp {
+      let mtp = mtp_opt[0]
+      // Prefill chunk-by-chunk while feeding true hidden states into MTP KV!
+      var off = 0
+      while off < ids.len() {
+        var end = off + Q35_CHUNK
+        if end > ids.len() { end = ids.len() }
+        let is_last = end == ids.len()
+        let (next, _) = q35_step_lora(m, empty_q35_lora(), ids[off..end], off, false)
+        if next < 0 { return Err("qwen35-mlx prefill failed: ${vk.xv_last_error()}") }
+        let chunk_n = end - off
+        if chunk_n > 1 {
+          let _ = q35_vk_mtp_feed_true(m, mtp, ids[off + 1..end], m.x, off)
+        }
+        if !is_last {
+          let _ = q35_vk_mtp_step(m, mtp, ids[end], m.x, chunk_n - 1, end - 1, false)
+        } else {
+          // Save final pre-norm hidden state of prompt's last token into mtp.hcopy[0], then compute first token!
+          if vk.xv_begin() < 0 { return Err("qwen35-mlx prefill head begin failed") }
+          vk.xv_copy_at(mtp.hcopy, 0, m.x, (chunk_n - 1) * m.hidden * 4, m.hidden * 4)
+          let _rn = dispatch(m.ks.core.rmsnorm, [mtp.hcopy, m.out_norm, m.h], 1, 1, 1, [u32(m.hidden), f32_bits(m.eps), u32(1)])
+          let _rh = dispatch_linear(m.ks.core, m.head, m.h, m.logits, 1, 0, 0, false)
+          let li = q35_vk_argmax_row(m, m.logits, 0)
+          if vk.xv_commit() < 0 { return Err("qwen35-mlx prefill head commit failed") }
+          let rb = vk.xv_read_at(li, 0, 4)
+          tok = if rb.len() >= 4 { Int(rb.view[UInt32]()[0]) } else { -1 }
+        }
+        off = end
+      }
+    } else {
+      tok = q35_read_lora(m, empty_q35_lora(), ids, 0, true)
+      if tok < 0 { return Err("qwen35-mlx prefill failed: ${vk.xv_last_error()}") }
+    }
     let prefill = os.clock.since(t1)
     var pos = ids.len()
     var out: List[Int] = []
     var gpu_us = 0
+    var mtp_acc = 0
+    var mtp_prop = 0
+    var last_h_row = 0
     let t2 = os.clock.now()
     while tok >= 0 && !m.eos_ids.contains(tok) && out.len() < max_tokens && pos < m.max_pos {
       out.push(tok)
       os.stdio.print(tk.decode([tok]))
       if out.len() >= max_tokens || pos >= m.max_pos { break }
+      if use_mtp && pos + mtp_k + 1 < m.max_pos && out.len() + mtp_k <= max_tokens {
+        let mtp = mtp_opt[0]
+        let drafts = q35_vk_mtp_draft_k(m, mtp, tok, mtp.hcopy, last_h_row, pos - 1, mtp_k)
+        if drafts.len() == mtp_k {
+          let (acc, next_tok, kept, vus) = q35_vk_mtp_verify_round(m, mtp, tok, drafts, pos)
+          if next_tok < 0 { return Err("qwen35-mlx verify failed: ${vk.xv_last_error()}") }
+          gpu_us += vus
+          mtp_prop += mtp_k
+          mtp_acc += acc.len()
+          var hit_eos = false
+          for a in acc {
+            if m.eos_ids.contains(a) || out.len() >= max_tokens {
+              hit_eos = true
+              break
+            }
+            out.push(a)
+            os.stdio.print(tk.decode([a]))
+          }
+          if hit_eos { break }
+          if kept > 1 {
+            let _ = q35_vk_mtp_feed_true(m, mtp, acc, mtp.hcopy, pos)
+          }
+          pos += kept
+          last_h_row = kept - 1
+          tok = next_tok
+          continue
+        }
+      }
       let (next, us) = q35_step_lora(m, empty_q35_lora(), [tok], pos, true)
+      if use_mtp {
+        if vk.xv_begin() >= 0 {
+          vk.xv_copy_at(mtp_opt[0].hcopy, 0, m.x, 0, m.hidden * 4)
+          let _ = vk.xv_commit()
+        }
+        last_h_row = 0
+      }
       tok = next
       gpu_us += us
       pos += 1
@@ -425,7 +516,7 @@ fn cmd_gen(os: Os, path: Str, prompt: Str, max_tokens: Int, opts: VkCliOpts) -> 
     let tps = if decode.micros() > 0 { Float(out.len()) * 1000000.0 / Float(decode.micros()) } else { 0.0 }
     let ptps = if prefill.micros() > 0 { Float(ids.len()) * 1000000.0 / Float(prefill.micros()) } else { 0.0 }
     os.stdio.println("device: ${vk.xv_device()}")
-    os.stdio.println("qwen35-mlx load ${load.millis()} ms (vram=${vk.xv_vram_used() / 1048576} MiB, host=${vk.xv_host_used() / 1048576} MiB); prefill ${ids.len()} tok in ${prefill.millis()} ms (${ptps.to_fixed(1)} tok/s); decode ${out.len()} tok at ${tps.to_fixed(1)} tok/s (avg batch ${gpu_us / n} us)")
+    os.stdio.println("qwen35-mlx load ${load.millis()} ms (vram=${vk.xv_vram_used() / 1048576} MiB, host=${vk.xv_host_used() / 1048576} MiB, mtp=${use_mtp} acc=${mtp_acc}/${mtp_prop}); prefill ${ids.len()} tok in ${prefill.millis()} ms (${ptps.to_fixed(1)} tok/s); decode ${out.len()} tok at ${tps.to_fixed(1)} tok/s (avg batch ${gpu_us / n} us)")
     return Ok(())
   }
 
@@ -435,7 +526,7 @@ fn cmd_gen(os: Os, path: Str, prompt: Str, max_tokens: Int, opts: VkCliOpts) -> 
     let tk_ov = Int.parse(os.env.get("XO_M5_TOPK") ?? "0") ?? 0
     let mk_ov = Int.parse(os.env.get("XO_M5_MINK") ?? "0") ?? 0
     let tp_ov = Float.parse(os.env.get("XO_M5_TOPP") ?? "0.0") ?? 0.0
-    var m = load_m5_vk(os.fs, path, eff_ctx, eff_vram_gb, eg_dir, eg_ad, tk_ov, mk_ov, tp_ov)?
+    var m = load_m5_vk(os.fs, path, eff_ctx, 0, eg_dir, eg_ad, tk_ov, mk_ov, tp_ov)?
     let load = os.clock.since(t0)
     let text = "<s>[INST]${prompt}[/INST]"
     let ids = tk.encode(text)
@@ -579,7 +670,10 @@ fn cmd_gen(os: Os, path: Str, prompt: Str, max_tokens: Int, opts: VkCliOpts) -> 
 }
 
 fn cmd_serve(os: Os, path: Str, addr: Str, sessions: Int, slots: Int, opts: VkCliOpts) -> () ! Str {
-  let (m, tk) = load_lm_and_tok(os, path, slots, opts.vram_gb, opts.engram_dir, opts.engram_adapter, opts.ctx)?
+  if opts.vram_mb > 0 {
+    vk.xv_set_vram_budget(opts.vram_mb * 1048576)
+  }
+  let (m, tk) = load_lm_and_tok(os, path, slots, 0, opts.engram_dir, opts.engram_adapter, opts.ctx)?
   let eff_sessions = match m {
     Lm.Qwen35(_, _, _) | Lm.Mistral5(_, _, _) => 1
     Lm.Llama(_) | Lm.Gemma4(_, _) => sessions

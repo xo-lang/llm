@@ -1,0 +1,274 @@
+// Native Vulkan 1-layer Qwen 3.5 / 3.8 MTP (Multi-Token Prediction, K=2) drafter
+// + n=3 single-pass multi-row backbone verifier with Gated DeltaNet checkpoint/rollback.
+// Mirrors engine/metal/qwen35.xo (load_q35_mtp, bf16_plus1 zero-centered norms, mtp_enc).
+
+use c "xovulkan.h" link "libxovulkan.a" as vk
+
+struct VkQ35Mtp {
+  fc: Int     // BF16 [hidden, 2*hidden]
+  enorm: Int  // F32 [hidden] (1.0 + w)
+  hnorm: Int  // F32 [hidden] (1.0 + w)
+  norm: Int   // F32 [hidden] (1.0 + w)
+  ly: Q35Layer
+  k_bflin: Int
+  k_util: Int
+  // Scratch buffers
+  dids: Int
+  demb: Int
+  en: Int
+  hn: Int
+  cat: Int
+  dx: Int
+  dxn: Int
+  hcopy: Int
+  vlogits: Int // [4 * vocab] F32 for n=1..4 verify
+  weight_bytes: Int
+}
+
+fn load_vk_q35_mtp(fs: Fs, m: Q35Model, mtp_path: Str) -> VkQ35Mtp ! Str uses (fs.read, ffi) {
+  let sf = vk_parse_sf_header(fs, mtp_path)?
+  var loader = VkSfLoader{fs: fs, files: [sf], paths: [mtp_path], starts: [sf.data_start], bytes: 0}
+
+  let (fc, b_fc) = loader.buf("mtp.fc.weight")?
+  let (enorm, b_en) = loader.f32_buf("mtp.pre_fc_norm_embedding.weight", false, true)?
+  let (hnorm, b_hn) = loader.f32_buf("mtp.pre_fc_norm_hidden.weight", false, true)?
+  let (norm, b_nm) = loader.f32_buf("mtp.norm.weight", false, true)?
+
+  let p = "mtp.layers.0."
+  let sa = p + "self_attn."
+  let mp = p + "mlp."
+  let h = m.hidden
+  let kvw = m.kvh * m.hd
+
+  let (an, b1) = loader.f32_buf(p + "input_layernorm.weight", false, true)?
+  let (pn, b2) = loader.f32_buf(p + "post_attention_layernorm.weight", false, true)?
+  let (wq, b3) = loader.mlx_mat(sa + "q_proj", m.heads * 2 * m.hd, h)?
+  let (wk, b4) = loader.mlx_mat(sa + "k_proj", kvw, h)?
+  let (wv, b5) = loader.mlx_mat(sa + "v_proj", kvw, h)?
+  let (wo, b6) = loader.mlx_mat(sa + "o_proj", h, m.heads * m.hd)?
+  let (qn, b7) = loader.f32_buf(sa + "q_norm.weight", false, true)?
+  let (kn, b8) = loader.f32_buf(sa + "k_norm.weight", false, true)?
+  let (fg, b9) = loader.mlx_mat(mp + "gate_proj", m.inter, h)?
+  let (fu, b10) = loader.mlx_mat(mp + "up_proj", m.inter, h)?
+  let (fd, b11) = loader.mlx_mat(mp + "down_proj", h, m.inter)?
+
+  let keys = if m.fp16_kv { alloc_f16(m.max_pos * kvw)? } else { alloc_f32(m.max_pos * kvw)? }
+  let values = if m.fp16_kv { alloc_f16(m.max_pos * kvw)? } else { alloc_f32(m.max_pos * kvw)? }
+
+  let ly = Q35Layer{
+    linear: false, attn_norm: an, post_norm: pn,
+    qkv: empty_qw(), gate: empty_qw(), alpha: empty_qw(), beta: empty_qw(),
+    conv_w: 0, ssm_a: 0, dt_bias: 0, ssm_norm: 0, ssm_out: empty_qw(),
+    state: 0, cst: 0, sstate: 0, scst: 0,
+    wq: wq, wk: wk, wv: wv, wo: wo, q_norm: qn, k_norm: kn,
+    keys: keys, values: values,
+    ffn_gate: fg, ffn_up: fu, ffn_down: fd,
+  }
+
+  let k_bflin = load_pipe("q35_mtp_bflin", SPV_M5_BFLIN, 3, 2)?
+  let k_util = load_pipe("q35_mtp_util", SPV_M5_UTIL, 3, 3)?
+
+  Ok(VkQ35Mtp{
+    fc: fc, enorm: enorm, hnorm: hnorm, norm: norm, ly: ly,
+    k_bflin: k_bflin, k_util: k_util,
+    dids: alloc_f32(4)?,
+    demb: alloc_f32(h)?,
+    en: alloc_f32(h)?,
+    hn: alloc_f32(h)?,
+    cat: alloc_f32(2 * h)?,
+    dx: alloc_f32(h)?,
+    dxn: alloc_f32(h)?,
+    hcopy: alloc_f32(4 * h)?,
+    vlogits: alloc_f32(4 * m.vocab)?,
+    weight_bytes: b_fc + b_en + b_hn + b_nm + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10 + b11,
+  })
+}
+
+fn q35_vk_argmax_row(m: Q35Model, buf: Int, row_off_floats: Int) -> Int uses ffi {
+  let c = m.ks.core
+  var cnt = m.vocab
+  var first = 1
+  var src_v = buf
+  var src_i = m.ai
+  var dst_v = m.av
+  var dst_i = m.ai
+  var last_i = m.ai
+  if row_off_floats > 0 {
+    vk.xv_copy_at(m.logits, 0, buf, row_off_floats * 4, m.vocab * 4)
+    src_v = m.logits
+  }
+  while cnt > 1 {
+    let groups = div_ceil(cnt, 64)
+    let _ra = dispatch(c.argmax, [src_v, src_i, dst_v, dst_i], groups, 1, 1, [u32(cnt), u32(first)])
+    last_i = dst_i
+    src_v = dst_v
+    src_i = dst_i
+    if dst_v == m.av {
+      dst_v = m.bv
+      dst_i = m.bi
+    } else {
+      dst_v = m.av
+      dst_i = m.ai
+    }
+    cnt = groups
+    first = 0
+  }
+  last_i
+}
+
+// Run one 1-layer Qwen 3.5/3.8 MTP step at KV position `pos`.
+// `h_src` holds `[..., hidden]` F32 hidden states; `h_row` selects the row.
+// Writes pre-norm output to `mtp.dx` and post-norm output to `mtp.dxn`.
+// When `want_tok` is true, returns the greedy next token ID; otherwise 0 (or -1 on error).
+fn q35_vk_mtp_step(m: Q35Model, mtp: VkQ35Mtp, next_tok: Int, h_src: Int, h_row: Int, pos: Int, want_tok: Bool) -> Int uses ffi {
+  if pos < 0 || pos >= m.max_pos { return -1 }
+  let c = m.ks.core
+  let ks = m.ks
+  let ly = mtp.ly
+  let h = m.hidden
+  let eps = f32_bits(m.eps)
+  let theta = f32_bits(m.theta)
+  let scale = f32_bits(1.0 / Float(m.hd).sqrt())
+
+  var idw: List[UInt32] = [u32(next_tok)]
+  vk.xv_write_at(mtp.dids, 0, view_of(idw).as_bytes())
+
+  if vk.xv_begin() < 0 { return -1 }
+  // 1. Embed next_tok -> mtp.demb; RMSNorm(demb, enorm) -> mtp.en; RMSNorm(h_src[h_row], hnorm) -> mtp.hn
+  let _re = dispatch_embed(c, m.emb, mtp.dids, mtp.demb, 1, 1.0)
+  let _r1 = dispatch(c.rmsnorm, [mtp.demb, mtp.enorm, mtp.en], 1, 1, 1, [u32(h), eps, u32(1)])
+  var h_in = h_src
+  if h_row > 0 {
+    vk.xv_copy_at(mtp.dxn, 0, h_src, h_row * h * 4, h * 4)
+    h_in = mtp.dxn
+  }
+  let _r2 = dispatch(c.rmsnorm, [h_in, mtp.hnorm, mtp.hn], 1, 1, 1, [u32(h), eps, u32(1)])
+  let _rc = dispatch(mtp.k_util, [mtp.en, mtp.hn, mtp.cat], div_ceil(h, 64), 1, 1, [u32(h), u32(1), u32(0)])
+  let _rf = dispatch(mtp.k_bflin, [mtp.fc, mtp.cat, mtp.dx], h, 1, 1, [u32(2 * h), u32(h)])
+
+  // 2. Full GQA attention + residual into mtp.dx
+  let _ra1 = dispatch(c.rmsnorm, [mtp.dx, ly.attn_norm, m.h], 1, 1, 1, [u32(h), eps, u32(1)])
+  let _rq = dispatch_linear(c, ly.wq, m.h, m.qraw, 1, 0, 0, false)
+  let _rk = dispatch_linear(c, ly.wk, m.h, m.kraw, 1, 0, 0, false)
+  let _rv = dispatch_linear(c, ly.wv, m.h, m.vraw, 1, 0, 0, false)
+  if m.fp16_kv {
+    let _r4 = dispatch(ks.qkv_prep_f16, [m.qraw, m.kraw, m.vraw, ly.q_norm, ly.k_norm, m.q_buf, m.agate_buf, ly.keys, ly.values], m.heads + 2 * m.kvh, 1, 1, [u32(m.hd), u32(m.heads), u32(m.kvh), eps, u32(pos), theta, u32(m.rot), u32(1), u32(0)])
+  } else {
+    let _r4 = dispatch(ks.qkv_prep, [m.qraw, m.kraw, m.vraw, ly.q_norm, ly.k_norm, m.q_buf, m.agate_buf, ly.keys, ly.values], m.heads + 2 * m.kvh, 1, 1, [u32(m.hd), u32(m.heads), u32(m.kvh), eps, u32(pos), theta, u32(m.rot), u32(1)])
+  }
+  let _r5 = dispatch_attention_kv(c, m.q_buf, ly.keys, ly.values, m.att_buf, m.heads, m.kvh, m.hd, pos, scale, 1, 0, 0, m.fp16_kv)
+  let att_dim = m.heads * m.hd
+  let _r6 = dispatch(ks.agate, [m.att_buf, m.agate_buf], div_ceil(att_dim, 64), 1, 1, [u32(att_dim)])
+  let _r7 = dispatch_linear(c, ly.wo, m.att_buf, mtp.dx, 1, 0, 0, true)
+
+  // 3. SwiGLU MLP + residual into mtp.dx
+  let _rm1 = dispatch(c.rmsnorm, [mtp.dx, ly.post_norm, m.h], 1, 1, 1, [u32(h), eps, u32(1)])
+  let _rg = dispatch_linear(c, ly.ffn_gate, m.h, m.fg, 1, 0, 0, false)
+  let _ru = dispatch_linear(c, ly.ffn_up, m.h, m.fu, 1, 0, 0, false)
+  let _rs = dispatch(c.silu_mul, [m.fg, m.fu, m.ff], div_ceil(m.inter, 64), 1, 1, [u32(m.inter)])
+  let _rd = dispatch_linear(c, ly.ffn_down, m.ff, mtp.dx, 1, 0, 0, true)
+
+  // 4. Final norm -> mtp.dxn + optional shared lm_head -> argmax
+  let _rn = dispatch(c.rmsnorm, [mtp.dx, mtp.norm, mtp.dxn], 1, 1, 1, [u32(h), eps, u32(1)])
+  var last_i = m.ai
+  if want_tok {
+    let _rh = dispatch_linear(c, m.head, mtp.dxn, m.logits, 1, 0, 0, false)
+    last_i = q35_vk_argmax_row(m, m.logits, 0)
+  }
+  if vk.xv_commit() < 0 { return -1 }
+  if !want_tok { return 0 }
+  let rb = vk.xv_read_at(last_i, 0, 4)
+  if rb.len() < 4 { return -1 }
+  Int(rb.view[UInt32]()[0])
+}
+
+fn q35_vk_mtp_feed_true(m: Q35Model, mtp: VkQ35Mtp, toks: List[Int], h_src: Int, pos0: Int) -> Bool uses ffi {
+  for (j, tk) in toks.indexed() {
+    if q35_vk_mtp_step(m, mtp, tk, h_src, j, pos0 + j, false) < 0 {
+      return false
+    }
+  }
+  true
+}
+
+fn q35_vk_mtp_draft_k(m: Q35Model, mtp: VkQ35Mtp, anchor_tok: Int, h_src: Int, h_row: Int, pos0: Int, k: Int) -> List[Int] uses ffi {
+  var out: List[Int] = []
+  var cur = anchor_tok
+  for j in 0..k {
+    let next_id = if j == 0 {
+      q35_vk_mtp_step(m, mtp, cur, h_src, h_row, pos0, true)
+    } else {
+      q35_vk_mtp_step(m, mtp, cur, mtp.dx, 0, pos0 + j, true)
+    }
+    if next_id < 0 { return out }
+    out.push(next_id)
+    cur = next_id
+  }
+  out
+}
+
+// Single-pass n=1..4 backbone verification (uses multi-row register-reuse MLX Q4/Q3/Q8 kernels!).
+// Returns (list of n greedy token IDs, gpu_us) and leaves all n pre-norm hidden states in `mtp.hcopy`.
+fn q35_vk_verify_pass(m: Q35Model, mtp: VkQ35Mtp, ids: List[Int], pos: Int) -> (List[Int], Int) uses ffi {
+  let n = ids.len()
+  if n <= 0 || n > 4 || pos + n > m.max_pos {
+    return ([], -1)
+  }
+  let (ok, gpu_us) = q35_step_lora(m, empty_q35_lora(), ids, pos, false)
+  if ok < 0 { return ([], -1) }
+  // Copy all n pre-norm hidden states into mtp.hcopy, then compute final RMSNorm + lm_head for all n tokens!
+  let c = m.ks.core
+  let h = m.hidden
+  let eps = f32_bits(m.eps)
+  if vk.xv_begin() < 0 { return ([], -1) }
+  vk.xv_copy(mtp.hcopy, m.x, n * h * 4)
+  let _rn = dispatch(c.rmsnorm, [mtp.hcopy, m.out_norm, m.h], 1, n, 1, [u32(h), eps, u32(n)])
+  let _rh = dispatch_linear(c, m.head, m.h, mtp.vlogits, n, 0, 0, false)
+  let head_us = vk.xv_commit()
+  if head_us < 0 { return ([], -1) }
+
+  var picks: List[Int] = []
+  for j in 0..n {
+    if vk.xv_begin() < 0 { return ([], -1) }
+    let li = q35_vk_argmax_row(m, mtp.vlogits, j * m.vocab)
+    if vk.xv_commit() < 0 { return ([], -1) }
+    let rb = vk.xv_read_at(li, 0, 4)
+    if rb.len() < 4 { return ([], -1) }
+    picks.push(Int(rb.view[UInt32]()[0]))
+  }
+  (picks, gpu_us + head_us)
+}
+
+// Verify [anchor_tok, draft_0, ..., draft_{k-1}] in one multi-row backbone pass with exact GDN rollback.
+// Returns (accepted_tokens_after_anchor, next_anchor_tok, kept_count, gpu_us).
+fn q35_vk_mtp_verify_round(m: Q35Model, mtp: VkQ35Mtp, anchor_tok: Int, drafts: List[Int], pos: Int) -> (List[Int], Int, Int, Int) uses ffi {
+  var v_ids: List[Int] = [anchor_tok]
+  for d in drafts { v_ids.push(d) }
+  let n = v_ids.len()
+  q35_save_checkpoint(m)
+  let (picks, vus) = q35_vk_verify_pass(m, mtp, v_ids, pos)
+  if picks.len() != n {
+    q35_restore_checkpoint(m)
+    return ([], -1, 0, -1)
+  }
+  var acc: List[Int] = []
+  var kept = 1
+  var next_anchor = picks[0]
+  for j in 0..drafts.len() {
+    if picks[j] == drafts[j] {
+      acc.push(drafts[j])
+      kept += 1
+      next_anchor = picks[j + 1]
+    } else {
+      break
+    }
+  }
+  var total_us = vus
+  if kept < n {
+    q35_restore_checkpoint(m)
+    let (ok, rus) = q35_step_lora(m, empty_q35_lora(), v_ids[0..kept], pos, false)
+    if ok < 0 { return ([], -1, 0, -1) }
+    total_us += rus
+  }
+  (acc, next_anchor, kept, total_us)
+}

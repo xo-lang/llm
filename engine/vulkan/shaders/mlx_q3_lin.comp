@@ -1,0 +1,134 @@
+#version 450
+
+// MLX affine 3-bit (gs=64: 6 uint32 = 24 bytes + BF16/F16 scale + bias) linear projection
+// with multi-row (up to 4 tokens/workgroup) weight reuse for MTP verify (n=2..4) and prefill.
+// Dispatch: gx = out_dim, gy = (n_tok + 3) / 4, gz = 1. Local: 64 threads (subgroup-agnostic).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufS { uint S[]; };
+layout(set = 0, binding = 2) readonly buffer BufB { uint B[]; };
+layout(set = 0, binding = 3) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 4) buffer BufY { float Y[]; };
+
+layout(push_constant) uniform Params {
+  uint K;
+  uint N;
+  uint sb_is_bf16; // 1 = BF16 scales/biases, 0 = F16 scales/biases
+  uint cs_bits;    // 0 = linear, else floatBitsToUint(clamp_scale) for clamped_relu2
+  uint x_off;
+  uint out_off;
+  uint flags;      // bit 0: add_to_y; bits 8..31: n_tok (0 => legacy 1-tok-per-gy)
+} p;
+
+shared float sm0[64];
+shared float sm1[64];
+shared float sm2[64];
+shared float sm3[64];
+
+float load_sb(uint idx, bool is_bf16) {
+  uint u = (idx & 1u) == 0u ? (S[idx >> 1u] & 0xFFFFu) : (S[idx >> 1u] >> 16u);
+  return is_bf16 ? uintBitsToFloat(u << 16u) : unpackHalf2x16(u).x;
+}
+
+float load_bb(uint idx, bool is_bf16) {
+  uint u = (idx & 1u) == 0u ? (B[idx >> 1u] & 0xFFFFu) : (B[idx >> 1u] >> 16u);
+  return is_bf16 ? uintBitsToFloat(u << 16u) : unpackHalf2x16(u).x;
+}
+
+float load_q3(uint w_grp_base, uint tid) {
+  uint bit_pos = tid * 3u;
+  uint wi = bit_pos >> 5u;
+  uint bo = bit_pos & 31u;
+  uint w0 = W[w_grp_base + wi];
+  uint q = (bo <= 29u) ? ((w0 >> bo) & 7u) : (((w0 >> bo) | (W[w_grp_base + wi + 1u] << (32u - bo))) & 7u);
+  return float(q);
+}
+
+void write_out(uint tok, uint row, float v) {
+  if (p.cs_bits != 0u) {
+    float cs = uintBitsToFloat(p.cs_bits);
+    float r = max(v, 0.0);
+    v = cs * tanh(min((r * r) / cs, 20.0));
+  }
+  uint yi = p.out_off + tok * p.N + row;
+  if ((p.flags & 1u) != 0u) Y[yi] += v;
+  else Y[yi] = v;
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= p.N) return;
+
+  uint n_tok_hint = p.flags >> 8u;
+  uint t0 = (n_tok_hint > 0u) ? (gl_WorkGroupID.y * 4u) : gl_WorkGroupID.y;
+  uint n_tok = (n_tok_hint > 0u) ? n_tok_hint : (gl_WorkGroupID.y + 1u);
+  if (t0 >= n_tok) return;
+  uint tb = (n_tok_hint > 0u) ? min(4u, n_tok - t0) : 1u;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint ngrp = p.K >> 6u;
+  uint w_row = row * (ngrp * 6u);
+  uint sb_row = row * ngrp;
+  bool is_bf16 = (p.sb_is_bf16 != 0u);
+
+  uint xb0 = p.x_off + t0 * p.K;
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  if (tb == 1u) {
+    for (uint g = 0u; g < ngrp; g++) {
+      float wv = load_q3(w_row + g * 6u, tid) * load_sb(sb_row + g, is_bf16) + load_bb(sb_row + g, is_bf16);
+      a0 += wv * X[xb0 + (g << 6u) + tid];
+    }
+  } else if (tb == 2u) {
+    uint xb1 = xb0 + p.K;
+    for (uint g = 0u; g < ngrp; g++) {
+      float wv = load_q3(w_row + g * 6u, tid) * load_sb(sb_row + g, is_bf16) + load_bb(sb_row + g, is_bf16);
+      uint off = (g << 6u) + tid;
+      a0 += wv * X[xb0 + off];
+      a1 += wv * X[xb1 + off];
+    }
+  } else if (tb == 3u) {
+    uint xb1 = xb0 + p.K;
+    uint xb2 = xb1 + p.K;
+    for (uint g = 0u; g < ngrp; g++) {
+      float wv = load_q3(w_row + g * 6u, tid) * load_sb(sb_row + g, is_bf16) + load_bb(sb_row + g, is_bf16);
+      uint off = (g << 6u) + tid;
+      a0 += wv * X[xb0 + off];
+      a1 += wv * X[xb1 + off];
+      a2 += wv * X[xb2 + off];
+    }
+  } else {
+    uint xb1 = xb0 + p.K;
+    uint xb2 = xb1 + p.K;
+    uint xb3 = xb2 + p.K;
+    for (uint g = 0u; g < ngrp; g++) {
+      float wv = load_q3(w_row + g * 6u, tid) * load_sb(sb_row + g, is_bf16) + load_bb(sb_row + g, is_bf16);
+      uint off = (g << 6u) + tid;
+      a0 += wv * X[xb0 + off];
+      a1 += wv * X[xb1 + off];
+      a2 += wv * X[xb2 + off];
+      a3 += wv * X[xb3 + off];
+    }
+  }
+
+  sm0[tid] = a0;
+  if (tb > 1u) sm1[tid] = a1;
+  if (tb > 2u) sm2[tid] = a2;
+  if (tb > 3u) sm3[tid] = a3;
+  barrier();
+  for (uint s = 32u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      sm0[tid] += sm0[tid + s];
+      if (tb > 1u) sm1[tid] += sm1[tid + s];
+      if (tb > 2u) sm2[tid] += sm2[tid + s];
+      if (tb > 3u) sm3[tid] += sm3[tid + s];
+    }
+    barrier();
+  }
+  if (tid == 0u) {
+    write_out(t0 + 0u, row, sm0[0]);
+    if (tb > 1u) write_out(t0 + 1u, row, sm1[0]);
+    if (tb > 2u) write_out(t0 + 2u, row, sm2[0]);
+    if (tb > 3u) write_out(t0 + 3u, row, sm3[0]);
+  }
+}

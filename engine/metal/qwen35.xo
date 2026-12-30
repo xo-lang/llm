@@ -247,6 +247,9 @@ struct Q35 {
   // Dense Qwen3.5 / Qwen3.8 variant (no MoE router/experts; dense SwiGLU in sgp/sup/sdp)
   is_dense: Bool
   k_shmlpf: Int
+  k_lin3_b: Int = 0
+  k_lin3_add_b: Int = 0
+  k_deq3h: Int = 0
   // 64-chunk GPU argmax (avoids 248k-float CPU scan on greedy steps)
   k_argp: Int
   k_argr: Int
@@ -397,7 +400,24 @@ fn (var d: Q35Loader) buf(name: Str, dtype: Str) -> Int ! Str {
 }
 
 fn (var d: Q35Loader) qp(name: Str) -> QP ! Str {
-  Ok(QP{w: d.buf(name + ".weight", "U32")?, s: d.buf(name + ".scales", "BF16")?, b: d.buf(name + ".biases", "BF16")?})
+  var is_q3 = false
+  for f in d.l.files {
+    match f.get(name + ".weight") {
+      Some(wt) => {
+        match f.get(name + ".scales") {
+          Some(st) => {
+            if wt.shape.len() == 2 && st.shape.len() == 2 && wt.shape[1] == st.shape[1] * 6 {
+              is_q3 = true
+            }
+          }
+          None => {}
+        }
+        break
+      }
+      None => {}
+    }
+  }
+  Ok(QP{w: d.buf(name + ".weight", "U32")?, s: d.buf(name + ".scales", "BF16")?, b: d.buf(name + ".biases", "BF16")?, is_q3: is_q3})
 }
 
 // Reads a small 1D F32 or BF16 tensor (such as linear_attn.A_log) into an F32 Metal buffer.
@@ -804,6 +824,9 @@ fn load_q35(fs: Fs, dir: Str, max_pos: Int, pool_mb: Int, marks: Bool) -> Q35 ! 
     fps: scratch((max_pos / 256 + 2) * heads)?,
     is_dense: is_dense,
     k_shmlpf: mk_kernel(src, "q35shmlpf")?,
+    k_lin3_b: mk_kernel(src, "q35_lin3_b")?,
+    k_lin3_add_b: mk_kernel(src, "q35_lin3_add_b")?,
+    k_deq3h: mk_kernel(src, "q35_deq3h")?,
     k_argp: mk_kernel(src, "qwargp")?,
     k_argr: mk_kernel(src, "qwargr")?,
     arg_part: scratch(128)?,
@@ -1253,7 +1276,12 @@ fn (var m: Q35) step(id: Int, pos: Int) -> Int {
         }
       }
       if m.is_dense {
-        if fused {
+        if ly.sgp.is_q3 {
+          let _g3 = kadd(m.k_lin3_b, [ly.sgp.w, ly.sgp.s, ly.sgp.b, m.hn, m.sgg], 128, (m.sinter + 3) / 4, 128, [u(h), u(m.sinter), u(1)])
+          let _u3 = kadd(m.k_lin3_b, [ly.sup.w, ly.sup.s, ly.sup.b, m.hn, m.sgu], 128, (m.sinter + 3) / 4, 128, [u(h), u(m.sinter), u(1)])
+          run_plain(m.k_act, [m.sgg, m.sgu, m.sff], m.sinter, none)
+          let _d3 = kadd(m.k_lin3_add_b, [ly.sdp.w, ly.sdp.s, ly.sdp.b, m.sff, m.h, m.x], 128, (h + 3) / 4, 128, [u(m.sinter), u(h), u(1)])
+        } else if fused {
           let _sm = kadd(m.k_shmlpf, [ly.sgp.w, ly.sgp.s, ly.sgp.b, ly.sup.w, ly.sup.s, ly.sup.b, m.hn, m.sff], 128, (m.sinter + 3) / 4, 128, [u(h), u(m.sinter)])
           run(m.k_linadd, [ly.sdp.w, ly.sdp.s, ly.sdp.b, m.sff, m.h, m.x, m.miss], h, [u(m.sinter)])
         } else {
@@ -1543,6 +1571,10 @@ fn q35_verify_init(m: Q35, vkind: Str) -> Q35V ! Str {
 }
 
 fn (m: Q35) vmm(v: Q35V, x: Int, xh: Int, w: QP, out: Int, rows: Int, k: Int, nb: Int) {
+  if w.is_q3 {
+    let _r = kadd(m.k_lin3_b, [w.w, w.s, w.b, x, out], 128, (rows + 3) / 4, 128, [u(k), u(rows), u(nb)])
+    return
+  }
   if nb <= 8 && m.vkind == "h4" {
     let kl = if nb <= 4 { v.k_lh4 } else if nb <= 6 { v.k_lh6 } else { v.k_lh8 }
     let _r = kadd(kl, [w.w, w.s, w.b, xh, out], 128, (rows + 3) / 4, 128, [u(k), u(rows), u(nb)])
@@ -1553,6 +1585,10 @@ fn (m: Q35) vmm(v: Q35V, x: Int, xh: Int, w: QP, out: Int, rows: Int, k: Int, nb
 }
 
 fn (m: Q35) vmm_add(v: Q35V, x: Int, xh: Int, w: QP, res: Int, out: Int, rows: Int, k: Int, nb: Int) {
+  if w.is_q3 {
+    let _r = kadd(m.k_lin3_add_b, [w.w, w.s, w.b, x, res, out], 128, (rows + 3) / 4, 128, [u(k), u(rows), u(nb)])
+    return
+  }
   let none: List[UInt32] = []
   if nb <= 8 && m.vkind == "h4" {
     let kl = if nb <= 4 { v.k_lah4 } else if nb <= 6 { v.k_lah6 } else { v.k_lah8 }
@@ -1762,7 +1798,7 @@ fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool, temp:
     m.lora(nb, v.bhn, h, ly.la_sgp, ly.lb_sgp, v.sgg, m.sinter)
     m.vmm(v, v.bhn, v.xh, ly.sup, v.sgu, m.sinter, h, nb)
     m.lora(nb, v.bhn, h, ly.la_sup, ly.lb_sup, v.sgu, m.sinter)
-    if use_h4 {
+    if use_h4 && !ly.sdp.is_q3 {
       run_plain(v.k_actbh, [v.sgg, v.sgu, v.sffh], nb * m.sinter, none)
     } else {
       run_plain(m.k_act, [v.sgg, v.sgu, v.sff], nb * m.sinter, none)
@@ -2822,7 +2858,11 @@ fn q35_batch(m: Q35, cap: Int) -> Q35B ! Str {
 // already in x) times w's rows: unpacked to half, then matmul2d; a
 // matrix of few rows by the row kernel on x32, the float values.
 fn (m: Q35) dense(b: Q35B, w: QP, xhalf: Int, out: Int, rows: Int, k: Int, n: Int) {
-  run_plain(b.k_deqh, [w.w, w.s, w.b, b.wb], rows * k / 8, [u(k)])
+  if w.is_q3 {
+    run_plain(m.k_deq3h, [w.w, w.s, w.b, b.wb], rows * (k / 64), [u(k)])
+  } else {
+    run_plain(b.k_deqh, [w.w, w.s, w.b, b.wb], rows * k / 8, [u(k)])
+  }
   let _r = kadd(b.k_mm, [xhalf, b.wb, out], (rows / 128) * 128, (n + 63) / 64, 128, [u(n), u(rows), u(k), u(0), u(0), u(0)])
 }
 

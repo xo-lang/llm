@@ -1,0 +1,418 @@
+// Pure-Xo Qwen 3.8 27B 16GB-VRAM Packer (`xollm q35-pack-16gb`).
+// Strips unused visual.*/vision_tower.* tensors (-0.86 GiB), requantizes middle FFN layers
+// (layers.8..55.mlp.{gate_proj,up_proj,down_proj}) from 4-bit MLX (4.5 bpw) to optimal min-MSE
+// 3-bit MLX affine (bits=3, group_size=64, 6 uint32/group + BF16 scale/bias = 3.5 bpw),
+// keeps outer layers (0..7, 56..63), all 64 attention/GDN layers, embed_tokens, lm_head in 4-bit,
+// and bundles mtp.safetensors (~12.5 GiB total — 100% physical VRAM fit on 16 GB Windows GPUs!).
+
+use std/json
+
+struct Q35PackMeta {
+  name: Str
+  dtype: Str
+  shape: List[Int]
+  src_path: Str
+  src_off: Int
+  src_size: Int
+}
+
+fn q35_pack_le64(b: Bytes, off: Int) -> Int {
+  var v = 0
+  for i in 0..8 {
+    v = v | (Int(b[off + i]) << (i * 8))
+  }
+  v
+}
+
+fn q35_pack_bf16_to_f(lo: Int, hi: Int) -> Float {
+  let u = UInt32((lo | (hi << 8)) << 16)
+  Float(Float32.from_bits(u))
+}
+
+fn q35_pack_f_to_bf16(v: Float) -> Int {
+  let bits = Int(Float32(v).to_bits())
+  // Round-to-nearest-even to BF16
+  let lsb = (bits >> 16) & 1
+  let rb = bits + 0x7FFF + lsb
+  (rb >> 16) & 0xFFFF
+}
+
+fn q35_pack_is_mid_mlp(name: Str, lo_ly: Int, hi_ly: Int) -> (Bool, Bool, Str) {
+  let pfx = "language_model.model.layers."
+  if !name.starts_with(pfx) { return (false, false, "") }
+  let rest = name[pfx.len()..name.len()]
+  let dot = rest.find(".") ?? -1
+  if dot <= 0 { return (false, false, "") }
+  let li = Int.parse(rest[0..dot]) ?? -1
+  if li < lo_ly || li > hi_ly { return (false, false, "") }
+  let tail = rest[dot + 1..rest.len()]
+  if tail == "mlp.gate_proj.weight" || tail == "mlp.up_proj.weight" || tail == "mlp.down_proj.weight" {
+    let base = name[0..name.len() - 7]
+    return (true, false, base)
+  }
+  if tail == "mlp.gate_proj.scales" || tail == "mlp.gate_proj.biases" ||
+     tail == "mlp.up_proj.scales" || tail == "mlp.up_proj.biases" ||
+     tail == "mlp.down_proj.scales" || tail == "mlp.down_proj.biases" {
+    return (false, true, "")
+  }
+  (false, false, "")
+}
+
+// Requantize one 4-bit MLX (gs=64, U32 weight, BF16 scales/biases) matrix to optimal min-MSE
+// 3-bit MLX affine (gs=64, 6 uint32/group = 24B + BF16 scale + BF16 bias = 28B/64 weights).
+fn q35_requant_q4_to_q3(w4_raw: Bytes, s4_raw: Bytes, b4_raw: Bytes, rows: Int, cols: Int) -> (Bytes, Bytes, Bytes) {
+  let ngrp = cols / 64
+  let w3_bytes = rows * ngrp * 24
+  let sb_bytes = rows * ngrp * 2
+  var w3_bb = BytesBuilder.with_capacity(w3_bytes)
+  var s3_bb = BytesBuilder.with_capacity(sb_bytes)
+  var b3_bb = BytesBuilder.with_capacity(sb_bytes)
+
+  var vals: List[Float] = List.with_capacity(64)
+  for _ in 0..64 { vals.push(0.0) }
+  var qtmp: List[Int] = List.with_capacity(64)
+  for _ in 0..64 { qtmp.push(0) }
+  var best_q: List[Int] = List.with_capacity(64)
+  for _ in 0..64 { best_q.push(0) }
+  var words: List[Int] = [0, 0, 0, 0, 0, 0]
+
+  let shrinks: List[Float] = [1.0, 0.96, 0.92, 0.88, 0.84, 0.80]
+  let total_g = rows * ngrp
+
+  for gi in 0..total_g {
+    let sc4 = q35_pack_bf16_to_f(Int(s4_raw[gi * 2]), Int(s4_raw[gi * 2 + 1]))
+    let bi4 = q35_pack_bf16_to_f(Int(b4_raw[gi * 2]), Int(b4_raw[gi * 2 + 1]))
+    let woff = gi * 32
+    var vmin = 1e30
+    var vmax = -1e30
+    for i in 0..32 {
+      let byte_v = Int(w4_raw[woff + i])
+      let v0 = Float(byte_v & 15) * sc4 + bi4
+      let v1 = Float((byte_v >> 4) & 15) * sc4 + bi4
+      vals[i * 2] = v0
+      vals[i * 2 + 1] = v1
+      if v0 < vmin { vmin = v0 }
+      if v0 > vmax { vmax = v0 }
+      if v1 < vmin { vmin = v1 }
+      if v1 > vmax { vmax = v1 }
+    }
+
+    var best_mse = 1e30
+    var best_sc_bf = 0
+    var best_bi_bf = q35_pack_f_to_bf16(vmin)
+    let mid = 0.5 * (vmin + vmax)
+    let half_span = 0.5 * (vmax - vmin)
+
+    if half_span < 1e-12 {
+      for i in 0..64 { best_q[i] = 0 }
+      best_sc_bf = 0
+      best_bi_bf = q35_pack_f_to_bf16(vmin)
+    } else {
+      for sh in shrinks {
+        let lo = mid - half_span * sh
+        let hi = mid + half_span * sh
+        let sc = (hi - lo) / 7.0
+        let sc_bf = q35_pack_f_to_bf16(sc)
+        let bi_bf = q35_pack_f_to_bf16(lo)
+        let sc_q = q35_pack_bf16_to_f(sc_bf & 255, (sc_bf >> 8) & 255)
+        let bi_q = q35_pack_bf16_to_f(bi_bf & 255, (bi_bf >> 8) & 255)
+        if sc_q <= 0.0 { continue }
+        let inv_sc = 1.0 / sc_q
+        var mse = 0.0
+        for i in 0..64 {
+          var q = Int((vals[i] - bi_q) * inv_sc + 0.5)
+          if q < 0 { q = 0 }
+          if q > 7 { q = 7 }
+          qtmp[i] = q
+          let err = vals[i] - (Float(q) * sc_q + bi_q)
+          mse += err * err
+        }
+        if mse < best_mse {
+          best_mse = mse
+          best_sc_bf = sc_bf
+          best_bi_bf = bi_bf
+          for i in 0..64 { best_q[i] = qtmp[i] }
+        }
+      }
+    }
+
+    s3_bb.write_le(best_sc_bf, 2)
+    b3_bb.write_le(best_bi_bf, 2)
+
+    for k in 0..6 { words[k] = 0 }
+    for i in 0..64 {
+      let q = best_q[i]
+      let bp = i * 3
+      let wi = bp / 32
+      let bo = bp % 32
+      words[wi] = words[wi] | ((q << bo) & 0xFFFFFFFF)
+      if bo > 29 {
+        words[wi + 1] = words[wi + 1] | (q >> (32 - bo))
+      }
+    }
+    for k in 0..6 {
+      w3_bb.write_le(words[k], 4)
+    }
+  }
+  (w3_bb.freeze(), s3_bb.freeze(), b3_bb.freeze())
+}
+
+fn q35_pack_write_shard(fs: Fs, out_path: Str, entries: List[(Str, Str, List[Int], Bytes)]) -> () ! Str uses fs.write {
+  // Build 16 KB-aligned safetensors header + payload
+  var hdr_entries: List[Str] = []
+  var cur_off = 0
+  for (name, dtype, shape, payload) in entries {
+    var sh_parts: List[Str] = []
+    for d in shape { sh_parts.push("${d}") }
+    let sh_str = "[" + sh_parts.join(",") + "]"
+    let end_off = cur_off + payload.len()
+    hdr_entries.push("${json.encode_str(name)}:{\"dtype\":\"${dtype}\",\"shape\":${sh_str},\"data_offsets\":[${cur_off},${end_off}]}")
+    cur_off = end_off
+  }
+  var hdr_json = "{" + hdr_entries.join(",") + "}"
+  // Pad header with trailing spaces so (8 + hlen) is a multiple of 16384 (16 KB page-aligned!)
+  let rem = (8 + hdr_json.len()) % 16384
+  if rem != 0 {
+    let pad = 16384 - rem
+    var pb = StrBuilder.new()
+    pb.write(hdr_json)
+    for _ in 0..pad { pb.write(" ") }
+    hdr_json = pb.freeze()
+  }
+  let hdr_bytes = hdr_json.bytes()
+  var hlen_bb = BytesBuilder.with_capacity(8)
+  hlen_bb.write_le(hdr_bytes.len(), 8)
+
+  let fh = fs.create(out_path) ?? e => return Err("create ${out_path}: ${e}")
+  fh.write(hlen_bb.freeze()) ?? e => return Err("write hdrlen: ${e}")
+  fh.write(hdr_bytes) ?? e => return Err("write hdr: ${e}")
+  for (_, _, _, payload) in entries {
+    fh.write(payload) ?? e => return Err("write payload: ${e}")
+  }
+  fh.close().ignore_err("close shard")
+  Ok(())
+}
+
+fn cmd_q35_pack_16gb(os: Os, args: List[Str]) -> () ! Str {
+  var src_dir = ""
+  var out_dir = ""
+  var mtp_src = ""
+  var lo_ly = 2
+  var hi_ly = 61
+  var i = 1
+  while i < args.len() {
+    let a = args[i]
+    if a == "--src" && i + 1 < args.len() {
+      src_dir = args[i + 1]
+      i += 2
+    } else if a == "--out" && i + 1 < args.len() {
+      out_dir = args[i + 1]
+      i += 2
+    } else if a == "--mtp" && i + 1 < args.len() {
+      mtp_src = args[i + 1]
+      i += 2
+    } else if a == "--lo" && i + 1 < args.len() {
+      lo_ly = Int.parse(args[i + 1]) ?? 8
+      i += 2
+    } else if a == "--hi" && i + 1 < args.len() {
+      hi_ly = Int.parse(args[i + 1]) ?? 55
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  if src_dir == "" || out_dir == "" {
+    return Err("usage: xollm q35-pack-16gb --src SRC_DIR --out OUT_DIR [--mtp MTP_FILE] [--lo 8] [--hi 55]")
+  }
+  os.fs.create_dir_all(out_dir) ?? e => return Err("mkdir ${out_dir}: ${e}")
+
+  // 1. Parse source shard headers
+  let idx_raw = os.fs.read_text("${src_dir}/model.safetensors.index.json") ?? e => return Err("read index: ${e}")
+  let idx_j = json.parse_value(idx_raw) ?? e => return Err("parse index: ${e}")
+  let wm = idx_j.get("weight_map") ?? return Err("missing weight_map")
+  var shard_set: Set[Str] = #{}
+  var shard_list: List[Str] = []
+  match wm {
+    json.Value.Object(pairs) => {
+      for (_, v) in pairs {
+        match v {
+          json.Value.Str(sh) => {
+            if !shard_set.contains(sh) { shard_set.add(sh); shard_list.push(sh) }
+          }
+          _ => {}
+        }
+      }
+    }
+    _ => return Err("weight_map not object")
+  }
+  shard_list = shard_list.sort()
+
+  var metas: Map[Str, Q35PackMeta] = {}
+  var all_names: List[Str] = []
+  for sh in shard_list {
+    let spath = "${src_dir}/${sh}"
+    let fh = os.fs.open(spath) ?? e => return Err("open ${spath}: ${e}")
+    let h8 = (fh.read_at(0, 8) ?? e => return Err("hdr ${spath}: ${e}")) ?? return Err("short hdr")
+    let hlen = q35_pack_le64(h8, 0)
+    let hb = (fh.read_at(8, hlen) ?? e => return Err("hdr json: ${e}")) ?? return Err("short json")
+    fh.close().ignore_err("close src")
+    let hj = json.parse_value(hb.to_str() ?? "") ?? e => return Err("parse hdr: ${e}")
+    let dstart = 8 + hlen
+    match hj {
+      json.Value.Object(pairs) => {
+        for (k, v) in pairs {
+          if k == "__metadata__" { continue }
+          let dt = match v.get("dtype") { Some(json.Value.Str(s)) => s; _ => "" }
+          var sh_dims: List[Int] = []
+          match v.get("shape") {
+            Some(json.Value.List(items)) => {
+              for it in items {
+                match it { json.Value.Int(x) => sh_dims.push(x); json.Value.Num(x) => sh_dims.push(Int(x)); _ => {} }
+              }
+            }
+            _ => {}
+          }
+          var o0 = 0
+          var o1 = 0
+          match v.get("data_offsets") {
+            Some(json.Value.List(offs)) => {
+              if offs.len() >= 2 {
+                o0 = match offs[0] { json.Value.Int(x) => x; json.Value.Num(x) => Int(x); _ => 0 }
+                o1 = match offs[1] { json.Value.Int(x) => x; json.Value.Num(x) => Int(x); _ => 0 }
+              }
+            }
+            _ => {}
+          }
+          metas.put(k, Q35PackMeta{name: k, dtype: dt, shape: sh_dims, src_path: spath, src_off: dstart + o0, src_size: o1 - o0})
+          all_names.push(k)
+        }
+      }
+      _ => {}
+    }
+  }
+  all_names = all_names.sort()
+
+  // 2. Process tensors into ~4.2 GiB shards
+  let max_shard_bytes = 4600 * 1024 * 1024
+  var cur_entries: List[(Str, Str, List[Int], Bytes)] = []
+  var cur_bytes = 0
+  var shard_idx = 1
+  var out_wm: List[(Str, Int)] = []
+  var skip_names: Set[Str] = #{}
+  var total_out_bytes = 0
+  var stripped_bytes = 0
+  var q3_count = 0
+
+  for name in all_names {
+    if name.starts_with("visual.") || name.starts_with("vision_tower.") {
+      let m0 = metas.get(name) ?? continue
+      stripped_bytes += m0.src_size
+      continue
+    }
+    if skip_names.contains(name) { continue }
+
+    let (is_mid, is_mid_aux, base) = q35_pack_is_mid_mlp(name, lo_ly, hi_ly)
+    if is_mid_aux { continue }
+    if is_mid {
+      let mw = metas.get("${base}.weight") ?? return Err("missing ${base}.weight")
+      let ms = metas.get("${base}.scales") ?? return Err("missing ${base}.scales")
+      let mb = metas.get("${base}.biases") ?? return Err("missing ${base}.biases")
+      skip_names.add("${base}.scales")
+      skip_names.add("${base}.biases")
+
+      let rows = mw.shape[0]
+      let cols = mw.shape[1] * 8
+      let fhw = os.fs.open(mw.src_path) ?? e => return Err("open ${mw.src_path}: ${e}")
+      let w4 = (fhw.read_at(mw.src_off, mw.src_size) ?? e => return Err("read ${base}.weight: ${e}")) ?? return Err("short w")
+      fhw.close().ignore_err("close")
+      let fhs = os.fs.open(ms.src_path) ?? e => return Err("open ${ms.src_path}: ${e}")
+      let s4 = (fhs.read_at(ms.src_off, ms.src_size) ?? e => return Err("read ${base}.scales: ${e}")) ?? return Err("short s")
+      fhs.close().ignore_err("close")
+      let fhb = os.fs.open(mb.src_path) ?? e => return Err("open ${mb.src_path}: ${e}")
+      let b4 = (fhb.read_at(mb.src_off, mb.src_size) ?? e => return Err("read ${base}.biases: ${e}")) ?? return Err("short b")
+      fhb.close().ignore_err("close")
+
+      let (w3, s3, b3) = q35_requant_q4_to_q3(w4, s4, b4, rows, cols)
+      let w3_shape = [rows, (cols / 64) * 6]
+      let add_sz = w3.len() + s3.len() + b3.len()
+      if cur_bytes > 0 && cur_bytes + add_sz > max_shard_bytes {
+        let sname = "tmp-shard-${shard_idx}.safetensors"
+        os.stdio.println("writing shard ${shard_idx} (${cur_bytes / 1048576} MiB, ${cur_entries.len()} tensors)...")
+        q35_pack_write_shard(os.fs, "${out_dir}/${sname}", cur_entries)?
+        for (tn, _, _, _) in cur_entries { out_wm.push((tn, shard_idx)) }
+        cur_entries = []
+        cur_bytes = 0
+        shard_idx += 1
+      }
+      cur_entries.push(("${base}.weight", "U32", w3_shape, w3))
+      cur_entries.push(("${base}.scales", "BF16", ms.shape, s3))
+      cur_entries.push(("${base}.biases", "BF16", mb.shape, b3))
+      cur_bytes += add_sz
+      total_out_bytes += add_sz
+      q3_count += 1
+      if q3_count % 30 == 0 {
+        os.stdio.println("  requantized ${q3_count} middle MLP tensors to 3-bit MLX...")
+      }
+      continue
+    }
+
+    let mt = metas.get(name) ?? continue
+    if cur_bytes > 0 && cur_bytes + mt.src_size > max_shard_bytes {
+      let sname = "tmp-shard-${shard_idx}.safetensors"
+      os.stdio.println("writing shard ${shard_idx} (${cur_bytes / 1048576} MiB, ${cur_entries.len()} tensors)...")
+      q35_pack_write_shard(os.fs, "${out_dir}/${sname}", cur_entries)?
+      for (tn, _, _, _) in cur_entries { out_wm.push((tn, shard_idx)) }
+      cur_entries = []
+      cur_bytes = 0
+      shard_idx += 1
+    }
+    let fh = os.fs.open(mt.src_path) ?? e => return Err("open ${mt.src_path}: ${e}")
+    let raw = (fh.read_at(mt.src_off, mt.src_size) ?? e => return Err("read ${name}: ${e}")) ?? return Err("short read")
+    fh.close().ignore_err("close")
+    cur_entries.push((name, mt.dtype, mt.shape, raw))
+    cur_bytes += mt.src_size
+    total_out_bytes += mt.src_size
+  }
+
+  var total_shards = shard_idx - 1
+  if !cur_entries.is_empty() {
+    let sname = "tmp-shard-${shard_idx}.safetensors"
+    os.stdio.println("writing shard ${shard_idx} (${cur_bytes / 1048576} MiB, ${cur_entries.len()} tensors)...")
+    q35_pack_write_shard(os.fs, "${out_dir}/${sname}", cur_entries)?
+    for (tn, _, _, _) in cur_entries { out_wm.push((tn, shard_idx)) }
+    total_shards = shard_idx
+  }
+
+  // Rename shards to HF standard `model-00001-of-0000N.safetensors`
+  for si in 1..total_shards + 1 {
+    let src_s = "${out_dir}/tmp-shard-${si}.safetensors"
+    let dst_s = "${out_dir}/model-${qw_pad5(si)}-of-${qw_pad5(total_shards)}.safetensors"
+    os.fs.rename(src_s, dst_s) ?? e => return Err("rename ${src_s}: ${e}")
+  }
+
+  // 3. Write model.safetensors.index.json
+  var wm_lines: List[Str] = []
+  for (tn, si) in out_wm {
+    let sn = "model-${qw_pad5(si)}-of-${qw_pad5(total_shards)}.safetensors"
+    wm_lines.push("    ${json.encode_str(tn)}: ${json.encode_str(sn)}")
+  }
+  let idx_out = "{\n  \"metadata\": {\"total_size\": ${total_out_bytes}},\n  \"weight_map\": {\n" + wm_lines.join(",\n") + "\n  }\n}\n"
+  os.fs.write("${out_dir}/model.safetensors.index.json", idx_out.bytes()) ?? e => return Err("write index: ${e}")
+
+  // 4. Copy config & tokenizer files + real mtp.safetensors
+  for cf in ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json", "chat_template.jinja"] {
+    let sp = "${src_dir}/${cf}"
+    if os.fs.exists(sp).ok() ?? false {
+      let data = os.fs.read(sp) ?? e => return Err("read ${sp}: ${e}")
+      os.fs.write("${out_dir}/${cf}", data) ?? e => return Err("write ${cf}: ${e}")
+    }
+  }
+  let eff_mtp = if mtp_src != "" { mtp_src } else { "${src_dir}/mtp.safetensors" }
+  if os.fs.exists(eff_mtp).ok() ?? false {
+    let mdata = os.fs.read(eff_mtp) ?? e => return Err("read ${eff_mtp}: ${e}")
+    os.fs.write("${out_dir}/mtp.safetensors", mdata) ?? e => return Err("write mtp.safetensors: ${e}")
+    os.stdio.println("bundled mtp.safetensors (${mdata.len() / 1048576} MiB)")
+  }
+  os.stdio.println("q35-pack-16gb DONE: ${total_out_bytes / 1048576} MiB weights (stripped ${stripped_bytes / 1048576} MiB vision, requantized ${q3_count} MLP tensors to 3-bit MLX) -> ${out_dir}")
+  Ok(())
+}

@@ -909,3 +909,101 @@ kernel void q35lora_b(device const float *tv [[buffer(0)]], device const float *
   for (uint j = 0u; j < r; j++) s += tv[ulong(tt) * r + j] * b[ulong(j) * rows + row];
   out[ulong(tt) * rows + row] += as_type<float>(p[2]) * s;
 }
+
+// MLX affine 3-bit (gs=64, 6 uint32/group + BF16 scale/bias) multi-row linear (nb = 1..16).
+// 1 simdgroup (32 threads) per row, 4 rows per 128-thread TG; reads each 3-bit weight ONCE for all nb tokens.
+// Grid: 128 x ceil(rows/4), TG: 128. p: k, rows, nb
+static inline float q35_bf16_u16(ushort u) {
+  return as_type<float>(uint(u) << 16);
+}
+static inline float q35_unpack3(const device uint *wg, uint idx) {
+  uint bp = idx * 3u;
+  uint wi = bp >> 5;
+  uint bo = bp & 31u;
+  uint w0 = wg[wi];
+  uint q = (bo <= 29u) ? ((w0 >> bo) & 7u) : (((w0 >> bo) | (wg[wi + 1u] << (32u - bo))) & 7u);
+  return float(q);
+}
+
+kernel void q35_lin3_b(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                       device const ushort *b [[buffer(2)]], device const float *x [[buffer(3)]],
+                       device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
+                       uint2 gt [[thread_position_in_grid]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint li [[thread_index_in_simdgroup]]) {
+  uint K = p[0], N = p[1], nb = p[2];
+  uint row = gt.y * 4u + sg;
+  if (row >= N) return;
+  uint ngrp = K >> 6;
+  const device uint *wr = w + ulong(row) * ulong(ngrp * 6u);
+  const device ushort *sr = s + ulong(row) * ulong(ngrp);
+  const device ushort *br = b + ulong(row) * ulong(ngrp);
+  float acc[16];
+  for (uint t = 0u; t < nb; t++) acc[t] = 0.0f;
+  for (uint g = 0u; g < ngrp; g++) {
+    const device uint *wg = wr + g * 6u;
+    float sc = q35_bf16_u16(sr[g]);
+    float bi = q35_bf16_u16(br[g]);
+    float w0 = q35_unpack3(wg, li) * sc + bi;
+    float w1 = q35_unpack3(wg, li + 32u) * sc + bi;
+    uint c0 = (g << 6) + li;
+    uint c1 = c0 + 32u;
+    for (uint t = 0u; t < nb; t++) {
+      ulong xb = ulong(t) * K;
+      acc[t] += w0 * x[xb + c0] + w1 * x[xb + c1];
+    }
+  }
+  for (uint t = 0u; t < nb; t++) {
+    float v = simd_sum(acc[t]);
+    if (li == 0u) out[ulong(t) * N + row] = v;
+  }
+}
+
+kernel void q35_lin3_add_b(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                           device const ushort *b [[buffer(2)]], device const float *x [[buffer(3)]],
+                           device const float *res [[buffer(4)]], device float *out [[buffer(5)]],
+                           constant uint *p [[buffer(30)]],
+                           uint2 gt [[thread_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint li [[thread_index_in_simdgroup]]) {
+  uint K = p[0], N = p[1], nb = p[2];
+  uint row = gt.y * 4u + sg;
+  if (row >= N) return;
+  uint ngrp = K >> 6;
+  const device uint *wr = w + ulong(row) * ulong(ngrp * 6u);
+  const device ushort *sr = s + ulong(row) * ulong(ngrp);
+  const device ushort *br = b + ulong(row) * ulong(ngrp);
+  float acc[16];
+  for (uint t = 0u; t < nb; t++) acc[t] = 0.0f;
+  for (uint g = 0u; g < ngrp; g++) {
+    const device uint *wg = wr + g * 6u;
+    float sc = q35_bf16_u16(sr[g]);
+    float bi = q35_bf16_u16(br[g]);
+    float w0 = q35_unpack3(wg, li) * sc + bi;
+    float w1 = q35_unpack3(wg, li + 32u) * sc + bi;
+    uint c0 = (g << 6) + li;
+    uint c1 = c0 + 32u;
+    for (uint t = 0u; t < nb; t++) {
+      ulong xb = ulong(t) * K;
+      acc[t] += w0 * x[xb + c0] + w1 * x[xb + c1];
+    }
+  }
+  for (uint t = 0u; t < nb; t++) {
+    float v = simd_sum(acc[t]);
+    if (li == 0u) out[ulong(t) * N + row] = res[ulong(t) * N + row] + v;
+  }
+}
+
+// Dequantize MLX affine 3-bit (gs=64) to FP16 for prefill GEMM (qwmmt3).
+// Grid: rows * (K / 64) threads (1 thread per 64-weight group). p: K
+kernel void q35_deq3h(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                      device const ushort *b [[buffer(2)]], device half *out [[buffer(3)]],
+                      constant uint *p [[buffer(30)]], uint gidx [[thread_position_in_grid]]) {
+  float sc = q35_bf16_u16(s[gidx]);
+  float bi = q35_bf16_u16(b[gidx]);
+  const device uint *wg = w + ulong(gidx) * 6u;
+  device half *dst = out + ulong(gidx) * 64u;
+  for (uint i = 0u; i < 64u; i++) {
+    dst[i] = half(q35_unpack3(wg, i) * sc + bi);
+  }
+}
