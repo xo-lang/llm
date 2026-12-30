@@ -397,8 +397,8 @@ fn m5_pack_togo_cli(os: Os, args: List[Str]) -> () ! Str {
   if model_dir == "" || out_dir == "" {
     return Err("usage: xollm m5-pack-togo --model BASE_DIR --out OUT_DIR [--lora ADAPTER] [--spine-q4 FILE] [--mtp GGUF] [--mtp-adapter FILE] [--k-hot 128] [--no-q4-lm-head]")
   }
-  if k_hot < 1 || k_hot >= 512 {
-    return Err("m5-pack-togo: --k-hot must be in 1..511 (got ${k_hot})")
+  if k_hot < 1 || k_hot > 512 {
+    return Err("m5-pack-togo: --k-hot must be in 1..512 (got ${k_hot})")
   }
 
   let t0 = os.clock.now()
@@ -445,17 +445,21 @@ fn m5_pack_togo_cli(os: Os, args: List[Str]) -> () ! Str {
     prompts.push(extra)
   }
   var cal_toks = 0
-  for pr in prompts {
-    let ids = tok.encode(pr)
-    if ids.is_empty() { continue }
-    let n = if ids.len() > 128 { 128 } else { ids.len() }
-    m.reset()
-    let (imp2, ok) = m5_togo_cal_pass(m, ids[0..n], imp_e, imp_lm)
-    if !ok { return Err("m5-pack-togo: calibration forward failed") }
-    imp_e = imp2
-    cal_toks += n
+  if k_hot < 512 || q4_lm_head {
+    for pr in prompts {
+      let ids = tok.encode(pr)
+      if ids.is_empty() { continue }
+      let n = if ids.len() > 128 { 128 } else { ids.len() }
+      m.reset()
+      let (imp2, ok) = m5_togo_cal_pass(m, ids[0..n], imp_e, imp_lm)
+      if !ok { return Err("m5-pack-togo: calibration forward failed") }
+      imp_e = imp2
+      cal_toks += n
+    }
+    os.stdio.println("m5-pack-togo: calibrated expert importance + lm_head imatrix on ${prompts.len()} prompts (${cal_toks} toks) in ${os.clock.since(t0).millis()}ms")
+  } else {
+    os.stdio.println("m5-pack-togo: k_hot=512 full MXFP4 flagship mode — skipping calibration")
   }
-  os.stdio.println("m5-pack-togo: calibrated expert importance + lm_head imatrix on ${prompts.len()} prompts (${cal_toks} toks) in ${os.clock.since(t0).millis()}ms")
 
   // 2. Quantize lm_head to imatrix MSE Q4 if requested
   var lm_q4: List[M5Q4Out] = []
@@ -591,7 +595,45 @@ fn m5_pack_togo_cli(os: Os, args: List[Str]) -> () ! Str {
   for it in base_items { weight_map.push((it.name, s1_name)) }
   os.stdio.println("m5-pack-togo: wrote ${s1_name} (${s1_bytes / 1048576} MB, ${base_items.len()} non-expert tensors)")
 
-  // 5. Pack all 28 MoE layers into Mixed MXFP4 (K_hot) + MX2 (512 - K_hot) on GPU
+  // 5. Pack all 28 MoE layers: if k_hot == 512, stream bit-exact 512/512 OCP MXFP4 directly!
+  let tm = os.clock.now()
+  if k_hot == 512 {
+    var cur_items: List[M5TogoTensor] = []
+    var cur_bytes = 0
+    for (sp, sf, dstart) in src_files {
+      for t in sf.tensors {
+        let tname = t.name
+        if !tname.starts_with("language_model.") { continue }
+        if !tname.contains(".mlp.experts_w1.") && !tname.contains(".mlp.experts_w2.") { continue }
+        cur_items.push(M5TogoTensor{
+          name: tname, dtype: t.dtype, shape: t.shape, size: t.size,
+          data: Bytes.zeroed(0), src_path: sp, src_off: dstart + t.offset,
+        })
+        cur_bytes += t.size
+        if cur_bytes >= 3200 * 1024 * 1024 {
+          shard_idx += 1
+          let sn = if shard_idx < 10 { "model-0000${shard_idx}.safetensors" } else { "model-000${shard_idx}.safetensors" }
+          let sb = m5_togo_write_shard(os.fs, "${out_dir}/${sn}", cur_items)?
+          total_bytes += sb
+          shard_files.push(sn)
+          for it in cur_items { weight_map.push((it.name, sn)) }
+          os.stdio.println("m5-pack-togo: wrote ${sn} (${sb / 1048576} MB, full 512/512 MXFP4)")
+          cur_items = []
+          cur_bytes = 0
+        }
+      }
+    }
+    if !cur_items.is_empty() {
+      shard_idx += 1
+      let sn = if shard_idx < 10 { "model-0000${shard_idx}.safetensors" } else { "model-000${shard_idx}.safetensors" }
+      let sb = m5_togo_write_shard(os.fs, "${out_dir}/${sn}", cur_items)?
+      total_bytes += sb
+      shard_files.push(sn)
+      for it in cur_items { weight_map.push((it.name, sn)) }
+      os.stdio.println("m5-pack-togo: wrote ${sn} (${sb / 1048576} MB, final 512/512 MXFP4 shard)")
+    }
+    os.stdio.println("m5-pack-togo: streamed full 512/512 OCP MXFP4 experts in ${os.clock.since(tm).millis()}ms")
+  } else {
   let k_cold = m.n_experts - k_hot
   let cold_eids_gpu = m5_alloc_f(k_cold)?
   let w_cold_gpu = m5_alloc_b(k_cold * m.moe_inter * (m.moe_latent / 4))?
@@ -604,7 +646,6 @@ fn m5_pack_togo_cli(os: Os, args: List[Str]) -> () ! Str {
     mg.xg_free(s_cold_gpu)
   }
 
-  let tm = os.clock.now()
   var cur_items: List[M5TogoTensor] = []
   var cur_bytes = 0
   var sum_hot_cov = 0.0
@@ -685,6 +726,7 @@ fn m5_pack_togo_cli(os: Os, args: List[Str]) -> () ! Str {
   }
   let avg_cov = if moe_cnt > 0 { (sum_hot_cov / Float(moe_cnt)) * 100.0 } else { 0.0 }
   os.stdio.println("m5-pack-togo: packed ${moe_cnt} MoE layers (K_hot=${k_hot}/512 MXFP4, avg calibration router mass=${avg_cov}%) in ${os.clock.since(tm).millis()}ms")
+  }
 
   // 6. Write model.safetensors.index.json + copy config.json & tekken.json
   var ib = StrBuilder.new()
