@@ -1,0 +1,635 @@
+// Xo-Pulse: Zero-GPU-Overhead Hidden-State Spiral Probe (`Signal = Along(direction)`)
+// + `Prove(Random(19))` Statistical Control + Live `EndThinking` / `Xo-Conductor` Escalation.
+//
+// Reads post-norm hidden vector `h_t` (`12 KB` for hidden=3072) directly from Apple Unified
+// Memory (`m.b_x`) every `check_stride` tokens during `[THINK]...[/THINK]` without breaking
+// Metal command-buffer templates (`use_tmpl`). When the sliding-window cosine projection
+// `mean(dot(l2_norm(h_t), d_spiral))` exceeds `threshold`, either:
+//   - `action == "escalate"`: aborts Fast's doomed spiral cleanly via EOS so `Xo-Conductor`
+//     immediately hands the turn off to the Deep engine (`Qwen 3.8 27B`), OR
+//   - `action == "end_think"`: forces `[/THINK]` (`M5_TOK_THINK_END`) so Xo-Atlas exits
+//     reasoning and writes code immediately.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+use github.com/xo-lang/x/safetensors
+use github.com/xo-lang/llm/engine/chat
+
+pub struct M5Pulse {
+  pub path: Str = ""
+  pub enabled: Bool = false
+  pub action: Str = "escalate" // "escalate" | "end_think"
+  pub hidden: Int = 0
+  pub min_think_toks: Int = 96
+  pub check_stride: Int = 8
+  pub window: Int = 4
+  pub threshold: Float = 0.05
+  pub dir: List[Float] = [] // L2-normalized `d_spiral` of length `hidden`
+  // Per-turn runtime telemetry
+  pub in_think: Bool = false
+  pub think_steps: Int = 0
+  pub hist: List[Float] = []
+  pub last_sig: Float = 0.0
+  pub peak_sig: Float = -1.0
+  pub triggered: Bool = false
+  pub fire_step: Int = 0
+  pub total_fires: Int = 0
+}
+
+pub struct M5PulseProof {
+  pub dir: List[Float]
+  pub threshold: Float
+  pub delta_circuit: Float
+  pub max_random_delta: Float
+  pub median_random_delta: Float
+  pub win_mean: Float
+  pub spiral_mean: Float
+  pub win_max: Float
+  pub spiral_caught: Int
+  pub spiral_total: Int
+  pub win_preserved: Int
+  pub win_total: Int
+  pub keep_ok: Bool
+  pub verdict: Str // "holds" | "fails"
+}
+
+fn pulse_dot(a: List[Float], b: List[Float]) -> Float {
+  let n = if a.len() < b.len() { a.len() } else { b.len() }
+  var s = 0.0
+  for i in 0..n {
+    s += a[i] * b[i]
+  }
+  s
+}
+
+fn pulse_mean_vec(vecs: List[List[Float]], hidden: Int) -> List[Float] {
+  var acc: List[Float] = List.filled(hidden, 0.0)
+  if vecs.is_empty() {
+    return acc
+  }
+  for v in vecs {
+    for c in 0..hidden {
+      acc[c] = acc[c] + v[c]
+    }
+  }
+  let inv = 1.0 / Float(vecs.len())
+  for c in 0..hidden {
+    acc[c] = acc[c] * inv
+  }
+  acc
+}
+
+fn pulse_sort_floats(xs: List[Float]) -> List[Float] {
+  var out: List[Float] = []
+  for x in xs { out.push(x) }
+  var i = 1
+  while i < out.len() {
+    let key = out[i]
+    var j = i - 1
+    while j >= 0 && out[j] > key {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = key
+    i = i + 1
+  }
+  out
+}
+
+/// Statistical `Prove(Random(19))` + `Keep` harness:
+///   1. Computes contrastive spiral direction `d_spiral = l2_norm(mean(spiral) - mean(win))`
+///   2. Compares `delta_circuit = mean(s(spiral, d_spiral)) - mean(s(win, d_spiral))` against
+///      `n_random` (default 19) deterministic random unit directions (`p <= 1 / (n_random + 1)`).
+///   3. Picks `threshold` maximizing spiral recall while enforcing `Keep` (`0` false positives on `win_vecs`).
+///   4. Verdicts `"holds"` iff `delta_circuit > max_random_delta`, `spiral_mean > win_mean`,
+///      `keep_ok`, and `spiral_caught > 0`.
+pub fn m5_pulse_prove(
+  win_vecs: List[List[Float]],
+  spiral_vecs: List[List[Float]],
+  n_random: Int = 19,
+  seed: Int = 42,
+  normalize_inputs: Bool = true,
+) -> M5PulseProof ! Str {
+  if win_vecs.is_empty() || spiral_vecs.is_empty() {
+    return Err("pulse prove: need at least 1 win and 1 spiral trajectory")
+  }
+  let hidden = win_vecs[0].len()
+  if hidden <= 0 {
+    return Err("pulse prove: hidden dim must be > 0")
+  }
+
+  var norm_wins: List[List[Float]] = List.with_capacity(win_vecs.len())
+  for v in win_vecs {
+    if v.len() != hidden { return Err("pulse prove: win vector dim mismatch") }
+    norm_wins.push(if normalize_inputs { m5_pb_l2_normalize(v) } else { v })
+  }
+  var norm_spirals: List[List[Float]] = List.with_capacity(spiral_vecs.len())
+  for v in spiral_vecs {
+    if v.len() != hidden { return Err("pulse prove: spiral vector dim mismatch") }
+    norm_spirals.push(if normalize_inputs { m5_pb_l2_normalize(v) } else { v })
+  }
+
+  let mu_win = pulse_mean_vec(norm_wins, hidden)
+  let mu_spiral = pulse_mean_vec(norm_spirals, hidden)
+  var diff: List[Float] = List.with_capacity(hidden)
+  for c in 0..hidden {
+    diff.push(mu_spiral[c] - mu_win[c])
+  }
+  let d_spiral = m5_pb_l2_normalize(diff)
+
+  var win_scores: List[Float] = List.with_capacity(norm_wins.len())
+  var win_sum = 0.0
+  var win_max = -2.0
+  for v in norm_wins {
+    let sc = pulse_dot(v, d_spiral)
+    win_scores.push(sc)
+    win_sum += sc
+    if sc > win_max { win_max = sc }
+  }
+  let win_mean = win_sum / Float(norm_wins.len())
+
+  var spiral_scores: List[Float] = List.with_capacity(norm_spirals.len())
+  var spiral_sum = 0.0
+  for v in norm_spirals {
+    let sc = pulse_dot(v, d_spiral)
+    spiral_scores.push(sc)
+    spiral_sum += sc
+  }
+  let spiral_mean = spiral_sum / Float(norm_spirals.len())
+  let delta_circuit = spiral_mean - win_mean
+
+  // Deterministic `Prove(Random(n_random))` null distribution
+  let nr = if n_random < 1 { 19 } else { n_random }
+  var rng = if seed == 0 { 42 } else { seed }
+  var rand_deltas: List[Float] = List.with_capacity(nr)
+  for _k in 0..nr {
+    var rv: List[Float] = List.with_capacity(hidden)
+    for _c in 0..hidden {
+      rng = (rng * 1103515245 + 12345) & 0x7fffffff
+      let u01 = Float(rng) / 2147483647.0
+      rv.push(u01 * 2.0 - 1.0)
+    }
+    let ru = m5_pb_l2_normalize(rv)
+    var ws = 0.0
+    for v in norm_wins { ws += pulse_dot(v, ru) }
+    var ss = 0.0
+    for v in norm_spirals { ss += pulse_dot(v, ru) }
+    let d = (ss / Float(norm_spirals.len())) - (ws / Float(norm_wins.len()))
+    rand_deltas.push(if d < 0.0 { -d } else { d })
+  }
+  let sorted_rand = pulse_sort_floats(rand_deltas)
+  let max_rand = sorted_rand[sorted_rand.len() - 1]
+  let med_rand = sorted_rand[sorted_rand.len() / 2]
+
+  // Threshold selection enforcing `Keep` (0 false positives on win_vecs)
+  let sorted_sp = pulse_sort_floats(spiral_scores)
+  let q25_sp = sorted_sp[sorted_sp.len() / 4]
+  let thresh = if q25_sp > win_max {
+    win_max + 0.25 * (q25_sp - win_max)
+  } else {
+    win_max + 0.01
+  }
+
+  var win_preserved = 0
+  for sc in win_scores {
+    if sc <= thresh { win_preserved += 1 }
+  }
+  var spiral_caught = 0
+  for sc in spiral_scores {
+    if sc > thresh { spiral_caught += 1 }
+  }
+  let keep_ok = win_preserved == norm_wins.len()
+  let holds = delta_circuit > max_rand && spiral_mean > win_mean && keep_ok && spiral_caught > 0
+  Ok(M5PulseProof{
+    dir: d_spiral,
+    threshold: thresh,
+    delta_circuit: delta_circuit,
+    max_random_delta: max_rand,
+    median_random_delta: med_rand,
+    win_mean: win_mean,
+    spiral_mean: spiral_mean,
+    win_max: win_max,
+    spiral_caught: spiral_caught,
+    spiral_total: norm_spirals.len(),
+    win_preserved: win_preserved,
+    win_total: norm_wins.len(),
+    keep_ok: keep_ok,
+    verdict: if holds { "holds" } else { "fails" },
+  })
+}
+
+pub fn (var p: M5Pulse) reset_turn(prompt_in_think: Bool) {
+  p.in_think = prompt_in_think
+  p.think_steps = 0
+  p.hist = []
+  p.last_sig = 0.0
+  p.peak_sig = -1.0
+  p.triggered = false
+  p.fire_step = 0
+}
+
+pub fn (var p: M5Pulse) observe_vec(h: List[Float]) -> Bool {
+  if !p.enabled || p.triggered || h.len() != p.hidden || p.dir.len() != p.hidden {
+    return p.triggered
+  }
+  let hn = m5_pb_l2_normalize(h)
+  let sig = pulse_dot(hn, p.dir)
+  p.last_sig = sig
+  if sig > p.peak_sig { p.peak_sig = sig }
+  p.hist.push(sig)
+  let win_n = if p.window > 0 { p.window } else { 4 }
+  if p.hist.len() > win_n {
+    p.hist = p.hist[(p.hist.len() - win_n)..p.hist.len()]
+  }
+  if p.hist.len() >= win_n {
+    var sum = 0.0
+    for x in p.hist { sum += x }
+    let avg = sum / Float(p.hist.len())
+    if avg > p.threshold {
+      p.triggered = true
+      p.fire_step = p.think_steps
+      p.total_fires += 1
+      return true
+    }
+  }
+  false
+}
+
+/// Observe one decoded token step; reads `m.b_x` (12 KB) from Unified Memory every
+/// `check_stride` tokens while inside `[THINK]...[/THINK]` past `min_think_toks`.
+/// Returns either `tok_out` unchanged, `M5_TOK_EOS` (`action == "escalate"`), or
+/// `M5_TOK_THINK_END` (`action == "end_think"`) if the spiral probe fires.
+pub fn (var p: M5Pulse) observe_gpu_step(b_x: Int, tok_in: Int, tok_out: Int, row: Int = 0) -> Int uses ffi {
+  if tok_in == M5_TOK_THINK_START {
+    p.in_think = true
+  } else if tok_in == M5_TOK_THINK_END || tok_in == M5_TOK_EOS {
+    p.in_think = false
+  }
+  if !p.enabled || !p.in_think || p.triggered || p.dir.len() != p.hidden || b_x == 0 {
+    return tok_out
+  }
+  p.think_steps += 1
+  let stride = if p.check_stride > 0 { p.check_stride } else { 8 }
+  if p.think_steps >= p.min_think_toks && (p.think_steps - p.min_think_toks) % stride == 0 {
+    let byte_off = (if row > 0 { row } else { 0 }) * p.hidden * 4
+    let slice = mg.xg_read_at(b_x, byte_off, p.hidden * 4)
+    let eff_slice = if slice.len() == p.hidden * 4 { slice } else { mg.xg_read_at(b_x, 0, p.hidden * 4) }
+    if eff_slice.len() == p.hidden * 4 {
+      let raw = eff_slice.view[Float32]()
+      var h: List[Float] = List.with_capacity(p.hidden)
+      for c in 0..p.hidden {
+        h.push(Float(raw[c]))
+      }
+      if p.observe_vec(h) {
+        if p.action == "end_think" {
+          p.in_think = false
+          return M5_TOK_THINK_END
+        }
+        return M5_TOK_EOS
+      }
+    }
+  }
+  if tok_out == M5_TOK_THINK_START {
+    p.in_think = true
+  } else if tok_out == M5_TOK_THINK_END || tok_out == M5_TOK_EOS {
+    p.in_think = false
+  }
+  tok_out
+}
+
+pub fn m5_pulse_save(
+  fs: Fs,
+  path: Str,
+  dir: List[Float],
+  threshold: Float,
+  min_think_toks: Int,
+  check_stride: Int,
+  window: Int,
+  delta_circuit: Float,
+  max_random_delta: Float,
+) -> () ! Str uses fs.write {
+  let hidden = dir.len()
+  if hidden <= 0 {
+    return Err("pulse save: empty direction vector")
+  }
+  let db = f32_to_bytes(m5_pb_l2_normalize(dir))
+  let mb = f32_to_bytes([
+    threshold,
+    Float(min_think_toks),
+    Float(check_stride),
+    Float(window),
+    delta_circuit,
+    max_random_delta,
+  ])
+  let d_end = db.len()
+  let m_end = d_end + mb.len()
+  let hdr = "{\"direction\":{\"dtype\":\"F32\",\"shape\":[${hidden}],\"data_offsets\":[0,${d_end}]},\"meta\":{\"dtype\":\"F32\",\"shape\":[6],\"data_offsets\":[${d_end},${m_end}]}}"
+  let hdr_b = hdr.bytes()
+  var out = BytesBuilder.with_capacity(8 + hdr_b.len() + m_end)
+  out.write_le(hdr_b.len(), 8)
+  out.write(hdr_b)
+  out.write(db)
+  out.write(mb)
+  match fs.write(path, out.freeze()) {
+    Ok(_) => Ok(())
+    Err(e) => Err("pulse save ${path}: ${e}")
+  }
+}
+
+pub fn m5_pulse_load(
+  fs: Fs,
+  path: Str,
+  expected_hidden: Int,
+  action: Str = "escalate",
+) -> M5Pulse ! Str uses fs.read {
+  let f = safetensors.load(fs, path) ?? e => return Err("pulse load ${path}: ${e}")
+  var dir: List[Float] = []
+  var threshold = 0.05
+  var min_think_toks = 96
+  var check_stride = 8
+  var window = 4
+
+  for t in f.tensors {
+    let raw = f.mapped(fs, t) ?? e => return Err("pulse map ${t.name}: ${e}")
+    if t.name == "direction" {
+      if t.shape.len() != 1 { return Err("pulse: direction must be 1D [hidden]") }
+      let h = t.shape[0]
+      if expected_hidden > 0 && h != expected_hidden {
+        return Err("pulse: hidden=${h} does not match model hidden=${expected_hidden}")
+      }
+      let f32b = m5_lora_to_f32(raw, t.dtype, 1, h, false)?
+      let v = f32b.view[Float32]()
+      for i in 0..h { dir.push(Float(v[i])) }
+    } else if t.name == "meta" {
+      let f32b = m5_lora_to_f32(raw, t.dtype, 1, t.shape[0], false)?
+      let v = f32b.view[Float32]()
+      if t.shape[0] >= 1 { threshold = Float(v[0]) }
+      if t.shape[0] >= 2 { min_think_toks = Int(Float(v[1])) }
+      if t.shape[0] >= 3 { check_stride = Int(Float(v[2])) }
+      if t.shape[0] >= 4 { window = Int(Float(v[3])) }
+    }
+  }
+  if dir.is_empty() {
+    return Err("pulse load ${path}: missing direction tensor")
+  }
+  let eff_act = if action == "end_think" { "end_think" } else { "escalate" }
+  Ok(M5Pulse{
+    path: path,
+    enabled: true,
+    action: eff_act,
+    hidden: dir.len(),
+    min_think_toks: if min_think_toks > 0 { min_think_toks } else { 96 },
+    check_stride: if check_stride > 0 { check_stride } else { 8 },
+    window: if window > 0 { window } else { 4 },
+    threshold: threshold,
+    dir: m5_pb_l2_normalize(dir),
+  })
+}
+
+/// Simulate the exact runtime `M5Pulse` sliding-window probe (`min_think_toks, check_stride, window`)
+/// over a trajectory of per-step L2-normalized hidden states `traj`, returning `(peak_window_avg, first_fire_step)`
+/// for a candidate `threshold`.
+fn pulse_sim_trajectory(
+  traj: List[List[Float]],
+  dir: List[Float],
+  min_think_toks: Int,
+  check_stride: Int,
+  window: Int,
+  threshold: Float,
+) -> (Float, Bool, Int) {
+  let stride = if check_stride > 0 { check_stride } else { 8 }
+  let win_n = if window > 0 { window } else { 4 }
+  var hist: List[Float] = []
+  var peak_avg = -2.0
+  var fired = false
+  var fire_step = 0
+  for idx in 0..traj.len() {
+    let step = idx + 1
+    if step >= min_think_toks && (step - min_think_toks) % stride == 0 {
+      let sig = pulse_dot(traj[idx], dir)
+      hist.push(sig)
+      if hist.len() > win_n {
+        hist = hist[(hist.len() - win_n)..hist.len()]
+      }
+      if hist.len() >= win_n {
+        var sum = 0.0
+        for x in hist { sum += x }
+        let avg = sum / Float(hist.len())
+        if avg > peak_avg { peak_avg = avg }
+        if !fired && avg > threshold {
+          fired = true
+          fire_step = step
+        }
+      }
+    }
+  }
+  (peak_avg, fired, fire_step)
+}
+
+fn pulse_parse_engram_packs(args: List[Str]) -> List[(Str, Str)] {
+  var out: List[(Str, Str)] = []
+  var i = 0
+  while i + 1 < args.len() {
+    if args[i] == "--engram-pack" || args[i] == "--engram-mount" {
+      let spec = args[i + 1]
+      match spec.find("=") {
+        Some(eq) => {
+          let nm = spec[0..eq].trim()
+          let dr = spec[(eq + 1)..spec.len()].trim()
+          if nm != "" && dr != "" { out.push((nm, dr)) }
+        }
+        None => {}
+      }
+    }
+    i += 1
+  }
+  out
+}
+
+/// CLI entrypoint: `xollm build-pulse --model DIR --cases CASES.jsonl --out pulse.safetensors [--engram DIR --engram-adapter PATH --engram-pack NAME=DIR --think-toks 384 --skip-toks 48 --random 19]`
+pub fn cmd_build_pulse(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
+  let model_dir  = parse_flag(args, "--model", "")
+  let cases_path = parse_flag(args, "--cases", "")
+  let out_path   = parse_flag(args, "--out", "pulse.safetensors")
+  let engram_dir = parse_flag(args, "--engram", "")
+  let engram_ad  = parse_flag(args, "--engram-adapter", "")
+  let extra_pks  = pulse_parse_engram_packs(args)
+  let think_toks = Int.parse(parse_flag(args, "--think-toks", "256")) ?? 256
+  let skip_toks  = Int.parse(parse_flag(args, "--skip-toks", "96")) ?? 96
+  let n_random   = Int.parse(parse_flag(args, "--random", "19")) ?? 19
+  let fp_blend   = Float.parse(parse_flag(args, "--fp-blend", "0.55")) ?? 0.55
+  let min_margin = Float.parse(parse_flag(args, "--min-margin", "0.025")) ?? 0.025
+
+  if model_dir.len() == 0 || cases_path.len() == 0 {
+    return Err("usage: xollm build-pulse --model DIR --cases CASES.jsonl --out pulse.safetensors [--engram DIR --engram-adapter PATH --engram-pack NAME=DIR --think-toks 256 --skip-toks 96 --random 19]")
+  }
+
+  let raw = fs.read_text(cases_path) ?? e => return Err("read ${cases_path}: ${e}")
+  let tk = chat.load_tokenizer(fs, model_dir)?
+  let t0 = clock.now()
+  var m = load_m5(fs, model_dir, 8192)?
+  var engram_reg = new_m5_engram_registry(model_dir)
+  var active_packs: List[Str] = []
+  if engram_dir != "" {
+    let (r2, pk) = m5_engram_reg_mount(fs, engram_reg, m, "base", engram_dir, engram_ad, true)?
+    engram_reg = r2
+    active_packs.push("base")
+    stdio.eprintln("[build-pulse] mounted ${pk.ads.len()}-layer SSD Engram 'base' (${engram_dir}, adapter=${pk.adapter_path})")
+  }
+  for (pname, pdir) in extra_pks {
+    let (r2, pk) = m5_engram_reg_mount(fs, engram_reg, m, pname, pdir, "", false)?
+    engram_reg = r2
+    if !active_packs.contains(pname) { active_packs.push(pname) }
+    stdio.eprintln("[build-pulse] mounted ${pk.ads.len()}-layer SSD Engram '${pname}' (${pdir})")
+  }
+  if !active_packs.is_empty() {
+    engram_reg = m5_engram_reg_set_default_active(engram_reg, active_packs)?
+    m.engram = m5_engram_reg_collect(engram_reg, engram_reg.default_active)
+  }
+  let d = m.hidden
+  let eg_lbl = if active_packs.is_empty() { "none" } else { active_packs.join("+") }
+  stdio.eprintln("[build-pulse] loaded ${model_dir} (hidden=${d}, engram=${eg_lbl}, think_toks=${think_toks}, skip_toks=${skip_toks}, random=${n_random})")
+
+  var win_vecs: List[List[Float]] = []
+  var spiral_vecs: List[List[Float]] = []
+  var win_trajs: List[List[List[Float]]] = []
+  var spiral_trajs: List[List[List[Float]]] = []
+
+  for line in raw.split("\n") {
+    let ln = line.trim()
+    if ln.len() == 0 { continue }
+    let obj = match json.parse_value(ln) {
+      Ok(v) => v
+      Err(_) => continue
+    }
+    let label = j_str(obj, "label", "").trim().to_lower()
+    if !(label is "win" | "spiral") { continue }
+    let cid = j_str(obj, "id", "case")
+    let eff = j_str(obj, "effort", "")
+
+    var p_ids: List[Int] = []
+    match obj.get("messages") {
+      Some(json.Value.List(msgs)) => {
+        p_ids = chat.mistral5_prompt_tokens(tk, msgs, [], eff)
+      }
+      _ => {
+        let prompt = j_str(obj, "prompt", "")
+        if prompt == "" { continue }
+        let umsg = json.Value.Object(fields: [("role", json.Value.Str(s: "user")), ("content", json.Value.Str(s: prompt))])
+        p_ids = chat.mistral5_prompt_tokens(tk, [umsg], [], eff)
+      }
+    }
+    if p_ids.is_empty() { continue }
+    if p_ids.len() + think_toks + 4 > m.max_pos {
+      let keep_n = m.max_pos - think_toks - 4
+      if keep_n <= 0 { continue }
+      p_ids = p_ids[(p_ids.len() - keep_n)..p_ids.len()]
+    }
+
+    m.reset()
+    for ai in 0..m.engram.len() {
+      var ad = m.engram[ai]
+      ad.reset()
+      m.engram[ai] = ad
+    }
+    let first_tok = m.prefill(p_ids, 0)
+    if first_tok < 0 { continue }
+
+    var collected: List[List[Float]] = []
+    var cur_tok = first_tok
+    var pos = p_ids.len()
+    for _step in 0..think_toks {
+      if cur_tok == M5_TOK_THINK_END || cur_tok == M5_TOK_EOS {
+        break
+      }
+      let next_tok = m.step(cur_tok, pos)
+      if next_tok < 0 { break }
+      let rv = mg.xg_read_at(m.b_x, 0, d * 4).view[Float32]()
+      var h: List[Float] = List.with_capacity(d)
+      for c in 0..d { h.push(Float(rv[c])) }
+      collected.push(m5_pb_l2_normalize(h))
+      cur_tok = next_tok
+      pos += 1
+    }
+    if collected.is_empty() { continue }
+    let s0 = if collected.len() > skip_toks { skip_toks } else { 0 }
+    // Keep exact linear scale `mean_t l2_norm(h_t)` (without re-normalizing the mean!)
+    // so `dot(pooled, d_spiral)` matches runtime `observe_vec` 1-to-1!
+    let pooled = pulse_mean_vec(collected[s0..collected.len()], d)
+    if label == "win" {
+      win_vecs.push(pooled)
+      win_trajs.push(collected)
+    } else {
+      spiral_vecs.push(pooled)
+      spiral_trajs.push(collected)
+    }
+    stdio.eprintln("[build-pulse] ${cid} label=${label} prompt_toks=${p_ids.len()} think_steps=${collected.len()} (pooled [${s0}..${collected.len()}])")
+  }
+
+  let proof = m5_pulse_prove(win_vecs, spiral_vecs, n_random, 42, false)?
+
+  // Exact runtime sliding-window `Keep` calibration (`min_think = skip_toks`, `stride = 8`, `window = 4`)
+  let min_th = if skip_toks > 0 { skip_toks } else { 24 }
+  let stride = if min_th <= 32 { 4 } else { 8 }
+  let win_n = 4
+  var win_runtime_max = proof.win_max
+  for tr in win_trajs {
+    let (pk, _, _) = pulse_sim_trajectory(tr, proof.dir, min_th, stride, win_n, 999.0)
+    if pk > -1.5 && pk > win_runtime_max {
+      win_runtime_max = pk
+    }
+  }
+  var sp_peaks: List[Float] = []
+  for tr in spiral_trajs {
+    let (pk, _, _) = pulse_sim_trajectory(tr, proof.dir, min_th, stride, win_n, 999.0)
+    if pk > -1.5 { sp_peaks.push(pk) }
+  }
+  var runtime_thresh = proof.threshold
+  let floor_th = win_runtime_max + min_margin
+  if !sp_peaks.is_empty() {
+    let sorted_sp_pk = pulse_sort_floats(sp_peaks)
+    let q50_pk = sorted_sp_pk[sorted_sp_pk.len() / 2]
+    let blend_th = if q50_pk > win_runtime_max {
+      win_runtime_max + fp_blend * (q50_pk - win_runtime_max)
+    } else {
+      floor_th
+    }
+    runtime_thresh = if blend_th > floor_th { blend_th } else { floor_th }
+  } else if runtime_thresh < floor_th {
+    runtime_thresh = floor_th
+  }
+
+  var sim_win_fires = 0
+  for tr in win_trajs {
+    let (_, fired, _) = pulse_sim_trajectory(tr, proof.dir, min_th, stride, win_n, runtime_thresh)
+    if fired { sim_win_fires += 1 }
+  }
+  var sim_sp_fires = 0
+  var sum_fire_step = 0
+  for tr in spiral_trajs {
+    let (_, fired, fstep) = pulse_sim_trajectory(tr, proof.dir, min_th, stride, win_n, runtime_thresh)
+    if fired {
+      sim_sp_fires += 1
+      sum_fire_step += fstep
+    }
+  }
+  let mean_fire_step = if sim_sp_fires > 0 { sum_fire_step / sim_sp_fires } else { 0 }
+
+  stdio.eprintln("=== Xo-Pulse Prove(Random(${n_random})) Results ===")
+  stdio.eprintln("  delta_circuit      : ${proof.delta_circuit}")
+  stdio.eprintln("  max_of_${n_random}_random : ${proof.max_random_delta}")
+  stdio.eprintln("  median_random      : ${proof.median_random_delta}")
+  stdio.eprintln("  win_mean / win_max : ${proof.win_mean} / ${proof.win_max}")
+  stdio.eprintln("  spiral_mean        : ${proof.spiral_mean}")
+  stdio.eprintln("  win_runtime_peak   : ${win_runtime_max}")
+  stdio.eprintln("  threshold (Keep)   : ${runtime_thresh}")
+  stdio.eprintln("  keep_win_preserved : ${proof.win_preserved}/${proof.win_total} (ok=${proof.keep_ok})")
+  stdio.eprintln("  spiral_caught      : ${proof.spiral_caught}/${proof.spiral_total}")
+  stdio.eprintln("  runtime_sim        : wins_triggered=${sim_win_fires}/${win_trajs.len()}, spirals_triggered=${sim_sp_fires}/${spiral_trajs.len()} (mean_fire_step=${mean_fire_step})")
+  stdio.eprintln("  verdict            : ${proof.verdict}")
+
+  m5_pulse_save(fs, out_path, proof.dir, runtime_thresh, min_th, stride, win_n, proof.delta_circuit, proof.max_random_delta)?
+  let dt_ms = clock.since(t0).millis()
+  stdio.eprintln("[build-pulse] saved ${out_path} (${d} dims, verdict=${proof.verdict}) in ${dt_ms}ms")
+  Ok(())
+}

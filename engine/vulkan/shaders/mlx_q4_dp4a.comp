@@ -1,0 +1,143 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+
+// Zero-barrier, zero-LDS-in-K-loop DP4A MLX affine 4-bit (gs=64) linear projection.
+// Each lane processes 1 Q8_1 block (32 weights = 1 coalesced 128-bit uvec4 load) per iteration
+// and reuses the unpacked 4x8-bit weights across 1..4 tokens via dotPacked4x8EXT + bi * s_all.
+// Dispatch: gx = (out_dim + 7) / 8, gy = (n_tok + 3) / 4, gz = 1. Local: 32x8 = 256 threads.
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uvec4 W4[]; };
+layout(set = 0, binding = 1) readonly buffer BufS { uint S[]; };
+layout(set = 0, binding = 2) readonly buffer BufB { uint B[]; };
+layout(set = 0, binding = 3) readonly buffer BufQX { int qx[]; };
+layout(set = 0, binding = 4) buffer BufY { float Y[]; };
+
+layout(push_constant) uniform Params {
+  uint K;
+  uint N;
+  uint sb_is_bf16; // 1 = BF16 scales/biases, 0 = F16 scales/biases
+  uint cs_bits;    // 0 = linear, else floatBitsToUint(clamp_scale) for clamped_relu2
+  uint x_off;      // unused for Q8_1 qx (always 0)
+  uint out_off;
+  uint flags;      // bit 0: add_to_y; bits 8..31: n_tok
+} p;
+
+shared float sm[8][32];
+
+float load_sb(uint idx, bool is_bf16) {
+  uint u = (idx & 1u) == 0u ? (S[idx >> 1u] & 0xFFFFu) : (S[idx >> 1u] >> 16u);
+  return is_bf16 ? uintBitsToFloat(u << 16u) : unpackHalf2x16(u).x;
+}
+
+float load_bb(uint idx, bool is_bf16) {
+  uint u = (idx & 1u) == 0u ? (B[idx >> 1u] & 0xFFFFu) : (B[idx >> 1u] >> 16u);
+  return is_bf16 ? uintBitsToFloat(u << 16u) : unpackHalf2x16(u).x;
+}
+
+int pack4_lo(uint w) {
+  return int((w & 0x0Fu) | ((w & 0x00F0u) << 4u) | ((w & 0x0F00u) << 8u) | ((w & 0xF000u) << 12u));
+}
+
+int pack4_hi(uint w) {
+  uint h = w >> 16u;
+  return int((h & 0x0Fu) | ((h & 0x00F0u) << 4u) | ((h & 0x0F00u) << 8u) | ((h & 0xF000u) << 12u));
+}
+
+float dot32_qx(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7,
+               uint qb, float sc, float bi) {
+  int isum = dotPacked4x8EXT(p0, qx[qb + 0u])
+           + dotPacked4x8EXT(p1, qx[qb + 1u])
+           + dotPacked4x8EXT(p2, qx[qb + 2u])
+           + dotPacked4x8EXT(p3, qx[qb + 3u])
+           + dotPacked4x8EXT(p4, qx[qb + 4u])
+           + dotPacked4x8EXT(p5, qx[qb + 5u])
+           + dotPacked4x8EXT(p6, qx[qb + 6u])
+           + dotPacked4x8EXT(p7, qx[qb + 7u]);
+  float d = intBitsToFloat(qx[qb + 8u]);
+  float s_all = intBitsToFloat(qx[qb + 11u]);
+  return fma(sc * d, float(isum), bi * s_all);
+}
+
+float reduce32(uint ry, uint lane, float v) {
+  if (gl_SubgroupSize == 32u) {
+    return subgroupAdd(v);
+  }
+  sm[ry][lane] = v;
+  barrier();
+  for (uint s = 16u; s > 0u; s >>= 1u) {
+    if (lane < s) sm[ry][lane] += sm[ry][lane + s];
+    barrier();
+  }
+  float res = sm[ry][0];
+  barrier();
+  return res;
+}
+
+void write_out(uint tok, uint row, float v) {
+  if (p.cs_bits != 0u) {
+    float cs = uintBitsToFloat(p.cs_bits);
+    float r = max(v, 0.0);
+    v = cs * tanh(min((r * r) / cs, 20.0));
+  }
+  uint yi = p.out_off + tok * p.N + row;
+  if ((p.flags & 1u) != 0u) Y[yi] += v;
+  else Y[yi] = v;
+}
+
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;
+  uint row = gl_WorkGroupID.x * 8u + ry;
+
+  uint n_tok_hint = p.flags >> 8u;
+  uint t0 = (n_tok_hint > 0u) ? (gl_WorkGroupID.y * 4u) : gl_WorkGroupID.y;
+  uint n_tok = (n_tok_hint > 0u) ? n_tok_hint : (gl_WorkGroupID.y + 1u);
+  if (t0 >= n_tok) return;
+  uint tb = (n_tok_hint > 0u) ? min(4u, n_tok - t0) : 1u;
+
+  bool valid = (row < p.N);
+  uint nb = p.K >> 5u;   // K / 32 (number of Q8_1 blocks = uvec4s per row)
+  uint ngrp = p.K >> 6u; // K / 64 (number of MLX scale/bias groups)
+  uint w_row4 = row * nb;
+  uint sb_row = row * ngrp;
+  bool is_bf16 = (p.sb_is_bf16 != 0u);
+  uint q_stride = nb * 12u;
+  uint qb0 = t0 * q_stride;
+
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+
+  if (valid) {
+    for (uint blk = lane; blk < nb; blk += 32u) {
+      uvec4 ww = W4[w_row4 + blk];
+      uint g = blk >> 1u;
+      float sc = load_sb(sb_row + g, is_bf16);
+      float bi = load_bb(sb_row + g, is_bf16);
+      int p0 = pack4_lo(ww.x), p1 = pack4_hi(ww.x);
+      int p2 = pack4_lo(ww.y), p3 = pack4_hi(ww.y);
+      int p4 = pack4_lo(ww.z), p5 = pack4_hi(ww.z);
+      int p6 = pack4_lo(ww.w), p7 = pack4_hi(ww.w);
+      uint bo = qb0 + blk * 12u;
+      a0 += dot32_qx(p0, p1, p2, p3, p4, p5, p6, p7, bo, sc, bi);
+      if (tb > 1u) a1 += dot32_qx(p0, p1, p2, p3, p4, p5, p6, p7, bo + q_stride, sc, bi);
+      if (tb > 2u) a2 += dot32_qx(p0, p1, p2, p3, p4, p5, p6, p7, bo + 2u * q_stride, sc, bi);
+      if (tb > 3u) a3 += dot32_qx(p0, p1, p2, p3, p4, p5, p6, p7, bo + 3u * q_stride, sc, bi);
+    }
+  }
+
+  float r0 = reduce32(ry, lane, a0);
+  if (lane == 0u && valid) write_out(t0 + 0u, row, r0);
+  if (tb > 1u) {
+    float r1 = reduce32(ry, lane, a1);
+    if (lane == 0u && valid) write_out(t0 + 1u, row, r1);
+  }
+  if (tb > 2u) {
+    float r2 = reduce32(ry, lane, a2);
+    if (lane == 0u && valid) write_out(t0 + 2u, row, r2);
+  }
+  if (tb > 3u) {
+    float r3 = reduce32(ry, lane, a3);
+    if (lane == 0u && valid) write_out(t0 + 3u, row, r3);
+  }
+}

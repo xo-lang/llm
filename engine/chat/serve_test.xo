@@ -3,6 +3,7 @@
 // showed "<function" before each call, 2026-11-25).
 
 use std/http
+use std/json
 
 test "text that ends with the start of a call marker is held" {
   let marks = ["<function=", "<tool_call>"]
@@ -159,6 +160,14 @@ fn (e: BatchMockEngine) stats() -> Str { "\"mock\":1" }
 fn (e: BatchMockEngine) id() -> Str { "qwen4" }
 fn (e: BatchMockEngine) room() -> Int { 4096 }
 fn (e: BatchMockEngine) set_lora(_fs: Fs, _dir: Str) -> Str ! Str { Err("unsupported") }
+fn (e: BatchMockEngine) set_engram(_fs: Fs, _action_json: Str) -> Str ! Str { Err("unsupported") }
+fn (e: BatchMockEngine) select_engram(spec: Str) -> Str ! Str { if spec == "" || spec == "none" { Ok("none") } else { Err("unsupported") } }
+fn (e: BatchMockEngine) engram_status() -> Str { "{\"active\":[],\"packs\":[]}" }
+fn (e: BatchMockEngine) set_think_routing(_cache: Cache, _top_k: Int, _min_k: Int, _top_p: Float) {}
+fn (e: BatchMockEngine) set_playbook(_fs: Fs, _path: Str, _enabled: Bool, _threshold: Float, _alpha: Float) -> Str ! Str { Err("unsupported") }
+fn (e: BatchMockEngine) set_images(_fs: Fs, _cache: Cache, _images: List[ChatImage], _skip: Int) -> () ! Str { Ok(()) }
+fn (e: BatchMockEngine) set_audios(_fs: Fs, _cache: Cache, _audios: List[ChatAudio], _skip: Int) -> () ! Str { Ok(()) }
+fn (e: BatchMockEngine) embed(_ids: List[Int]) -> List[Float] ! Str { Ok([1.0, 0.0, 0.0, 0.0]) }
 
 test "drive batches mixed greedy and sampled concurrent requests via multi_sample" {
   let tk = test_tokenizer()
@@ -322,4 +331,397 @@ test "GET /health and GET /v1/health return 200 status ok json" {
     expect(resp.status) == 200
     expect(resp.body.to_str_lossy()) == "{\"status\":\"ok\"}"
   }
+}
+
+struct EngramMockPack {
+  name: Str
+  dir: Str
+  native_ids: Bool
+  reloads: Int
+}
+
+struct EngramMockState {
+  packs: List[EngramMockPack]
+  default_active: List[Str]
+  cur_key: Str
+  next_slot: Int
+  freed_slots: List[Int]
+  read_keys: List[Str]
+  replies_by_key: Map[Str, List[Int]]
+}
+
+struct EngramMockEngine {
+  cell: Mutex[EngramMockState]
+}
+
+fn (e: EngramMockEngine) read(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  e.cell.with(fn(var st) {
+    let slot = if cache.keys.is_empty() {
+      let s = st.next_slot
+      st.next_slot = st.next_slot + 1
+      s
+    } else {
+      cache.keys[0]
+    }
+    st.read_keys.push(st.cur_key)
+    let seq = st.replies_by_key.get(st.cur_key) ?? [E_STOP]
+    let tok = if seq.is_empty() { E_STOP } else { seq[0] }
+    (tok, Cache{keys: [slot], values: [0], len: cache.len + ids.len()})
+  })
+}
+
+fn (e: EngramMockEngine) step(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  e.cell.with(fn(var st) {
+    let slot = if cache.keys.is_empty() { 0 } else { cache.keys[0] }
+    let idx = (if cache.values.is_empty() { 0 } else { cache.values[0] }) + 1
+    let seq = st.replies_by_key.get(st.cur_key) ?? [E_STOP]
+    let tok = if idx < seq.len() { seq[idx] } else { E_STOP }
+    (tok, Cache{keys: [slot], values: [idx], len: cache.len + ids.len()})
+  })
+}
+
+fn (e: EngramMockEngine) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) {
+  let slot = if cache.keys.is_empty() {
+    e.cell.with(fn(var st) {
+      let s = st.next_slot
+      st.next_slot = st.next_slot + 1
+      s
+    })
+  } else {
+    cache.keys[0]
+  }
+  (true, Cache{keys: [slot], values: [0], len: cache.len + ids.len()})
+}
+
+fn (e: EngramMockEngine) snapshot(_ids: List[Int], _cache: Cache, _part: Int) -> Bytes { Bytes.zeroed(0) }
+fn (e: EngramMockEngine) key() -> Int { 0 }
+fn (e: EngramMockEngine) load(_fs: Fs, _path: Str) -> (List[Int], Cache) { ([], Cache{keys: [], values: [], len: 0}) }
+fn (e: EngramMockEngine) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cache]) {
+  var outs: List[Int] = []
+  var cs: List[Cache] = []
+  for i in 0..toks.len() {
+    let (t, c) = e.step([toks[i]], caches[i])
+    outs.push(t)
+    cs.push(c)
+  }
+  (outs, cs)
+}
+fn (e: EngramMockEngine) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
+  let (t, c) = e.step([toks[0]], cache)
+  ([t], c)
+}
+fn (e: EngramMockEngine) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) {
+  var firsts: List[Int] = []
+  for ts in toks { firsts.push(ts[0]) }
+  let (picks, nexts) = e.multi(firsts, caches)
+  var outs: List[List[Int]] = []
+  for p in picks { outs.push([p]) }
+  (outs, nexts)
+}
+fn (e: EngramMockEngine) multi_sample(toks: List[Int], caches: List[Cache], _has_opts: List[Bool], _opts: List[SampleOpts]) -> (List[Int], List[Cache]) {
+  e.multi(toks, caches)
+}
+fn (e: EngramMockEngine) sample_last(_opts: SampleOpts) -> Int { -1 }
+fn (e: EngramMockEngine) truncate(cache: Cache, k: Int) -> Cache { Cache{keys: cache.keys, values: [0], len: k} }
+fn (e: EngramMockEngine) fork(cache: Cache, k: Int) -> Cache {
+  let s = e.cell.with(fn(var st) {
+    let nx = st.next_slot
+    st.next_slot = st.next_slot + 1
+    nx
+  })
+  Cache{keys: [s], values: [0], len: k}
+}
+fn (e: EngramMockEngine) free(cache: Cache) {
+  if !cache.keys.is_empty() {
+    e.cell.with(fn(var st) { st.freed_slots.push(cache.keys[0]) })
+  }
+}
+fn (e: EngramMockEngine) mark(_cache: Cache) {}
+fn (e: EngramMockEngine) resume(_ids: List[Int], _marks: List[Int], cache: Cache) -> (Cache, Int) { (cache, 0) }
+fn (e: EngramMockEngine) is_eos(tok: Int) -> Bool { tok == E_STOP }
+fn (e: EngramMockEngine) is_gemma() -> Bool { false }
+fn (e: EngramMockEngine) last_error() -> Str { "" }
+fn (e: EngramMockEngine) stats() -> Str { "\"engram_mock\":1" }
+fn (e: EngramMockEngine) id() -> Str { "xo-atlas-test" }
+fn (e: EngramMockEngine) room() -> Int { 8192 }
+fn (e: EngramMockEngine) set_lora(_fs: Fs, _dir: Str) -> Str ! Str { Err("unsupported") }
+
+fn (e: EngramMockEngine) set_engram(_fs: Fs, action_json: Str) -> Str ! Str {
+  let v = json.parse_value(action_json) ?? err => return Err("json: ${err}")
+  let (ok, msg) = e.cell.with(fn(var st) {
+    let unmount = str_field(v, "unmount")
+    if unmount != "" {
+      var found = false
+      var kept_p: List[EngramMockPack] = []
+      for p in st.packs {
+        if p.name == unmount { found = true } else { kept_p.push(p) }
+      }
+      if !found { return (false, "engram pack not mounted: ${unmount}") }
+      st.packs = kept_p
+      var kept_a: List[Str] = []
+      for a in st.default_active {
+        if a != unmount { kept_a.push(a) }
+      }
+      st.default_active = kept_a
+      st.cur_key = if kept_a.is_empty() { "none" } else { kept_a.join("+") }
+      return (true, "unmounted ${unmount}")
+    }
+    let reload = str_field(v, "reload")
+    if reload != "" {
+      for pi in 0..st.packs.len() {
+        if st.packs[pi].name == reload {
+          var p = st.packs[pi]
+          p.reloads = p.reloads + 1
+          st.packs[pi] = p
+          return (true, "reloaded ${reload}")
+        }
+      }
+      return (false, "engram pack not mounted: ${reload}")
+    }
+    let dir = str_field(v, "dir")
+    if dir != "" {
+      let name = if str_field(v, "name") != "" { str_field(v, "name") } else { "base" }
+      let native = bool_opt(v, "native_ids") || name != "base"
+      var replaced = false
+      for pi in 0..st.packs.len() {
+        if st.packs[pi].name == name {
+          st.packs[pi] = EngramMockPack{name: name, dir: dir, native_ids: native, reloads: 0}
+          replaced = true
+        }
+      }
+      if !replaced {
+        st.packs.push(EngramMockPack{name: name, dir: dir, native_ids: native, reloads: 0})
+      }
+      let activate = match v.get("activate") {
+        Some(json.Value.Bool(b)) => b
+        _ => true
+      }
+      if activate && v.get("active").is_none() {
+        st.default_active = [name]
+        st.cur_key = name
+      }
+    }
+    match v.get("active") {
+      Some(av) => {
+        var names: List[Str] = []
+        match av {
+          json.Value.Str(s) => names = split_engram_names(s)
+          json.Value.List(items) => {
+            for it in items {
+              match it {
+                json.Value.Str(s) => {
+                  for nm in split_engram_names(s) {
+                    if !names.contains(nm) { names.push(nm) }
+                  }
+                }
+                _ => return (false, "active must contain pack name strings")
+              }
+            }
+          }
+          _ => return (false, "active must be string or list")
+        }
+        for nm in names {
+          var ok_p = false
+          for p in st.packs {
+            if p.name == nm { ok_p = true }
+          }
+          if !ok_p { return (false, "engram pack not mounted: ${nm}") }
+        }
+        st.default_active = names
+        st.cur_key = if names.is_empty() { "none" } else { names.join("+") }
+        return (true, "active=${st.cur_key}")
+      }
+      None => {
+        if dir != "" {
+          return (true, "mounted ${dir}")
+        }
+      }
+    }
+    (false, "missing engram action (dir, active, unmount, or reload)")
+  })
+  if ok { Ok(msg) } else { Err(msg) }
+}
+
+fn (e: EngramMockEngine) select_engram(spec: Str) -> Str ! Str {
+  let (ok, res) = e.cell.with(fn(var st) {
+    let names = if spec == "" {
+      st.default_active
+    } else if spec == "none" {
+      let empty: List[Str] = []
+      empty
+    } else {
+      split_engram_names(spec)
+    }
+    for nm in names {
+      var found = false
+      for p in st.packs {
+        if p.name == nm { found = true }
+      }
+      if !found { return (false, "unknown engram pack '${nm}'") }
+    }
+    let key = if names.is_empty() { "none" } else { names.join("+") }
+    st.cur_key = key
+    (true, key)
+  })
+  if ok { Ok(res) } else { Err(res) }
+}
+
+fn (e: EngramMockEngine) engram_status() -> Str {
+  e.cell.with(fn(var st) {
+    var act_s: List[Str] = []
+    for a in st.default_active { act_s.push(json.encode_str(a)) }
+    var pk_s: List[Str] = []
+    for p in st.packs {
+      let layers = if p.name == "base" { "[1,14]" } else { "[1]" }
+      pk_s.push("{\"name\":${json.encode_str(p.name)},\"dir\":${json.encode_str(p.dir)},\"layers\":${layers},\"format\":\"DSV1MX20\",\"native_ids\":${p.native_ids},\"reloads\":${p.reloads}}")
+    }
+    "{\"active\":[${act_s.join(",")}],\"packs\":[${pk_s.join(",")}]}"
+  })
+}
+
+fn (e: EngramMockEngine) set_think_routing(_cache: Cache, _top_k: Int, _min_k: Int, _top_p: Float) {}
+fn (e: EngramMockEngine) set_playbook(_fs: Fs, _path: Str, _enabled: Bool, _threshold: Float, _alpha: Float) -> Str ! Str { Err("unsupported") }
+fn (e: EngramMockEngine) set_images(_fs: Fs, _cache: Cache, _images: List[ChatImage], _skip: Int) -> () ! Str { Ok(()) }
+fn (e: EngramMockEngine) set_audios(_fs: Fs, _cache: Cache, _audios: List[ChatAudio], _skip: Int) -> () ! Str { Ok(()) }
+fn (e: EngramMockEngine) embed(_ids: List[Int]) -> List[Float] ! Str { Ok([1.0, 0.0, 0.0, 0.0]) }
+
+fn eg_json_post(path: Str, body: Str) -> http.Request {
+  http.new_request("POST", "http://localhost${path}", {"Content-Type": "application/json"}, body.bytes())
+}
+
+test "GET/POST /v1/engram lifecycle, 409 busy guard, per-request routing, and Session.engram_key KV isolation" {
+  let tk = test_tokenizer()
+  var rep_none = tk.encode("reply-none")
+  rep_none.push(E_STOP)
+  var rep_base = tk.encode("reply-base")
+  rep_base.push(E_STOP)
+  var rep_xo = tk.encode("reply-xo")
+  rep_xo.push(E_STOP)
+  var rep_stack = tk.encode("reply-stack")
+  rep_stack.push(E_STOP)
+  var rmap: Map[Str, List[Int]] = {}
+  rmap.put("none", rep_none)
+  rmap.put("base", rep_base)
+  rmap.put("xo-x", rep_xo)
+  rmap.put("base+xo-x", rep_stack)
+
+  let m = EngramMockEngine{
+    cell: Mutex.new(EngramMockState{
+      packs: [EngramMockPack{name: "base", dir: "./engram-base", native_ids: false, reloads: 0}],
+      default_active: ["base"],
+      cur_key: "base",
+      next_slot: 1,
+      freed_slots: [],
+      read_keys: [],
+      replies_by_key: rmap,
+    }),
+  }
+  let sh = Shared{
+    guess: false,
+    times: false,
+    piece: 256,
+    fs: os.fs,
+    kvdir: "",
+    gate: Mutex.new(Store{sessions: [], max: 4, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0}),
+    q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}),
+    work: Chan.new(64),
+    gpu: Mutex.new(0),
+    default_strict_tools: false,
+    driver_active: false,
+  }
+  let be = EngineBackend{m: m, tk: tk, sh: sh, clock: os.clock}
+  var r = http.router()
+  register_engram_routes(os.stdio, os.fs, r, m, sh)
+  messages_routes(os.env, os.clock, os.stdio, r, be, 256)
+  r.handle("POST /v1/chat/completions", fn(req) {
+    let inp = match parse_openai_chat_req(req.body.to_str_lossy()) {
+      Ok(b) => b
+      Err(e) => return api_error(400, e)
+    }
+    let prompt = format_prompt_effort(be.format(), inp.messages, inp.tools, inp.effort)
+    let g = generate(m, tk, sh, os.clock, prompt, [], inp.max_tokens, inp.pick, fn(_p, _f) { true })
+    if g.err != "" {
+      let code = if g.err.starts_with("llguidance:") || g.err.starts_with("engram:") { 400 } else { 500 }
+      return api_error(code, g.err)
+    }
+    http.text(200, encode_openai_chat_resp("chatcmpl-1", 1, m.id(), be.format(), g)).with_header("Content-Type", "application/json")
+  })
+
+  // 1. GET /v1/engram shows initial "base" pack active
+  let g0 = r.call(http.new_request("GET", "http://localhost/v1/engram"))
+  expect(g0.status) == 200
+  expect(g0.body.to_str_lossy().contains("\"active\":[\"base\"]")) == true
+
+  // 2. Mount "xo-x" without changing active stack, then stack ["base", "xo-x"]
+  let m_req = eg_json_post("/v1/engram", "{\"dir\":\"./xo-atlas-engram-xo\",\"name\":\"xo-x\",\"activate\":false}")
+  let m_resp = r.call(m_req)
+  expect(m_resp.status) == 200
+  let st_req = eg_json_post("/v1/engram", "{\"active\":[\"base\",\"xo-x\"]}")
+  let st_resp = r.call(st_req)
+  expect(st_resp.status) == 200
+  expect(st_resp.body.to_str_lossy().contains("\"active\":[\"base\",\"xo-x\"]")) == true
+
+  // 3. 409 Conflict busy guard when in_flight > 0
+  sh.q.with(fn(var q) { q.in_flight = 1 })
+  let busy_resp = r.call(eg_json_post("/v1/engram", "{\"active\":[]}"))
+  expect(busy_resp.status) == 409
+  sh.q.with(fn(var q) { q.in_flight = 0 })
+
+  // 4. Per-request routing + Session.engram_key KV cache isolation!
+  // Long shared system prefix (>= 16 tokens so MIN_REUSE applies)
+  let sys = "Shared system context for Xo-Atlas agent subagents testing KV prefix isolation."
+  // Request A uses server default ("base+xo-x") with temperature > 0 (runs synchronous step path)
+  let req_a1 = eg_json_post("/v1/chat/completions", "{\"messages\":[{\"role\":\"system\",\"content\":${json.encode_str(sys)}},{\"role\":\"user\",\"content\":\"Turn 1\"}],\"temperature\":0.2}")
+  let res_a1 = r.call(req_a1)
+  expect(res_a1.status) == 200
+  expect(res_a1.body.to_str_lossy().contains("reply-stack")) == true
+
+  // Request B has identical prefix but `"engram": "none"` -> MUST NOT reuse `"base+xo-x"` KV session (`cached_tokens == 0`)!
+  let req_b1 = eg_json_post("/v1/chat/completions", "{\"messages\":[{\"role\":\"system\",\"content\":${json.encode_str(sys)}},{\"role\":\"user\",\"content\":\"Turn 1B\"}],\"temperature\":0.2,\"engram\":\"none\"}")
+  let res_b1 = r.call(req_b1)
+  expect(res_b1.status) == 200
+  let jb1 = json.parse_value(res_b1.body.to_str_lossy()) ?? _ => jobj([])
+  expect(res_b1.body.to_str_lossy().contains("reply-none")) == true
+  let cached_b1 = int_opt((jb1.get("usage") ?? jobj([])).get("prompt_tokens_details") ?? jobj([]), "cached_tokens")
+  expect(cached_b1) == 0
+
+  // Request A2 uses `["base", "xo-x"]` explicitly on Anthropic `/v1/messages` or OpenAI `/v1/chat/completions` -> MUST hit `"base+xo-x"` KV cache (`cached_tokens > 16`)!
+  let req_a2 = eg_json_post("/v1/chat/completions", "{\"messages\":[{\"role\":\"system\",\"content\":${json.encode_str(sys)}},{\"role\":\"user\",\"content\":\"Turn 2\"}],\"temperature\":0.2,\"engram\":[\"base\",\"xo-x\"]}")
+  let res_a2 = r.call(req_a2)
+  expect(res_a2.status) == 200
+  let ja2 = json.parse_value(res_a2.body.to_str_lossy()) ?? _ => jobj([])
+  let cached_a2 = int_opt((ja2.get("usage") ?? jobj([])).get("prompt_tokens_details") ?? jobj([]), "cached_tokens")
+  expect(cached_a2 >= 16) == true
+
+  // Anthropic `/v1/messages` with per-request `"engram": "xo-x"` and unknown pack 400 check
+  let anth_ok = r.call(eg_json_post("/v1/messages", "{\"model\":\"m\",\"max_tokens\":32,\"temperature\":0.2,\"engram\":\"xo-x\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"))
+  expect(anth_ok.status) == 200
+  expect(anth_ok.body.to_str_lossy().contains("reply-xo")) == true
+
+  let anth_bad = r.call(eg_json_post("/v1/messages", "{\"model\":\"m\",\"max_tokens\":32,\"temperature\":0.2,\"engram\":\"missing-pack\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"))
+  expect(anth_bad.status) == 400
+
+  // 5. Fast mid-conversation swap (`"flush_kv": false`) updates existing Session.engram_key in-place!
+  let swap_fast = r.call(eg_json_post("/v1/engram", "{\"active\":[\"xo-x\"],\"flush_kv\":false}"))
+  expect(swap_fast.status) == 200
+  let req_fast = eg_json_post("/v1/chat/completions", "{\"messages\":[{\"role\":\"system\",\"content\":${json.encode_str(sys)}},{\"role\":\"user\",\"content\":\"Turn 3 after fast swap\"}],\"temperature\":0.2}")
+  let res_fast = r.call(req_fast)
+  expect(res_fast.status) == 200
+  expect(res_fast.body.to_str_lossy().contains("reply-xo")) == true
+  let jfast = json.parse_value(res_fast.body.to_str_lossy()) ?? _ => jobj([])
+  let cached_fast = int_opt((jfast.get("usage") ?? jobj([])).get("prompt_tokens_details") ?? jobj([]), "cached_tokens")
+  expect(cached_fast >= 16) == true
+
+  // 6. Reload & Unmount (default flush_kv=true clears Store sessions)
+  let rel_resp = r.call(eg_json_post("/v1/engram", "{\"reload\":\"xo-x\"}"))
+  expect(rel_resp.status) == 200
+  expect(rel_resp.body.to_str_lossy().contains("\"reloads\":1")) == true
+  expect(sh.gate.with(fn(var st) { st.sessions.len() })) == 0
+
+  let unm_resp = r.call(eg_json_post("/v1/engram", "{\"unmount\":\"xo-x\"}"))
+  expect(unm_resp.status) == 200
+  expect(unm_resp.body.to_str_lossy().contains("\"active\":[]")) == true
+  expect(unm_resp.body.to_str_lossy().contains("\"name\":\"xo-x\"")) == false
+  let g_after = r.call(http.new_request("GET", "http://localhost/v1/engram"))
+  expect(g_after.body.to_str_lossy().contains("xo-x")) == false
 }

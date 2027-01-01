@@ -1,0 +1,185 @@
+#version 450
+// Vulkan 1.2 Vision Ops Multi-Kernel (M5 Pixtral, Qwen 3.5/3.8, Gemma 4):
+//   op 0: RMSNorm (BF16 w)             — 1 thread per row (gx = (N+63)/64)
+//   op 1: LayerNorm (BF16 w + b)       — 1 thread per row (gx = (N+63)/64)
+//   op 2: 2D RoPE interleaved (2j,2j+1)— Pixtral/M5 (gx = (N*H*hd/2 + 63)/64)
+//   op 3: 2D RoPE half-split (j,j+hd/2)— Qwen3.5/Gemma4 (gx = (N*H*hd/2 + 63)/64)
+//   op 4: 2x2 Patch Merge ch-major     — Pixtral/M5 (cell*D+d)*4+quad
+//   op 5: 2x2 Patch Merge spatial      — Qwen3.5 (cell*4+quad)*D+d
+//   op 6: SwiGLU (silu(a) * b -> out)  — gx = (count+63)/64
+//   op 7: gelu_tanh in-place           — gx = (count+63)/64
+//   op 8: inject_streams (M5 S=3, Q35/Gemma S=1) — gx = (n_vis*D+63)/64
+//   op 9: qkv_split ([N, 3*D] -> q, k, v) — gx = (N*D+63)/64
+//   op 10: pos_embed_2d_bilinear (BF16 [S*S, D] -> add in-place to a [t_grid*ph*pw, D]) — gx = (N*D+63)/64
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BufA { float a[]; };
+layout(set = 0, binding = 1) buffer BufB { uint b_u32[]; };
+layout(set = 0, binding = 2) buffer BufC { uint c_u32[]; };
+layout(set = 0, binding = 3) buffer BufO { float o[]; };
+
+layout(push_constant) uniform Params {
+  uint op;
+  uint p0;
+  uint p1;
+  uint p2;
+  uint p3;
+  uint p4;
+  uint p5;
+} p;
+
+float bf16_b(uint idx) {
+  uint w = b_u32[idx >> 1];
+  return uintBitsToFloat((((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16)) << 16);
+}
+float bf16_c(uint idx) {
+  uint w = c_u32[idx >> 1];
+  return uintBitsToFloat((((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16)) << 16);
+}
+
+void main() {
+  uint g = gl_GlobalInvocationID.x;
+  if (p.op == 0u) {
+    // RMSNorm: p0=N, p1=D, p2=eps_bits; a=in, b_u32=bf16_w, o=out
+    if (g >= p.p0) return;
+    uint D = p.p1;
+    float eps = uintBitsToFloat(p.p2);
+    uint base = g * D;
+    float s = 0.0;
+    for (uint i = 0u; i < D; i++) { float v = a[base + i]; s += v * v; }
+    float inv = inversesqrt(s / float(D) + eps);
+    for (uint i = 0u; i < D; i++) o[base + i] = a[base + i] * inv * bf16_b(i);
+  } else if (p.op == 1u) {
+    // LayerNorm: p0=N, p1=D, p2=eps_bits; a=in, b_u32=bf16_w, c_u32=bf16_b, o=out
+    if (g >= p.p0) return;
+    uint D = p.p1;
+    float eps = uintBitsToFloat(p.p2);
+    uint base = g * D;
+    float mean = 0.0;
+    for (uint i = 0u; i < D; i++) mean += a[base + i];
+    mean /= float(D);
+    float v2 = 0.0;
+    for (uint i = 0u; i < D; i++) { float df = a[base + i] - mean; v2 += df * df; }
+    float inv = inversesqrt(v2 / float(D) + eps);
+    for (uint i = 0u; i < D; i++) o[base + i] = (a[base + i] - mean) * inv * bf16_b(i) + bf16_c(i);
+  } else if (p.op == 2u || p.op == 3u) {
+    // 2D RoPE on Q (a) and K (o): p0=t_grid, p1=ph, p2=pw, p3=H, p4=hd, p5=theta_bits
+    uint t_grid = p.p0, ph = p.p1, pw = p.p2, H = p.p3, hd = p.p4;
+    float theta = uintBitsToFloat(p.p5);
+    uint half_d = hd >> 1;
+    uint n_sp = ph * pw;
+    uint N = t_grid * n_sp;
+    if (g >= N * H * half_d) return;
+    uint j = g % half_d;
+    uint tmp = g / half_d;
+    uint h = tmp % H;
+    uint n = tmp / H;
+    uint sp = n % n_sp;
+    uint row_y = sp / pw;
+    uint col_x = sp % pw;
+    uint qtr = half_d >> 1;
+    float angle;
+    if (j < qtr) {
+      angle = float(row_y) * pow(theta, -float(4u * j) / float(hd));
+    } else {
+      uint wj = j - qtr;
+      float ex = (p.op == 2u) ? (-float(4u * wj + 2u) / float(hd)) : (-float(4u * wj) / float(hd));
+      angle = float(col_x) * pow(theta, ex);
+    }
+    float c = cos(angle), s = sin(angle);
+    uint base = (n * H + h) * hd;
+    uint i0 = (p.op == 2u) ? (2u * j) : j;
+    uint i1 = (p.op == 2u) ? (2u * j + 1u) : (j + half_d);
+    float q0 = a[base + i0], q1 = a[base + i1];
+    a[base + i0] = q0 * c - q1 * s;
+    a[base + i1] = q1 * c + q0 * s;
+    float k0 = o[base + i0], k1 = o[base + i1];
+    o[base + i0] = k0 * c - k1 * s;
+    o[base + i1] = k1 * c + k0 * s;
+  } else if (p.op == 4u || p.op == 5u) {
+    // 2x2 Patch Merge: p0=t_grid, p1=mh, p2=mw, p3=pw, p4=D
+    uint t_grid = p.p0, mh = p.p1, mw = p.p2, pw = p.p3, D = p.p4;
+    uint ph = mh * 2u;
+    uint total = t_grid * mh * mw * 4u * D;
+    if (g >= total) return;
+    uint quad, d, cell_all;
+    if (p.op == 4u) {
+      quad = g & 3u;
+      uint tmp = g >> 2;
+      d = tmp % D;
+      cell_all = tmp / D;
+    } else {
+      d = g % D;
+      uint tmp = g / D;
+      quad = tmp & 3u;
+      cell_all = tmp >> 2;
+    }
+    uint m_sp = mh * mw;
+    uint tg = cell_all / m_sp;
+    uint cell = cell_all % m_sp;
+    uint mr = cell / mw;
+    uint mc = cell % mw;
+    uint sr = mr * 2u + (quad >> 1);
+    uint sc = mc * 2u + (quad & 1u);
+    o[g] = a[(tg * ph * pw + sr * pw + sc) * D + d];
+  } else if (p.op == 6u) {
+    // SwiGLU: a=gate, o=up (in-place -> o)
+    if (g >= p.p0) return;
+    float gv = a[g];
+    o[g] = (gv / (1.0 + exp(-gv))) * o[g];
+  } else if (p.op == 7u) {
+    // gelu_tanh in-place on a
+    if (g >= p.p0) return;
+    float v = a[g];
+    float inner = 0.7978845608 * (v + 0.044715 * v * v * v);
+    a[g] = 0.5 * v * (1.0 + tanh(inner));
+  } else if (p.op == 8u) {
+    // inject_streams: a=vis_embs, b_u32=vis_pos, c_u32=vis_src, o=streams; p0=D, p1=S, p2=n_vis
+    uint D = p.p0, S = p.p1, nv = p.p2;
+    if (g >= nv * D) return;
+    uint vi = g / D;
+    uint col = g % D;
+    uint tok_i = b_u32[vi];
+    uint src_i = c_u32[vi];
+    float val = a[src_i * D + col];
+    for (uint st = 0u; st < S; st++) {
+      o[(tok_i * S + st) * D + col] = val;
+    }
+  } else if (p.op == 9u) {
+    // qkv_split: a=qkv[N, 3*D], b_u32=q[N, D], c_u32=k[N, D], o=v[N, D]; p0=N, p1=D
+    uint N = p.p0, D = p.p1;
+    if (g >= N * D) return;
+    uint n = g / D;
+    uint d = g % D;
+    uint base = n * 3u * D;
+    b_u32[g] = floatBitsToUint(a[base + d]);
+    c_u32[g] = floatBitsToUint(a[base + D + d]);
+    o[g] = a[base + 2u * D + d];
+  } else if (p.op == 10u) {
+    // pos_embed_2d_bilinear: a=x[t_grid*ph*pw, D] in-place, b_u32=pos_tab[S*S, D] BF16
+    // p0=t_grid, p1=ph, p2=pw, p3=S, p4=D
+    uint t_grid = p.p0, ph = p.p1, pw = p.p2, S = p.p3, D = p.p4;
+    uint n_sp = ph * pw;
+    uint N = t_grid * n_sp;
+    if (g >= N * D) return;
+    uint n = g / D;
+    uint d = g % D;
+    uint sp = n % n_sp;
+    uint r = sp / pw;
+    uint c = sp % pw;
+    float fy = (ph > 1u) ? (float(r) * float(S - 1u) / float(ph - 1u)) : 0.0;
+    float fx = (pw > 1u) ? (float(c) * float(S - 1u) / float(pw - 1u)) : 0.0;
+    uint y0 = min(uint(fy), S - 1u);
+    uint x0 = min(uint(fx), S - 1u);
+    uint y1 = min(y0 + 1u, S - 1u);
+    uint x1 = min(x0 + 1u, S - 1u);
+    float dy = fy - float(y0);
+    float dx = fx - float(x0);
+    float v00 = bf16_b((y0 * S + x0) * D + d);
+    float v01 = bf16_b((y0 * S + x1) * D + d);
+    float v10 = bf16_b((y1 * S + x0) * D + d);
+    float v11 = bf16_b((y1 * S + x1) * D + d);
+    float interp = (1.0 - dy) * ((1.0 - dx) * v00 + dx * v01) + dy * ((1.0 - dx) * v10 + dx * v11);
+    a[g] += interp;
+  }
+}

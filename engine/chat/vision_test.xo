@@ -1,0 +1,177 @@
+// Unit tests for native multimodal image support across Anthropic `/v1/messages`,
+// OpenAI `/v1/chat/completions`, OpenAI `/v1/responses`, Mistral v15 `[IMG]`/`[IMG_BREAK]`/`[IMG_END]`
+// token layout, FNV-1a image-hash KV-cache isolation, and Xo-Pantheon vision routing.
+
+use std/json
+
+const TEST_RED_PNG_B64: Str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+const TEST_BLUE_PNG_B64: Str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"
+
+test "vision: m5_image_target_dims aligns to 28px multiples and respects max_image_size" {
+  expect(m5_image_target_dims(1, 1, 1540)) == (28, 28)
+  expect(m5_image_target_dims(56, 84, 1540)) == (56, 84)
+  let (w1, h1) = m5_image_target_dims(3080, 1540, 1540)
+  expect(w1) == 1540
+  expect(h1) == 784
+  expect(w1 % 28) == 0
+  expect(h1 % 28) == 0
+}
+
+test "vision: base64 PNG parsing across Anthropic, OpenAI chat, and OpenAI responses" {
+  // 1. Anthropic POST /v1/messages
+  let anth_body = "{\"model\":\"xo-atlas\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Describe this.\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"${TEST_RED_PNG_B64}\"}}]}]}"
+  let ask = parse_ask(anth_body.bytes(), 1024) ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(ask.pick.images.len()) == 1
+  expect(ask.pick.images[0].w) == 28
+  expect(ask.pick.images[0].h) == 28
+  expect(ask.pick.images[0].rgb.len()) == 28 * 28 * 3
+  expect(Int(ask.pick.images[0].rgb[0])) == 255
+  expect(Int(ask.pick.images[0].rgb[2])) == 0
+
+  // 2. OpenAI POST /v1/chat/completions
+  let oai_body = "{\"model\":\"xo-atlas\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Color?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,${TEST_BLUE_PNG_B64}\"}}]}]}"
+  let inp = parse_openai_chat_req(oai_body, 1024) ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(inp.pick.images.len()) == 1
+  expect(inp.pick.images[0].w) == 28
+  expect(inp.pick.images[0].h) == 28
+  expect(Int(inp.pick.images[0].rgb[0])) == 0
+  expect(Int(inp.pick.images[0].rgb[2])) == 255
+
+  // 3. OpenAI POST /v1/responses
+  let resp_body = "{\"model\":\"xo-atlas\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What color?\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,${TEST_RED_PNG_B64}\"}]}]}"
+  let store = new_response_store(4)
+  let rreq = parse_responses_req(resp_body, 1024, store) ?? e => {
+    expect(e.1) == ""
+    return
+  }
+  expect(rreq.pick.images.len()) == 1
+  expect(rreq.pick.images[0].w) == 28
+  expect(rreq.pick.images[0].h) == 28
+  expect(msgs_have_images(rreq.msgs)) == true
+}
+
+test "vision: Mistral v15 [IMG]/[IMG_BREAK]/[IMG_END] layout for 1x1 and 2x3 grids" {
+  let img_1x1 = ChatImage{rgb: b"", w: 28, h: 28, hash: 111}
+  var ids1: List[Int] = []
+  m5_push_image_tokens(ids1, img_1x1)
+  expect(ids1) == [10, 13]
+
+  let img_2x3 = ChatImage{rgb: b"", w: 84, h: 56, hash: 222}
+  var ids2: List[Int] = []
+  m5_push_image_tokens(ids2, img_2x3)
+  expect(ids2) == [10, 10, 10, 12, 10, 10, 10, 13]
+}
+
+test "vision: image-hash KV cache isolation prevents cross-image prefix reuse" {
+  let red = decode_chat_image_b64(TEST_RED_PNG_B64) ?? e => {
+    expect(e) == ""
+    return
+  }
+  let blue = decode_chat_image_b64(TEST_BLUE_PNG_B64) ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(red.w) == blue.w
+  expect(red.h) == blue.h
+  expect(red.hash != blue.hash) == true
+
+  // Identical raw token IDs (same prefix 1..5, same 28x28 [10, 13], same suffix 20..21)
+  let raw_ids = [1, 2, 3, 4, 5, 10, 13, 20, 21]
+  let key_red = session_cache_key_ids(raw_ids, [red])
+  let key_blue = session_cache_key_ids(raw_ids, [blue])
+
+  // Text prefix before the first [IMG] token (5 tokens) IS shared,
+  // but key diverges immediately at index 5 (the first [IMG] token)!
+  expect(common_prefix(key_red, key_blue)) == 5
+  expect(key_red[5] < 0) == true
+  expect(key_blue[5] < 0) == true
+  expect(key_red[5] != key_blue[5]) == true
+
+  // Same image on Turn 2 follow-up DOES reuse the entire Turn 1 prefix including image tokens!
+  let raw_turn2 = [1, 2, 3, 4, 5, 10, 13, 20, 21, 99, 100]
+  let key_red_t2 = session_cache_key_ids(raw_turn2, [red])
+  expect(common_prefix(key_red, key_red_t2)) == raw_ids.len()
+}
+
+test "vision: Xo-Pantheon routes image requests directly to Fast (Xo-Atlas) over text-only Deep" {
+  let fast = fake_backend("mistral5", ["It is a red square."])
+  let deep = fake_backend("qwen4", ["deep should not be called"])
+  let cond = new_conductor(fast, Some(deep), None, None, ConductorConfig{mode: "auto"})
+
+  let red = decode_chat_image_b64(TEST_RED_PNG_B64) ?? e => {
+    expect(e) == ""
+    return
+  }
+  // Even with a FAIL error signal that would normally escalate text-only turns to Deep,
+  // an attached image must route directly to Fast (Xo-Atlas)!
+  let msgs = [
+    jobj([
+      ("role", jtext("user")),
+      ("content", json.Value.List(items: [
+        jobj([("type", jtext("text")), ("text", jtext("FAIL: see screenshot"))]),
+        jobj([("type", jtext("image_url")), ("image_url", jobj([("url", jtext("data:image/png;base64,${TEST_RED_PNG_B64}"))]))]),
+      ])),
+    ]),
+  ]
+  var pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 0}
+  pick.images = [red]
+  let res = cond.execute(msgs, [], 64, "default", pick, "xo-pantheon", "auto", false, fn(_t) { true }, fn(_c) { true })
+  expect(res.route) == "fast"
+  expect(res.gen.how.contains("conductor=vision->fast")) == true
+  expect(res.view.text) == "It is a red square."
+  expect(deep.asked.with(fn(a) { a.len() })) == 0
+}
+
+test "vision: Gemma 4 48px target dims and KV-cache isolation on 258880/258882 tokens" {
+  expect(gemma_image_target_dims(28, 28, 280)) == (48, 48)
+  let (gw, gh) = gemma_image_target_dims(1920, 1080, 280)
+  expect(gw % 48) == 0
+  expect(gh % 48) == 0
+  expect((gw / 48) * (gh / 48) <= 280) == true
+
+  let red = decode_chat_image_b64(TEST_RED_PNG_B64) ?? e => { expect(e) == ""; return }
+  let blue = decode_chat_image_b64(TEST_BLUE_PNG_B64) ?? e => { expect(e) == ""; return }
+  let gemma_ids = [2, 105, 2364, 107, 255999, 258880, 258882, 42]
+  let kr = session_cache_key_ids(gemma_ids, [red])
+  let kb = session_cache_key_ids(gemma_ids, [blue])
+  expect(common_prefix(kr, kb)) == 5
+  expect(kr[5] != kb[5]) == true
+}
+
+test "vision: multi-turn 2-image Mistral 5 session_cache_key_ids preserves prefix across [IMG_BREAK] and exact skip_imgs" {
+  let red = decode_chat_image_b64(TEST_RED_PNG_B64) ?? e => { expect(e) == ""; return }
+  let blue = decode_chat_image_b64(TEST_BLUE_PNG_B64) ?? e => { expect(e) == ""; return }
+
+  // 2x2 grid per image: [IMG, IMG, IMG_BREAK, IMG, IMG, IMG_END] (4 soft tokens each)
+  let t1_ids = [1, 3, M5_IMG_TOKEN_ID, M5_IMG_TOKEN_ID, M5_IMG_BREAK_TOKEN_ID, M5_IMG_TOKEN_ID, M5_IMG_TOKEN_ID, M5_IMG_END_TOKEN_ID, 100, 4]
+  let t2_ids = [
+    1, 3, M5_IMG_TOKEN_ID, M5_IMG_TOKEN_ID, M5_IMG_BREAK_TOKEN_ID, M5_IMG_TOKEN_ID, M5_IMG_TOKEN_ID, M5_IMG_END_TOKEN_ID, 100, 4,
+    200, 201, 2,
+    3, M5_IMG_TOKEN_ID, M5_IMG_TOKEN_ID, M5_IMG_BREAK_TOKEN_ID, M5_IMG_TOKEN_ID, M5_IMG_TOKEN_ID, M5_IMG_END_TOKEN_ID, 101, 4,
+  ]
+
+  let k1 = session_cache_key_ids(t1_ids, [red])
+  let k2 = session_cache_key_ids(t2_ids, [red, blue])
+
+  // Turn 1's entire prompt matches Turn 2's prefix verbatim (no false split at [IMG_BREAK]!)
+  let p = common_prefix(k1, k2)
+  expect(p) == t1_ids.len()
+  // Image 1 tagged once at index 2, row 2 stays M5_IMG_TOKEN_ID, Image 2 tagged at index 14!
+  expect(k2[2]) == -(red.hash | 1)
+  expect(k2[5]) == M5_IMG_TOKEN_ID
+  expect(k2[14]) == -(blue.hash | 1)
+  expect(k2[17]) == M5_IMG_TOKEN_ID
+
+  // Counting vision pad tokens in cached prefix 0..p yields exact skip_imgs == 4 (Image 1's soft tokens)
+  var skip_imgs = 0
+  for i in 0..p {
+    if is_any_vision_pad_token(t2_ids[i]) { skip_imgs = skip_imgs + 1 }
+  }
+  expect(skip_imgs) == 4
+}

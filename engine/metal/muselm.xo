@@ -4,6 +4,7 @@
 // O(1) prefix truncation, and lossless DFlash-2 speculative decoding (`--dflash2`).
 
 use c "xometal.h" link "libxometal.dylib" as mg
+use github.com/xo-lang/llm/engine/chat
 
 struct MuseSlot {
   held: List[Int]
@@ -25,6 +26,11 @@ struct MuseRun {
   pend_in: List[Int]
   pend_out: List[Int]
   last_vrow: Int
+  model_dir: Str = ""
+  vision: List[MuseVision] = []
+  vis_embs: Int = 0
+  vis_total: Int = 0
+  vis_cursor: Int = 0
 }
 
 struct MuseLm {
@@ -236,6 +242,7 @@ fn load_muselm(os: Os, dir: Str, dflash2_dir: Str, ctx_len: Int) -> MuseLm ! Str
     m.dflash2 = [df2]
   }
   let run = MuseRun{
+    model_dir: dir,
     m: m,
     active_slot: -1,
     next_slot_id: 1,
@@ -832,3 +839,57 @@ fn (n: MuseLm) stats() -> Str {
 fn (n: MuseLm) id() -> Str { n.name }
 fn (n: MuseLm) room() -> Int { n.cap }
 fn (n: MuseLm) set_lora(_fs: Fs, _dir: Str) -> Str ! Str { Err("muse: LoRA not yet enabled") }
+fn (n: MuseLm) set_engram(_fs: Fs, _action_json: Str) -> Str ! Str { Err("engram hot-swap is supported on Xo-Atlas / Mistral 5") }
+fn (n: MuseLm) select_engram(spec: Str) -> Str ! Str { if spec == "" || spec == "none" { Ok("none") } else { Err("engram is supported on Xo-Atlas / Mistral 5") } }
+fn (n: MuseLm) engram_status() -> Str { "{\"active\":[],\"packs\":[]}" }
+fn (n: MuseLm) set_think_routing(_cache: Cache, _top_k: Int, _min_k: Int, _top_p: Float) {}
+fn (n: MuseLm) embed(ids: List[Int]) -> List[Float] ! Str uses ffi {
+  if ids.is_empty() { return Err("embed: empty token list") }
+  let use_ids = if ids.len() > n.cap { ids[0..n.cap] } else { ids }
+  var c = chat.Cache{keys: [], values: [], len: 0}
+  if use_ids.len() > 1 {
+    let (ok, c1) = n.feed(use_ids[0..(use_ids.len() - 1)], c)
+    c = c1
+    if !ok { n.free(c); return Err("embed: feed failed") }
+  }
+  let (tok, c2) = n.read([use_ids[use_ids.len() - 1]], c)
+  if tok < 0 { n.free(c2); return Err("embed: read failed") }
+  let vec = n.cell.with(fn(r) { metal_read_l2_embed(r.m.b_xn, r.m.hidden) })
+  n.free(c2)
+  Ok(vec)
+}
+
+fn (n: MuseLm) set_playbook(_fs: Fs, _path: Str, _enabled: Bool, _threshold: Float, _alpha: Float) -> Str ! Str { Err("playbook supported on Mistral 5 / Xo-Atlas") }
+fn (n: MuseLm) set_images(fs: Fs, _cache: chat.Cache, images: List[chat.ChatImage], skip_prefix_imgs: Int) -> () ! Str uses (ffi, fs.read) {
+  let err_msg = n.cell.with(fn(var r) {
+    if r.m.vis_embs != 0 {
+      mg.xg_free(r.m.vis_embs)
+      r.m.vis_embs = 0
+      r.m.vis_total = 0
+      r.m.vis_cursor = 0
+    }
+    if images.is_empty() { return "" }
+    if r.vision.is_empty() {
+      match load_muse_vision(fs, r.model_dir) {
+        Ok(v) => {
+          r.vision = [v]
+          if r.m.b_vis_pos == 0 { r.m.b_vis_pos = mg.xg_alloc(r.m.b_cap * 4) }
+          if r.m.b_vis_src == 0 { r.m.b_vis_src = mg.xg_alloc(r.m.b_cap * 4) }
+          r.m.k_vis_inject = v.ks.inject_rows
+        }
+        Err(e) => return e
+      }
+    }
+    match muse_vision_encode_all(r.vision[0], images) {
+      Ok((b_all, tot)) => {
+        r.m.vis_embs = b_all
+        r.m.vis_total = tot
+        r.m.vis_cursor = skip_prefix_imgs
+        ""
+      }
+      Err(e) => e
+    }
+  })
+  if err_msg != "" { Err(err_msg) } else { Ok(()) }
+}
+fn (n: MuseLm) set_audios(_fs: Fs, _cache: chat.Cache, audios: List[chat.ChatAudio], _skip: Int) -> () ! Str { if audios.is_empty() { Ok(()) } else { Err("audio supported on Gemma 4") } }

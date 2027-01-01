@@ -5,6 +5,7 @@
 // post-attention/post-FFN norms, GeGLU-tanh, layer output scaling, and
 // tied token embeddings with final logit softcapping.
 use c "xovulkan.h" link "libxovulkan.a" as vk
+use github.com/xo-lang/llm/engine/chat
 
 const SPV_G4_QKV_PREP: Bytes = embed("shaders/g4_qkv_prep.spv")
 const SPV_G4_QKV_PREP_F16: Bytes = embed("shaders/g4_qkv_prep_f16.spv")
@@ -68,6 +69,7 @@ struct G4Model {
   head: QWeight
   layers: List[G4Layer]
   free: Mutex[List[Int]]
+  vis: Mutex[VkVisState]
   weight_bytes: Int
   fp16_kv: Bool
   // Scratch buffers (sized for max(hd_swa, hd_full) and G4_CHUNK)
@@ -254,6 +256,7 @@ fn load_gemma4_gguf(f: GgufFile, max_pos0: Int, slots0: Int) -> G4Model ! Str us
     head: head,
     layers: layers,
     free: Mutex.new(make_free_slots(slots)),
+    vis: Mutex.new(VkVisState{model_dir: f.path}),
     weight_bytes: total_bytes,
     fp16_kv: ks.qkv_prep_f16 != 0 && ks.core.attention_f16 != 0,
     ids_buf: alloc_f32(G4_CHUNK)?,
@@ -308,6 +311,19 @@ fn g4_step_lora(m: G4Model, lora: G4Lora, ids: List[Int], pos: Int, want: Bool) 
   if dispatch_embed(c, m.emb, m.ids_buf, m.x, n, m.emb_scale) < 0 {
     return (-1, 0)
   }
+  m.vis.with(fn(var v) {
+    if v.vis_embs != 0 && v.vis_cursor < v.vis_total && v.k_vis_ops != 0 {
+      let (bp, bs, bc) = vk_vis_ensure_pos_bufs(v.b_vis_pos, v.b_vis_src, v.vis_pos_cap, n)
+      v.b_vis_pos = bp
+      v.b_vis_src = bs
+      v.vis_pos_cap = bc
+      v.vis_cursor = vk_vision_inject_chunk(
+        v.k_vis_ops, v.vis_embs, v.vis_total, v.vis_cursor,
+        ids, m.x, v.b_vis_pos, v.b_vis_src, m.hidden, 1,
+        chat.GEMMA_IMG_TOKEN_ID,
+      )
+    }
+  })
 
   var total_us = 0
   let flush_every = if n > 8 { 4 } else if n > 1 { 8 } else { 48 }

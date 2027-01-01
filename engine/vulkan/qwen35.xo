@@ -10,10 +10,17 @@ const SPV_Q35_GNORM: Bytes = embed("shaders/q35_gnorm.spv")
 const SPV_Q35_GNORM_Q8_1: Bytes = embed("shaders/q35_gnorm_q8_1.spv")
 const SPV_Q35_QKV_PREP: Bytes = embed("shaders/q35_qkv_prep.spv")
 const SPV_Q35_QKV_PREP_F16: Bytes = embed("shaders/q35_qkv_prep_f16.spv")
+const SPV_Q35_QKV_PREP_Q8: Bytes = embed("shaders/q35_qkv_prep_q8.spv")
 const SPV_Q35_AGATE: Bytes = embed("shaders/q35_agate.spv")
 const SPV_Q35_AGATE_Q8_1: Bytes = embed("shaders/q35_agate_q8_1.spv")
+const SPV_Q35_VSNAP_RESTORE: Bytes = embed("shaders/q35_vsnap_restore.spv")
 
-const Q35_CHUNK = 128
+const Q35_CHUNK = 96
+
+struct Q35Checkpoint {
+  states: List[Bytes]
+  csts: List[Bytes]
+}
 
 struct Q35Kernels {
   core: CoreKernels
@@ -24,8 +31,10 @@ struct Q35Kernels {
   gnorm_q8_1: Int
   qkv_prep: Int
   qkv_prep_f16: Int
+  qkv_prep_q8: Int
   agate: Int
   agate_q8_1: Int
+  vsnap_restore: Int
 }
 
 struct Q35Layer {
@@ -44,9 +53,6 @@ struct Q35Layer {
   ssm_out: QWeight
   state: Int
   cst: Int
-  // Checkpoint snapshot of state + cst for fast rewind
-  sstate: Int
-  scst: Int
   // Full GQA attention weights + KV cache (valid when linear == false)
   wq: QWeight
   wk: QWeight
@@ -89,6 +95,10 @@ struct Q35Model {
   layers: List[Q35Layer]
   weight_bytes: Int
   fp16_kv: Bool
+  q8_kv: Bool = false
+  is_mlx: Bool = false
+  backbone_on_host: Bool = false
+  cp: Mutex[Q35Checkpoint]
   // Scratch buffers (sized for Q35_CHUNK tokens)
   ids_buf: Int
   x: Int
@@ -126,19 +136,38 @@ fn load_q35_kernels() -> Q35Kernels ! Str uses ffi {
   let core = load_core_kernels()?
   Ok(Q35Kernels{
     core: core,
-    conv: load_pipe("q35_conv", SPV_Q35_CONV, 4, 2)?,
+    conv: load_pipe("q35_conv", SPV_Q35_CONV, 5, 3)?,
     qk_norm: load_pipe("q35_qk_norm", SPV_Q35_QK_NORM, 3, 5)?,
-    delta: load_pipe("q35_delta", SPV_Q35_DELTA, 9, 7)?,
+    delta: load_pipe("q35_delta", SPV_Q35_DELTA, 10, 9)?,
     gnorm: load_pipe("q35_gnorm", SPV_Q35_GNORM, 4, 4)?,
     gnorm_q8_1: load_pipe_if(core.quant_q8_1 != 0, SPV_Q35_GNORM_Q8_1, 4, 4),
     qkv_prep: load_pipe("q35_qkv_prep", SPV_Q35_QKV_PREP, 9, 8)?,
     qkv_prep_f16: load_pipe_if(core.attention_f16 != 0, SPV_Q35_QKV_PREP_F16, 9, 9),
+    qkv_prep_q8: load_pipe_if(core.attention_q8 != 0 && core.flash_attn_q8 != 0, SPV_Q35_QKV_PREP_Q8, 9, 9),
     agate: load_pipe("q35_agate", SPV_Q35_AGATE, 2, 1)?,
     agate_q8_1: load_pipe_if(core.quant_q8_1 != 0, SPV_Q35_AGATE_Q8_1, 3, 2),
+    vsnap_restore: load_pipe("q35_vsnap_restore", SPV_Q35_VSNAP_RESTORE, 2, 2)?,
   })
 }
 
-fn load_qwen35_gguf(f: GgufFile, max_pos0: Int) -> Q35Model ! Str uses ffi {
+fn q35_want_q8_kv(ks: Q35Kernels, max_pos: Int, n_full: Int, kvw: Int, hd: Int, q8_override: Int) -> Bool uses ffi {
+  let supported = ks.qkv_prep_q8 != 0 && ks.core.attention_q8 != 0 && ks.core.flash_attn_q8 != 0 && (hd % 32) == 0 && hd <= 512
+  if !supported { return false }
+  if q8_override < 0 { return false }
+  if q8_override > 0 { return true }
+  if max_pos >= 24576 { return true }
+  let bud = vk.xv_vram_budget()
+  if bud > 0 {
+    // Estimate FP16 KV + weights already loaded + Q35_CHUNK=96 scratch + MTP/snap=3 headroom (~980 MiB)
+    let f16_kv = n_full * 2 * max_pos * kvw * 2
+    if vk.xv_vram_used() + f16_kv + 980 * 1048576 > bud {
+      return true
+    }
+  }
+  false
+}
+
+fn load_qwen35_gguf(f: GgufFile, max_pos0: Int, q8_override: Int = 0) -> Q35Model ! Str uses ffi {
   let n_layers = gguf_int_or(f, "qwen35.block_count", 32)
   let h = gguf_int_or(f, "qwen35.embedding_length", 4096)
   let inter = gguf_int_or(f, "qwen35.feed_forward_length", 12288)
@@ -178,6 +207,7 @@ fn load_qwen35_gguf(f: GgufFile, max_pos0: Int) -> Q35Model ! Str uses ffi {
   total_bytes += nb_hd
 
   let kvw = kvh * hd
+  let n_full_gguf = n_layers / every
   var layers: List[Q35Layer] = []
   for i in 0..n_layers {
     let p = "blk.${i}."
@@ -216,8 +246,6 @@ fn load_qwen35_gguf(f: GgufFile, max_pos0: Int) -> Q35Model ! Str uses ffi {
         ssm_out: sout,
         state: alloc_f32(hv * dv * dk)?,
         cst: alloc_f32(3 * cdim)?,
-        sstate: alloc_f32(hv * dv * dk)?,
-        scst: alloc_f32(3 * cdim)?,
         wq: empty_qw(),
         wk: empty_qw(),
         wv: empty_qw(),
@@ -254,20 +282,29 @@ fn load_qwen35_gguf(f: GgufFile, max_pos0: Int) -> Q35Model ! Str uses ffi {
         ssm_out: empty_qw(),
         state: 0,
         cst: 0,
-        sstate: 0,
-        scst: 0,
         wq: wq,
         wk: wk,
         wv: wv,
         wo: wo,
         q_norm: qn,
         k_norm: kn,
-        keys: if ks.qkv_prep_f16 != 0 && ks.core.attention_f16 != 0 { alloc_f16(max_pos * kvw)? } else { alloc_f32(max_pos * kvw)? },
-        values: if ks.qkv_prep_f16 != 0 && ks.core.attention_f16 != 0 { alloc_f16(max_pos * kvw)? } else { alloc_f32(max_pos * kvw)? },
+        keys: 0,
+        values: 0,
         ffn_gate: fg,
         ffn_up: fu,
         ffn_down: fd,
       })
+    }
+  }
+
+  let use_q8_kv = q35_want_q8_kv(ks, max_pos, n_full_gguf, kvw, hd, q8_override)
+  let use_f16_kv = !use_q8_kv && ks.qkv_prep_f16 != 0 && ks.core.attention_f16 != 0
+  for i in 0..layers.len() {
+    if !layers[i].linear {
+      var ly = layers[i]
+      ly.keys = if use_q8_kv { alloc_q8_kv(max_pos * kvw)? } else if use_f16_kv { alloc_f16(max_pos * kvw)? } else { alloc_f32(max_pos * kvw)? }
+      ly.values = if use_q8_kv { alloc_q8_kv(max_pos * kvw)? } else if use_f16_kv { alloc_f16(max_pos * kvw)? } else { alloc_f32(max_pos * kvw)? }
+      layers[i] = ly
     }
   }
 
@@ -296,7 +333,11 @@ fn load_qwen35_gguf(f: GgufFile, max_pos0: Int) -> Q35Model ! Str uses ffi {
     head: head,
     layers: layers,
     weight_bytes: total_bytes,
-    fp16_kv: ks.qkv_prep_f16 != 0 && ks.core.attention_f16 != 0,
+    fp16_kv: use_f16_kv,
+    q8_kv: use_q8_kv,
+    is_mlx: false,
+    backbone_on_host: vk.xv_host_used() > 0,
+    cp: Mutex.new(Q35Checkpoint{states: [], csts: []}),
     ids_buf: alloc_f32(Q35_CHUNK)?,
     x: alloc_f32(Q35_CHUNK * h)?,
     h: alloc_f32(Q35_CHUNK * h)?,
@@ -326,7 +367,7 @@ fn load_qwen35_gguf(f: GgufFile, max_pos0: Int) -> Q35Model ! Str uses ffi {
   })
 }
 
-fn load_qwen35_mlx(fs: Fs, dir: Str, max_pos0: Int) -> Q35Model ! Str uses (fs.read, ffi) {
+fn load_qwen35_mlx(fs: Fs, dir: Str, max_pos0: Int, q8_override: Int = 0) -> Q35Model ! Str uses (fs.read, ffi) {
   let raw_cfg = fs.read_text("${dir}/config.json") ?? e => return Err("config.json: ${e}")
   let root = json.parse_value(raw_cfg) ?? e => return Err("config.json: ${e}")
   let tc = match root.get("text_config") {
@@ -375,6 +416,7 @@ fn load_qwen35_mlx(fs: Fs, dir: Str, max_pos0: Int) -> Q35Model ! Str uses (fs.r
   total_bytes += b_hd
 
   let kvw = kvh * hd
+  let n_full_mlx = n_layers / every
   var layers: List[Q35Layer] = []
   for i in 0..n_layers {
     let p = "${pfx}model.layers.${i}."
@@ -404,7 +446,6 @@ fn load_qwen35_mlx(fs: Fs, dir: Str, max_pos0: Int) -> Q35Model ! Str uses (fs.r
         qkv: qkv, gate: gate, alpha: alpha, beta: beta,
         conv_w: cw, ssm_a: sa, dt_bias: dtb, ssm_norm: sn, ssm_out: sout,
         state: alloc_f32(hv * dv * dk)?, cst: alloc_f32(3 * cdim)?,
-        sstate: alloc_f32(hv * dv * dk)?, scst: alloc_f32(3 * cdim)?,
         wq: empty_qw(), wk: empty_qw(), wv: empty_qw(), wo: empty_qw(),
         q_norm: 0, k_norm: 0, keys: 0, values: 0,
         ffn_gate: fg, ffn_up: fu, ffn_down: fd,
@@ -423,23 +464,38 @@ fn load_qwen35_mlx(fs: Fs, dir: Str, max_pos0: Int) -> Q35Model ! Str uses (fs.r
         linear: false, attn_norm: an, post_norm: pn,
         qkv: empty_qw(), gate: empty_qw(), alpha: empty_qw(), beta: empty_qw(),
         conv_w: 0, ssm_a: 0, dt_bias: 0, ssm_norm: 0, ssm_out: empty_qw(),
-        state: 0, cst: 0, sstate: 0, scst: 0,
+        state: 0, cst: 0,
         wq: wq, wk: wk, wv: wv, wo: wo, q_norm: qn, k_norm: kn,
-        keys: if ks.qkv_prep_f16 != 0 && ks.core.attention_f16 != 0 { alloc_f16(max_pos * kvw)? } else { alloc_f32(max_pos * kvw)? },
-        values: if ks.qkv_prep_f16 != 0 && ks.core.attention_f16 != 0 { alloc_f16(max_pos * kvw)? } else { alloc_f32(max_pos * kvw)? },
+        keys: 0,
+        values: 0,
         ffn_gate: fg, ffn_up: fu, ffn_down: fd,
       })
     }
   }
 
-  let amax_groups = div_ceil(vocab, 256)
+  let use_q8_kv = q35_want_q8_kv(ks, max_pos, n_full_mlx, kvw, hd, q8_override)
+  let use_f16_kv = !use_q8_kv && ks.qkv_prep_f16 != 0 && ks.core.attention_f16 != 0
+  for i in 0..layers.len() {
+    if !layers[i].linear {
+      var ly = layers[i]
+      ly.keys = if use_q8_kv { alloc_q8_kv(max_pos * kvw)? } else if use_f16_kv { alloc_f16(max_pos * kvw)? } else { alloc_f32(max_pos * kvw)? }
+      ly.values = if use_q8_kv { alloc_q8_kv(max_pos * kvw)? } else if use_f16_kv { alloc_f16(max_pos * kvw)? } else { alloc_f32(max_pos * kvw)? }
+      layers[i] = ly
+    }
+  }
+
+  let amax_groups = div_ceil(vocab, 64)
   Ok(Q35Model{
     hidden: h, layers_n: n_layers, heads: heads, kvh: kvh, hd: hd, inter: inter, vocab: vocab,
     eps: eps, theta: theta, rot: rot, hk: hk, hv: hv, dk: dk, dv: dv,
     cdim: cdim, max_pos: max_pos, eos_ids: eos_ids, ks: ks,
     emb: emb, out_norm: out_norm, head: head, layers: layers,
     weight_bytes: total_bytes,
-    fp16_kv: ks.qkv_prep_f16 != 0 && ks.core.attention_f16 != 0,
+    fp16_kv: use_f16_kv,
+    q8_kv: use_q8_kv,
+    is_mlx: true,
+    backbone_on_host: vk.xv_host_used() > 0,
+    cp: Mutex.new(Q35Checkpoint{states: [], csts: []}),
     ids_buf: alloc_f32(Q35_CHUNK)?,
     x: alloc_f32(Q35_CHUNK * h)?,
     h: alloc_f32(Q35_CHUNK * h)?,
@@ -485,36 +541,43 @@ fn q35_reset_state(m: Q35Model) uses ffi {
 fn q35_save_checkpoint(m: Q35Model) uses ffi {
   let s_bytes = m.hv * m.dv * m.dk * 4
   let c_bytes = 3 * m.cdim * 4
-  let batched = vk.xv_begin() >= 0
+  var states: List[Bytes] = []
+  var csts: List[Bytes] = []
   for ly in m.layers {
     if ly.linear {
-      vk.xv_copy(ly.sstate, ly.state, s_bytes)
-      vk.xv_copy(ly.scst, ly.cst, c_bytes)
+      states.push(vk.xv_read_at(ly.state, 0, s_bytes))
+      csts.push(vk.xv_read_at(ly.cst, 0, c_bytes))
     }
   }
-  if batched {
-    let _ = vk.xv_commit()
-  }
+  m.cp.with(fn(var cp) {
+    cp.states = states
+    cp.csts = csts
+  })
 }
 
 fn q35_restore_checkpoint(m: Q35Model) uses ffi {
-  let s_bytes = m.hv * m.dv * m.dk * 4
-  let c_bytes = 3 * m.cdim * 4
-  let batched = vk.xv_begin() >= 0
+  let (states, csts) = m.cp.with(fn(cp) { (cp.states, cp.csts) })
+  if states.is_empty() {
+    return
+  }
+  var idx = 0
   for ly in m.layers {
     if ly.linear {
-      vk.xv_copy(ly.state, ly.sstate, s_bytes)
-      vk.xv_copy(ly.cst, ly.scst, c_bytes)
+      if idx < states.len() && !states[idx].is_empty() {
+        vk.xv_write_at(ly.state, 0, states[idx])
+      }
+      if idx < csts.len() && !csts[idx].is_empty() {
+        vk.xv_write_at(ly.cst, 0, csts[idx])
+      }
+      idx += 1
     }
-  }
-  if batched {
-    let _ = vk.xv_commit()
   }
 }
 
 // Runs ids (at most Q35_CHUNK) at positions pos..pos+n-1 in one Vulkan command batch,
-// optionally applying a hot-loaded dynamic LoRA adapter (no-op when lora.rank == 0).
-fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses ffi {
+// optionally applying a hot-loaded dynamic LoRA adapter (no-op when lora.rank == 0)
+// and optionally saving per-step DeltaNet/conv snapshots into vsnap_s/vsnap_c for zero-recompute MTP rollback.
+fn q35_step_lora_snap(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Bool, snap_mode: Int, vsnap_s: List[Int], vsnap_c: List[Int], vis_cell: List[Mutex[VkVisState]] = []) -> (Int, Int) uses ffi {
   let n = ids.len()
   if n == 0 || n > Q35_CHUNK || pos + n > m.max_pos {
     return (-1, 0)
@@ -548,6 +611,21 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
   if dispatch_embed(c, m.emb, m.ids_buf, m.x, n, 1.0) < 0 {
     return (-1, 0)
   }
+  if !vis_cell.is_empty() {
+    vis_cell[0].with(fn(var v) {
+      if v.vis_embs != 0 && v.vis_cursor < v.vis_total && v.k_vis_ops != 0 {
+        let (bp, bs, bc) = vk_vis_ensure_pos_bufs(v.b_vis_pos, v.b_vis_src, v.vis_pos_cap, n)
+        v.b_vis_pos = bp
+        v.b_vis_src = bs
+        v.vis_pos_cap = bc
+        v.vis_cursor = vk_vision_inject_chunk(
+          v.k_vis_ops, v.vis_embs, v.vis_total, v.vis_cursor,
+          ids, m.x, v.b_vis_pos, v.b_vis_src, m.hidden, 1,
+          151655, 151656, 248056, 248057,
+        )
+      }
+    })
+  }
 
   var total_us = 0
   for (li, ly) in m.layers.indexed() {
@@ -566,12 +644,16 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
         let _la3 = dispatch_lora(c, m.h, 0, m.hidden, ll.a.a, ll.a.b, lora.tmp, m.a_buf, 0, ly.alpha.rows, n, lora.rank, lora.scale)
         let _la4 = dispatch_lora(c, m.h, 0, m.hidden, ll.b.a, ll.b.b, lora.tmp, m.b_buf, 0, ly.beta.rows, n, lora.rank, lora.scale)
       }
-      // Causal depthwise conv1d + SiLU (updates ly.cst in-place)
-      let _r5 = dispatch(ks.conv, [m.qkv_buf, ly.cst, ly.conv_w, m.cb_buf], div_ceil(m.cdim, 64), 1, 1, [u32(m.cdim), u32(n)])
+      // Causal depthwise conv1d + SiLU (updates ly.cst in-place; optionally snapshots t=0,1 into vsnap_c)
+      let csnap_buf = if snap_mode != 0 && li < vsnap_c.len() && vsnap_c[li] != 0 { vsnap_c[li] } else { ly.cst }
+      let save_c = if snap_mode != 0 && li < vsnap_c.len() && vsnap_c[li] != 0 { 1 } else { 0 }
+      let _r5 = dispatch(ks.conv, [m.qkv_buf, ly.cst, ly.conv_w, m.cb_buf, csnap_buf], div_ceil(m.cdim, 64), 1, 1, [u32(m.cdim), u32(n), u32(save_c)])
       // Q/K L2 normalization (Q scaled by 1/sqrt(Dk))
       let _r6 = dispatch(ks.qk_norm, [m.cb_buf, m.qn_buf, m.kn_buf], 2 * m.hk, n, 1, [u32(m.dk), u32(m.hk), u32(m.cdim), eps, u32(n)])
-      // Gated DeltaNet state recurrence (8 dv rows per WG)
-      let _r7 = dispatch(ks.delta, [m.qn_buf, m.kn_buf, m.cb_buf, m.a_buf, m.b_buf, ly.ssm_a, ly.dt_bias, ly.state, m.y_buf], m.hv * div_ceil(m.dv, 8), 1, 1, [u32(m.dk), u32(m.hk), u32(m.hv), u32(m.dv), u32(v_off), u32(m.cdim), u32(n)])
+      // Gated DeltaNet state recurrence (8 dv rows per WG; optionally snapshots t=0,1 into vsnap_s)
+      let ssnap_buf = if snap_mode != 0 && li < vsnap_s.len() && vsnap_s[li] != 0 { vsnap_s[li] } else { ly.state }
+      let eff_sm = if snap_mode != 0 && li < vsnap_s.len() && vsnap_s[li] != 0 { snap_mode } else { 0 }
+      let _r7 = dispatch(ks.delta, [m.qn_buf, m.kn_buf, m.cb_buf, m.a_buf, m.b_buf, ly.ssm_a, ly.dt_bias, ly.state, m.y_buf, ssnap_buf], m.hv * div_ceil(m.dv, 8), 1, 1, [u32(m.dk), u32(m.hk), u32(m.hv), u32(m.dv), u32(v_off), u32(m.cdim), u32(n), u32(if m.is_mlx { 1 } else { 0 }), u32(eff_sm)])
       // Per-head gated RMSNorm + fused Q8_1 quant when ssm_out uses DP4A
       let can_fuse_o = !has_lora && ks.gnorm_q8_1 != 0 && (m.dv % 32) == 0 && has_dp4a_weight(c, ly.ssm_out, n)
       if can_fuse_o {
@@ -598,12 +680,15 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
         let _la2 = dispatch_lora(c, m.h, 0, m.hidden, ll.k.a, ll.k.b, lora.tmp, m.kraw, 0, ly.wk.rows, n, lora.rank, lora.scale)
         let _la3 = dispatch_lora(c, m.h, 0, m.hidden, ll.v.a, ll.v.b, lora.tmp, m.vraw, 0, ly.wv.rows, n, lora.rank, lora.scale)
       }
-      if m.fp16_kv {
+      if m.q8_kv {
+        let _r4 = dispatch(ks.qkv_prep_q8, [m.qraw, m.kraw, m.vraw, ly.q_norm, ly.k_norm, m.q_buf, m.agate_buf, ly.keys, ly.values], m.heads + 2 * m.kvh, n, 1, [u32(m.hd), u32(m.heads), u32(m.kvh), eps, u32(pos), theta, u32(m.rot), u32(n), u32(0)])
+      } else if m.fp16_kv {
         let _r4 = dispatch(ks.qkv_prep_f16, [m.qraw, m.kraw, m.vraw, ly.q_norm, ly.k_norm, m.q_buf, m.agate_buf, ly.keys, ly.values], m.heads + 2 * m.kvh, n, 1, [u32(m.hd), u32(m.heads), u32(m.kvh), eps, u32(pos), theta, u32(m.rot), u32(n), u32(0)])
       } else {
         let _r4 = dispatch(ks.qkv_prep, [m.qraw, m.kraw, m.vraw, ly.q_norm, ly.k_norm, m.q_buf, m.agate_buf, ly.keys, ly.values], m.heads + 2 * m.kvh, n, 1, [u32(m.hd), u32(m.heads), u32(m.kvh), eps, u32(pos), theta, u32(m.rot), u32(n)])
       }
-      let _r5 = dispatch_attention_kv(c, m.q_buf, ly.keys, ly.values, m.att_buf, m.heads, m.kvh, m.hd, pos, scale, n, 0, 0, m.fp16_kv)
+      let kv_mode = if m.q8_kv { 2 } else if m.fp16_kv { 1 } else { 0 }
+      let _r5 = dispatch_attention_kv_mode(c, m.q_buf, ly.keys, ly.values, m.att_buf, m.heads, m.kvh, m.hd, pos, scale, n, 0, 0, kv_mode)
       let att_dim = m.heads * m.hd
       let can_fuse_ag = !has_lora && ks.agate_q8_1 != 0 && (att_dim % 32) == 0 && has_dp4a_weight(c, ly.wo, n)
       if can_fuse_ag {
@@ -647,8 +732,15 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
       let _lf3 = dispatch_lora(c, m.ff, 0, m.inter, ll.down.a, ll.down.b, lora.tmp, m.x, 0, m.hidden, n, lora.rank, lora.scale)
     }
 
-    // Flush periodically to stay well below Windows' 2s WDDM GPU TDR timeout on low-CU iGPUs.
-    let flush_every = if n > 8 { 1 } else if n > 1 { 4 } else { 8 }
+    // Flush periodically to stay well below Windows' 2s WDDM GPU TDR timeout.
+    // On 100% VRAM-resident discrete GPUs (`host_used == 0`), submit all layers in 1 command buffer
+    // for decode/verify (`n <= 4`), avoiding 7-15 synchronous WDDM vkQueueSubmit + fence round-trips!
+    let vram_resident = !m.backbone_on_host && vk.xv_host_used() == 0
+    let flush_every = if vram_resident {
+      if n > 32 { 8 } else if n > 8 { 16 } else { 64 }
+    } else {
+      if n > 8 { 1 } else if n > 1 { 4 } else { 8 }
+    }
     if (li + 1) % flush_every == 0 && (li + 1) < m.layers.len() {
       batch_open = false
       let chunk_us = vk.xv_commit()
@@ -721,17 +813,21 @@ fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Boo
   (tok, total_us)
 }
 
+fn q35_step_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Bool, vis_cell: List[Mutex[VkVisState]] = []) -> (Int, Int) uses ffi {
+  q35_step_lora_snap(m, lora, ids, pos, want, 0, [], [], vis_cell)
+}
+
 fn q35_step(m: Q35Model, ids: List[Int], pos: Int, want: Bool) -> (Int, Int) uses ffi {
   q35_step_lora(m, empty_q35_lora(), ids, pos, want)
 }
 
-fn q35_read_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Bool) -> Int uses ffi {
+fn q35_read_lora(m: Q35Model, lora: Q35Lora, ids: List[Int], pos: Int, want: Bool, vis_cell: List[Mutex[VkVisState]] = []) -> Int uses ffi {
   let chunk = Q35_CHUNK
   var at = 0
   var tok = -1
   while at < ids.len() {
     let end = if at + chunk < ids.len() { at + chunk } else { ids.len() }
-    let (next, _) = q35_step_lora(m, lora, ids[at..end], pos + at, want && end == ids.len())
+    let (next, _) = q35_step_lora(m, lora, ids[at..end], pos + at, want && end == ids.len(), vis_cell)
     if next < 0 {
       return -1
     }

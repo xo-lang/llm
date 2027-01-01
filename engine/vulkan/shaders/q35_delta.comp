@@ -17,6 +17,7 @@ layout(set = 0, binding = 5) readonly buffer BufSsmA { float ssm_a[]; };
 layout(set = 0, binding = 6) readonly buffer BufDtB { float dt_bias[]; };
 layout(set = 0, binding = 7) buffer BufState { float state[]; };
 layout(set = 0, binding = 8) writeonly buffer BufY { float y[]; };
+layout(set = 0, binding = 9) writeonly buffer BufVSnap { uint vsnap[]; };
 
 layout(push_constant) uniform Params {
   uint Dk;
@@ -26,6 +27,8 @@ layout(push_constant) uniform Params {
   uint v_off; // 2 * Hk * Dk
   uint C;     // 2 * Hk * Dk + Hv * Dv
   uint n_toks;
+  uint is_mlx;    // 1 = MLX/HF repeat_interleave (hv / (Hv / Hk)), 0 = GGUF (hv % Hk)
+  uint snap_mode; // 0 = off, 1 = save t=0,1 FP32, 2 = save t=0,1 FP16, 3 = save t=0 FP16
 } p;
 
 shared float s_red[8];
@@ -41,7 +44,9 @@ float wg_sum(float v) {
     if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
   }
   barrier();
-  return s_red[0];
+  float res = s_red[0];
+  barrier();
+  return res;
 }
 
 void main() {
@@ -52,7 +57,7 @@ void main() {
   if (hv >= p.Hv || dv0 >= p.Dv) return;
 
   uint tid = gl_LocalInvocationID.x;
-  uint hk = hv % p.Hk;
+  uint hk = (p.is_mlx != 0u) ? (hv / (p.Hv / p.Hk)) : (hv % p.Hk);
   uint total_rows = p.Hv * p.Dv;
   uint row0 = hv * p.Dv + dv0;
   float sa = ssm_a[hv];
@@ -104,6 +109,31 @@ void main() {
       if (tid == 0u) {
         y[y_idx]      = o0; y[y_idx + 1u] = o1; y[y_idx + 2u] = o2; y[y_idx + 3u] = o3;
         y[y_idx + 4u] = o4; y[y_idx + 5u] = o5; y[y_idx + 6u] = o6; y[y_idx + 7u] = o7;
+      }
+
+      if (p.snap_mode != 0u && ((p.snap_mode == 3u && t == 0u) || (p.snap_mode != 3u && t < 2u))) {
+        if (p.snap_mode == 1u) {
+          uint slot_f = t * total_rows * 128u + sb0;
+          vsnap[slot_f]        = floatBitsToUint(s00); vsnap[slot_f + 64u]  = floatBitsToUint(s01);
+          vsnap[slot_f + 128u] = floatBitsToUint(s10); vsnap[slot_f + 192u] = floatBitsToUint(s11);
+          vsnap[slot_f + 256u] = floatBitsToUint(s20); vsnap[slot_f + 320u] = floatBitsToUint(s21);
+          vsnap[slot_f + 384u] = floatBitsToUint(s30); vsnap[slot_f + 448u] = floatBitsToUint(s31);
+          vsnap[slot_f + 512u] = floatBitsToUint(s40); vsnap[slot_f + 576u] = floatBitsToUint(s41);
+          vsnap[slot_f + 640u] = floatBitsToUint(s50); vsnap[slot_f + 704u] = floatBitsToUint(s51);
+          vsnap[slot_f + 768u] = floatBitsToUint(s60); vsnap[slot_f + 832u] = floatBitsToUint(s61);
+          vsnap[slot_f + 896u] = floatBitsToUint(s70); vsnap[slot_f + 960u] = floatBitsToUint(s71);
+        } else {
+          // Pack (s_r0, s_r1) as FP16x2 into 1 uint: thread tid writes row*64 + tid
+          uint slot_u = t * total_rows * 64u + row0 * 64u + tid;
+          vsnap[slot_u]        = packHalf2x16(clamp(vec2(s00, s01), vec2(-65504.0), vec2(65504.0)));
+          vsnap[slot_u + 64u]  = packHalf2x16(clamp(vec2(s10, s11), vec2(-65504.0), vec2(65504.0)));
+          vsnap[slot_u + 128u] = packHalf2x16(clamp(vec2(s20, s21), vec2(-65504.0), vec2(65504.0)));
+          vsnap[slot_u + 192u] = packHalf2x16(clamp(vec2(s30, s31), vec2(-65504.0), vec2(65504.0)));
+          vsnap[slot_u + 256u] = packHalf2x16(clamp(vec2(s40, s41), vec2(-65504.0), vec2(65504.0)));
+          vsnap[slot_u + 320u] = packHalf2x16(clamp(vec2(s50, s51), vec2(-65504.0), vec2(65504.0)));
+          vsnap[slot_u + 384u] = packHalf2x16(clamp(vec2(s60, s61), vec2(-65504.0), vec2(65504.0)));
+          vsnap[slot_u + 448u] = packHalf2x16(clamp(vec2(s70, s71), vec2(-65504.0), vec2(65504.0)));
+        }
       }
 
       qk_base += qk_step;

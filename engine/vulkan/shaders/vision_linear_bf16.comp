@@ -1,0 +1,89 @@
+#version 450
+// Vulkan 1.2 Coalesced 4-Row Tiled BF16 Linear + optional BF16 bias for M5/Q35/Gemma4 Vision Towers:
+//   y[n, m] = sum_k x[n, k] * bf16(w[m, k]) + (has_bias != 0 ? bf16(b[m]) : 0)
+// Dispatch: gx = M, gy = (N + 3) / 4, gz = 1.
+// 100% coalesced along K across local_size_x = 64, 4x BF16 weight reuse per workgroup,
+// pure shared-memory tree reduction (100% subgroup-size independent: NVIDIA 32 / AMD 64 / Intel 16 / Lavapipe).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 1) readonly buffer BufW { uint w_u32[]; };
+layout(set = 0, binding = 2) readonly buffer BufB { uint b_u32[]; };
+layout(set = 0, binding = 3) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+  uint N;
+  uint M;
+  uint K;
+  uint has_bias;
+} p;
+
+shared float sh0[64];
+shared float sh1[64];
+shared float sh2[64];
+shared float sh3[64];
+
+float load_bf16_w(uint idx) {
+  uint word = w_u32[idx >> 1];
+  uint u16 = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16);
+  return uintBitsToFloat(u16 << 16);
+}
+
+float load_bf16_b(uint idx) {
+  uint word = b_u32[idx >> 1];
+  uint u16 = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16);
+  return uintBitsToFloat(u16 << 16);
+}
+
+void main() {
+  uint m = gl_WorkGroupID.x;
+  uint n0 = gl_WorkGroupID.y * 4u;
+  uint lid = gl_LocalInvocationID.x;
+  if (m >= p.M || n0 >= p.N) return;
+
+  bool v1 = (n0 + 1u) < p.N;
+  bool v2 = (n0 + 2u) < p.N;
+  bool v3 = (n0 + 3u) < p.N;
+
+  uint w_base = m * p.K;
+  uint x0_base = n0 * p.K;
+  uint x1_base = (n0 + 1u) * p.K;
+  uint x2_base = (n0 + 2u) * p.K;
+  uint x3_base = (n0 + 3u) * p.K;
+
+  float a0 = 0.0;
+  float a1 = 0.0;
+  float a2 = 0.0;
+  float a3 = 0.0;
+  for (uint k = lid; k < p.K; k += 64u) {
+    float wv = load_bf16_w(w_base + k);
+    a0 += x[x0_base + k] * wv;
+    if (v1) a1 += x[x1_base + k] * wv;
+    if (v2) a2 += x[x2_base + k] * wv;
+    if (v3) a3 += x[x3_base + k] * wv;
+  }
+
+  sh0[lid] = a0;
+  sh1[lid] = a1;
+  sh2[lid] = a2;
+  sh3[lid] = a3;
+  barrier();
+
+  for (uint s = 32u; s > 0u; s >>= 1u) {
+    if (lid < s) {
+      sh0[lid] += sh0[lid + s];
+      sh1[lid] += sh1[lid + s];
+      sh2[lid] += sh2[lid + s];
+      sh3[lid] += sh3[lid + s];
+    }
+    barrier();
+  }
+
+  if (lid == 0u) {
+    float bias = (p.has_bias != 0u) ? load_bf16_b(m) : 0.0;
+    y[n0 * p.M + m] = sh0[0] + bias;
+    if (v1) y[(n0 + 1u) * p.M + m] = sh1[0] + bias;
+    if (v2) y[(n0 + 2u) * p.M + m] = sh2[0] + bias;
+    if (v3) y[(n0 + 3u) * p.M + m] = sh3[0] + bias;
+  }
+}

@@ -1,0 +1,428 @@
+// Native Pixtral / Mistral 5 Vision Encoder (`M5Vision`) on Metal:
+//   RGB [H, W, 3] (H, W multiples of 28, <= 1540)
+//   -> patch_conv (BF16 [D, 3, 14, 14], CLIP norm) -> [N, D]
+//   -> ln_pre (RMSNorm, BF16 [D])
+//   -> L x [ attn_norm -> wq/wk/wv -> Pixtral 2D RoPE -> bidirectional full attention -> wo + res
+//            -> ffn_norm -> SwiGLU(w1, w3) -> w2 + res ]
+//   -> pre_mm_projector_norm (RMSNorm, BF16 [D])
+//   -> 2x2 spatial patch merger ([ph, pw, D] -> [mh*mw, 4*D] -> merging_layer [D, 4*D])
+//   -> vision_language_adapter (w_in [text_D, D] -> gelu_tanh -> w_out [text_D, text_D])
+//   -> soft embeddings FP32 [mh * mw, text_D] injected into M5 multi-stream `b_streams`.
+//
+// Lazy-loaded inside `M5Lm` ONLY when a request actually contains images (0 MiB overhead for text-only).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+use github.com/xo-lang/x/safetensors
+use github.com/xo-lang/llm/engine/chat
+
+const K_M5VISION: Str = embed("kernels/m5_vision.metal")
+
+pub struct M5VisKernels {
+  patch_embed: Int
+  rms_norm: Int
+  linear_bf16: Int
+  rope_2d: Int
+  bidir_attn: Int
+  add_res: Int
+  swiglu: Int
+  patch_merge: Int
+  gelu_tanh: Int
+  inject_streams: Int
+}
+
+pub struct M5VisLayer {
+  attn_norm: Int
+  wq: Int
+  wk: Int
+  wv: Int
+  wo: Int
+  ffn_norm: Int
+  w1: Int
+  w3: Int
+  w2: Int
+}
+
+pub struct M5Vision {
+  ks: M5VisKernels
+  hidden: Int
+  inter: Int
+  n_heads: Int
+  head_dim: Int
+  patch_size: Int
+  merge_size: Int
+  text_hidden: Int
+  max_image_size: Int
+  rope_theta: Float
+  eps: Float
+  patch_conv: Int
+  ln_pre: Int
+  layers: List[M5VisLayer]
+  pre_mm_norm: Int
+  merge_w: Int
+  adapt_in: Int
+  adapt_out: Int
+  all_bufs: List[Int]
+}
+
+pub fn m5v_compile_kernels() -> M5VisKernels ! Str uses ffi {
+  let src = K_M5VISION
+  Ok(M5VisKernels{
+    patch_embed: mk_kernel(src, "m5v_patch_embed")?,
+    rms_norm: mk_kernel(src, "m5v_rms_norm")?,
+    linear_bf16: mk_kernel(src, "m5v_linear_bf16")?,
+    rope_2d: mk_kernel(src, "m5v_rope_2d")?,
+    bidir_attn: mk_kernel(src, "m5v_bidir_attn")?,
+    add_res: mk_kernel(src, "m5v_add_res")?,
+    swiglu: mk_kernel(src, "m5v_swiglu")?,
+    patch_merge: mk_kernel(src, "m5v_patch_merge")?,
+    gelu_tanh: mk_kernel(src, "m5v_gelu_tanh")?,
+    inject_streams: mk_kernel(src, "m5v_inject_streams")?,
+  })
+}
+
+fn m5v_jint(v: json.Value, key: Str, def: Int) -> Int {
+  match v.get(key) {
+    Some(json.Value.Int(n)) => n
+    Some(json.Value.Num(f)) => Int(f)
+    _ => def
+  }
+}
+
+fn m5v_jfloat(v: json.Value, key: Str, def: Float) -> Float {
+  match v.get(key) {
+    Some(json.Value.Num(f)) => f
+    Some(json.Value.Int(n)) => Float(n)
+    _ => def
+  }
+}
+
+fn m5v_load_bf16_buf(
+  fs: Fs,
+  dir: Str,
+  wm: Map[Str, Str],
+  shards: Map[Str, (safetensors.File, Int)],
+  name: Str,
+  var all_bufs: List[Int],
+) -> Int ! Str uses (fs.read, ffi) {
+  let sh = wm.get(name) ?? return Err("m5_vision: missing weight ${name} in model.safetensors.index.json")
+  let (sf, dstart) = shards.get(sh) ?? return Err("m5_vision: shard ${sh} not loaded")
+  let t = sf.get(name) ?? return Err("m5_vision: tensor ${name} missing from ${sh}")
+  if t.dtype != "BF16" {
+    return Err("m5_vision: ${name} has dtype ${t.dtype}, expected BF16")
+  }
+  let buf = mg.xg_alloc(t.size)
+  if buf == 0 {
+    return Err("m5_vision: xg_alloc(${t.size}) failed for ${name}")
+  }
+  let sp = "${dir}/${sh}"
+  mg.xg_fread_add(buf, 0, sp, dstart + t.offset, t.size)
+  all_bufs.push(buf)
+  Ok(buf)
+}
+
+/// Lazy-load the 276 BF16 Pixtral / Mistral 5 Vision weights from `dir`.
+pub fn load_m5_vision(fs: Fs, dir: Str) -> M5Vision ! Str uses (fs.read, ffi) {
+  let cfg_raw = fs.read_text("${dir}/config.json") ?? e => return Err("m5_vision: read config.json: ${e}")
+  let cfg = json.parse_value(cfg_raw) ?? e => return Err("m5_vision: parse config.json: ${e}")
+  let vc = cfg.get("vision_config") ?? return Err("m5_vision: config.json missing vision_config")
+
+  let hidden = m5v_jint(vc, "hidden_size", 2048)
+  let inter = m5v_jint(vc, "intermediate_size", 6144)
+  let n_layers = m5v_jint(vc, "num_hidden_layers", 30)
+  let n_heads = m5v_jint(vc, "num_attention_heads", 16)
+  let head_dim = hidden / n_heads
+  let patch_size = m5v_jint(vc, "patch_size", 14)
+  let merge_size = m5v_jint(vc, "spatial_merge_size", 2)
+  let max_img = m5v_jint(vc, "max_image_size", 1540)
+  let rope_theta = m5v_jfloat(vc, "rope_theta", 10000.0)
+
+  var text_hidden = 3072
+  match cfg.get("text_config") {
+    Some(tc) => text_hidden = m5v_jint(tc, "hidden_size", 3072)
+    None => text_hidden = m5v_jint(cfg, "hidden_size", 3072)
+  }
+
+  let idx_raw = fs.read_text("${dir}/model.safetensors.index.json") ?? e => return Err("m5_vision: read index.json: ${e}")
+  let idx_j = json.parse_value(idx_raw) ?? e => return Err("m5_vision: parse index.json: ${e}")
+  let wm_obj = idx_j.get("weight_map") ?? return Err("m5_vision: index.json missing weight_map")
+
+  var wm: Map[Str, Str] = {}
+  var vis_shards: Set[Str] = #{}
+  match wm_obj {
+    json.Value.Object(pairs) => {
+      for (k, v) in pairs {
+        if !k.starts_with("language_model.") {
+          match v {
+            json.Value.Str(sh) => {
+              wm.put(k, sh)
+              vis_shards.add(sh)
+            }
+            _ => {}
+          }
+        }
+      }
+    }
+    _ => return Err("m5_vision: weight_map not object")
+  }
+  if wm.is_empty() {
+    return Err("m5_vision: checkpoint ${dir} has no vision weights (run `xollm m5-append-vision` to add them)")
+  }
+
+  var shards: Map[Str, (safetensors.File, Int)] = {}
+  for sh in vis_shards {
+    let sp = "${dir}/${sh}"
+    let sf = safetensors.load(fs, sp) ?? e => return Err("m5_vision: load ${sp}: ${e}")
+    let fh = fs.open(sp) ?? e => return Err("m5_vision: open ${sp}: ${e}")
+    let h8 = (fh.read_at(0, 8) ?? e => return Err("m5_vision: hdr ${sp}: ${e}")) ?? return Err("m5_vision: short hdr ${sp}")
+    fh.close().ignore_err("close ${sp}")
+    shards.put(sh, (sf, 8 + le64(h8, 0)))
+  }
+
+  let ks = m5v_compile_kernels()?
+  var all_bufs: List[Int] = []
+  var loaded_ok = false
+  defer {
+    if !loaded_ok {
+      mg.xg_fread_close_all()
+      for b in all_bufs { if b != 0 { mg.xg_free(b) } }
+    }
+  }
+
+  let patch_conv = m5v_load_bf16_buf(fs, dir, wm, shards, "vision_encoder.patch_conv.weight", all_bufs)?
+  let ln_pre = m5v_load_bf16_buf(fs, dir, wm, shards, "vision_encoder.ln_pre.weight", all_bufs)?
+
+  var layers: List[M5VisLayer] = []
+  for li in 0..n_layers {
+    let p = "vision_encoder.transformer.layers.${li}"
+    layers.push(M5VisLayer{
+      attn_norm: m5v_load_bf16_buf(fs, dir, wm, shards, "${p}.attention_norm.weight", all_bufs)?,
+      wq: m5v_load_bf16_buf(fs, dir, wm, shards, "${p}.attention.wq.weight", all_bufs)?,
+      wk: m5v_load_bf16_buf(fs, dir, wm, shards, "${p}.attention.wk.weight", all_bufs)?,
+      wv: m5v_load_bf16_buf(fs, dir, wm, shards, "${p}.attention.wv.weight", all_bufs)?,
+      wo: m5v_load_bf16_buf(fs, dir, wm, shards, "${p}.attention.wo.weight", all_bufs)?,
+      ffn_norm: m5v_load_bf16_buf(fs, dir, wm, shards, "${p}.ffn_norm.weight", all_bufs)?,
+      w1: m5v_load_bf16_buf(fs, dir, wm, shards, "${p}.feed_forward.w1.weight", all_bufs)?,
+      w3: m5v_load_bf16_buf(fs, dir, wm, shards, "${p}.feed_forward.w3.weight", all_bufs)?,
+      w2: m5v_load_bf16_buf(fs, dir, wm, shards, "${p}.feed_forward.w2.weight", all_bufs)?,
+    })
+  }
+  let pre_mm_norm = m5v_load_bf16_buf(fs, dir, wm, shards, "pre_mm_projector_norm.weight", all_bufs)?
+  let merge_w = m5v_load_bf16_buf(fs, dir, wm, shards, "patch_merger.merging_layer.weight", all_bufs)?
+  let adapt_in = m5v_load_bf16_buf(fs, dir, wm, shards, "vision_language_adapter.w_in.weight", all_bufs)?
+  let adapt_out = m5v_load_bf16_buf(fs, dir, wm, shards, "vision_language_adapter.w_out.weight", all_bufs)?
+
+  let rc = mg.xg_fread_run()
+  mg.xg_fread_close_all()
+  if rc < 0 {
+    return Err("m5_vision: GPU weight read failed (rc=${rc})")
+  }
+  loaded_ok = true
+
+  Ok(M5Vision{
+    ks: ks,
+    hidden: hidden,
+    inter: inter,
+    n_heads: n_heads,
+    head_dim: head_dim,
+    patch_size: patch_size,
+    merge_size: merge_size,
+    text_hidden: text_hidden,
+    max_image_size: max_img,
+    rope_theta: rope_theta,
+    eps: 1e-5,
+    patch_conv: patch_conv,
+    ln_pre: ln_pre,
+    layers: layers,
+    pre_mm_norm: pre_mm_norm,
+    merge_w: merge_w,
+    adapt_in: adapt_in,
+    adapt_out: adapt_out,
+    all_bufs: all_bufs,
+  })
+}
+
+pub fn free_m5_vision(v: M5Vision) uses ffi {
+  for b in v.all_bufs {
+    if b != 0 { mg.xg_free(b) }
+  }
+}
+
+fn m5v_lin(v: M5Vision, x: Int, w: Int, y: Int, n: Int, m: Int, k: Int) uses ffi {
+  let _ = kadd(v.ks.linear_bf16, [x, w, y], 128, ((n + 3) / 4) * ((m + 3) / 4), 128, [u(n), u(m), u(k)])
+}
+
+/// Encode a single `28px`-aligned `ChatImage` on Metal -> returns `(gpu_buf, n_soft_tokens)`
+/// where `gpu_buf` is FP32 `[mh * mw, v.text_hidden]` (caller owns and must `xg_free`).
+pub fn m5_vision_encode_one(v: M5Vision, img: chat.ChatImage) -> (Int, Int) ! Str uses ffi {
+  let p = v.patch_size
+  let ms = v.merge_size
+  let align = p * ms
+  if img.w <= 0 || img.h <= 0 || img.w % align != 0 || img.h % align != 0 {
+    return Err("m5_vision: image ${img.w}x${img.h} must be positive multiples of ${align}")
+  }
+  let ph = img.h / p
+  let pw = img.w / p
+  let n = ph * pw
+  let mh = ph / ms
+  let mw = pw / ms
+  let n_soft = mh * mw
+  let d = v.hidden
+  let ff = v.inter
+  let td = v.text_hidden
+  let eps_u = fbits(v.eps)
+  let theta_u = fbits(v.rope_theta)
+  let scale_u = fbits(1.0 / Float(v.head_dim).sqrt())
+
+  let b_rgb = mg.xg_alloc(img.rgb.len())
+  let b_x = mg.xg_alloc(n * d * 4)
+  let b_xn = mg.xg_alloc(n * d * 4)
+  let b_q = mg.xg_alloc(n * d * 4)
+  let b_k = mg.xg_alloc(n * d * 4)
+  let b_v = mg.xg_alloc(n * d * 4)
+  let b_ao = mg.xg_alloc(n * d * 4)
+  let b_g = mg.xg_alloc(n * ff * 4)
+  let b_u = mg.xg_alloc(n * ff * 4)
+  let b_mg = mg.xg_alloc(n_soft * 4 * d * 4)
+  let b_m = mg.xg_alloc(n_soft * d * 4)
+  let b_a1 = mg.xg_alloc(n_soft * td * 4)
+  let b_out = mg.xg_alloc(n_soft * td * 4)
+
+  let scratch = [b_rgb, b_x, b_xn, b_q, b_k, b_v, b_ao, b_g, b_u, b_mg, b_m, b_a1]
+  var alloc_ok = b_out != 0
+  for sb in scratch {
+    if sb == 0 { alloc_ok = false }
+  }
+  if !alloc_ok {
+    for sb in scratch { if sb != 0 { mg.xg_free(sb) } }
+    if b_out != 0 { mg.xg_free(b_out) }
+    return Err("m5_vision: scratch allocation failed for ${img.w}x${img.h}")
+  }
+  defer {
+    for sb in scratch { mg.xg_free(sb) }
+  }
+
+  mg.xg_write_at(b_rgb, 0, img.rgb)
+
+  // Single command buffer for the entire ViT encoder + projector (0 per-layer CPU-GPU sync stalls!).
+  mg.xg_begin()
+  // 1. Patch embed + ln_pre
+  run_plain(v.ks.patch_embed, [b_rgb, v.patch_conv, b_xn], n * d, [u(img.h), u(img.w), u(p), u(d), u(ph), u(pw)])
+  let _ln0 = kadd(v.ks.rms_norm, [b_xn, v.ln_pre, b_x], 128, n, 128, [u(n), u(d), eps_u])
+
+  // 2. Transformer layers
+  for ly in v.layers {
+    let _an = kadd(v.ks.rms_norm, [b_x, ly.attn_norm, b_xn], 128, n, 128, [u(n), u(d), eps_u])
+    m5v_lin(v, b_xn, ly.wq, b_q, n, d, d)
+    m5v_lin(v, b_xn, ly.wk, b_k, n, d, d)
+    m5v_lin(v, b_xn, ly.wv, b_v, n, d, d)
+    run_plain(v.ks.rope_2d, [b_q, b_k], n * v.n_heads * (v.head_dim / 2), [u(ph), u(pw), u(v.n_heads), u(v.head_dim), theta_u])
+    let _att = kadd(v.ks.bidir_attn, [b_q, b_k, b_v, b_ao], 32, n * v.n_heads, 32, [u(n), u(v.n_heads), u(v.head_dim), scale_u])
+    m5v_lin(v, b_ao, ly.wo, b_xn, n, d, d)
+    run_plain(v.ks.add_res, [b_x, b_xn], n * d, [u(n * d)])
+
+    let _fn = kadd(v.ks.rms_norm, [b_x, ly.ffn_norm, b_xn], 128, n, 128, [u(n), u(d), eps_u])
+    m5v_lin(v, b_xn, ly.w1, b_g, n, ff, d)
+    m5v_lin(v, b_xn, ly.w3, b_u, n, ff, d)
+    run_plain(v.ks.swiglu, [b_g, b_u, b_g], n * ff, [u(n * ff)])
+    m5v_lin(v, b_g, ly.w2, b_xn, n, d, ff)
+    run_plain(v.ks.add_res, [b_x, b_xn], n * d, [u(n * d)])
+  }
+
+  // 3. pre_mm_projector_norm -> 2x2 patch merger -> vision_language_adapter (w_in -> gelu_tanh -> w_out)
+  let _pmn = kadd(v.ks.rms_norm, [b_x, v.pre_mm_norm, b_xn], 128, n, 128, [u(n), u(d), eps_u])
+  run_plain(v.ks.patch_merge, [b_xn, b_mg], n_soft * 4 * d, [u(mh), u(mw), u(pw), u(d)])
+  m5v_lin(v, b_mg, v.merge_w, b_m, n_soft, d, 4 * d)
+  m5v_lin(v, b_m, v.adapt_in, b_a1, n_soft, td, d)
+  run_plain(v.ks.gelu_tanh, [b_a1], n_soft * td, [u(n_soft * td)])
+  m5v_lin(v, b_a1, v.adapt_out, b_out, n_soft, td, td)
+  if mg.xg_commit() < 0 {
+    mg.xg_free(b_out)
+    return Err("m5_vision: encoder commit failed")
+  }
+
+  Ok((b_out, n_soft))
+}
+
+/// Encode a list of `ChatImage`s and concatenate their soft embeddings into one FP32 GPU buffer
+/// `[total_soft, v.text_hidden]` (caller owns and must `xg_free`).
+pub fn m5_vision_encode_all(v: M5Vision, imgs: List[chat.ChatImage]) -> (Int, Int) ! Str uses ffi {
+  if imgs.is_empty() {
+    return Ok((0, 0))
+  }
+  if imgs.len() == 1 {
+    return m5_vision_encode_one(v, imgs[0])
+  }
+  var total_soft = 0
+  for im in imgs {
+    let (mh, mw) = chat.m5_image_grid(im)
+    total_soft += mh * mw
+  }
+  let td = v.text_hidden
+  let b_all = mg.xg_alloc(total_soft * td * 4)
+  if b_all == 0 {
+    return Err("m5_vision: alloc combined buffer (${total_soft}x${td}) failed")
+  }
+  var cur_row = 0
+  for im in imgs {
+    let (b_one, n_soft) = match m5_vision_encode_one(v, im) {
+      Ok(pair) => pair
+      Err(e) => {
+        mg.xg_free(b_all)
+        return Err(e)
+      }
+    }
+    let nbytes = n_soft * td * 4
+    let raw = mg.xg_read_at(b_one, 0, nbytes)
+    mg.xg_free(b_one)
+    mg.xg_write_at(b_all, cur_row * td * 4, raw)
+    cur_row += n_soft
+  }
+  Ok((b_all, total_soft))
+}
+
+/// Inject soft embeddings from `vis_embs` (`[total_vis, D]`) into `b_streams` (`[n_tok, S, D]`)
+/// for every position `i` in `ids` where `ids[i] == chat.M5_IMG_TOKEN_ID` (`10`), using
+/// pre-allocated scratch buffers `b_pos` and `b_src` (Metal command-buffer lifetime safe!).
+/// Returns the updated `vis_cursor`.
+pub fn m5_vision_inject_chunk(
+  k_inject: Int,
+  vis_embs: Int,
+  vis_total: Int,
+  vis_cursor: Int,
+  ids: List[Int],
+  b_streams: Int,
+  b_pos: Int,
+  b_src: Int,
+  d: Int,
+  n_streams: Int,
+  b_cap: Int = 0,
+) -> Int uses ffi {
+  if vis_embs == 0 || vis_cursor >= vis_total || k_inject == 0 || b_pos == 0 || b_src == 0 {
+    return vis_cursor
+  }
+  var pos_list: List[Int] = []
+  var src_list: List[Int] = []
+  var cur = vis_cursor
+  for (i, id) in ids.indexed() {
+    if id == chat.M5_IMG_TOKEN_ID && cur < vis_total {
+      if b_cap > 0 && pos_list.len() >= b_cap { break }
+      pos_list.push(i)
+      src_list.push(cur)
+      cur += 1
+    }
+  }
+  let nv = pos_list.len()
+  if nv == 0 {
+    return cur
+  }
+  var pb = BytesBuilder.with_capacity(nv * 4)
+  for p in pos_list { pb.write_le(p, 4) }
+  mg.xg_write_at(b_pos, 0, pb.freeze())
+  var sb = BytesBuilder.with_capacity(nv * 4)
+  for s in src_list { sb.write_le(s, 4) }
+  mg.xg_write_at(b_src, 0, sb.freeze())
+
+  run_plain(k_inject, [vis_embs, b_pos, b_src, b_streams], nv * d, [u(d), u(n_streams), u(nv)])
+  cur
+}

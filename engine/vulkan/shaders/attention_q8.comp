@@ -1,0 +1,123 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Causal GQA decode attention reading uint32-aligned Q8 KV cache (9 uint32 per 32 elements)
+// with optional SWA ring-buffer cap. Supports head_dim multiples of 32 up to 512.
+// Dispatch: gx = n_heads, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { uint k_q8[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint v_q8[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float out_buf[]; };
+
+layout(push_constant) uniform Params {
+  uint n_heads;
+  uint n_kv_heads;
+  uint head_dim;
+  uint pos;
+  uint scale_bits;
+  uint n_toks;
+  uint window;
+  uint kv_cap; // 0 = linear [s], >0 = ring [s % kv_cap]
+} p;
+
+shared float s_red[8];
+
+float wg_sum(float val) {
+  float s = subgroupAdd(val);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  float res = s_red[0];
+  barrier();
+  return res;
+}
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint tq = gl_WorkGroupID.y;
+  if (h >= p.n_heads || tq >= p.n_toks) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint hd = p.head_dim;
+  uint hd4 = hd >> 2u;
+  uint nb = hd >> 5u;
+  uint chunks4 = (hd4 + 63u) >> 6u; // 1 for hd<=256, 2 for hd=512
+  uint kv_h = h / (p.n_heads / p.n_kv_heads);
+  uint kv_stride_u = p.n_kv_heads * nb * 9u;
+  uint kv_h_u = kv_h * nb * 9u;
+  uint q_base = (tq * p.n_heads + h) * hd;
+  uint n_keys = p.pos + tq + 1u;
+  uint s_start = (p.window > 0u && n_keys > p.window) ? (n_keys - p.window) : 0u;
+  float scale = uintBitsToFloat(p.scale_bits);
+
+  vec4 q_reg[2];
+  vec4 acc[2];
+  for (uint c = 0u; c < chunks4; c++) {
+    uint idx4 = c * 64u + tid;
+    if (idx4 < hd4) {
+      uint d = idx4 << 2u;
+      q_reg[c] = vec4(q[q_base + d], q[q_base + d + 1u], q[q_base + d + 2u], q[q_base + d + 3u]);
+    } else {
+      q_reg[c] = vec4(0.0);
+    }
+    acc[c] = vec4(0.0);
+  }
+
+  float m = uintBitsToFloat(0xFF800000u);
+  float l = 0.0;
+
+  for (uint s = s_start; s < n_keys; s++) {
+    uint ks = (p.kv_cap > 0u) ? (s % p.kv_cap) : s;
+    uint kv_base = ks * kv_stride_u + kv_h_u;
+    float dot_part = 0.0;
+    for (uint c = 0u; c < chunks4; c++) {
+      uint idx4 = c * 64u + tid;
+      if (idx4 < hd4) {
+        uint b = idx4 >> 3u;
+        uint w = idx4 & 7u;
+        uint bo = kv_base + b * 9u;
+        float ksc = uintBitsToFloat(k_q8[bo]);
+        vec4 kv = unpackSnorm4x8(k_q8[bo + 1u + w]) * ksc;
+        dot_part += dot(q_reg[c], kv);
+      }
+    }
+    float score = wg_sum(dot_part) * scale;
+    float m_new = max(m, score);
+    float alpha = (m > -1.0e30) ? exp(m - m_new) : 0.0;
+    float w_prob = (m_new > -1.0e30) ? exp(score - m_new) : 0.0;
+    l = l * alpha + w_prob;
+    for (uint c = 0u; c < chunks4; c++) {
+      uint idx4 = c * 64u + tid;
+      if (idx4 < hd4) {
+        uint b = idx4 >> 3u;
+        uint w = idx4 & 7u;
+        uint bo = kv_base + b * 9u;
+        float vsc = uintBitsToFloat(v_q8[bo]);
+        vec4 vv = unpackSnorm4x8(v_q8[bo + 1u + w]);
+        acc[c] = fma(vec4(w_prob * vsc), vv, acc[c] * alpha);
+      }
+    }
+    m = m_new;
+  }
+
+  float inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+  for (uint c = 0u; c < chunks4; c++) {
+    uint idx4 = c * 64u + tid;
+    if (idx4 < hd4) {
+      uint d = idx4 << 2u;
+      vec4 ov = acc[c] * inv_l;
+      out_buf[q_base + d] = ov.x;
+      out_buf[q_base + d + 1u] = ov.y;
+      out_buf[q_base + d + 2u] = ov.z;
+      out_buf[q_base + d + 3u] = ov.w;
+    }
+  }
+}

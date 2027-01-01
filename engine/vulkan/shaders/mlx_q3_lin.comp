@@ -1,10 +1,10 @@
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Coalesced 4-row/workgroup MLX affine 3-bit (gs=64: 6 uint32 = 24 B + BF16/F16 scale+bias)
-// linear projection with multi-row (1..4 tokens/wg) weight reuse.
-// Each 32-lane x-row processes 4 groups = 96 B coalesced per step (8 contiguous 3-bit weights/lane).
-// Dispatch: gx = (out_dim + 3) / 4, gy = (n_tok + 3) / 4, gz = 1. Local: 32x4 = 128 threads.
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+// Bank-conflict-free 8-row/workgroup MLX affine 3-bit (gs=64: 6 uint32 = 24 B + BF16/F16 scale+bias)
+// linear projection with 1..4 tokens/wg weight reuse and padded 256-col LDS tile (5,248 B total).
+// Dispatch: gx = (out_dim + 7) / 8, gy = (n_tok + 3) / 4, gz = 1. Local: 32x8 = 256 threads.
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
 layout(set = 0, binding = 1) readonly buffer BufS { uint S[]; };
@@ -22,10 +22,9 @@ layout(push_constant) uniform Params {
   uint flags;      // bit 0: add_to_y; bits 8..31: n_tok (0 => legacy 1-tok-per-gy)
 } p;
 
-shared float sm0[4][32];
-shared float sm1[4][32];
-shared float sm2[4][32];
-shared float sm3[4][32];
+#define SX_IDX(c) ((c) + ((c) >> 5u))
+shared float sx[4][264];
+shared float sm[8][32];
 
 float load_sb(uint idx, bool is_bf16) {
   uint u = (idx & 1u) == 0u ? (S[idx >> 1u] & 0xFFFFu) : (S[idx >> 1u] >> 16u);
@@ -42,15 +41,31 @@ uint load24_q3(uint w_grp_base, uint wi, uint bo) {
   return (bo <= 8u) ? (w0 >> bo) : ((w0 >> bo) | (W[w_grp_base + wi + 1u] << (32u - bo)));
 }
 
-float dot8_q3(uint b24, uint xb, float sc, float bi) {
-  float x0 = X[xb + 0u], x1 = X[xb + 1u], x2 = X[xb + 2u], x3 = X[xb + 3u];
-  float x4 = X[xb + 4u], x5 = X[xb + 5u], x6 = X[xb + 6u], x7 = X[xb + 7u];
+float dot8_q3_sm(uint b24, uint t, uint c_off, float sc, float bi) {
+  uint base = SX_IDX(c_off);
+  float x0 = sx[t][base + 0u], x1 = sx[t][base + 1u], x2 = sx[t][base + 2u], x3 = sx[t][base + 3u];
+  float x4 = sx[t][base + 4u], x5 = sx[t][base + 5u], x6 = sx[t][base + 6u], x7 = sx[t][base + 7u];
   float dq = float(b24 & 7u) * x0 + float((b24 >> 3u) & 7u) * x1
            + float((b24 >> 6u) & 7u) * x2 + float((b24 >> 9u) & 7u) * x3
            + float((b24 >> 12u) & 7u) * x4 + float((b24 >> 15u) & 7u) * x5
            + float((b24 >> 18u) & 7u) * x6 + float((b24 >> 21u) & 7u) * x7;
-  float sx = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
-  return dq * sc + sx * bi;
+  float sx_sum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+  return dq * sc + sx_sum * bi;
+}
+
+float reduce32(uint ry, uint lane, float v) {
+  if (gl_SubgroupSize == 32u) {
+    return subgroupAdd(v);
+  }
+  sm[ry][lane] = v;
+  barrier();
+  for (uint s = 16u; s > 0u; s >>= 1u) {
+    if (lane < s) sm[ry][lane] += sm[ry][lane + s];
+    barrier();
+  }
+  float res = sm[ry][0];
+  barrier();
+  return res;
 }
 
 void write_out(uint tok, uint row, float v) {
@@ -67,7 +82,8 @@ void write_out(uint tok, uint row, float v) {
 void main() {
   uint lane = gl_LocalInvocationID.x;
   uint ry = gl_LocalInvocationID.y;
-  uint row = gl_WorkGroupID.x * 4u + ry;
+  uint tid = ry * 32u + lane;
+  uint row = gl_WorkGroupID.x * 8u + ry;
 
   uint n_tok_hint = p.flags >> 8u;
   uint t0 = (n_tok_hint > 0u) ? (gl_WorkGroupID.y * 4u) : gl_WorkGroupID.y;
@@ -76,96 +92,56 @@ void main() {
   uint tb = (n_tok_hint > 0u) ? min(4u, n_tok - t0) : 1u;
 
   bool valid = (row < p.N);
+  uint ngrp = p.K >> 6u;
+  uint w_row = row * (ngrp * 6u);
+  uint sb_row = row * ngrp;
+  bool is_bf16 = (p.sb_is_bf16 != 0u);
+  uint sub = lane >> 3u;
+  uint oct = lane & 7u;
+  uint bp = oct * 24u;
+  uint wi = bp >> 5u;
+  uint bo = bp & 31u;
+  uint c_lane = (sub << 6u) + (oct << 3u);
+  uint s_dst = SX_IDX(tid);
+  uint xb0 = p.x_off + t0 * p.K;
+
   float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-  if (valid) {
-    uint ngrp = p.K >> 6u;
-    uint w_row = row * (ngrp * 6u);
-    uint sb_row = row * ngrp;
-    bool is_bf16 = (p.sb_is_bf16 != 0u);
-    uint sub = lane >> 3u;
-    uint oct = lane & 7u;
-    uint bp = oct * 24u;
-    uint wi = bp >> 5u;
-    uint bo = bp & 31u;
-    uint col_in_g = oct << 3u;
-    uint xb0 = p.x_off + t0 * p.K;
 
-    if (tb == 1u) {
-      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
-        uint g = g0 + sub;
-        if (g < ngrp) {
-          uint b24 = load24_q3(w_row + g * 6u, wi, bo);
-          float sc = load_sb(sb_row + g, is_bf16);
-          float bi = load_bb(sb_row + g, is_bf16);
-          a0 += dot8_q3(b24, xb0 + (g << 6u) + col_in_g, sc, bi);
-        }
-      }
-    } else if (tb == 2u) {
-      uint xb1 = xb0 + p.K;
-      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
-        uint g = g0 + sub;
-        if (g < ngrp) {
-          uint b24 = load24_q3(w_row + g * 6u, wi, bo);
-          float sc = load_sb(sb_row + g, is_bf16);
-          float bi = load_bb(sb_row + g, is_bf16);
-          uint c = (g << 6u) + col_in_g;
-          a0 += dot8_q3(b24, xb0 + c, sc, bi);
-          a1 += dot8_q3(b24, xb1 + c, sc, bi);
-        }
-      }
-    } else if (tb == 3u) {
-      uint xb1 = xb0 + p.K;
-      uint xb2 = xb1 + p.K;
-      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
-        uint g = g0 + sub;
-        if (g < ngrp) {
-          uint b24 = load24_q3(w_row + g * 6u, wi, bo);
-          float sc = load_sb(sb_row + g, is_bf16);
-          float bi = load_bb(sb_row + g, is_bf16);
-          uint c = (g << 6u) + col_in_g;
-          a0 += dot8_q3(b24, xb0 + c, sc, bi);
-          a1 += dot8_q3(b24, xb1 + c, sc, bi);
-          a2 += dot8_q3(b24, xb2 + c, sc, bi);
-        }
-      }
-    } else {
-      uint xb1 = xb0 + p.K;
-      uint xb2 = xb1 + p.K;
-      uint xb3 = xb2 + p.K;
-      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
-        uint g = g0 + sub;
-        if (g < ngrp) {
-          uint b24 = load24_q3(w_row + g * 6u, wi, bo);
-          float sc = load_sb(sb_row + g, is_bf16);
-          float bi = load_bb(sb_row + g, is_bf16);
-          uint c = (g << 6u) + col_in_g;
-          a0 += dot8_q3(b24, xb0 + c, sc, bi);
-          a1 += dot8_q3(b24, xb1 + c, sc, bi);
-          a2 += dot8_q3(b24, xb2 + c, sc, bi);
-          a3 += dot8_q3(b24, xb3 + c, sc, bi);
-        }
-      }
-    }
-  }
+  for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+    uint k0 = g0 << 6u;
+    uint col = k0 + tid;
+    bool in_k = (col < p.K);
+    sx[0][s_dst] = in_k ? X[xb0 + col] : 0.0;
+    if (tb > 1u) sx[1][s_dst] = in_k ? X[xb0 + p.K + col] : 0.0;
+    if (tb > 2u) sx[2][s_dst] = in_k ? X[xb0 + 2u * p.K + col] : 0.0;
+    if (tb > 3u) sx[3][s_dst] = in_k ? X[xb0 + 3u * p.K + col] : 0.0;
+    barrier();
 
-  sm0[ry][lane] = a0;
-  if (tb > 1u) sm1[ry][lane] = a1;
-  if (tb > 2u) sm2[ry][lane] = a2;
-  if (tb > 3u) sm3[ry][lane] = a3;
-  barrier();
-  for (uint s = 16u; s > 0u; s >>= 1u) {
-    if (lane < s) {
-      sm0[ry][lane] += sm0[ry][lane + s];
-      if (tb > 1u) sm1[ry][lane] += sm1[ry][lane + s];
-      if (tb > 2u) sm2[ry][lane] += sm2[ry][lane + s];
-      if (tb > 3u) sm3[ry][lane] += sm3[ry][lane + s];
+    uint g = g0 + sub;
+    if (valid && g < ngrp) {
+      uint b24 = load24_q3(w_row + g * 6u, wi, bo);
+      float sc = load_sb(sb_row + g, is_bf16);
+      float bi = load_bb(sb_row + g, is_bf16);
+      a0 += dot8_q3_sm(b24, 0u, c_lane, sc, bi);
+      if (tb > 1u) a1 += dot8_q3_sm(b24, 1u, c_lane, sc, bi);
+      if (tb > 2u) a2 += dot8_q3_sm(b24, 2u, c_lane, sc, bi);
+      if (tb > 3u) a3 += dot8_q3_sm(b24, 3u, c_lane, sc, bi);
     }
     barrier();
   }
-  if (lane == 0u && valid) {
-    write_out(t0 + 0u, row, sm0[ry][0]);
-    if (tb > 1u) write_out(t0 + 1u, row, sm1[ry][0]);
-    if (tb > 2u) write_out(t0 + 2u, row, sm2[ry][0]);
-    if (tb > 3u) write_out(t0 + 3u, row, sm3[ry][0]);
+
+  float r0 = reduce32(ry, lane, a0);
+  if (lane == 0u && valid) write_out(t0 + 0u, row, r0);
+  if (tb > 1u) {
+    float r1 = reduce32(ry, lane, a1);
+    if (lane == 0u && valid) write_out(t0 + 1u, row, r1);
+  }
+  if (tb > 2u) {
+    float r2 = reduce32(ry, lane, a2);
+    if (lane == 0u && valid) write_out(t0 + 2u, row, r2);
+  }
+  if (tb > 3u) {
+    float r3 = reduce32(ry, lane, a3);
+    if (lane == 0u && valid) write_out(t0 + 3u, row, r3);
   }
 }

@@ -15,7 +15,7 @@ pub fn qwen_prompt(all: List[json.Value], tools: List[json.Value], think: Bool) 
   var sb = StrBuilder.new()
   var start = 0
   var system = ""
-  if all.len() > 0 && str_field(all[0], "role") == "system" {
+  if all.len() > 0 && (str_field(all[0], "role") == "system" || str_field(all[0], "role") == "developer") {
     system = text_blocks(all[0].get("content"), "\n")
     start = 1
   }
@@ -38,7 +38,8 @@ pub fn qwen_prompt(all: List[json.Value], tools: List[json.Value], think: Bool) 
   var i = start
   while i < all.len() {
     let m = all[i]
-    let role = str_field(m, "role")
+    let role0 = str_field(m, "role")
+    let role = if role0 == "developer" { "system" } else { role0 }
     let text = text_blocks(m.get("content"), "\n")
     if role == "tool" {
       // (the results of one turn's calls share a user turn)
@@ -50,14 +51,20 @@ pub fn qwen_prompt(all: List[json.Value], tools: List[json.Value], think: Bool) 
       sb.write("<|im_end|>\n")
       continue
     }
-    sb.write("<|im_start|>${role}\n${text}")
     if role == "assistant" {
+      let rc = str_field(m, "reasoning_content").trim()
+      let reasoning = if rc != "" { rc } else { str_field(m, "reasoning").trim() }
+      if reasoning != "" {
+        sb.write("<|im_start|>assistant\n<think>\n${reasoning}\n</think>\n\n${text}")
+      } else {
+        sb.write("<|im_start|>assistant\n${text}")
+      }
       match m.get("tool_calls") {
         Some(json.Value.List(calls)) => {
           for (k, c) in calls.indexed() {
             let f = c.get("function") ?? json.Value.Null
             let args = match f.get("arguments") {
-              Some(json.Value.Str(s)) => s
+              Some(json.Value.Str(s)) => if s.trim() == "" { "{}" } else { s }
               Some(v) => v.encode()
               None => "{}"
             }
@@ -69,6 +76,8 @@ pub fn qwen_prompt(all: List[json.Value], tools: List[json.Value], think: Bool) 
         }
         _ => {}
       }
+    } else {
+      sb.write("<|im_start|>${role}\n${text}")
     }
     sb.write("<|im_end|>\n")
     i = i + 1
@@ -82,9 +91,35 @@ pub fn qwen_prompt(all: List[json.Value], tools: List[json.Value], think: Bool) 
   sb.freeze()
 }
 
+// Build `"tool_name.param_name" -> schema_type` lookup from OpenAI/Anthropic tool schemas
+// so XML `<parameter=...>` parsing preserves string-typed parameters verbatim.
+pub fn qc_tool_param_types(tools: List[json.Value]) -> Map[Str, Str] {
+  var out: Map[Str, Str] = {}
+  for t0 in tools {
+    let t = t0.get("function") ?? t0
+    let fname = str_field(t, "name")
+    if fname == "" {
+      continue
+    }
+    let schema = t.get("parameters") ?? t.get("input_schema") ?? json.Value.Null
+    match schema.get("properties") {
+      Some(json.Value.Object(props)) => {
+        for (pname, pv) in props {
+          let pty = str_field(pv, "type")
+          if pty != "" {
+            out.put("${fname}.${pname}", pty)
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  out
+}
+
 // What the model wrote, keeping any reasoning before </think> separately
 // for callers that want thinking blocks alongside text and tool calls.
-fn qwen_view(raw: Str) -> InkReply {
+fn qwen_view(raw: Str, in_think: Bool = false, param_types: Map[Str, Str] = {}) -> InkReply {
   var thinking = ""
   var rest = raw
   match rest.find("</think>") {
@@ -97,10 +132,171 @@ fn qwen_view(raw: Str) -> InkReply {
       thinking = th.trim()
       rest = rest[at + "</think>".len()..rest.len()]
     }
-    None => {}
+    None => {
+      if in_think {
+        var th = rest
+        match th.find("<think>") {
+          Some(ts) => th = th[ts + "<think>".len()..th.len()]
+          None => {}
+        }
+        return InkReply{text: "", thinking: th.trim(), calls: []}
+      }
+    }
   }
-  let r = qwen_reply(rest)
+  var r = qwen_reply(rest)
+  if r.calls.is_empty() && rest.contains("<function=") {
+    r = qwen_coder_reply(rest, param_types)
+  }
   InkReply{text: r.text, thinking: thinking, calls: r.calls}
+}
+
+fn qwen_coder_view(raw: Str, in_think: Bool = false, param_types: Map[Str, Str] = {}) -> InkReply {
+  var thinking = ""
+  var rest = raw
+  match rest.find("</think>") {
+    Some(at) => {
+      var th = rest[0..at]
+      match th.find("<think>") {
+        Some(ts) => th = th[ts + "<think>".len()..th.len()]
+        None => {}
+      }
+      thinking = th.trim()
+      rest = rest[at + "</think>".len()..rest.len()]
+    }
+    None => {
+      if in_think {
+        var th = rest
+        match th.find("<think>") {
+          Some(ts) => th = th[ts + "<think>".len()..th.len()]
+          None => {}
+        }
+        return InkReply{text: "", thinking: th.trim(), calls: []}
+      }
+    }
+  }
+  let r = qwen_coder_reply(rest, param_types)
+  InkReply{text: r.text, thinking: thinking, calls: r.calls}
+}
+
+fn qwen_reply_live(raw: Str, whole: Bool, param_types: Map[Str, Str] = {}) -> Reply {
+  if whole {
+    var r = qwen_reply(raw)
+    if r.calls.is_empty() && raw.contains("<function=") {
+      r = qwen_coder_reply(raw, param_types)
+    }
+    return r
+  }
+  var calls: List[Call] = []
+  var text = StrBuilder.new()
+  var rest = q4_trim_leading_ws(raw)
+  while rest != "" {
+    let tc_pos = rest.find("<tool_call>")
+    let fn_pos = rest.find("<function=")
+    let first_tag = match (tc_pos, fn_pos) {
+      (Some(a), Some(b)) => if a <= b { (a, true) } else { (b, false) }
+      (Some(a), None) => (a, true)
+      (None, Some(b)) => (b, false)
+      (None, None) => (-1, false)
+    }
+    if first_tag.0 < 0 {
+      let cut = rest.len() - mark_tail(rest, Q4_BODY_MARKS)
+      let safe = q4_trim_trailing_ws(rest[0..cut])
+      if safe != "" {
+        text.write(safe)
+      }
+      break
+    }
+    let pre = q4_trim_trailing_ws(rest[0..first_tag.0])
+    if pre != "" {
+      text.write(pre)
+    }
+    if first_tag.1 {
+      let after = rest[first_tag.0 + "<tool_call>".len()..rest.len()]
+      match after.find("</tool_call>") {
+        None => break
+        Some(e) => {
+          let body = after[0..e].trim()
+          if body.contains("<function=") {
+            let parsed = qwen_coder_single_call(body, param_types)
+            for c in parsed.calls { calls.push(c) }
+          } else {
+            match json.parse_value(body) {
+              Ok(v) => {
+                let args_v = match v.get("arguments") {
+                  Some(json.Value.Str(s)) => json.parse_value(s) ?? _ => json.Value.Object(fields: [])
+                  Some(a) => a
+                  None => json.Value.Object(fields: [])
+                }
+                calls.push(Call{name: str_field(v, "name"), args: args_v})
+              }
+              Err(_e) => text.write(body)
+            }
+          }
+          rest = q4_trim_leading_ws(after[e + "</tool_call>".len()..after.len()])
+        }
+      }
+    } else {
+      let fb = rest[first_tag.0 + "<function=".len()..rest.len()]
+      match qc_find_balanced_close(fb, "<function=", "</function>") {
+        None => break
+        Some(e) => {
+          let body = fb[0..e]
+          let tail = fb[e + "</function>".len()..fb.len()]
+          let (name, param_body) = match body.find(">") {
+            Some(g) => (body[0..g].trim(), body[g + 1..body.len()])
+            None => ("", "")
+          }
+          if name != "" {
+            let args = qc_parse_params(param_body, name, param_types)
+            calls.push(Call{name: name, args: json.Value.Object(fields: args)})
+          }
+          rest = q4_trim_leading_ws(tail.trim_prefix("\n").trim_prefix("</tool_call>"))
+        }
+      }
+    }
+  }
+  Reply{text: text.freeze().trim(), calls: calls}
+}
+
+fn qwen_view_live(raw: Str, whole: Bool, in_think: Bool, param_types: Map[Str, Str] = {}) -> InkReply {
+  let clean_raw = match raw.find("<|im_end|>") {
+    Some(end_i) => raw[0..end_i]
+    None => raw
+  }
+  if !in_think {
+    let r = qwen_reply_live(clean_raw, whole, param_types)
+    return InkReply{text: r.text, thinking: "", calls: r.calls}
+  }
+  match clean_raw.find("</think>") {
+    Some(at) => {
+      var th = clean_raw[0..at]
+      match th.find("<think>") {
+        Some(ts) => th = th[ts + "<think>".len()..th.len()]
+        None => {}
+      }
+      let thinking = th.trim()
+      let rest = clean_raw[at + "</think>".len()..clean_raw.len()]
+      let r = qwen_reply_live(rest, whole, param_types)
+      InkReply{text: r.text, thinking: thinking, calls: r.calls}
+    }
+    None => {
+      var th = clean_raw
+      match th.find("<think>") {
+        Some(ts) => th = th[ts + "<think>".len()..th.len()]
+        None => {
+          if !whole && mark_tail(q4_trim_leading_ws(th), ["<think>"]) == q4_trim_leading_ws(th).len() && q4_trim_leading_ws(th) != "" {
+            return InkReply{text: "", thinking: "", calls: []}
+          }
+        }
+      }
+      if whole {
+        return InkReply{text: "", thinking: th.trim(), calls: []}
+      }
+      let cut = th.len() - mark_tail(th, Q4_THINK_MARKS)
+      let safe_th = q4_trim_trailing_ws(q4_trim_leading_ws(th[0..cut]))
+      InkReply{text: "", thinking: safe_th, calls: []}
+    }
+  }
 }
 
 // What the model wrote: its text (the think block left out) and its
@@ -123,7 +319,14 @@ fn qwen_reply(raw: Str) -> Reply {
           None => (after, "")
         }
         match json.parse_value(body.trim()) {
-          Ok(v) => calls.push(Call{name: str_field(v, "name"), args: v.get("arguments") ?? json.Value.Object(fields: [])})
+          Ok(v) => {
+            let args_v = match v.get("arguments") {
+              Some(json.Value.Str(s)) => json.parse_value(s) ?? _ => json.Value.Object(fields: [])
+              Some(a) => a
+              None => json.Value.Object(fields: [])
+            }
+            calls.push(Call{name: str_field(v, "name"), args: args_v})
+          }
           Err(_e) => text.write(body)
         }
         rest = tail
@@ -172,11 +375,32 @@ fn qc_items(v: json.Value?, tag: Str) -> Str {
   }
 }
 
+fn qc_decode_args(f: json.Value) -> json.Value {
+  match f.get("arguments") {
+    Some(json.Value.Str(s)) => json.parse_value(s) ?? _ => json.Value.Null
+    Some(v) => v
+    None => json.Value.Null
+  }
+}
+
+fn q38_reasoning_instructions(think: Bool, effort: Str) -> Str {
+  if !think {
+    return ""
+  }
+  if effort is "xhigh" | "max" {
+    return "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+  }
+  if effort == "low" {
+    return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+  }
+  ""
+}
+
 pub fn qwen_coder_prompt(all: List[json.Value], tools: List[json.Value]) -> Str {
   var sb = StrBuilder.new()
   var start = 0
   var system = ""
-  if all.len() > 0 && str_field(all[0], "role") == "system" {
+  if all.len() > 0 && (str_field(all[0], "role") == "system" || str_field(all[0], "role") == "developer") {
     system = text_blocks(all[0].get("content"), "\n")
     start = 1
   }
@@ -228,12 +452,13 @@ pub fn qwen_coder_prompt(all: List[json.Value], tools: List[json.Value]) -> Str 
   var i = start
   while i < all.len() {
     let m = all[i]
-    let role = str_field(m, "role")
+    let role0 = str_field(m, "role")
+    let role = if role0 == "developer" { "system" } else { role0 }
     let text = text_blocks(m.get("content"), "\n")
     if role == "tool" {
-      sb.write("<|im_start|>user\n")
+      sb.write("<|im_start|>user")
       while i < all.len() && str_field(all[i], "role") == "tool" {
-        sb.write("<tool_response>\n${text_blocks(all[i].get("content"), "\n")}\n</tool_response>\n")
+        sb.write("\n<tool_response>\n${text_blocks(all[i].get("content"), "\n")}\n</tool_response>")
         i = i + 1
       }
       sb.write("<|im_end|>\n")
@@ -252,8 +477,8 @@ pub fn qwen_coder_prompt(all: List[json.Value], tools: List[json.Value]) -> Str 
       for c in calls {
         let f = c.get("function") ?? c
         sb.write("\n<tool_call>\n<function=${str_field(f, "name")}>\n")
-        match f.get("arguments") {
-          Some(json.Value.Object(args)) => {
+        match qc_decode_args(f) {
+          json.Value.Object(args) => {
             for (k, x) in args {
               sb.write("<parameter=${k}>\n${qc_plain(x)}\n</parameter>\n")
             }
@@ -272,9 +497,105 @@ pub fn qwen_coder_prompt(all: List[json.Value], tools: List[json.Value]) -> Str 
   sb.freeze()
 }
 
+pub fn qwen_coder_prompt_think(all: List[json.Value], tools: List[json.Value], think: Bool, effort: Str = "") -> Str {
+  var sb = StrBuilder.new()
+  var start = 0
+  var system = ""
+  if all.len() > 0 && (str_field(all[0], "role") == "system" || str_field(all[0], "role") == "developer") {
+    system = text_blocks(all[0].get("content"), "\n").trim()
+    start = 1
+  }
+  let ri = q38_reasoning_instructions(think, effort)
+  if tools.len() > 0 {
+    sb.write("<|im_start|>system\n")
+    if ri != "" {
+      sb.write(ri + "\n\n")
+    }
+    sb.write("# Tools\n\nYou have access to the following functions:\n\n<tools>")
+    for t in tools {
+      sb.write("\n")
+      sb.write(t.encode())
+    }
+    sb.write("\n</tools>" + QC_TAIL)
+    if system != "" {
+      sb.write("\n\n" + system)
+    }
+    sb.write("<|im_end|>\n")
+  } else if system != "" {
+    sb.write("<|im_start|>system\n" + (if ri != "" { ri + "\n\n" } else { "" }) + system + "<|im_end|>\n")
+  } else if ri != "" {
+    sb.write("<|im_start|>system\n" + ri + "<|im_end|>\n")
+  }
+  var i = start
+  while i < all.len() {
+    let m = all[i]
+    let role0 = str_field(m, "role")
+    let role = if role0 == "developer" { "system" } else { role0 }
+    let text = text_blocks(m.get("content"), "\n").trim()
+    if role == "tool" {
+      sb.write("<|im_start|>user")
+      while i < all.len() && str_field(all[i], "role") == "tool" {
+        sb.write("\n<tool_response>\n${text_blocks(all[i].get("content"), "\n").trim()}\n</tool_response>")
+        i = i + 1
+      }
+      sb.write("<|im_end|>\n")
+      continue
+    }
+    if role == "assistant" {
+      let rc = str_field(m, "reasoning_content").trim()
+      let reasoning = if rc != "" { rc } else { str_field(m, "reasoning").trim() }
+      sb.write("<|im_start|>assistant\n<think>\n${reasoning}\n</think>\n\n${text}")
+      var calls: List[json.Value] = []
+      match m.get("tool_calls") {
+        Some(json.Value.List(cs)) => calls = cs
+        _ => {}
+      }
+      for (k, c) in calls.indexed() {
+        let f = c.get("function") ?? c
+        if k == 0 {
+          if text != "" {
+            sb.write("\n\n<tool_call>\n<function=${str_field(f, "name")}>\n")
+          } else {
+            sb.write("<tool_call>\n<function=${str_field(f, "name")}>\n")
+          }
+        } else {
+          sb.write("\n<tool_call>\n<function=${str_field(f, "name")}>\n")
+        }
+        match qc_decode_args(f) {
+          json.Value.Object(args) => {
+            for (pk, pv) in args {
+              sb.write("<parameter=${pk}>\n${qc_plain(pv)}\n</parameter>\n")
+            }
+          }
+          _ => {}
+        }
+        sb.write("</function>\n</tool_call>")
+      }
+      sb.write("<|im_end|>\n")
+    } else {
+      sb.write("<|im_start|>${role}\n${text}<|im_end|>\n")
+    }
+    i = i + 1
+  }
+  if think {
+    sb.write("<|im_start|>assistant\n<think>\n")
+  } else {
+    sb.write("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+  }
+  sb.freeze()
+}
+
 // A parameter's text as a JSON value: a number, true, false, null, an
-// object or a list where it parses as one, else the text itself (the
-// model writes every value as text; the tool's schema is not at hand).
+// object or a list where it parses as one, else the text itself.
+// When `schema_type == "string"`, always preserve the verbatim string so
+// JSON/numeric/boolean payloads inside string parameters are never coerced.
+fn qc_value_typed(raw: Str, schema_type: Str) -> json.Value {
+  if schema_type == "string" {
+    return json.Value.Str(raw)
+  }
+  qc_value(raw)
+}
+
 fn qc_value(raw: Str) -> json.Value {
   let t = raw.trim()
   if t == "" {
@@ -391,7 +712,7 @@ fn qc_find_param_close(vb: Str) -> Int? {
   fallback_close
 }
 
-fn qc_parse_params(body: Str) -> List[(Str, json.Value)] {
+fn qc_parse_params(body: Str, fn_name: Str = "", param_types: Map[Str, Str] = {}) -> List[(Str, json.Value)] {
   var args: List[(Str, json.Value)] = []
   var pr = body
   while true {
@@ -405,7 +726,8 @@ fn qc_parse_params(body: Str) -> List[(Str, json.Value)] {
           Some(e) => (vb[0..e], vb[e + "</parameter>".len()..vb.len()])
           None => (vb, "")
         }
-        args.push((key, qc_value(val.trim_prefix("\n").trim_suffix("\n"))))
+        let sty = if fn_name != "" { param_types.get("${fn_name}.${key}") ?? "" } else { "" }
+        args.push((key, qc_value_typed(val.trim_prefix("\n").trim_suffix("\n"), sty)))
         pr = more
       }
       None => break
@@ -414,38 +736,82 @@ fn qc_parse_params(body: Str) -> List[(Str, json.Value)] {
   args
 }
 
-/// Parse a single `<function=NAME>...</function>` call from inside a token-delimited
-/// `<tool_call>...</tool_call>` block, using the LAST `</function>` so embedded XML
-/// `<function=...></function>` strings inside code payloads never split the outer call.
-fn qwen_coder_single_call(inner: Str) -> Reply {
-  match inner.find("<function=") {
-    Some(f0) => {
-      let pre = inner[0..f0].trim_suffix("\n").trim_suffix("<tool_call>")
-      let fb = inner[f0 + "<function=".len()..inner.len()]
-      let (body, tail) = match qc_last_find(fb, "</function>") {
-        Some(e) => (fb[0..e], fb[e + "</function>".len()..fb.len()])
-        None => (fb, "")
+/// Find the structural `</function>` closing a `<function=NAME>` block:
+/// prefers a balanced `</function>` followed by `<function=`, `</tool_call>`, or EOF so
+/// embedded `<function=...>` strings inside code payloads don't merge consecutive calls.
+fn qc_find_fn_close(fb: Str) -> Int? {
+  match qc_find_balanced_close(fb, "<function=", "</function>") {
+    Some(e) => {
+      let after = fb[e + "</function>".len()..fb.len()].trim_start()
+      if after == "" || after.starts_with("<function=") || after.starts_with("</tool_call>") || after.starts_with("<tool_call>") {
+        return Some(e)
       }
-      let (name, param_body) = match body.find(">") {
-        Some(g) => (body[0..g].trim(), body[g + 1..body.len()])
-        None => ("", "")
+      match qc_last_find(fb, "</function>") {
+        Some(le) => Some(le)
+        None => Some(e)
       }
-      var calls: List[Call] = []
-      if name != "" {
-        let args = qc_parse_params(param_body)
-        calls.push(Call{name: name, args: json.Value.Object(fields: args)})
-      }
-      let extra = (pre + tail.trim_prefix("\n").trim_prefix("</tool_call>")).replace("<tool_call>", "").replace("</tool_call>", "").trim()
-      Reply{text: extra, calls: calls}
     }
-    None => Reply{text: inner.trim(), calls: []}
+    None => {
+      var pos = 0
+      var last_any: Int? = None
+      while pos < fb.len() {
+        match qc_find_from(fb, "</function>", pos) {
+          Some(c_idx) => {
+            last_any = Some(c_idx)
+            let after = fb[c_idx + "</function>".len()..fb.len()].trim_start()
+            if after == "" || after.starts_with("<function=") || after.starts_with("</tool_call>") || after.starts_with("<tool_call>") {
+              return Some(c_idx)
+            }
+            pos = c_idx + "</function>".len()
+          }
+          None => break
+        }
+      }
+      last_any
+    }
   }
+}
+
+/// Parse one or more `<function=NAME>...</function>` calls from inside a token-delimited
+/// `<tool_call>...</tool_call>` block.
+fn qwen_coder_single_call(inner: Str, param_types: Map[Str, Str] = {}) -> Reply {
+  var calls: List[Call] = []
+  var extra_sb = StrBuilder.new()
+  var rest = inner
+  while true {
+    match rest.find("<function=") {
+      Some(f0) => {
+        let pre = rest[0..f0].trim_suffix("\n").trim_suffix("<tool_call>")
+        if pre != "" { extra_sb.write(pre) }
+        let fb = rest[f0 + "<function=".len()..rest.len()]
+        let (body, tail) = match qc_find_fn_close(fb) {
+          Some(e) => (fb[0..e], fb[e + "</function>".len()..fb.len()])
+          None => (fb, "")
+        }
+        let (name, param_body) = match body.find(">") {
+          Some(g) => (body[0..g].trim(), body[g + 1..body.len()])
+          None => ("", "")
+        }
+        if name != "" {
+          let args = qc_parse_params(param_body, name, param_types)
+          calls.push(Call{name: name, args: json.Value.Object(fields: args)})
+        }
+        rest = tail.trim_prefix("\n").trim_prefix("</tool_call>")
+      }
+      None => {
+        if rest != "" { extra_sb.write(rest) }
+        break
+      }
+    }
+  }
+  let extra = extra_sb.freeze().replace("<tool_call>", "").replace("</tool_call>", "").trim()
+  Reply{text: extra, calls: calls}
 }
 
 // (the model often leaves the opening <tool_call> out and writes
 // <function=...> ... </function></tool_call>: a call is found by its
-// <function= and ends at the balanced matching </function>)
-fn qwen_coder_reply(raw: Str) -> Reply {
+// <function= and ends at the matching structural </function>)
+fn qwen_coder_reply(raw: Str, param_types: Map[Str, Str] = {}) -> Reply {
   var calls: List[Call] = []
   var text = StrBuilder.new()
   var rest = raw
@@ -454,19 +820,16 @@ fn qwen_coder_reply(raw: Str) -> Reply {
       Some(f0) => {
         text.write(rest[0..f0].trim_suffix("\n").trim_suffix("<tool_call>"))
         let fb = rest[f0 + "<function=".len()..rest.len()]
-        let (body, tail) = match qc_find_balanced_close(fb, "<function=", "</function>") {
+        let (body, tail) = match qc_find_fn_close(fb) {
           Some(e) => (fb[0..e], fb[e + "</function>".len()..fb.len()])
-          None => match qc_last_find(fb, "</function>") {
-            Some(e) => (fb[0..e], fb[e + "</function>".len()..fb.len()])
-            None => (fb, "")
-          }
+          None => (fb, "")
         }
         let (name, param_body) = match body.find(">") {
           Some(g) => (body[0..g].trim(), body[g + 1..body.len()])
           None => ("", "")
         }
         if name != "" {
-          let args = qc_parse_params(param_body)
+          let args = qc_parse_params(param_body, name, param_types)
           calls.push(Call{name: name, args: json.Value.Object(fields: args)})
         }
         rest = tail.trim_prefix("\n").trim_prefix("</tool_call>")
@@ -688,15 +1051,16 @@ const Q4_BODY_MARKS: List[Str] = ["<tool_call>", "<function=", "<|im_end|>"]
 // Streaming Qwen4/Coder body parser: with whole=false, emits only monotonic
 // confirmed prose before any `<tool_call>`/`<function=` and only fully closed
 // tool calls so raw XML never leaks into live `text_delta` SSE events.
-fn qwen_coder_reply_live(raw: Str, whole: Bool) -> Reply {
+fn qwen_coder_reply_live(raw: Str, whole: Bool, param_types: Map[Str, Str] = {}) -> Reply {
   if whole {
-    return qwen_coder_reply(raw)
+    return qwen_coder_reply(raw, param_types)
   }
   var calls: List[Call] = []
   var text = StrBuilder.new()
   var rest = q4_trim_leading_ws(raw)
+  var in_tc = false
   while rest != "" {
-    let tc_pos = rest.find("<tool_call>")
+    let tc_pos = if in_tc { None } else { rest.find("<tool_call>") }
     let fn_pos = rest.find("<function=")
     let first_tag = match (tc_pos, fn_pos) {
       (Some(a), Some(b)) => if a <= b { (a, true) } else { (b, false) }
@@ -705,16 +1069,20 @@ fn qwen_coder_reply_live(raw: Str, whole: Bool) -> Reply {
       (None, None) => (-1, false)
     }
     if first_tag.0 < 0 {
-      let cut = rest.len() - mark_tail(rest, Q4_BODY_MARKS)
-      let safe = q4_trim_trailing_ws(rest[0..cut])
-      if safe != "" {
-        text.write(safe)
+      if !in_tc {
+        let cut = rest.len() - mark_tail(rest, Q4_BODY_MARKS)
+        let safe = q4_trim_trailing_ws(rest[0..cut])
+        if safe != "" {
+          text.write(safe)
+        }
       }
       break
     }
-    let pre = q4_trim_trailing_ws(rest[0..first_tag.0])
-    if pre != "" {
-      text.write(pre)
+    if !in_tc {
+      let pre = q4_trim_trailing_ws(rest[0..first_tag.0])
+      if pre != "" {
+        text.write(pre)
+      }
     }
     let after_open = rest[first_tag.0..rest.len()]
     let f0 = match after_open.find("<function=") {
@@ -722,19 +1090,23 @@ fn qwen_coder_reply_live(raw: Str, whole: Bool) -> Reply {
       None => break
     }
     let fb = after_open[f0 + "<function=".len()..after_open.len()]
-    let closed = qc_find_balanced_close(fb, "<function=", "</function>")
+    let closed = qc_find_fn_close(fb)
     match closed {
       None => break
       Some(e) => {
         let body = fb[0..e]
         let tail = fb[e + "</function>".len()..fb.len()]
-        if first_tag.1 {
-          let tail_tr = q4_trim_leading_ws(tail)
-          if !tail_tr.starts_with("</tool_call>") {
-            // Wait until the enclosing `</tool_call>` arrives before emitting or scanning past it.
+        let tail_tr = q4_trim_leading_ws(tail)
+        if first_tag.1 || in_tc {
+          if tail_tr.starts_with("</tool_call>") {
+            in_tc = false
+            rest = q4_trim_leading_ws(tail_tr["</tool_call>".len()..tail_tr.len()])
+          } else if tail_tr.starts_with("<function=") {
+            in_tc = true
+            rest = tail_tr
+          } else {
             break
           }
-          rest = q4_trim_leading_ws(tail_tr["</tool_call>".len()..tail_tr.len()])
         } else {
           rest = q4_trim_leading_ws(tail.trim_prefix("\n").trim_prefix("</tool_call>"))
         }
@@ -743,7 +1115,7 @@ fn qwen_coder_reply_live(raw: Str, whole: Bool) -> Reply {
           None => ("", "")
         }
         if name != "" {
-          let args = qc_parse_params(param_body)
+          let args = qc_parse_params(param_body, name, param_types)
           calls.push(Call{name: name, args: json.Value.Object(fields: args)})
         }
       }
@@ -755,13 +1127,13 @@ fn qwen_coder_reply_live(raw: Str, whole: Bool) -> Reply {
 /// Live streaming Qwen4 view (`whole = false` while tokens arrive, `whole = true` at end).
 /// Preserves strict prefix monotonicity for `thinking` and `text` so `BlockStream` emits
 /// clean Anthropic `thinking_delta`, `text_delta`, and `tool_use` SSE blocks in real time.
-fn qwen4_view_live(raw: Str, whole: Bool, in_think: Bool) -> InkReply {
+fn qwen4_view_live(raw: Str, whole: Bool, in_think: Bool, param_types: Map[Str, Str] = {}) -> InkReply {
   let clean_raw = match raw.find("<|im_end|>") {
     Some(end_i) => raw[0..end_i]
     None => raw
   }
   if !in_think {
-    let r = qwen_coder_reply_live(clean_raw, whole)
+    let r = qwen_coder_reply_live(clean_raw, whole, param_types)
     return InkReply{text: r.text, thinking: "", calls: r.calls}
   }
   match clean_raw.find("</think>") {
@@ -773,7 +1145,7 @@ fn qwen4_view_live(raw: Str, whole: Bool, in_think: Bool) -> InkReply {
       }
       let thinking = th.trim()
       let rest = clean_raw[at + "</think>".len()..clean_raw.len()]
-      let r = qwen_coder_reply_live(rest, whole)
+      let r = qwen_coder_reply_live(rest, whole, param_types)
       InkReply{text: r.text, thinking: thinking, calls: r.calls}
     }
     None => {
@@ -796,7 +1168,7 @@ fn qwen4_view_live(raw: Str, whole: Bool, in_think: Bool) -> InkReply {
   }
 }
 
-fn qwen4_view(raw: Str) -> InkReply {
+fn qwen4_view(raw: Str, param_types: Map[Str, Str] = {}) -> InkReply {
   var thinking = ""
   var rest = raw
   match rest.find("</think>") {
@@ -811,7 +1183,7 @@ fn qwen4_view(raw: Str) -> InkReply {
     }
     None => {}
   }
-  let r = qwen_coder_reply(rest)
+  let r = qwen_coder_reply(rest, param_types)
   InkReply{text: r.text, thinking: thinking, calls: r.calls}
 }
 
@@ -849,6 +1221,56 @@ fn q4_push_template(var out: List[Int], tk: Tokenizer, s: Str) {
 /// payloads with `encode_plain` so literal `<|im_end|>`, `<tool_call>`, or `</think>` inside
 /// source code or tool outputs never merge into control tokens.
 /// Returns `(prompt_token_ids, mark_token_positions)`.
+fn qwen_push_user_content(var out: List[Int], tk: Tokenizer, m: json.Value, trim_text: Bool) {
+  match m.get("content") {
+    Some(json.Value.List(bs)) => {
+      var has_vis = false
+      for b in bs {
+        if is_image_block(b) { has_vis = true; break }
+      }
+      if !has_vis {
+        let t = text_blocks(m.get("content"), "\n")
+        q4_push_plain(out, tk, if trim_text { t.trim() } else { t })
+        return
+      }
+      var first_txt = true
+      for b in bs {
+        if is_image_block(b) {
+          let kind = str_field(b, "type")
+          if kind is "video" | "video_url" {
+            match decode_video_block(b, Q35_IMG_MAX_SIZE) {
+              Ok(vid) => q35_push_vision_tokens(tk, out, vid)
+              Err(_) => {}
+            }
+          } else {
+            match image_block_b64(b) {
+              Some(b64) => {
+                match decode_chat_image_b64(b64, Q35_IMG_MAX_SIZE) {
+                  Ok(img) => q35_push_vision_tokens(tk, out, img)
+                  Err(_) => {}
+                }
+              }
+              None => {}
+            }
+          }
+        } else if str_field(b, "type") == "text" {
+          let t0 = str_field(b, "text")
+          let t = if trim_text { t0.trim() } else { t0 }
+          if t != "" {
+            if !first_txt { q4_push_plain(out, tk, "\n") }
+            q4_push_plain(out, tk, t)
+            first_txt = false
+          }
+        }
+      }
+    }
+    _ => {
+      let t = text_blocks(m.get("content"), "\n")
+      q4_push_plain(out, tk, if trim_text { t.trim() } else { t })
+    }
+  }
+}
+
 pub fn qwen4_prompt_tokens_with_marks(
   tk: Tokenizer,
   all: List[json.Value],
@@ -901,7 +1323,12 @@ pub fn qwen4_prompt_tokens_with_marks(
     let text = text_blocks(m.get("content"), "\n")
     if role == "system" || role == "user" {
       q4_push_special(out, tk, "<|im_start|>")
-      q4_push_plain(out, tk, "${role}\n${text}")
+      q4_push_plain(out, tk, "${role}\n")
+      if role == "user" {
+        qwen_push_user_content(out, tk, m, false)
+      } else {
+        q4_push_plain(out, tk, text)
+      }
       q4_push_special(out, tk, "<|im_end|>")
       q4_push_plain(out, tk, "\n")
     } else if role == "tool" {
@@ -974,13 +1401,13 @@ pub fn qwen4_prompt_tokens(
 /// Token-ID-level Qwen4 reply parser: separates `<think>`/`</think>` and `<tool_call>`/`</tool_call>`
 /// using actual special control token IDs rather than string-scanning decoded prose, so literal
 /// XML tags inside generated source code never trigger false thinking splits or phantom tool calls.
-pub fn qwen4_view_ids(tk: Tokenizer, ids: List[Int]) -> InkReply {
+pub fn qwen4_view_ids(tk: Tokenizer, ids: List[Int], param_types: Map[Str, Str] = {}, in_think: Bool = false) -> InkReply {
   let id_think_open = tk.special_id("<think>")
   let id_think_close = tk.special_id("</think>")
   let id_tc_open = tk.special_id("<tool_call>")
   let id_tc_close = tk.special_id("</tool_call>")
   if id_think_close < 0 && id_tc_open < 0 {
-    return qwen4_view(tk.decode_bytes(ids).to_str_lossy())
+    return qwen4_view_live(tk.decode_bytes(ids).to_str_lossy(), true, in_think, param_types)
   }
 
   var thinking = ""
@@ -1000,6 +1427,12 @@ pub fn qwen4_view_ids(tk: Tokenizer, ids: List[Int]) -> InkReply {
       }
       thinking = tk.decode_bytes(ids[th_start..close_idx]).to_str_lossy().trim()
       body_start = close_idx + 1
+    } else if in_think {
+      var th_start = 0
+      if id_think_open >= 0 && !ids.is_empty() && ids[0] == id_think_open {
+        th_start = 1
+      }
+      return InkReply{text: "", thinking: tk.decode_bytes(ids[th_start..ids.len()]).to_str_lossy().trim(), calls: []}
     }
   }
 
@@ -1024,7 +1457,7 @@ pub fn qwen4_view_ids(tk: Tokenizer, ids: List[Int]) -> InkReply {
         j = j + 1
       }
       let inner = tk.decode_bytes(ids[i + 1..j]).to_str_lossy()
-      let parsed = qwen_coder_single_call(inner)
+      let parsed = qwen_coder_single_call(inner, param_types)
       if !parsed.calls.is_empty() {
         for c in parsed.calls {
           calls.push(c)
@@ -1057,12 +1490,304 @@ pub fn qwen4_view_ids(tk: Tokenizer, ids: List[Int]) -> InkReply {
   // itself opens a bare `<function=...>` block (never when embedded inside code prose).
   let trimmed = text.trim()
   if calls.is_empty() && id_tc_open < 0 && trimmed.contains("<function=") {
-    let r = qwen_coder_reply(trimmed)
+    let r = qwen_coder_reply(trimmed, param_types)
     return InkReply{text: r.text, thinking: thinking, calls: r.calls}
   }
   if calls.is_empty() && trimmed.starts_with("<function=") {
-    let r = qwen_coder_reply(trimmed)
+    let r = qwen_coder_reply(trimmed, param_types)
     return InkReply{text: r.text, thinking: thinking, calls: r.calls}
   }
   InkReply{text: trimmed, thinking: thinking, calls: calls}
+}
+
+/// Segment-by-segment Qwen 3.8 / Qwen3-Coder prompt tokenization matching `qwen_coder_prompt_think`
+/// while encoding user, system, tool, and code payloads with `encode_plain` so literal `<|im_end|>`,
+/// `<|im_start|>`, `<tool_call>`, or `</think>` inside source code never inject real control tokens.
+pub fn qwen3_coder_prompt_tokens_with_marks(
+  tk: Tokenizer,
+  all: List[json.Value],
+  tools: List[json.Value],
+  think: Bool,
+  effort: Str,
+  marks: List[Int],
+) -> (List[Int], List[Int]) {
+  var out: List[Int] = []
+  var mark_set: Set[Int] = #{}
+  for mn in marks {
+    if mn >= 0 && mn <= all.len() {
+      mark_set.add(mn)
+    }
+  }
+  var stops: List[Int] = []
+  var start = 0
+  var system = ""
+  if all.len() > 0 && (str_field(all[0], "role") == "system" || str_field(all[0], "role") == "developer") {
+    system = text_blocks(all[0].get("content"), "\n").trim()
+    start = 1
+  }
+  let ri = q38_reasoning_instructions(think, effort)
+  if tools.len() > 0 {
+    q4_push_special(out, tk, "<|im_start|>")
+    var sys_sb = StrBuilder.new()
+    sys_sb.write("system\n")
+    if ri != "" {
+      sys_sb.write(ri + "\n\n")
+    }
+    sys_sb.write("# Tools\n\nYou have access to the following functions:\n\n<tools>")
+    for t in tools {
+      sys_sb.write("\n")
+      sys_sb.write(t.encode())
+    }
+    sys_sb.write("\n</tools>")
+    q4_push_plain(out, tk, sys_sb.freeze())
+    q4_push_template(out, tk, QC_TAIL)
+    if system != "" {
+      q4_push_plain(out, tk, "\n\n" + system)
+    }
+    q4_push_special(out, tk, "<|im_end|>")
+    q4_push_plain(out, tk, "\n")
+  } else if system != "" {
+    q4_push_special(out, tk, "<|im_start|>")
+    q4_push_plain(out, tk, "system\n" + (if ri != "" { ri + "\n\n" } else { "" }) + system)
+    q4_push_special(out, tk, "<|im_end|>")
+    q4_push_plain(out, tk, "\n")
+  } else if ri != "" {
+    q4_push_special(out, tk, "<|im_start|>")
+    q4_push_plain(out, tk, "system\n" + ri)
+    q4_push_special(out, tk, "<|im_end|>")
+    q4_push_plain(out, tk, "\n")
+  }
+  if mark_set.contains(0) && out.len() > 0 {
+    stops.push(out.len())
+  }
+
+  var i = start
+  while i < all.len() {
+    let m = all[i]
+    let role0 = str_field(m, "role")
+    let role = if role0 == "developer" { "system" } else { role0 }
+    let text = text_blocks(m.get("content"), "\n").trim()
+    if role == "tool" {
+      q4_push_special(out, tk, "<|im_start|>")
+      q4_push_plain(out, tk, "user")
+      while i < all.len() && str_field(all[i], "role") == "tool" {
+        q4_push_plain(out, tk, "\n<tool_response>\n${text_blocks(all[i].get("content"), "\n").trim()}\n</tool_response>")
+        i = i + 1
+      }
+      q4_push_special(out, tk, "<|im_end|>")
+      q4_push_plain(out, tk, "\n")
+      if mark_set.contains(i) && out.len() > 0 && (stops.is_empty() || out.len() > stops[stops.len() - 1]) {
+        stops.push(out.len())
+      }
+      continue
+    }
+    if role == "assistant" {
+      let rc = str_field(m, "reasoning_content").trim()
+      let reasoning = if rc != "" { rc } else { str_field(m, "reasoning").trim() }
+      q4_push_special(out, tk, "<|im_start|>")
+      q4_push_plain(out, tk, "assistant\n")
+      q4_push_special(out, tk, "<think>")
+      q4_push_plain(out, tk, "\n${reasoning}\n")
+      q4_push_special(out, tk, "</think>")
+      q4_push_plain(out, tk, "\n\n${text}")
+      var calls: List[json.Value] = []
+      match m.get("tool_calls") {
+        Some(json.Value.List(cs)) => calls = cs
+        _ => {}
+      }
+      for (k, c) in calls.indexed() {
+        let f = c.get("function") ?? c
+        if k == 0 {
+          if text != "" { q4_push_plain(out, tk, "\n\n") }
+        } else {
+          q4_push_plain(out, tk, "\n")
+        }
+        q4_push_special(out, tk, "<tool_call>")
+        q4_push_plain(out, tk, "\n<function=${str_field(f, "name")}>\n")
+        match qc_decode_args(f) {
+          json.Value.Object(args) => {
+            for (pk, pv) in args {
+              q4_push_plain(out, tk, "<parameter=${pk}>\n${qc_plain(pv)}\n</parameter>\n")
+            }
+          }
+          _ => {}
+        }
+        q4_push_plain(out, tk, "</function>\n")
+        q4_push_special(out, tk, "</tool_call>")
+      }
+      q4_push_special(out, tk, "<|im_end|>")
+      q4_push_plain(out, tk, "\n")
+    } else {
+      q4_push_special(out, tk, "<|im_start|>")
+      q4_push_plain(out, tk, "${role}\n")
+      if role == "user" {
+        qwen_push_user_content(out, tk, m, true)
+      } else {
+        q4_push_plain(out, tk, text)
+      }
+      q4_push_special(out, tk, "<|im_end|>")
+      q4_push_plain(out, tk, "\n")
+    }
+    i = i + 1
+    if mark_set.contains(i) && out.len() > 0 && (stops.is_empty() || out.len() > stops[stops.len() - 1]) {
+      stops.push(out.len())
+    }
+  }
+  q4_push_special(out, tk, "<|im_start|>")
+  q4_push_plain(out, tk, "assistant\n")
+  q4_push_special(out, tk, "<think>")
+  if think {
+    q4_push_plain(out, tk, "\n")
+  } else {
+    q4_push_plain(out, tk, "\n\n")
+    q4_push_special(out, tk, "</think>")
+    q4_push_plain(out, tk, "\n\n")
+  }
+  (out, stops)
+}
+
+pub fn qwen3_coder_prompt_tokens(
+  tk: Tokenizer,
+  all: List[json.Value],
+  tools: List[json.Value],
+  think: Bool,
+  effort: Str = "",
+) -> List[Int] {
+  qwen3_coder_prompt_tokens_with_marks(tk, all, tools, think, effort, []).0
+}
+
+pub fn qwen3_prompt_tokens_with_marks(
+  tk: Tokenizer,
+  all: List[json.Value],
+  tools: List[json.Value],
+  think: Bool,
+  marks: List[Int],
+) -> (List[Int], List[Int]) {
+  var out: List[Int] = []
+  var mark_set: Set[Int] = #{}
+  for mn in marks {
+    if mn >= 0 && mn <= all.len() {
+      mark_set.add(mn)
+    }
+  }
+  var stops: List[Int] = []
+  var start = 0
+  var system = ""
+  if all.len() > 0 && (str_field(all[0], "role") == "system" || str_field(all[0], "role") == "developer") {
+    system = text_blocks(all[0].get("content"), "\n")
+    start = 1
+  }
+  if tools.len() > 0 {
+    q4_push_special(out, tk, "<|im_start|>")
+    var sys_sb = StrBuilder.new()
+    sys_sb.write("system\n")
+    if system != "" {
+      sys_sb.write(system + "\n\n")
+    }
+    sys_sb.write(QW_TOOLS_HEAD)
+    for t in tools {
+      match t.get("function") {
+        Some(f) => sys_sb.write("\n{\"type\": \"function\", \"function\": ${f.encode()}}")
+        None => sys_sb.write("\n" + t.encode())
+      }
+    }
+    sys_sb.write("\n")
+    q4_push_plain(out, tk, sys_sb.freeze())
+    q4_push_template(out, tk, QW_TOOLS_TAIL)
+    q4_push_special(out, tk, "<|im_end|>")
+    q4_push_plain(out, tk, "\n")
+  } else if system != "" {
+    q4_push_special(out, tk, "<|im_start|>")
+    q4_push_plain(out, tk, "system\n${system}")
+    q4_push_special(out, tk, "<|im_end|>")
+    q4_push_plain(out, tk, "\n")
+  }
+  if mark_set.contains(0) && out.len() > 0 {
+    stops.push(out.len())
+  }
+  var i = start
+  while i < all.len() {
+    let m = all[i]
+    let role0 = str_field(m, "role")
+    let role = if role0 == "developer" { "system" } else { role0 }
+    let text = text_blocks(m.get("content"), "\n")
+    if role == "tool" {
+      q4_push_special(out, tk, "<|im_start|>")
+      q4_push_plain(out, tk, "user")
+      while i < all.len() && str_field(all[i], "role") == "tool" {
+        q4_push_plain(out, tk, "\n<tool_response>\n${text_blocks(all[i].get("content"), "\n")}\n</tool_response>")
+        i = i + 1
+      }
+      q4_push_special(out, tk, "<|im_end|>")
+      q4_push_plain(out, tk, "\n")
+      if mark_set.contains(i) && out.len() > 0 && (stops.is_empty() || out.len() > stops[stops.len() - 1]) {
+        stops.push(out.len())
+      }
+      continue
+    }
+    q4_push_special(out, tk, "<|im_start|>")
+    if role == "assistant" {
+      let rc = str_field(m, "reasoning_content").trim()
+      let reasoning = if rc != "" { rc } else { str_field(m, "reasoning").trim() }
+      q4_push_plain(out, tk, "assistant\n")
+      if reasoning != "" {
+        q4_push_special(out, tk, "<think>")
+        q4_push_plain(out, tk, "\n${reasoning}\n")
+        q4_push_special(out, tk, "</think>")
+        q4_push_plain(out, tk, "\n\n${text}")
+      } else {
+        q4_push_plain(out, tk, text)
+      }
+      match m.get("tool_calls") {
+        Some(json.Value.List(calls)) => {
+          for (k, c) in calls.indexed() {
+            let f = c.get("function") ?? json.Value.Null
+            let args = match f.get("arguments") {
+              Some(json.Value.Str(s)) => if s.trim() == "" { "{}" } else { s }
+              Some(v) => v.encode()
+              None => "{}"
+            }
+            if k > 0 || text != "" { q4_push_plain(out, tk, "\n") }
+            q4_push_special(out, tk, "<tool_call>")
+            q4_push_plain(out, tk, "\n{\"name\": ${json.encode_str(str_field(f, "name"))}, \"arguments\": ${args}}\n")
+            q4_push_special(out, tk, "</tool_call>")
+          }
+        }
+        _ => {}
+      }
+    } else {
+      q4_push_plain(out, tk, "${role}\n")
+      if role == "user" {
+        qwen_push_user_content(out, tk, m, false)
+      } else {
+        q4_push_plain(out, tk, text)
+      }
+    }
+    q4_push_special(out, tk, "<|im_end|>")
+    q4_push_plain(out, tk, "\n")
+    i = i + 1
+    if mark_set.contains(i) && out.len() > 0 && (stops.is_empty() || out.len() > stops[stops.len() - 1]) {
+      stops.push(out.len())
+    }
+  }
+  q4_push_special(out, tk, "<|im_start|>")
+  q4_push_plain(out, tk, "assistant\n")
+  q4_push_special(out, tk, "<think>")
+  if think {
+    q4_push_plain(out, tk, "\n")
+  } else {
+    q4_push_plain(out, tk, "\n\n")
+    q4_push_special(out, tk, "</think>")
+    q4_push_plain(out, tk, "\n\n")
+  }
+  (out, stops)
+}
+
+pub fn qwen3_prompt_tokens(
+  tk: Tokenizer,
+  all: List[json.Value],
+  tools: List[json.Value],
+  think: Bool,
+) -> List[Int] {
+  qwen3_prompt_tokens_with_marks(tk, all, tools, think, []).0
 }

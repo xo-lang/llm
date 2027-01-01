@@ -1,0 +1,133 @@
+// Lightweight (< 4 MB GPU) synthetic unit tests for:
+//   1. `MuseVision` (2 layers: 1 window_attention + 1 full_attention + 2x2 merger + adapter/projection)
+//   2. `GemmaAudio` (2-layer Conformer forward pass on 12-frame 128-bin log-mel spectrogram -> 3 soft tokens)
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use github.com/xo-lang/llm/engine/chat
+
+test "muse_vision: synthetic 2-layer window+full attention forward pass + 2x2 merger" {
+  let ks = q35v_compile_kernels() ?? e => { expect(e) == ""; return }
+  let d = 64
+  let ff = 128
+  let n_heads = 4
+  let hd = d / n_heads
+  let p = 14
+  let ms = 2
+  let pos_side = 4
+  let ad = 64
+  let td = 96
+
+  var all_bufs: List[Int] = []
+  let patch_w = m5v_test_bf16_varied(d * 3 * 2 * p * p, 0.01, 1); all_bufs.push(patch_w)
+  let pos_embed = m5v_test_bf16_varied(pos_side * pos_side * d, 0.02, 2); all_bufs.push(pos_embed)
+  let ln_pre_w = m5v_test_bf16_buf(d, 1.0); all_bufs.push(ln_pre_w)
+  let ln_pre_b = m5v_test_bf16_buf(d, 0.0); all_bufs.push(ln_pre_b)
+  var layers: List[MuseVisLayer] = []
+  for li in 0..2 {
+    let n1w = m5v_test_bf16_buf(d, 1.0); all_bufs.push(n1w)
+    let n1b = m5v_test_bf16_buf(d, 0.0); all_bufs.push(n1b)
+    let qw = m5v_test_bf16_varied(d * d, 0.02, 10 + li); all_bufs.push(qw)
+    let qb = m5v_test_bf16_buf(d, 0.0); all_bufs.push(qb)
+    let kw = m5v_test_bf16_varied(d * d, 0.02, 12 + li); all_bufs.push(kw)
+    let kb = m5v_test_bf16_buf(d, 0.0); all_bufs.push(kb)
+    let vw = m5v_test_bf16_varied(d * d, 0.02, 14 + li); all_bufs.push(vw)
+    let vb = m5v_test_bf16_buf(d, 0.0); all_bufs.push(vb)
+    let pw = m5v_test_bf16_varied(d * d, 0.02, 16 + li); all_bufs.push(pw)
+    let pb = m5v_test_bf16_buf(d, 0.0); all_bufs.push(pb)
+    let n2w = m5v_test_bf16_buf(d, 1.0); all_bufs.push(n2w)
+    let n2b = m5v_test_bf16_buf(d, 0.0); all_bufs.push(n2b)
+    let f1w = m5v_test_bf16_varied(ff * d, 0.02, 20 + li); all_bufs.push(f1w)
+    let f1b = m5v_test_bf16_buf(ff, 0.0); all_bufs.push(f1b)
+    let f2w = m5v_test_bf16_varied(d * ff, 0.02, 24 + li); all_bufs.push(f2w)
+    let f2b = m5v_test_bf16_buf(d, 0.0); all_bufs.push(f2b)
+    layers.push(MuseVisLayer{
+      is_window: li == 0,
+      norm1_w: n1w, norm1_b: n1b, q_w: qw, q_b: qb, k_w: kw, k_b: kb, v_w: vw, v_b: vb, proj_w: pw, proj_b: pb,
+      norm2_w: n2w, norm2_b: n2b, fc1_w: f1w, fc1_b: f1b, fc2_w: f2w, fc2_b: f2b,
+    })
+  }
+  let ln_post_w = m5v_test_bf16_buf(d, 1.0); all_bufs.push(ln_post_w)
+  let ln_post_b = m5v_test_bf16_buf(d, 0.0); all_bufs.push(ln_post_b)
+  let afc1 = m5v_test_bf16_varied(ad * 4 * d, 0.01, 30); all_bufs.push(afc1)
+  let afc2 = m5v_test_bf16_varied(ad * ad, 0.02, 31); all_bufs.push(afc2)
+  let proj_w = m5v_test_bf16_varied(td * ad, 0.02, 32); all_bufs.push(proj_w)
+
+  let vis = MuseVision{
+    ks: ks, hidden: d, inter: ff, n_heads: n_heads, head_dim: hd,
+    patch_size: p, merge_size: ms, pos_side: pos_side, win_size: 2,
+    adapt_hidden: ad, text_hidden: td, rope_theta: 10000.0, eps: 1e-5,
+    patch_w: patch_w, pos_embed: pos_embed, ln_pre_w: ln_pre_w, ln_pre_b: ln_pre_b,
+    layers: layers, ln_post_w: ln_post_w, ln_post_b: ln_post_b,
+    adapt_fc1: afc1, adapt_fc2: afc2, proj_w: proj_w, all_bufs: all_bufs,
+  }
+  defer { free_muse_vision(vis) }
+
+  var b1 = BytesBuilder.with_capacity(28 * 56 * 3)
+  for i in 0..(28 * 56 * 3) { b1.write_byte(UInt8((i * 19) % 256)) }
+  let img = chat.ChatImage{rgb: b1.freeze(), w: 28, h: 56, hash: 7}
+  let (out_b, n_soft) = muse_vision_encode_one(vis, img) ?? e => { expect(e) == ""; return }
+  defer { mg.xg_free(out_b) }
+  expect(n_soft) == 2
+  let fv = mg.xg_read_at(out_b, 0, n_soft * td * 4).view[Float32]()
+  var any_nz = false
+  for i in 0..(n_soft * td) {
+    let x = Float(fv[i])
+    expect(x == x) == true
+    if x != 0.0 { any_nz = true }
+  }
+  expect(any_nz) == true
+}
+
+test "gemma_audio: synthetic 2-layer Conformer forward pass on 12-frame log-mel spectrogram" {
+  let ks = q35v_compile_kernels() ?? e => { expect(e) == ""; return }
+  let d = 64
+  let ff = 128
+  let n_heads = 4
+  let hd = d / n_heads
+  let td = 96
+  let sub_in = chat.AUDIO_SUBSAMPLE * chat.AUDIO_N_MELS // 512
+
+  var all_bufs: List[Int] = []
+  let sub_w = m5v_test_bf16_varied(d * sub_in, 0.01, 1); all_bufs.push(sub_w)
+  var blocks: List[GemmaAudioBlock] = []
+  for bi in 0..2 {
+    let n1w = m5v_test_bf16_buf(d, 1.0); all_bufs.push(n1w)
+    let n1b = m5v_test_bf16_buf(d, 0.0); all_bufs.push(n1b)
+    let qw = m5v_test_bf16_varied(d * d, 0.02, 10 + bi); all_bufs.push(qw)
+    let kw = m5v_test_bf16_varied(d * d, 0.02, 12 + bi); all_bufs.push(kw)
+    let vw = m5v_test_bf16_varied(d * d, 0.02, 14 + bi); all_bufs.push(vw)
+    let ow = m5v_test_bf16_varied(d * d, 0.02, 16 + bi); all_bufs.push(ow)
+    let n2w = m5v_test_bf16_buf(d, 1.0); all_bufs.push(n2w)
+    let n2b = m5v_test_bf16_buf(d, 0.0); all_bufs.push(n2b)
+    let f1w = m5v_test_bf16_varied(ff * d, 0.02, 20 + bi); all_bufs.push(f1w)
+    let f2w = m5v_test_bf16_varied(d * ff, 0.02, 24 + bi); all_bufs.push(f2w)
+    blocks.push(GemmaAudioBlock{
+      norm1_w: n1w, norm1_b: n1b, q_w: qw, k_w: kw, v_w: vw, o_w: ow,
+      norm2_w: n2w, norm2_b: n2b, fc1_w: f1w, fc2_w: f2w,
+    })
+  }
+  let pnw = m5v_test_bf16_buf(d, 1.0); all_bufs.push(pnw)
+  let pnb = m5v_test_bf16_buf(d, 0.0); all_bufs.push(pnb)
+  let epw = m5v_test_bf16_varied(td * d, 0.02, 30); all_bufs.push(epw)
+
+  let ga = GemmaAudio{
+    ks: ks, hidden: d, inter: ff, n_heads: n_heads, head_dim: hd, text_hidden: td, eps: 1e-5,
+    sub_proj_w: sub_w, blocks: blocks, post_norm_w: pnw, post_norm_b: pnb, embed_proj_w: epw, all_bufs: all_bufs,
+  }
+  defer { free_gemma_audio(ga) }
+
+  var mel: List[Float] = List.with_capacity(12 * 128)
+  for i in 0..(12 * 128) { mel.push(Float((i % 17) - 8) * 0.1) }
+  let aud = chat.ChatAudio{pcm16k: [], mel: mel, n_frames: 12, n_tokens: 3, hash: 9}
+  let (out_b, nt) = gemma_audio_encode_one(ga, aud) ?? e => { expect(e) == ""; return }
+  defer { mg.xg_free(out_b) }
+  expect(nt) == 3
+  let fv = mg.xg_read_at(out_b, 0, nt * td * 4).view[Float32]()
+  var any_nz = false
+  for i in 0..(nt * td) {
+    let x = Float(fv[i])
+    expect(x == x) == true
+    if x != 0.0 { any_nz = true }
+  }
+  expect(any_nz) == true
+}

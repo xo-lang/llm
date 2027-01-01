@@ -1,0 +1,101 @@
+// Lightweight (< 4 MB GPU) synthetic unit test for `Q35Vision` (Qwen 3.8 / Qwen 4 Image + Multi-Frame Video):
+// Runs a 2-layer synthetic `Q35Vision` (`hidden=64, inter=128, n_heads=4, patch_size=16, merge_size=2, out_hidden=96`)
+// on BOTH a single 32x32 image (`t_grid=1, n_soft=1`) AND a 4-frame 32x64 video (`t_grid=2, mh=2, mw=1 -> n_soft=4`).
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use github.com/xo-lang/llm/engine/chat
+
+fn m5v_test_bf16_varied(count: Int, scale: Float, seed: Int) -> Int uses ffi {
+  var bb = BytesBuilder.with_capacity(count * 2)
+  for i in 0..count {
+    let v = Float(((i * 7 + seed * 13) % 11) - 5) * scale
+    let bits = Float32(v).to_bits()
+    let bf = Int(bits >> 16) & 0xFFFF
+    bb.write_byte(UInt8(bf & 0xFF))
+    bb.write_byte(UInt8((bf >> 8) & 0xFF))
+  }
+  let buf = mg.xg_alloc(count * 2)
+  mg.xg_write_at(buf, 0, bb.freeze())
+  buf
+}
+
+test "q35_vision: synthetic 2-layer 3D-patch image and 4-frame video forward pass + merger" {
+  let ks = q35v_compile_kernels() ?? e => { expect(e) == ""; return }
+  let d = 64
+  let ff = 128
+  let n_heads = 4
+  let hd = d / n_heads
+  let p = 16
+  let ms = 2
+  let pos_side = 4
+  let od = 96
+
+  var all_bufs: List[Int] = []
+  let patch_w = m5v_test_bf16_varied(d * 3 * 2 * p * p, 0.01, 1); all_bufs.push(patch_w)
+  let patch_b = m5v_test_bf16_varied(d, 0.02, 2); all_bufs.push(patch_b)
+  let pos_embed = m5v_test_bf16_varied(pos_side * pos_side * d, 0.02, 3); all_bufs.push(pos_embed)
+  var blocks: List[Q35VisBlock] = []
+  for bi in 0..2 {
+    let n1w = m5v_test_bf16_buf(d, 1.0); all_bufs.push(n1w)
+    let n1b = m5v_test_bf16_buf(d, 0.0); all_bufs.push(n1b)
+    let qkv_w = m5v_test_bf16_varied(3 * d * d, 0.02, 10 + bi); all_bufs.push(qkv_w)
+    let qkv_b = m5v_test_bf16_buf(3 * d, 0.0); all_bufs.push(qkv_b)
+    let pr_w = m5v_test_bf16_varied(d * d, 0.02, 20 + bi); all_bufs.push(pr_w)
+    let pr_b = m5v_test_bf16_buf(d, 0.0); all_bufs.push(pr_b)
+    let n2w = m5v_test_bf16_buf(d, 1.0); all_bufs.push(n2w)
+    let n2b = m5v_test_bf16_buf(d, 0.0); all_bufs.push(n2b)
+    let f1w = m5v_test_bf16_varied(ff * d, 0.02, 30 + bi); all_bufs.push(f1w)
+    let f1b = m5v_test_bf16_buf(ff, 0.0); all_bufs.push(f1b)
+    let f2w = m5v_test_bf16_varied(d * ff, 0.02, 40 + bi); all_bufs.push(f2w)
+    let f2b = m5v_test_bf16_buf(d, 0.0); all_bufs.push(f2b)
+    blocks.push(Q35VisBlock{
+      norm1_w: n1w, norm1_b: n1b, qkv_w: qkv_w, qkv_b: qkv_b, proj_w: pr_w, proj_b: pr_b,
+      norm2_w: n2w, norm2_b: n2b, fc1_w: f1w, fc1_b: f1b, fc2_w: f2w, fc2_b: f2b,
+    })
+  }
+  let mnw = m5v_test_bf16_buf(d, 1.0); all_bufs.push(mnw)
+  let mnb = m5v_test_bf16_buf(d, 0.0); all_bufs.push(mnb)
+  let mf1w = m5v_test_bf16_varied(4 * d * 4 * d, 0.01, 50); all_bufs.push(mf1w)
+  let mf1b = m5v_test_bf16_buf(4 * d, 0.0); all_bufs.push(mf1b)
+  let mf2w = m5v_test_bf16_varied(od * 4 * d, 0.01, 51); all_bufs.push(mf2w)
+  let mf2b = m5v_test_bf16_buf(od, 0.0); all_bufs.push(mf2b)
+
+  let vis = Q35Vision{
+    ks: ks, hidden: d, inter: ff, n_heads: n_heads, head_dim: hd,
+    patch_size: p, merge_size: ms, pos_side: pos_side, out_hidden: od,
+    rope_theta: 10000.0, eps: 1e-6,
+    patch_w: patch_w, patch_b: patch_b, pos_embed: pos_embed, blocks: blocks,
+    merger_norm_w: mnw, merger_norm_b: mnb, merger_fc1_w: mf1w, merger_fc1_b: mf1b,
+    merger_fc2_w: mf2w, merger_fc2_b: mf2b, all_bufs: all_bufs,
+  }
+  defer { free_q35_vision(vis) }
+
+  // 1. Single 32x32 image -> t_grid=1, mh=1, mw=1 -> n_soft=1
+  var b1 = BytesBuilder.with_capacity(32 * 32 * 3)
+  for i in 0..(32 * 32 * 3) { b1.write_byte(UInt8((i * 17) % 256)) }
+  let rgb1 = b1.freeze()
+  let img = chat.ChatImage{rgb: rgb1, w: 32, h: 32, hash: 1}
+  let (out1, ns1) = q35_vision_encode_one(vis, img) ?? e => { expect(e) == ""; return }
+  defer { mg.xg_free(out1) }
+  expect(ns1) == 1
+
+  // 2. 4-frame 32x64 video -> t_grid=2, mh=2, mw=1 -> n_soft=4
+  var frames: List[Bytes] = []
+  for f in 0..4 {
+    var bf = BytesBuilder.with_capacity(32 * 64 * 3)
+    for i in 0..(32 * 64 * 3) { bf.write_byte(UInt8((i * 13 + f * 37) % 256)) }
+    frames.push(bf.freeze())
+  }
+  let vid = chat.ChatImage{rgb: frames[0], w: 32, h: 64, hash: 2, frames: frames, is_video: true}
+  let (out2, ns2) = q35_vision_encode_one(vis, vid) ?? e => { expect(e) == ""; return }
+  defer { mg.xg_free(out2) }
+  expect(ns2) == 4
+  let fv = mg.xg_read_at(out2, 0, ns2 * od * 4).view[Float32]()
+  var any_nz = false
+  for i in 0..(ns2 * od) {
+    let x = Float(fv[i])
+    expect(x == x) == true
+    if x != 0.0 { any_nz = true }
+  }
+  expect(any_nz) == true
+}

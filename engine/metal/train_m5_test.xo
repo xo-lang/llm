@@ -5,6 +5,10 @@
 //     GDP Householder SSM BPTT, and NoPE DSA MQA attention
 //   - load_m5_training_jsonl CPT & masked SFT row loading
 
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+use github.com/xo-lang/llm/engine/chat
+
 fn tm5_cpu_silu(x: Float) -> Float {
   x / (1.0 + (-x).exp())
 }
@@ -176,4 +180,161 @@ test "train_m5 load_m5_training_jsonl parses CPT and masked SFT pre-tokenized ro
   expect(rows[1].ids) == [1, 10, 20, 30]
   expect(rows[1].targets) == [10, 20, 30, 2]
   expect(rows[1].mask) == [0.0, 0.0, 1.0, 1.0]
+}
+
+test "train_m5 router_bwd GPU kernel matches central finite differences" {
+  // Verify analytical backward through top-k sigmoid-normalized MoE router (`m5_router_bwd`)
+  // against central finite differences on `rlog` for active and inactive experts!
+  let mks = match load_train_m5_kernels() {
+    Ok(k) => k
+    Err(e) => { expect(e) == ""; return }
+  }
+  let src_m5 = K_M5
+  let k_router = match mk_kernel(src_m5, "m5_router_topk") {
+    Ok(k) => k
+    Err(e) => { expect(e) == ""; return }
+  }
+
+  let n_exp = 6
+  let topk = 3
+  let moe_lat = 8
+  let rscale = 1.75
+  let rlog_init = [0.6, -0.4, 1.2, 0.1, -0.9, 0.85]
+  let bias_init = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  let dylat_init = [0.5, -0.3, 0.7, -0.2, 0.4, -0.6, 0.1, 0.9]
+  // Deterministic expert outputs w2part[k, l] for k=0..topk-1
+  var w2part_init: List[Float] = []
+  for k in 0..topk {
+    for l in 0..moe_lat {
+      w2part_init.push(Float((k + 1) * (l + 2) - 5) * 0.15)
+    }
+  }
+
+  let b_rlog = mg.xg_buffer(f32_to_bytes(rlog_init))
+  let b_bias = mg.xg_buffer(f32_to_bytes(bias_init))
+  let b_eids = mg.xg_alloc(topk * 4)
+  let b_ew = mg.xg_alloc(topk * 4)
+  let b_dylat = mg.xg_buffer(f32_to_bytes(dylat_init))
+  let b_w2p = mg.xg_buffer(f32_to_bytes(w2part_init))
+  let b_drlog = mg.xg_alloc(n_exp * 4)
+
+  mg.xg_begin()
+  let _rk = kadd(k_router, [b_rlog, b_bias, b_eids, b_ew], 32, 1, 32, [u(n_exp), u(topk), u(1), fbits(rscale), u(0), fbits(0.0)])
+  dispatch_m5_router_bwd(mks, b_dylat, b_w2p, b_rlog, b_eids, b_ew, b_drlog, 1, n_exp, moe_lat, topk, rscale)
+  expect(mg.xg_commit() >= 0)
+
+  let drlog_gpu = gpu_read_f32(b_drlog, n_exp)
+  let eids_raw = mg.xg_read_at(b_eids, 0, topk * 4).view[UInt32]()
+  var active: List[Int] = []
+  for k in 0..topk { active.push(Int(eids_raw[k])) }
+
+  // CPU forward scalar loss L(rlog) = sum_{k,l} ew(rlog)[k] * w2part[k,l] * dylat[l]
+  let fwd_loss = fn(rl: List[Float]) -> Float {
+    var s_vals: List[Float] = []
+    var sum_s = 0.0
+    for k in 0..topk {
+      let sv = 1.0 / (1.0 + (-rl[active[k]]).exp())
+      s_vals.push(sv)
+      sum_s += sv
+    }
+    var tot = 0.0
+    for k in 0..topk {
+      let ew_k = rscale * s_vals[k] / sum_s
+      for l in 0..moe_lat {
+        tot += ew_k * w2part_init[k * moe_lat + l] * dylat_init[l]
+      }
+    }
+    tot
+  }
+
+  let eps = 1e-4
+  for e in 0..n_exp {
+    var rp = rlog_init
+    var rm = rlog_init
+    rp[e] = rlog_init[e] + eps
+    rm[e] = rlog_init[e] - eps
+    let fd = (fwd_loss(rp) - fwd_loss(rm)) / (2.0 * eps)
+    expect((drlog_gpu[e] - fd).abs() < 1e-4)
+  }
+
+  mg.xg_free(b_rlog); mg.xg_free(b_bias); mg.xg_free(b_eids)
+  mg.xg_free(b_ew); mg.xg_free(b_dylat); mg.xg_free(b_w2p); mg.xg_free(b_drlog)
+  mg.xg_free(k_router)
+}
+
+test "train_m5 GRPO advantages, router LoRA grads, and effort=max MODEL_SETTINGS" {
+  // 1. GRPO group advantage normalization & clipping
+  let advs = m5_grpo_group_advantages([1.0, 0.0, 1.0, 0.0])
+  expect(advs.len()) == 4
+  expect(advs[0] > 0.99 && advs[1] < -0.99)
+  let zero_advs = m5_grpo_group_advantages([1.0, 1.0, 1.0])
+  expect(zero_advs) == [0.0, 0.0, 0.0]
+  expect(m5_grpo_sample_scale(0.0, false, 2.0, 4)) == 0.25
+  expect(m5_grpo_sample_scale(0.0, true, 2.0, 4)) == 0.0
+  expect(m5_grpo_sample_scale(5.0, true, 2.0, 2)) == 1.0
+  expect(m5_grpo_sample_scale(-5.0, true, 2.0, 2)) == -1.0
+
+  // 2. End-to-end GPU backward_sft with train_router=true:
+  //    verify l_gate receives finite non-zero grads AND positive vs negative GRPO advantage
+  //    produces exact opposite gradient signs!
+  var m5 = match m5_make_synthetic_2l(2) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+  m5.router_top_p = 0.0
+  m5.min_k = 0
+  var tm = match wrap_m5_for_training(m5, 8, 4, 8.0, 8, true) {
+    Ok(t) => t
+    Err(e) => { expect(e) == ""; return }
+  }
+  expect(tm.router_loras().len()) == 1
+  let lg = tm.router_loras()[0]
+  expect(lg.name) == "layers.1.mlp.gate"
+
+  // Initialize B to small non-zero values so dA is also non-zero on step 1
+  var b_init: List[Float] = []
+  for i in 0..(lg.d_out * lg.rank) { b_init.push(if i % 2 == 0 { 0.05 } else { -0.05 }) }
+  mg.xg_write_at(lg.b, 0, f32_to_bytes(b_init))
+
+  let ids = [10, 20, 34, 40]
+  let tgts = [20, 34, 40, 35]
+  let msk = [0.0, 1.0, 1.0, 1.0]
+
+  tm.zero_grads()
+  let lv_pos = match tm.backward_sft(ids, tgts, msk, 1.0) {
+    Ok(v) => v
+    Err(e) => { expect(e) == ""; return }
+  }
+  expect(lv_pos > 0.0)
+  let da_pos = gpu_read_f32(lg.da, lg.rank * lg.d_in)
+  let db_pos = gpu_read_f32(lg.db, lg.d_out * lg.rank)
+
+  var max_abs_da = 0.0
+  for v in da_pos { if v.abs() > max_abs_da { max_abs_da = v.abs() } }
+  expect(max_abs_da > 1e-7)
+
+  tm.zero_grads()
+  let _ = match tm.backward_sft(ids, tgts, msk, -1.0) {
+    Ok(v) => v
+    Err(e) => { expect(e) == ""; return }
+  }
+  let da_neg = gpu_read_f32(lg.da, lg.rank * lg.d_in)
+  let db_neg = gpu_read_f32(lg.db, lg.d_out * lg.rank)
+  for i in 0..da_pos.len() {
+    expect((da_pos[i] + da_neg[i]).abs() < 1e-5)
+  }
+  for i in 0..db_pos.len() {
+    expect((db_pos[i] + db_neg[i]).abs() < 1e-5)
+  }
+  tm.free()
+
+  // 3. Verify mistral5_train_spans emits [MODEL_SETTINGS]{"reasoning_effort":"max"}[/MODEL_SETTINGS]
+  let msgs = [
+    json.Value.Object([("role", json.Value.Str("user")), ("content", json.Value.Str("solve x"))]),
+    json.Value.Object([("role", json.Value.Str("assistant")), ("reasoning_content", json.Value.Str("think")), ("content", json.Value.Str("ans"))]),
+  ]
+  let spans_max = chat.mistral5_train_spans(msgs, [], "max", false)
+  expect(spans_max.len() >= 2)
+  expect(spans_max[0].0.contains("[MODEL_SETTINGS]{\"reasoning_effort\":\"max\"}[/MODEL_SETTINGS]"))
+  expect(!spans_max[0].1)
 }

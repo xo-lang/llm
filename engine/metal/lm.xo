@@ -145,6 +145,39 @@ fn (n: Lm) bind(s: Int) {
 // ids after the cache's positions; the most likely next token (-1 on
 // failure, and when no conversation slot is free) and the cache grown
 // by ids.
+fn lm_gemma_read_vis(g: Gemma, ids: List[Int], pos: Int, want_tok: Bool) -> Int uses ffi {
+  let (ibuf, ik, in_, cur, abuf, ak, an_, acur) = g.http_vis.with(fn(st) {
+    (st.img_buf, st.img_k, st.img_n, st.cursor, st.aud_buf, st.aud_k, st.aud_n, st.aud_cursor)
+  })
+  if ibuf != 0 && cur < in_ {
+    let (at_rel, cnt) = gv_image_run(ids, chat.GEMMA_IMG_TOKEN_ID)
+    if cnt > 0 {
+      var g2 = g
+      g2.img = ibuf
+      g2.img_k = ik
+      g2.img_at = pos + at_rel - cur
+      g2.img_n = in_
+      let tok = gemma_read(g2, ids, pos, want_tok)
+      g.http_vis.with(fn(var st) { st.cursor = st.cursor + cnt })
+      return tok
+    }
+  }
+  if abuf != 0 && acur < an_ {
+    let (at_rel, cnt) = gv_image_run(ids, chat.GEMMA_AUDIO_TOKEN_ID)
+    if cnt > 0 {
+      var g2 = g
+      g2.img = abuf
+      g2.img_k = ak
+      g2.img_at = pos + at_rel - acur
+      g2.img_n = an_
+      let tok = gemma_read(g2, ids, pos, want_tok)
+      g.http_vis.with(fn(var st) { st.aud_cursor = st.aud_cursor + cnt })
+      return tok
+    }
+  }
+  gemma_read(g, ids, pos, want_tok)
+}
+
 fn (n: Lm) read(ids: List[Int], cache: Cache) -> (Int, Cache) {
   n.settle()
   let c = n.ensure(cache)
@@ -154,7 +187,7 @@ fn (n: Lm) read(ids: List[Int], cache: Cache) -> (Int, Cache) {
   n.bind(c.keys[0])
   let tok = match n {
     Lm.Llama(m) => read(m, ids, c.len, true)
-    Lm.Gemma(g) => gemma_read(g, ids, c.len, true)
+    Lm.Gemma(g) => lm_gemma_read_vis(g, ids, c.len, true)
   }
   (tok, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
 }
@@ -170,7 +203,7 @@ fn (n: Lm) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) {
   n.bind(c.keys[0])
   let tok = match n {
     Lm.Llama(m) => read(m, ids, c.len, false)
-    Lm.Gemma(g) => gemma_read(g, ids, c.len, false)
+    Lm.Gemma(g) => lm_gemma_read_vis(g, ids, c.len, false)
   }
   (tok >= 0, Cache{keys: c.keys, values: [], len: c.len + ids.len()})
 }
@@ -1047,3 +1080,158 @@ fn (n: Lm) adapted() -> Bool {
 
 fn (n: Lm) room() -> Int { n.max_pos() }
 fn (n: Lm) set_lora(_fs: Fs, _dir: Str) -> Str ! Str { Err("dynamic LoRA hot-swap is supported on Qwen3.5/3.8") }
+fn (n: Lm) set_engram(_fs: Fs, _action_json: Str) -> Str ! Str { Err("engram hot-swap is supported on Xo-Atlas / Mistral 5") }
+fn (n: Lm) select_engram(spec: Str) -> Str ! Str { if spec == "" || spec == "none" { Ok("none") } else { Err("engram is supported on Xo-Atlas / Mistral 5") } }
+fn (n: Lm) engram_status() -> Str { "{\"active\":[],\"packs\":[]}" }
+fn (n: Lm) set_think_routing(_cache: Cache, _top_k: Int, _min_k: Int, _top_p: Float) {}
+fn metal_read_l2_embed(buf: Int, dim: Int) -> List[Float] uses ffi {
+  let raw = mg.xg_read_at(buf, 0, dim * 4).view[Float32]()
+  var out: List[Float] = List.with_capacity(dim)
+  for i in 0..dim { out.push(Float(raw[i])) }
+  chat.l2_normalize_vec(out)
+}
+
+fn (n: Lm) embed(ids: List[Int]) -> List[Float] ! Str uses ffi {
+  if ids.is_empty() { return Err("embed: empty token list") }
+  let lim = n.room()
+  let use_ids = if lim > 0 && ids.len() > lim { ids[0..lim] } else { ids }
+  var c = chat.Cache{keys: [], values: [], len: 0}
+  if use_ids.len() > 1 {
+    let (ok, c1) = n.feed(use_ids[0..(use_ids.len() - 1)], c)
+    c = c1
+    if !ok { n.free(c); return Err("embed: feed failed") }
+  }
+  let (tok, c2) = n.read([use_ids[use_ids.len() - 1]], c)
+  if tok < 0 { n.free(c2); return Err("embed: read failed") }
+  let vec = match n {
+    Lm.Llama(m) => metal_read_l2_embed(m.x, m.cfg.hidden)
+    Lm.Gemma(g) => metal_read_l2_embed(g.x, g.hidden)
+  }
+  n.free(c2)
+  Ok(vec)
+}
+
+fn (n: Lm) set_playbook(_fs: Fs, _path: Str, _enabled: Bool, _threshold: Float, _alpha: Float) -> Str ! Str { Err("playbook supported on Mistral 5 / Xo-Atlas") }
+fn (n: Lm) set_images(fs: Fs, _cache: chat.Cache, images: List[chat.ChatImage], skip_prefix_imgs: Int) -> () ! Str uses (ffi, fs.read) {
+  match n {
+    Lm.Llama(_) => if images.is_empty() { Ok(()) } else { Err("vision supported on Xo-Atlas and Gemma 4") }
+    Lm.Gemma(g) => {
+      let err_msg = g.http_vis.with(fn(var st) {
+        if st.img_buf != 0 {
+          mg.xg_free(st.img_buf)
+          st.img_buf = 0
+          st.img_n = 0
+          st.cursor = 0
+        }
+        if images.is_empty() {
+          return ""
+        }
+        if st.vis.is_empty() {
+          match load_gemma_vision(fs, st.dir, false) {
+            Ok(v) => st.vis = [v]
+            Err(e) => return e
+          }
+        }
+        var vis = st.vis[0]
+        var total_ntok = 0
+        var enc_chunks: List[Bytes] = []
+        for im in images {
+          let (tw, th) = chat.gemma_image_target_dims(im.w, im.h)
+          let rgb48 = chat.resize_rgb_bilinear(im.rgb, im.w, im.h, tw, th)
+          let planar = gv_planar_f32(rgb48, tw, th)
+          match vis.encode_image(planar, th, tw) {
+            Ok((feats, _us)) => {
+              enc_chunks.push(feats)
+              total_ntok += (tw / chat.GEMMA_IMG_ALIGN) * (th / chat.GEMMA_IMG_ALIGN)
+            }
+            Err(e) => {
+              st.vis[0] = vis
+              return e
+            }
+          }
+        }
+        st.vis[0] = vis
+        var tot_bytes = 0
+        for ch in enc_chunks { tot_bytes += ch.len() }
+        let b_all = mg.xg_alloc(tot_bytes)
+        if b_all == 0 {
+          return "gemma_vision: xg_alloc(${tot_bytes}) failed"
+        }
+        var off = 0
+        for ch in enc_chunks {
+          mg.xg_write_at(b_all, off, ch)
+          off += ch.len()
+        }
+        st.img_buf = b_all
+        st.img_k = vis.ks.rows_copy
+        st.img_n = total_ntok
+        st.cursor = skip_prefix_imgs
+        ""
+      })
+      if err_msg != "" { Err(err_msg) } else { Ok(()) }
+    }
+  }
+}
+
+fn (n: Lm) set_audios(fs: Fs, _cache: chat.Cache, audios: List[chat.ChatAudio], skip_prefix_auds: Int) -> () ! Str uses (ffi, fs.read) {
+  match n {
+    Lm.Llama(_) => if audios.is_empty() { Ok(()) } else { Err("audio supported on Gemma 4") }
+    Lm.Gemma(g) => {
+      let err_msg = g.http_vis.with(fn(var st) {
+        if st.aud_buf != 0 {
+          mg.xg_free(st.aud_buf)
+          st.aud_buf = 0
+          st.aud_n = 0
+          st.aud_cursor = 0
+        }
+        if audios.is_empty() {
+          return ""
+        }
+        if st.aud.is_empty() {
+          match load_gemma_audio(fs, st.dir) {
+            Ok(a) => st.aud = [a]
+            Err(e) => return e
+          }
+        }
+        let ga = st.aud[0]
+        var total_ntok = 0
+        var enc_chunks: List[Bytes] = []
+        for au in audios {
+          match gemma_audio_encode_one(ga, au) {
+            Ok((b_one, nt)) => {
+              let raw = mg.xg_read_at(b_one, 0, nt * ga.text_hidden * 4)
+              mg.xg_free(b_one)
+              enc_chunks.push(raw)
+              total_ntok += nt
+            }
+            Err(e) => return e
+          }
+        }
+        var tot_bytes = 0
+        for ch in enc_chunks { tot_bytes += ch.len() }
+        let b_all = mg.xg_alloc(tot_bytes)
+        if b_all == 0 {
+          return "gemma_audio: xg_alloc(${tot_bytes}) failed"
+        }
+        var off = 0
+        for ch in enc_chunks {
+          mg.xg_write_at(b_all, off, ch)
+          off += ch.len()
+        }
+        let k_copy = match mk_kernel(K_GVISION, "gv_rows_copy") {
+          Ok(k) => k
+          Err(e) => {
+            mg.xg_free(b_all)
+            return e
+          }
+        }
+        st.aud_buf = b_all
+        st.aud_k = k_copy
+        st.aud_n = total_ntok
+        st.aud_cursor = skip_prefix_auds
+        ""
+      })
+      if err_msg != "" { Err(err_msg) } else { Ok(()) }
+    }
+  }
+}

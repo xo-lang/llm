@@ -1,0 +1,267 @@
+// Native Gemma 4 Conformer Audio Tower (`GemmaAudio`) on Metal:
+//   128-bin log-mel spectrogram [n_frames, 128]
+//   -> 4x temporal subsampling projection (4 * 128 = 512 -> hidden)
+//   -> L x Conformer block (FFN1 -> MHSA -> Depthwise/Pointwise Conv -> FFN2 -> LayerNorm)
+//   -> embed_audio projection -> FP32 [n_tokens, text_hidden] soft audio embeddings
+//      injected at Gemma 4 `258881` (`GEMMA_AUDIO_TOKEN_ID`) positions!
+//
+// Lazy-loaded in `Lm.Gemma.set_audios` ONLY when `audio_tower.*` tensors exist and audio is attached.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+use github.com/xo-lang/x/safetensors
+use github.com/xo-lang/llm/engine/chat
+
+pub struct GemmaAudioBlock {
+  norm1_w: Int
+  norm1_b: Int
+  q_w: Int
+  k_w: Int
+  v_w: Int
+  o_w: Int
+  norm2_w: Int
+  norm2_b: Int
+  fc1_w: Int
+  fc2_w: Int
+}
+
+pub struct GemmaAudio {
+  ks: Q35VisKernels
+  hidden: Int
+  inter: Int
+  n_heads: Int
+  head_dim: Int
+  text_hidden: Int
+  eps: Float
+  sub_proj_w: Int   // BF16 [hidden, 512] (4 * 128 mel bins)
+  blocks: List[GemmaAudioBlock]
+  post_norm_w: Int
+  post_norm_b: Int
+  embed_proj_w: Int // BF16 [text_hidden, hidden]
+  all_bufs: List[Int]
+}
+
+fn ga_load_bf16(
+  dir: Str,
+  wm: Map[Str, Str],
+  shards: Map[Str, (safetensors.File, Int)],
+  name: Str,
+  var all_bufs: List[Int],
+) -> Int ! Str uses ffi {
+  let sh = wm.get(name) ?? return Err("gemma_audio: missing tensor ${name}")
+  let (sf, dstart) = shards.get(sh) ?? return Err("gemma_audio: shard ${sh} not loaded")
+  let t = sf.get(name) ?? return Err("gemma_audio: missing tensor ${name} in ${sh}")
+  if t.dtype != "BF16" {
+    return Err("gemma_audio: ${name} is ${t.dtype}, expected BF16")
+  }
+  let buf = mg.xg_alloc(t.size)
+  if buf == 0 { return Err("gemma_audio: xg_alloc(${t.size}) failed for ${name}") }
+  mg.xg_fread_add(buf, 0, "${dir}/${sh}", dstart + t.offset, t.size)
+  all_bufs.push(buf)
+  Ok(buf)
+}
+
+fn ga_has(wm: Map[Str, Str], name: Str) -> Bool {
+  wm.get(name).is_some()
+}
+
+fn ga_tensor(wm: Map[Str, Str], shards: Map[Str, (safetensors.File, Int)], name: Str) -> safetensors.Tensor? {
+  let sh = wm.get(name) ?? return None
+  let (sf, _) = shards.get(sh) ?? return None
+  sf.get(name)
+}
+
+pub fn load_gemma_audio(fs: Fs, dir: Str) -> GemmaAudio ! Str uses (fs.read, ffi) {
+  var wm: Map[Str, Str] = {}
+  var shards: Map[Str, (safetensors.File, Int)] = {}
+  var sh_set: Set[Str] = #{}
+
+  // Support both sharded (`model.safetensors.index.json`) and single-file (`model.safetensors`) checkpoints.
+  match fs.read_text("${dir}/model.safetensors.index.json") {
+    Ok(idx_raw) => {
+      let idx_j = json.parse_value(idx_raw) ?? e => return Err("gemma_audio: parse index.json: ${e}")
+      let wm_obj = idx_j.get("weight_map") ?? return Err("gemma_audio: index.json missing weight_map")
+      match wm_obj {
+        json.Value.Object(pairs) => {
+          for (k, v) in pairs {
+            if k.starts_with("audio_tower.") || k.starts_with("embed_audio.") {
+              match v {
+                json.Value.Str(sh) => {
+                  wm.put(k, sh)
+                  sh_set.add(sh)
+                }
+                _ => {}
+              }
+            }
+          }
+        }
+        _ => return Err("gemma_audio: weight_map not object")
+      }
+      for sh in sh_set {
+        let sp = "${dir}/${sh}"
+        let sf = safetensors.load(fs, sp) ?? e => return Err("gemma_audio: load ${sp}: ${e}")
+        let fh = fs.open(sp) ?? e => return Err("gemma_audio: open ${sp}: ${e}")
+        let h8 = (fh.read_at(0, 8) ?? e => return Err("gemma_audio: hdr ${sp}: ${e}")) ?? return Err("gemma_audio: short hdr")
+        fh.close().ignore_err("close ${sp}")
+        shards.put(sh, (sf, 8 + le64(h8, 0)))
+      }
+    }
+    Err(_) => {
+      let sh = "model.safetensors"
+      let sp = "${dir}/${sh}"
+      let sf = safetensors.load(fs, sp) ?? e => return Err("gemma_audio: load ${sp}: ${e}")
+      let fh = fs.open(sp) ?? e => return Err("gemma_audio: open ${sp}: ${e}")
+      let h8 = (fh.read_at(0, 8) ?? e => return Err("gemma_audio: hdr ${sp}: ${e}")) ?? return Err("gemma_audio: short hdr")
+      fh.close().ignore_err("close ${sp}")
+      shards.put(sh, (sf, 8 + le64(h8, 0)))
+      for t in sf.tensors {
+        if t.name.starts_with("audio_tower.") || t.name.starts_with("embed_audio.") {
+          wm.put(t.name, sh)
+        }
+      }
+    }
+  }
+
+  let sub_t = ga_tensor(wm, shards, "audio_tower.subsample_conv_projection.input_proj_linear.weight") ??
+    ga_tensor(wm, shards, "audio_tower.input_projection.weight") ??
+    return Err("gemma_audio: checkpoint ${dir} has no audio_tower.* tensors")
+  let hidden = sub_t.shape[0]
+  let cfg_raw = fs.read_text("${dir}/config.json") ?? e => return Err("gemma_audio: read config.json: ${e}")
+  let cfg = json.parse_value(cfg_raw) ?? e => return Err("gemma_audio: parse config.json: ${e}")
+  let ac = cfg.get("audio_config") ?? cfg
+  let n_heads = m5v_jint(ac, "num_attention_heads", 8)
+  let inter = m5v_jint(ac, "intermediate_size", hidden * 4)
+  let text_hidden = match cfg.get("text_config") {
+    Some(tc) => m5v_jint(tc, "hidden_size", 2560)
+    None => m5v_jint(cfg, "hidden_size", 2560)
+  }
+
+  let ks = q35v_compile_kernels()?
+  var all_bufs: List[Int] = []
+  var loaded_ok = false
+  defer {
+    if !loaded_ok {
+      mg.xg_fread_close_all()
+      for b in all_bufs { if b != 0 { mg.xg_free(b) } }
+    }
+  }
+
+  let sub_proj_w = ga_load_bf16(dir, wm, shards, sub_t.name, all_bufs)?
+
+  var blocks: List[GemmaAudioBlock] = []
+  var li = 0
+  while true {
+    let p = "audio_tower.layers.${li}"
+    if !ga_has(wm, "${p}.self_attn.q_proj.weight") { break }
+    blocks.push(GemmaAudioBlock{
+      norm1_w: ga_load_bf16(dir, wm, shards, "${p}.norm_pre_attn.weight", all_bufs)?,
+      norm1_b: ga_load_bf16(dir, wm, shards, "${p}.norm_pre_attn.bias", all_bufs)?,
+      q_w: ga_load_bf16(dir, wm, shards, "${p}.self_attn.q_proj.weight", all_bufs)?,
+      k_w: ga_load_bf16(dir, wm, shards, "${p}.self_attn.k_proj.weight", all_bufs)?,
+      v_w: ga_load_bf16(dir, wm, shards, "${p}.self_attn.v_proj.weight", all_bufs)?,
+      o_w: ga_load_bf16(dir, wm, shards, "${p}.self_attn.o_proj.weight", all_bufs)?,
+      norm2_w: ga_load_bf16(dir, wm, shards, "${p}.norm_pre_ffw.weight", all_bufs)?,
+      norm2_b: ga_load_bf16(dir, wm, shards, "${p}.norm_pre_ffw.bias", all_bufs)?,
+      fc1_w: ga_load_bf16(dir, wm, shards, "${p}.ffw_layer_start.ffw_layer_1.weight", all_bufs)?,
+      fc2_w: ga_load_bf16(dir, wm, shards, "${p}.ffw_layer_start.ffw_layer_2.weight", all_bufs)?,
+    })
+    li += 1
+  }
+  let post_norm_w = ga_load_bf16(dir, wm, shards, "audio_tower.output_norm.weight", all_bufs)?
+  let post_norm_b = ga_load_bf16(dir, wm, shards, "audio_tower.output_norm.bias", all_bufs)?
+  let embed_proj_w = ga_load_bf16(dir, wm, shards, "embed_audio.embedding_projection.weight", all_bufs)?
+
+  let rc = mg.xg_fread_run()
+  mg.xg_fread_close_all()
+  if rc < 0 {
+    return Err("gemma_audio: GPU weight read failed (rc=${rc})")
+  }
+  loaded_ok = true
+  Ok(GemmaAudio{
+    ks: ks, hidden: hidden, inter: inter, n_heads: n_heads, head_dim: hidden / n_heads,
+    text_hidden: text_hidden, eps: 1e-5, sub_proj_w: sub_proj_w, blocks: blocks,
+    post_norm_w: post_norm_w, post_norm_b: post_norm_b, embed_proj_w: embed_proj_w, all_bufs: all_bufs,
+  })
+}
+
+pub fn free_gemma_audio(a: GemmaAudio) uses ffi {
+  for b in a.all_bufs { if b != 0 { mg.xg_free(b) } }
+}
+
+/// Encode one `ChatAudio` log-mel spectrogram on Metal -> `(gpu_buf, n_tokens)`
+/// where `gpu_buf` is FP32 `[n_tokens, a.text_hidden]` (caller owns & must `xg_free`).
+pub fn gemma_audio_encode_one(a: GemmaAudio, aud: chat.ChatAudio) -> (Int, Int) ! Str uses ffi {
+  let n_tok = aud.n_tokens
+  if n_tok <= 0 || aud.n_frames <= 0 || aud.mel.is_empty() {
+    return Err("gemma_audio: empty audio spectrogram (n_tokens=${n_tok}, n_frames=${aud.n_frames})")
+  }
+  let d = a.hidden
+  let ff = a.inter
+  let td = a.text_hidden
+  let sub_in = chat.AUDIO_SUBSAMPLE * chat.AUDIO_N_MELS // 4 * 128 = 512
+  let eps_u = fbits(a.eps)
+  let scale_u = fbits(1.0 / Float(a.head_dim).sqrt())
+
+  // Pack 4 consecutive 128-bin mel frames per soft audio token -> [n_tok, 512] FP32
+  var mb = BytesBuilder.with_capacity(n_tok * sub_in * 4)
+  for t in 0..n_tok {
+    for dt in 0..chat.AUDIO_SUBSAMPLE {
+      let fr = t * chat.AUDIO_SUBSAMPLE + dt
+      let src_fr = if fr < aud.n_frames { fr } else { aud.n_frames - 1 }
+      let base = src_fr * chat.AUDIO_N_MELS
+      for m in 0..chat.AUDIO_N_MELS {
+        let v = if base + m < aud.mel.len() { aud.mel[base + m] } else { 0.0 }
+        mb.write_le(Int(Float32(v).to_bits()), 4)
+      }
+    }
+  }
+
+  let b_in = mg.xg_alloc(n_tok * sub_in * 4)
+  let b_x = mg.xg_alloc(n_tok * d * 4)
+  let b_xn = mg.xg_alloc(n_tok * d * 4)
+  let b_q = mg.xg_alloc(n_tok * d * 4)
+  let b_k = mg.xg_alloc(n_tok * d * 4)
+  let b_v = mg.xg_alloc(n_tok * d * 4)
+  let b_ao = mg.xg_alloc(n_tok * d * 4)
+  let b_ff = mg.xg_alloc(n_tok * ff * 4)
+  let b_out = mg.xg_alloc(n_tok * td * 4)
+
+  let scratch = [b_in, b_x, b_xn, b_q, b_k, b_v, b_ao, b_ff]
+  var ok_alloc = b_out != 0
+  for sb in scratch { if sb == 0 { ok_alloc = false } }
+  if !ok_alloc {
+    for sb in scratch { if sb != 0 { mg.xg_free(sb) } }
+    if b_out != 0 { mg.xg_free(b_out) }
+    return Err("gemma_audio: scratch allocation failed")
+  }
+  defer { for sb in scratch { mg.xg_free(sb) } }
+
+  mg.xg_write_at(b_in, 0, mb.freeze())
+  // Single command buffer for sub_proj + all Conformer blocks + post_norm + embed_proj!
+  mg.xg_begin()
+  q35v_lin(a.ks, b_in, a.sub_proj_w, 0, b_x, n_tok, d, sub_in)
+
+  for blk in a.blocks {
+    let _n1 = kadd(a.ks.layernorm, [b_x, blk.norm1_w, blk.norm1_b, b_xn], 128, n_tok, 128, [u(n_tok), u(d), eps_u])
+    q35v_lin(a.ks, b_xn, blk.q_w, 0, b_q, n_tok, d, d)
+    q35v_lin(a.ks, b_xn, blk.k_w, 0, b_k, n_tok, d, d)
+    q35v_lin(a.ks, b_xn, blk.v_w, 0, b_v, n_tok, d, d)
+    let _att = kadd(a.ks.bidir_attn, [b_q, b_k, b_v, b_ao], 32, n_tok * a.n_heads, 32, [u(n_tok), u(a.n_heads), u(a.head_dim), scale_u, u(1), u(n_tok), u(0)])
+    q35v_lin(a.ks, b_ao, blk.o_w, 0, b_xn, n_tok, d, d)
+    run_plain(a.ks.add_res, [b_x, b_xn], n_tok * d, [u(n_tok * d)])
+
+    let _n2 = kadd(a.ks.layernorm, [b_x, blk.norm2_w, blk.norm2_b, b_xn], 128, n_tok, 128, [u(n_tok), u(d), eps_u])
+    q35v_lin(a.ks, b_xn, blk.fc1_w, 0, b_ff, n_tok, ff, d)
+    run_plain(a.ks.gelu_tanh, [b_ff], n_tok * ff, [u(n_tok * ff)])
+    q35v_lin(a.ks, b_ff, blk.fc2_w, 0, b_xn, n_tok, d, ff)
+    run_plain(a.ks.add_res, [b_x, b_xn], n_tok * d, [u(n_tok * d)])
+  }
+
+  let _pn = kadd(a.ks.layernorm, [b_x, a.post_norm_w, a.post_norm_b, b_xn], 128, n_tok, 128, [u(n_tok), u(d), eps_u])
+  q35v_lin(a.ks, b_xn, a.embed_proj_w, 0, b_out, n_tok, td, d)
+  if mg.xg_commit() < 0 {
+    mg.xg_free(b_out)
+    return Err("gemma_audio: encoder commit failed")
+  }
+  Ok((b_out, n_tok))
+}

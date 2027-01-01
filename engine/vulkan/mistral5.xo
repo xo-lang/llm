@@ -250,6 +250,14 @@ struct M5VkModel {
   // Optional MTP K=2 head & SSD Engram adapters
   mtp: List[M5VkMTP]
   engram: List[VkM5Engram]
+  // Optional transient Vulkan Vision soft embeddings
+  vis_embs: Int = 0
+  vis_total: Int = 0
+  vis_cursor: Int = 0
+  b_vis_pos: Int = 0
+  b_vis_src: Int = 0
+  vis_pos_cap: Int = 0
+  k_vis_ops: Int = 0
 }
 
 fn load_m5_vk_kernels() -> M5VkKernels ! Str uses ffi {
@@ -795,7 +803,7 @@ fn m5_vk_reset(m: M5VkModel) uses ffi {
 
 fn m5_vk_lin(ks: M5VkKernels, q: M5VkQMat, x: Int, y: Int, n_tok: Int, out_dim: Int, in_dim: Int, cs_bits: UInt32 = u32(0), x_off: Int = 0, out_off: Int = 0, flags: Int = 0) uses ffi {
   let mflags = flags | (n_tok << 8)
-  let gx_m = div_ceil(out_dim, 4)
+  let gx_m = div_ceil(out_dim, 8)
   let gy_m = div_ceil(n_tok, 4)
   if q.is_q4 {
     dispatch(ks.core.mlx_q4_lin, [q.w, q.s, q.b, x, y], gx_m, gy_m, 1, [u32(in_dim), u32(out_dim), u32(if q.sb_is_bf16 { 1 } else { 0 }), cs_bits, u32(x_off), u32(out_off), u32(mflags)])
@@ -818,7 +826,7 @@ fn m5_vk_encode_engram(m: M5VkModel, ad: VkM5Engram, n_tok: Int) uses ffi {
   dispatch(m.ks.engram, [m.b_streams, ad.b_k, ad.b_v, m.b_dummy], n_tok, 1, 1, [u32(m.n_streams), u32(m.hidden), f32_bits(m.eps), u32(2)])
 }
 
-fn m5_vk_encode_body(m: M5VkModel, n: Int, p0: Int, save_snap: Bool) uses ffi {
+fn m5_vk_encode_body(m: M5VkModel, ids: List[Int], n: Int, p0: Int, save_snap: Bool) -> Int uses ffi {
   let d = m.hidden
   let s = m.n_streams
   let eps = f32_bits(m.eps)
@@ -833,6 +841,10 @@ fn m5_vk_encode_body(m: M5VkModel, n: Int, p0: Int, save_snap: Bool) uses ffi {
   let snap_flag = if save_snap { 1 } else { 0 }
 
   m5_vk_emb(m.ks, m.embed, m.b_ids, m.b_streams, d, n, s)
+  var next_vis_cursor = m.vis_cursor
+  if m.vis_embs != 0 && m.vis_cursor < m.vis_total && m.k_vis_ops != 0 && m.b_vis_pos != 0 && m.b_vis_src != 0 {
+    next_vis_cursor = vk_vision_inject_chunk(m.k_vis_ops, m.vis_embs, m.vis_total, m.vis_cursor, ids, m.b_streams, m.b_vis_pos, m.b_vis_src, d, s, chat.M5_IMG_TOKEN_ID)
+  }
 
   for (li, ly) in m.layers.indexed() {
     for ad in m.engram {
@@ -936,13 +948,14 @@ fn m5_vk_encode_body(m: M5VkModel, n: Int, p0: Int, save_snap: Bool) uses ffi {
     // Flush periodically so Windows 2s WDDM GPU TDR never fires on low-CU iGPUs or PCIe Host-RAM spill.
     let flush_every = if n > 8 { 1 } else if n > 1 { 2 } else { 4 }
     if (li + 1) % flush_every == 0 && (li + 1) < m.layers.len() {
-      if vk.xv_commit() < 0 { return }
-      if vk.xv_begin() < 0 { return }
+      if vk.xv_commit() < 0 { return next_vis_cursor }
+      if vk.xv_begin() < 0 { return next_vis_cursor }
     }
   }
 
   // Final WideResidual readout + norm_w -> b_hraw (used by lm_head & MTP!)
   dispatch(m.ks.wide, [m.b_streams, m.wide_readout_logit, m.norm_w, m.b_hraw, m.b_dummy], n, 1, 1, [u32(d), u32(s), u32(n), u32(0), u32(0), eps])
+  next_vis_cursor
 }
 
 fn m5_vk_restore_vsnap(m: M5VkModel, kept: Int) uses ffi {
@@ -976,12 +989,18 @@ fn m5_vk_forward(var m: M5VkModel, ids: List[Int], p0: Int, want_last_logits: Bo
   if !m.engram.is_empty() {
     m.engram = vk_m5_engram_prep_all(m.engram, ids, p0 == 0)
   }
+  if m.vis_embs != 0 && m.vis_cursor < m.vis_total && m.k_vis_ops != 0 {
+    let (bp, bs, bc) = vk_vis_ensure_pos_bufs(m.b_vis_pos, m.b_vis_src, m.vis_pos_cap, n)
+    m.b_vis_pos = bp
+    m.b_vis_src = bs
+    m.vis_pos_cap = bc
+  }
   var idb = BytesBuilder.with_capacity(n * 4)
   for id in ids { idb.write_le(id, 4) }
   vk.xv_write_at(m.b_ids, 0, idb.freeze())
 
   if vk.xv_begin() != 0 { return (m, -1) }
-  m5_vk_encode_body(m, n, p0, save_snap)
+  m.vis_cursor = m5_vk_encode_body(m, ids, n, p0, save_snap)
   if want_all_logits {
     m5_vk_lin(m.ks, m.lm_head, m.b_hraw, m.b_logits, n, m.vocab, m.hidden)
   } else if want_last_logits {

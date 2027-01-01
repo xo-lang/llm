@@ -199,6 +199,7 @@ fn cmd_q35_pack_16gb(os: Os, args: List[Str]) -> () ! Str {
   var mtp_src = ""
   var lo_ly = 2
   var hi_ly = 61
+  var keep_vision = true
   var i = 1
   while i < args.len() {
     let a = args[i]
@@ -217,12 +218,18 @@ fn cmd_q35_pack_16gb(os: Os, args: List[Str]) -> () ! Str {
     } else if a == "--hi" && i + 1 < args.len() {
       hi_ly = Int.parse(args[i + 1]) ?? 55
       i += 2
+    } else if a == "--keep-vision" {
+      keep_vision = true
+      i += 1
+    } else if a == "--strip-vision" {
+      keep_vision = false
+      i += 1
     } else {
       i += 1
     }
   }
   if src_dir == "" || out_dir == "" {
-    return Err("usage: xollm q35-pack-16gb --src SRC_DIR --out OUT_DIR [--mtp MTP_FILE] [--lo 8] [--hi 55]")
+    return Err("usage: xollm q35-pack-16gb --src SRC_DIR --out OUT_DIR [--mtp MTP_FILE] [--lo 8] [--hi 55] [--keep-vision|--strip-vision]")
   }
   os.fs.create_dir_all(out_dir) ?? e => return Err("mkdir ${out_dir}: ${e}")
 
@@ -302,11 +309,16 @@ fn cmd_q35_pack_16gb(os: Os, args: List[Str]) -> () ! Str {
   var total_out_bytes = 0
   var stripped_bytes = 0
   var q3_count = 0
+  var vis_metas: List[Q35PackMeta] = []
 
   for name in all_names {
     if name.starts_with("visual.") || name.starts_with("vision_tower.") {
       let m0 = metas.get(name) ?? continue
-      stripped_bytes += m0.src_size
+      if keep_vision {
+        vis_metas.push(m0)
+      } else {
+        stripped_bytes += m0.src_size
+      }
       continue
     }
     if skip_names.contains(name) { continue }
@@ -390,11 +402,29 @@ fn cmd_q35_pack_16gb(os: Os, args: List[Str]) -> () ! Str {
     os.fs.rename(src_s, dst_s) ?? e => return Err("rename ${src_s}: ${e}")
   }
 
-  // 3. Write model.safetensors.index.json
+  // 3. Write dedicated trailing vision-00001.safetensors shard (0 MiB loaded for text-only!) + index.json
   var wm_lines: List[Str] = []
   for (tn, si) in out_wm {
     let sn = "model-${qw_pad5(si)}-of-${qw_pad5(total_shards)}.safetensors"
     wm_lines.push("    ${json.encode_str(tn)}: ${json.encode_str(sn)}")
+  }
+  var vis_bytes = 0
+  if keep_vision && !vis_metas.is_empty() {
+    var vis_entries: List[(Str, Str, List[Int], Bytes)] = []
+    for mt in vis_metas {
+      let fh = os.fs.open(mt.src_path) ?? e => return Err("open ${mt.src_path}: ${e}")
+      let raw = (fh.read_at(mt.src_off, mt.src_size) ?? e => return Err("read ${mt.name}: ${e}")) ?? return Err("short read ${mt.name}")
+      fh.close().ignore_err("close")
+      vis_entries.push((mt.name, mt.dtype, mt.shape, raw))
+      vis_bytes += mt.src_size
+    }
+    let vis_shard = "vision-00001.safetensors"
+    os.stdio.println("writing dedicated vision shard ${vis_shard} (${vis_bytes / 1048576} MiB, ${vis_entries.len()} tensors)...")
+    q35_pack_write_shard(os.fs, "${out_dir}/${vis_shard}", vis_entries)?
+    for (tn, _, _, _) in vis_entries {
+      wm_lines.push("    ${json.encode_str(tn)}: ${json.encode_str(vis_shard)}")
+    }
+    total_out_bytes += vis_bytes
   }
   let idx_out = "{\n  \"metadata\": {\"total_size\": ${total_out_bytes}},\n  \"weight_map\": {\n" + wm_lines.join(",\n") + "\n  }\n}\n"
   os.fs.write("${out_dir}/model.safetensors.index.json", idx_out.bytes()) ?? e => return Err("write index: ${e}")

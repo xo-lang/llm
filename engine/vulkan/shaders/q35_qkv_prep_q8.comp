@@ -1,0 +1,146 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Qwen 3.5 / 3.8 full-attention QKV preparation writing uint32-aligned Q8 KV cache
+// (9 uint32 = 36 bytes per 32 elements: u[0]=floatBitsToUint(amax), u[1..8]=packSnorm4x8(v*inv_amax))
+// with optional ring-buffer cap. Saves 896 MiB VRAM at 32K context vs FP16 KV.
+// Dispatch: gx = heads + 2 * kvh, gy = n_toks, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQRaw { float qraw[]; };
+layout(set = 0, binding = 1) readonly buffer BufKRaw { float kraw[]; };
+layout(set = 0, binding = 2) readonly buffer BufVRaw { float vraw[]; };
+layout(set = 0, binding = 3) readonly buffer BufWQ { float wq[]; };
+layout(set = 0, binding = 4) readonly buffer BufWK { float wk[]; };
+layout(set = 0, binding = 5) writeonly buffer BufQ { float q_out[]; };
+layout(set = 0, binding = 6) writeonly buffer BufGate { float gate_out[]; };
+layout(set = 0, binding = 7) writeonly buffer BufKeys { uint keys_q8[]; };
+layout(set = 0, binding = 8) writeonly buffer BufVals { uint vals_q8[]; };
+
+layout(push_constant) uniform Params {
+  uint hd;
+  uint heads;
+  uint kvh;
+  uint eps_bits;
+  uint pos;
+  uint theta_bits;
+  uint R;
+  uint n_toks;
+  uint kv_cap; // 0 = linear [pos+t], >0 = ring [(pos+t) % kv_cap]
+} p;
+
+shared float s_red[8];
+shared float s_vec[512];
+
+float wg_sum(float v) {
+  float s = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return s;
+  if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+  barrier();
+  if (gl_SubgroupID == 0u) {
+    float t = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_red[gl_SubgroupInvocationID] : 0.0;
+    t = subgroupAdd(t);
+    if (gl_SubgroupInvocationID == 0u) s_red[0] = t;
+  }
+  barrier();
+  float res = s_red[0];
+  barrier();
+  return res;
+}
+
+void main() {
+  uint g = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (g >= p.heads + 2u * p.kvh || t >= p.n_toks) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint hd = p.hd;
+  uint nb = hd >> 5u;
+  uint at = p.pos + t;
+  uint slot = (p.kv_cap > 0u) ? (at % p.kv_cap) : at;
+
+  if (g >= p.heads + p.kvh) {
+    uint vh = g - p.heads - p.kvh;
+    uint src = (t * p.kvh + vh) * hd;
+    for (uint i = tid; i < hd; i += 64u) {
+      s_vec[i] = vraw[src + i];
+    }
+    barrier();
+    if (tid < nb) {
+      uint b = tid;
+      uint off = b << 5u;
+      float amax = 0.0;
+      for (uint j = 0u; j < 32u; j++) {
+        amax = max(amax, abs(s_vec[off + j]));
+      }
+      float inv_a = (amax > 0.0) ? (1.0 / amax) : 0.0;
+      uint dst = ((slot * p.kvh + vh) * nb + b) * 9u;
+      vals_q8[dst] = floatBitsToUint(amax);
+      for (uint k = 0u; k < 8u; k++) {
+        uint j = off + (k << 2u);
+        vec4 v4 = vec4(s_vec[j], s_vec[j + 1u], s_vec[j + 2u], s_vec[j + 3u]) * inv_a;
+        vals_q8[dst + 1u + k] = packSnorm4x8(v4);
+      }
+    }
+    return;
+  }
+
+  bool isq = g < p.heads;
+  uint hi = isq ? g : (g - p.heads);
+  uint src_base = isq ? ((t * p.heads + hi) * 2u * hd) : ((t * p.kvh + hi) * hd);
+
+  float ss = 0.0;
+  for (uint i = tid; i < hd; i += 64u) {
+    float v = isq ? qraw[src_base + i] : kraw[src_base + i];
+    ss += v * v;
+  }
+  float total = wg_sum(ss);
+  float r = inversesqrt(total / float(hd) + uintBitsToFloat(p.eps_bits));
+
+  uint hf = p.R >> 1u;
+  float theta = uintBitsToFloat(p.theta_bits);
+  float fpos = float(at);
+
+  for (uint i = tid; i < hd; i += 64u) {
+    float x;
+    if (i < p.R) {
+      uint lo = (i < hf) ? i : (i - hf);
+      float va = (isq ? qraw[src_base + lo] : kraw[src_base + lo]) * r * (isq ? wq[lo] : wk[lo]);
+      float vb = (isq ? qraw[src_base + lo + hf] : kraw[src_base + lo + hf]) * r * (isq ? wq[lo + hf] : wk[lo + hf]);
+      float ang = fpos * exp(-float(lo) * log(theta) / float(hf));
+      float cs = cos(ang);
+      float sn = sin(ang);
+      x = (i < hf) ? (va * cs - vb * sn) : (va * sn + vb * cs);
+    } else {
+      x = (isq ? qraw[src_base + i] : kraw[src_base + i]) * r * (isq ? wq[i] : wk[i]);
+    }
+
+    if (isq) {
+      uint qdst = (t * p.heads + hi) * hd + i;
+      q_out[qdst] = x;
+      gate_out[qdst] = qraw[src_base + hd + i];
+    } else {
+      s_vec[i] = x;
+    }
+  }
+
+  if (!isq) {
+    barrier();
+    if (tid < nb) {
+      uint b = tid;
+      uint off = b << 5u;
+      float amax = 0.0;
+      for (uint j = 0u; j < 32u; j++) {
+        amax = max(amax, abs(s_vec[off + j]));
+      }
+      float inv_a = (amax > 0.0) ? (1.0 / amax) : 0.0;
+      uint dst = ((slot * p.kvh + hi) * nb + b) * 9u;
+      keys_q8[dst] = floatBitsToUint(amax);
+      for (uint k = 0u; k < 8u; k++) {
+        uint j = off + (k << 2u);
+        vec4 v4 = vec4(s_vec[j], s_vec[j + 1u], s_vec[j + 2u], s_vec[j + 3u]) * inv_a;
+        keys_q8[dst + 1u + k] = packSnorm4x8(v4);
+      }
+    }
+  }
+}

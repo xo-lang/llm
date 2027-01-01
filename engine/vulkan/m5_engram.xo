@@ -29,6 +29,8 @@ struct VkEngramLookup {
   pad_id: Int
   order: Int
   heads: Int
+  native_ids: Bool = false
+  shifts: List[Int] = []
   layer: VkEngramLayerCfg
   token_map: List[Int]
   ds_tok: chat.Tokenizer
@@ -37,18 +39,29 @@ struct VkEngramLookup {
   has_table: Bool
 }
 
+struct VkEngramScratch {
+  max_t: Int = 0
+  max_rank: Int = 0
+  hidden: Int = 0
+  b_e: Int = 0
+  b_u: Int = 0
+  b_k: Int = 0
+  b_v: Int = 0
+}
+
 struct VkM5Engram {
   layer_idx: Int
   rank: Int
   hidden: Int
   e_dim: Int
-  // BF16 weights on GPU (directly from engram-adapter.safetensors)
+  // BF16 weights on GPU (directly from engram_adapter.safetensors)
   w_down: Int // [rank, 6144] BF16
   w_k: Int    // [hidden, rank] BF16
   w_v: Int    // [hidden, rank] BF16
+  owns_scratch: Bool = true
   // Scratch buffers
   max_t: Int
-  b_raw: Int  // [max_t * 24 * 264] bytes (HOST_VISIBLE pinned for direct pread/ReadFile)
+  b_raw: Int  // [max_t * 24 * row_bytes] bytes (HOST_VISIBLE pinned for direct pread/ReadFile)
   b_e: Int    // [max_t, 6144] F32
   b_u: Int    // [max_t, rank] F32
   b_k: Int    // [max_t, hidden] F32
@@ -56,6 +69,7 @@ struct VkM5Engram {
   // CPU lookup state
   lookup: VkEngramLookup
   suffix_bytes: Bytes
+  tail_ids: List[Int] = []
 }
 
 fn vk_eg_jint(v: json.Value, key: Str, def: Int) -> Int {
@@ -127,7 +141,23 @@ fn vk_eg_load_layer_cfg(fs: Fs, engram_dir: Str, meta: json.Value, table_idx: In
   }
 }
 
-fn vk_load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str, table_idx: Int) -> VkEngramLookup ! Str uses fs.read {
+fn vk_eg_default_shifts(order: Int, raw: List[Int]) -> List[Int] {
+  if raw.len() == order {
+    return raw
+  }
+  var out: List[Int] = []
+  for i in 0..order { out.push(i) }
+  out
+}
+
+fn vk_load_engram_lookup(
+  fs: Fs,
+  engram_dir: Str,
+  model_dir: Str,
+  table_idx: Int,
+  cached_m5_tok: List[chat.Tokenizer] = [],
+  cached_donor: List[VkEngramLookup] = [],
+) -> VkEngramLookup ! Str uses fs.read {
   let meta_txt = fs.read_text("${engram_dir}/engram-token-map.bin.json") ?? e => return Err("engram-token-map.bin.json: ${e}")
   let meta = json.parse_value(meta_txt) ?? e => return Err("engram-token-map.bin.json: ${e}")
   let raw_vocab = vk_eg_jint(meta, "raw_vocab", 129280)
@@ -135,7 +165,55 @@ fn vk_load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str, table_idx: Int
   let pad_raw = vk_eg_jint(meta, "pad", 2)
   let order = vk_eg_jint(meta, "order", 4)
   let heads = vk_eg_jint(meta, "heads", 8)
+  let native_ids = match meta.get("native_ids") {
+    Some(json.Value.Bool(b)) => b
+    _ => false
+  }
+  let shifts = vk_eg_default_shifts(order, vk_eg_jint_list(meta, "shifts"))
   let lcfg = vk_eg_load_layer_cfg(fs, engram_dir, meta, table_idx, order)?
+  let m5_tok = if !cached_m5_tok.is_empty() {
+    cached_m5_tok[0]
+  } else {
+    chat.load_tokenizer(fs, model_dir)?
+  }
+  let has_table = fs.exists(lcfg.bin_path).ok() ?? false
+
+  if native_ids {
+    return Ok(VkEngramLookup{
+      raw_vocab: raw_vocab,
+      compressed_vocab: comp_vocab,
+      pad_id: pad_raw,
+      order: order,
+      heads: heads,
+      native_ids: true,
+      shifts: shifts,
+      layer: lcfg,
+      token_map: [],
+      ds_tok: m5_tok,
+      m5_tok: m5_tok,
+      ds_tok_lens: [],
+      has_table: has_table,
+    })
+  }
+
+  if !cached_donor.is_empty() && !cached_donor[0].native_ids && cached_donor[0].raw_vocab == raw_vocab && cached_donor[0].token_map.len() == raw_vocab {
+    let d0 = cached_donor[0]
+    return Ok(VkEngramLookup{
+      raw_vocab: raw_vocab,
+      compressed_vocab: comp_vocab,
+      pad_id: d0.pad_id,
+      order: order,
+      heads: heads,
+      native_ids: false,
+      shifts: shifts,
+      layer: lcfg,
+      token_map: d0.token_map,
+      ds_tok: d0.ds_tok,
+      m5_tok: m5_tok,
+      ds_tok_lens: d0.ds_tok_lens,
+      has_table: has_table,
+    })
+  }
 
   let map_raw = fs.read("${engram_dir}/engram-token-map.bin") ?? e => return Err("engram-token-map.bin: ${e}")
   let map_bytes = raw_vocab * 4
@@ -151,18 +229,18 @@ fn vk_load_engram_lookup(fs: Fs, engram_dir: Str, model_dir: Str, table_idx: Int
   }
   let pad_id = if pad_raw >= 0 && pad_raw < token_map.len() { token_map[pad_raw] } else { 2 }
   let ds_tok = chat.load_tokenizer(fs, engram_dir)?
-  let m5_tok = chat.load_tokenizer(fs, model_dir)?
   var ds_tok_lens: List[Int] = List.with_capacity(raw_vocab)
   for tid in 0..raw_vocab {
     ds_tok_lens.push(ds_tok.piece_bytes(tid).len())
   }
-  let has_table = fs.exists(lcfg.bin_path).ok() ?? false
   Ok(VkEngramLookup{
     raw_vocab: raw_vocab,
     compressed_vocab: comp_vocab,
     pad_id: pad_id,
     order: order,
     heads: heads,
+    native_ids: false,
+    shifts: shifts,
     layer: lcfg,
     token_map: token_map,
     ds_tok: ds_tok,
@@ -183,6 +261,8 @@ fn vk_load_engram_lookup_shared(fs: Fs, engram_dir: Str, base: VkEngramLookup, t
     pad_id: base.pad_id,
     order: base.order,
     heads: base.heads,
+    native_ids: base.native_ids,
+    shifts: base.shifts,
     layer: lcfg,
     token_map: base.token_map,
     ds_tok: base.ds_tok,
@@ -195,10 +275,15 @@ fn vk_load_engram_lookup_shared(fs: Fs, engram_dir: Str, base: VkEngramLookup, t
 fn (el: VkEngramLookup) hash_tail(ds_ids: List[Int]) -> List[Int] {
   let n = ds_ids.len()
   var toks: List[Int] = []
-  for shift in 0..el.order {
+  for si in 0..el.order {
+    let shift = if si < el.shifts.len() { el.shifts[si] } else { si }
     if n > shift {
       let raw_id = ds_ids[n - 1 - shift]
-      let cid = if raw_id >= 0 && raw_id < el.token_map.len() { el.token_map[raw_id] } else { el.pad_id }
+      let cid = if el.native_ids {
+        if raw_id >= 0 { raw_id } else { el.pad_id }
+      } else {
+        if raw_id >= 0 && raw_id < el.token_map.len() { el.token_map[raw_id] } else { el.pad_id }
+      }
       toks.push(cid)
     } else {
       toks.push(el.pad_id)
@@ -211,10 +296,11 @@ fn (el: VkEngramLookup) hash_tail(ds_ids: List[Int]) -> List[Int] {
   var rows: List[Int] = []
   for i in 1..el.order {
     rolling = rolling ^ (toks[i] * mult[i])
+    let pos_roll = if rolling < 0 { -(rolling + 1) } else { rolling }
     let base = (i - 1) * el.heads
     for h in 0..el.heads {
       let col = base + h
-      let r = (rolling % primes[col]) + offsets[col]
+      let r = (pos_roll % primes[col]) + offsets[col]
       rows.push(r)
     }
   }
@@ -256,62 +342,460 @@ fn (el: VkEngramLookup) advance_suffix(m5_ids: List[Int], initial_suffix: Bytes)
   vk_eg_trim_suffix(bb.freeze())
 }
 
+fn vk_advance_tail_ids(prev: List[Int], more: List[Int]) -> List[Int] {
+  let keep_cap = 16
+  let tot = prev.len() + more.len()
+  if tot == 0 { return [] }
+  var out: List[Int] = []
+  let skip = if tot > keep_cap { tot - keep_cap } else { 0 }
+  for i in skip..tot {
+    if i < prev.len() {
+      out.push(prev[i])
+    } else {
+      out.push(more[i - prev.len()])
+    }
+  }
+  out
+}
+
+fn vk_free_engram_scratch(sc: VkEngramScratch) uses ffi {
+  if sc.b_e != 0 { vk.xv_free(sc.b_e) }
+  if sc.b_u != 0 { vk.xv_free(sc.b_u) }
+  if sc.b_k != 0 { vk.xv_free(sc.b_k) }
+  if sc.b_v != 0 { vk.xv_free(sc.b_v) }
+}
+
+fn vk_ensure_engram_scratch(sc: VkEngramScratch, max_t: Int, rank: Int, hidden: Int) -> VkEngramScratch ! Str uses ffi {
+  let want_t = if max_t > sc.max_t { max_t } else { sc.max_t }
+  let want_r = if rank > sc.max_rank { rank } else if sc.max_rank > 0 { sc.max_rank } else { 512 }
+  if sc.b_e != 0 && sc.max_t >= want_t && sc.max_rank >= want_r && sc.hidden == hidden {
+    return Ok(sc)
+  }
+  vk_free_engram_scratch(sc)
+  let b_e = vk.xv_alloc(want_t * VK_ENGRAM_DIM * 4)
+  let b_u = vk.xv_alloc(want_t * want_r * 4)
+  let b_k = vk.xv_alloc(want_t * hidden * 4)
+  let b_v = vk.xv_alloc(want_t * hidden * 4)
+  if b_e == 0 || b_u == 0 || b_k == 0 || b_v == 0 {
+    if b_e != 0 { vk.xv_free(b_e) }
+    if b_u != 0 { vk.xv_free(b_u) }
+    if b_k != 0 { vk.xv_free(b_k) }
+    if b_v != 0 { vk.xv_free(b_v) }
+    return Err("engram shared scratch alloc failed: ${vk.xv_last_error()}")
+  }
+  Ok(VkEngramScratch{
+    max_t: want_t,
+    max_rank: want_r,
+    hidden: hidden,
+    b_e: b_e,
+    b_u: b_u,
+    b_k: b_k,
+    b_v: b_v,
+  })
+}
+
+fn vk_free_m5_engram(ad: VkM5Engram) uses ffi {
+  if ad.w_down != 0 { vk.xv_free(ad.w_down) }
+  if ad.w_k != 0 { vk.xv_free(ad.w_k) }
+  if ad.w_v != 0 { vk.xv_free(ad.w_v) }
+  if ad.b_raw != 0 { vk.xv_free(ad.b_raw) }
+  if ad.owns_scratch {
+    if ad.b_e != 0 { vk.xv_free(ad.b_e) }
+    if ad.b_u != 0 { vk.xv_free(ad.b_u) }
+    if ad.b_k != 0 { vk.xv_free(ad.b_k) }
+    if ad.b_v != 0 { vk.xv_free(ad.b_v) }
+  }
+}
+
+fn vk_find_layer_table_idx(meta: json.Value, layer_id: Int, fallback_idx: Int) -> Int {
+  match meta.get("layers") {
+    Some(json.Value.List(layers)) => {
+      for (idx, lv) in layers.indexed() {
+        if vk_eg_jint(lv, "layer_id", -1) == layer_id {
+          return idx
+        }
+      }
+      if fallback_idx >= 0 && fallback_idx < layers.len() {
+        return fallback_idx
+      }
+      0
+    }
+    _ => 0
+  }
+}
+
 fn vk_load_m5_engram_adapters(fs: Fs, engram_dir: Str, adapter_path: Str, model_dir: Str, hidden: Int, max_t: Int) -> List[VkM5Engram] ! Str uses (fs.read, ffi) {
-  let sf = vk_parse_sf_header(fs, adapter_path)?
+  let reg0 = new_vk_engram_registry(model_dir)
+  let (_reg1, pk) = vk_engram_reg_load_pack_only(fs, reg0, hidden, max_t, "base", engram_dir, adapter_path, true)?
+  Ok(pk.ads)
+}
+
+fn vk_m5_engram_prep_all(ads_in: List[VkM5Engram], m5_ids: List[Int], reset_suffix: Bool) -> List[VkM5Engram] uses ffi {
+  if ads_in.is_empty() { return ads_in }
+  var ads = ads_in
+  let t_len = m5_ids.len()
+
+  for ai in 0..ads.len() {
+    vk.xv_zero(ads[ai].b_raw)
+  }
+
+  var queued = 0
+  var ds_idx = -1
+
+  // 1. O(1)/O(T) native Tekken token-ID fast path for `native_ids: true` cartridges
+  for ai in 0..ads.len() {
+    let el = ads[ai].lookup
+    if !el.native_ids {
+      if ds_idx < 0 { ds_idx = ai }
+      continue
+    }
+    let init_tail = if reset_suffix {
+      let empty_t: List[Int] = []
+      empty_t
+    } else {
+      ads[ai].tail_ids
+    }
+    var seq: List[Int] = List.with_capacity(init_tail.len() + t_len)
+    for x in init_tail { seq.push(x) }
+    for x in m5_ids { seq.push(x) }
+    let base_off = init_tail.len()
+    if el.has_table {
+      let rb = el.layer.row_bytes
+      for t in 0..t_len {
+        let rows = el.hash_tail(seq[0..(base_off + t + 1)])
+        if rows.len() != VK_ENGRAM_COLS { continue }
+        for (ci, row_id) in rows.indexed() {
+          vk.xv_fread_add(ads[ai].b_raw, (t * VK_ENGRAM_COLS + ci) * rb, el.layer.bin_path, VK_ENGRAM_DATA_OFFSET + row_id * rb, rb)
+          queued += 1
+        }
+      }
+    }
+    var ad = ads[ai]
+    ad.tail_ids = vk_advance_tail_ids(init_tail, m5_ids)
+    ads[ai] = ad
+  }
+
+  // 2. Donor UTF-8 -> DeepSeek BPE bridge (runs ONCE if at least one non-native adapter is active)
+  if ds_idx >= 0 {
+    let el0 = ads[ds_idx].lookup
+    let init_suf = if reset_suffix { "".bytes() } else { ads[ds_idx].suffix_bytes }
+    var suffix = init_suf
+
+    if t_len == 1 {
+      let piece = el0.m5_tok.piece_bytes(m5_ids[0])
+      var bb = BytesBuilder.with_capacity(init_suf.len() + piece.len())
+      bb.write(init_suf)
+      bb.write(piece)
+      let raw = bb.freeze()
+      suffix = vk_eg_trim_suffix(raw)
+      if !raw.is_empty() && !vk_eg_utf8_incomplete_tail(raw) {
+        let ds_ids = el0.ds_tok.encode(suffix.to_str_lossy())
+        if !ds_ids.is_empty() {
+          for ai in 0..ads.len() {
+            let el = ads[ai].lookup
+            if el.native_ids || !el.has_table { continue }
+            let rows = el.hash_tail(ds_ids)
+            if rows.len() == VK_ENGRAM_COLS {
+              let rb = el.layer.row_bytes
+              for (ci, row_id) in rows.indexed() {
+                vk.xv_fread_add(ads[ai].b_raw, ci * rb, el.layer.bin_path, VK_ENGRAM_DATA_OFFSET + row_id * rb, rb)
+                queued += 1
+              }
+            }
+          }
+        }
+      }
+    } else {
+      var bb = BytesBuilder.with_capacity(init_suf.len() + t_len * 8)
+      bb.write(init_suf)
+      var m5_ends: List[Int] = []
+      var cur_len = init_suf.len()
+      for t in 0..t_len {
+        let pb = el0.m5_tok.piece_bytes(m5_ids[t])
+        bb.write(pb)
+        cur_len += pb.len()
+        m5_ends.push(cur_len)
+      }
+      let full_bytes = bb.freeze()
+      suffix = vk_eg_trim_suffix(full_bytes)
+      if t_len <= 8 {
+        for t in 0..t_len {
+          let target_b = m5_ends[t]
+          if target_b == 0 || vk_eg_utf8_incomplete_tail(full_bytes[0..target_b]) { continue }
+          let pfx_str = full_bytes[0..target_b].to_str_lossy()
+          if pfx_str.is_empty() { continue }
+          let ds_prefix = el0.ds_tok.encode(pfx_str)
+          if ds_prefix.is_empty() { continue }
+          for ai in 0..ads.len() {
+            let el = ads[ai].lookup
+            if el.native_ids || !el.has_table { continue }
+            let rows = el.hash_tail(ds_prefix)
+            if rows.len() != VK_ENGRAM_COLS { continue }
+            let rb = el.layer.row_bytes
+            for (ci, row_id) in rows.indexed() {
+              vk.xv_fread_add(ads[ai].b_raw, (t * VK_ENGRAM_COLS + ci) * rb, el.layer.bin_path, VK_ENGRAM_DATA_OFFSET + row_id * rb, rb)
+              queued += 1
+            }
+          }
+        }
+      } else {
+        let full_str = full_bytes.to_str_lossy()
+        if !full_str.is_empty() {
+          let ds_ids = el0.ds_tok.encode(full_str)
+          if !ds_ids.is_empty() {
+            var ds_ends: List[Int] = []
+            var ds_bytes = 0
+            for did in ds_ids {
+              ds_bytes += if did >= 0 && did < el0.ds_tok_lens.len() { el0.ds_tok_lens[did] } else { el0.ds_tok.piece_bytes(did).len() }
+              ds_ends.push(ds_bytes)
+            }
+            var ds_ptr = 0
+            for t in 0..t_len {
+              let target_b = m5_ends[t]
+              while ds_ptr < ds_ends.len() && ds_ends[ds_ptr] <= target_b {
+                ds_ptr += 1
+              }
+              if ds_ptr == 0 { continue }
+              for ai in 0..ads.len() {
+                let el = ads[ai].lookup
+                if el.native_ids || !el.has_table { continue }
+                let rows = el.hash_tail(ds_ids[0..ds_ptr])
+                if rows.len() != VK_ENGRAM_COLS { continue }
+                let rb = el.layer.row_bytes
+                for (ci, row_id) in rows.indexed() {
+                  vk.xv_fread_add(ads[ai].b_raw, (t * VK_ENGRAM_COLS + ci) * rb, el.layer.bin_path, VK_ENGRAM_DATA_OFFSET + row_id * rb, rb)
+                  queued += 1
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    for ai in 0..ads.len() {
+      if !ads[ai].lookup.native_ids {
+        var ad = ads[ai]
+        ad.suffix_bytes = suffix
+        ads[ai] = ad
+      }
+    }
+  }
+
+  if queued > 0 {
+    let _ = vk.xv_fread_run()
+  }
+  ads
+}
+
+fn vk_rebuild_engram_suffix(ads_in: List[VkM5Engram], prefix_ids: List[Int]) -> List[VkM5Engram] {
+  if ads_in.is_empty() { return ads_in }
+  var ads = ads_in
+  let start = if prefix_ids.len() > 32 { prefix_ids.len() - 32 } else { 0 }
+  let tail32 = prefix_ids[start..prefix_ids.len()]
+  let tail16 = vk_advance_tail_ids([], tail32)
+  var suf = "".bytes()
+  for ad in ads {
+    if !ad.lookup.native_ids {
+      suf = ad.lookup.advance_suffix(tail32, "".bytes())
+      break
+    }
+  }
+  for ai in 0..ads.len() {
+    var ad = ads[ai]
+    ad.suffix_bytes = suf
+    ad.tail_ids = tail16
+    ads[ai] = ad
+  }
+  ads
+}
+
+// ===== Vulkan Multi-Pack NVMe Engram Cartridge Registry =====
+
+struct VkEngramPack {
+  name: Str
+  dir: Str
+  adapter_path: Str
+  layers: List[Int]
+  rank: Int
+  adapter_bytes: Int
+  format: Str
+  native_ids: Bool
+  ads: List[VkM5Engram]
+}
+
+struct VkEngramRegistry {
+  model_dir: Str
+  packs: List[VkEngramPack]
+  default_active: List[Str]
+  cur_key: Str
+  scratch: VkEngramScratch
+  cached_m5_tok: List[chat.Tokenizer]
+  cached_donor: List[VkEngramLookup]
+}
+
+fn new_vk_engram_registry(model_dir: Str) -> VkEngramRegistry {
+  VkEngramRegistry{
+    model_dir: model_dir,
+    packs: [],
+    default_active: [],
+    cur_key: "none",
+    scratch: VkEngramScratch{},
+    cached_m5_tok: [],
+    cached_donor: [],
+  }
+}
+
+fn vk_engram_rebind_scratch(reg_in: VkEngramRegistry) -> VkEngramRegistry {
+  var reg = reg_in
+  let sc = reg.scratch
+  for pi in 0..reg.packs.len() {
+    var pk = reg.packs[pi]
+    for ai in 0..pk.ads.len() {
+      var ad = pk.ads[ai]
+      if !ad.owns_scratch {
+        ad.b_e = sc.b_e
+        ad.b_u = sc.b_u
+        ad.b_k = sc.b_k
+        ad.b_v = sc.b_v
+        pk.ads[ai] = ad
+      }
+    }
+    reg.packs[pi] = pk
+  }
+  reg
+}
+
+fn vk_engram_reg_load_pack_only(
+  fs: Fs,
+  reg_in: VkEngramRegistry,
+  hidden: Int,
+  max_t: Int,
+  name: Str,
+  engram_dir: Str,
+  explicit_adapter: Str,
+  own_scratch: Bool = false,
+) -> (VkEngramRegistry, VkEngramPack) ! Str uses (fs.read, ffi) {
+  var reg = reg_in
+  let apath = chat.resolve_engram_adapter(fs, engram_dir, reg.model_dir, explicit_adapter)?
+  let meta_txt = fs.read_text("${engram_dir}/engram-token-map.bin.json") ?? e => return Err("engram-token-map.bin.json: ${e}")
+  let meta = json.parse_value(meta_txt) ?? e => return Err("engram-token-map.bin.json: ${e}")
+  let sf = vk_parse_sf_header(fs, apath)?
   let dstart = sf.data_start
 
-  // Discover all engram layers present in the safetensors file (engram.w_down -> layer 1, engram.l14.w_down -> layer 14)
-  var specs: List[(Str, Int, Int)] = [] // (prefix, layer_idx, table_idx)
+  var specs: List[(Str, Int, Int, Int)] = [] // (prefix, layer_idx, table_idx, rank)
+  var has_l1 = false
   match sf.tensors.get("engram.w_down") {
-    Some(_) => specs.push(("engram", 1, 0))
+    Some(t_wd) => {
+      let r = if !t_wd.shape.is_empty() { t_wd.shape[0] } else { 512 }
+      specs.push(("engram", 1, vk_find_layer_table_idx(meta, 1, 0), r))
+      has_l1 = true
+    }
     None => {}
   }
-  for li in 0..40 {
+  for li in 0..64 {
+    if li == 1 && has_l1 { continue }
     let pfx = "engram.l${li}"
     match sf.tensors.get("${pfx}.w_down") {
-      Some(_) => {
-        let tidx = if li == 1 { 0 } else { 1 }
-        specs.push((pfx, li, tidx))
+      Some(t_wd) => {
+        let r = if !t_wd.shape.is_empty() { t_wd.shape[0] } else { 512 }
+        let fb = if specs.is_empty() { 0 } else { 1 }
+        specs.push((pfx, li, vk_find_layer_table_idx(meta, li, fb), r))
       }
       None => {}
     }
   }
   if specs.is_empty() {
-    return Err("engram adapter ${adapter_path}: no engram.*.w_down tensors found")
+    return Err("engram adapter ${apath}: no engram.*.w_down tensors found")
+  }
+
+  var max_r = 0
+  for (_p, _li, _ti, r) in specs {
+    if r > max_r { max_r = r }
+  }
+  let sc = if own_scratch {
+    VkEngramScratch{}
+  } else {
+    let next_sc = vk_ensure_engram_scratch(reg.scratch, max_t, max_r, hidden)?
+    let grew = next_sc.b_e != reg.scratch.b_e || next_sc.b_u != reg.scratch.b_u
+    reg.scratch = next_sc
+    if grew {
+      reg = vk_engram_rebind_scratch(reg)
+    }
+    reg.scratch
   }
 
   var ads: List[VkM5Engram] = []
+  var layers: List[Int] = []
   var base_lookup: List[VkEngramLookup] = []
-  for (pfx, li, tidx) in specs {
-    let t_wd = sf.tensors.get("${pfx}.w_down") ?? return Err("missing ${pfx}.w_down")
-    let t_wk = sf.tensors.get("${pfx}.w_k") ?? return Err("missing ${pfx}.w_k")
-    let t_wv = sf.tensors.get("${pfx}.w_v") ?? return Err("missing ${pfx}.w_v")
-    let rank = if t_wd.shape.len() >= 1 { t_wd.shape[0] } else { 512 }
+  var total_ad_bytes = 0
 
-    let w_down = vk.xv_buffer_from_file(adapter_path, dstart + t_wd.offset, t_wd.size)
-    let w_k = vk.xv_buffer_from_file(adapter_path, dstart + t_wk.offset, t_wk.size)
-    let w_v = vk.xv_buffer_from_file(adapter_path, dstart + t_wv.offset, t_wv.size)
-    if w_down == 0 || w_k == 0 || w_v == 0 {
+  for (pfx, li, tidx, rank) in specs {
+    let t_wd = sf.tensors.get("${pfx}.w_down") ?? {
+      for a in ads { vk_free_m5_engram(a) }
+      return Err("missing ${pfx}.w_down")
+    }
+    let t_wk = sf.tensors.get("${pfx}.w_k") ?? {
+      for a in ads { vk_free_m5_engram(a) }
+      return Err("missing ${pfx}.w_k")
+    }
+    let t_wv = sf.tensors.get("${pfx}.w_v") ?? {
+      for a in ads { vk_free_m5_engram(a) }
+      return Err("missing ${pfx}.w_v")
+    }
+
+    let lk_res = if base_lookup.is_empty() {
+      vk_load_engram_lookup(fs, engram_dir, reg.model_dir, tidx, reg.cached_m5_tok, reg.cached_donor)
+    } else {
+      vk_load_engram_lookup_shared(fs, engram_dir, base_lookup[0], tidx)
+    }
+    let lookup = match lk_res {
+      Ok(lk) => lk
+      Err(e) => {
+        for a in ads { vk_free_m5_engram(a) }
+        return Err(e)
+      }
+    }
+    if base_lookup.is_empty() {
+      base_lookup.push(lookup)
+      if reg.cached_m5_tok.is_empty() {
+        reg.cached_m5_tok.push(lookup.m5_tok)
+      }
+      if !lookup.native_ids && reg.cached_donor.is_empty() {
+        reg.cached_donor.push(lookup)
+      }
+    }
+    if !lookup.has_table {
+      for a in ads { vk_free_m5_engram(a) }
+      return Err("engram table not found: ${lookup.layer.bin_path}")
+    }
+
+    let w_down = vk.xv_buffer_from_file(apath, dstart + t_wd.offset, t_wd.size)
+    let w_k = vk.xv_buffer_from_file(apath, dstart + t_wk.offset, t_wk.size)
+    let w_v = vk.xv_buffer_from_file(apath, dstart + t_wv.offset, t_wv.size)
+    let b_raw = vk.xv_alloc_host(max_t * VK_ENGRAM_COLS * lookup.layer.row_bytes)
+    if w_down == 0 || w_k == 0 || w_v == 0 || b_raw == 0 {
+      if w_down != 0 { vk.xv_free(w_down) }
+      if w_k != 0 { vk.xv_free(w_k) }
+      if w_v != 0 { vk.xv_free(w_v) }
+      if b_raw != 0 { vk.xv_free(b_raw) }
+      for a in ads { vk_free_m5_engram(a) }
       return Err("engram adapter GPU upload failed: ${vk.xv_last_error()}")
     }
 
-    let lookup = if base_lookup.is_empty() {
-      let lk = vk_load_engram_lookup(fs, engram_dir, model_dir, tidx)?
-      base_lookup.push(lk)
-      lk
-    } else {
-      vk_load_engram_lookup_shared(fs, engram_dir, base_lookup[0], tidx)?
+    var loc_sc = sc
+    if own_scratch {
+      match vk_ensure_engram_scratch(VkEngramScratch{}, max_t, rank, hidden) {
+        Ok(s0) => loc_sc = s0
+        Err(e) => {
+          vk.xv_free(w_down); vk.xv_free(w_k); vk.xv_free(w_v); vk.xv_free(b_raw)
+          for a in ads { vk_free_m5_engram(a) }
+          return Err(e)
+        }
+      }
     }
 
-    // Allocate b_raw in HOST_VISIBLE | HOST_COHERENT so xv_fread_run writes directly with zero staging!
-    let b_raw = vk.xv_alloc_host(max_t * VK_ENGRAM_COLS * VK_ENGRAM_FP8_ROW_BYTES)
-    let b_e = vk.xv_alloc(max_t * VK_ENGRAM_DIM * 4)
-    let b_u = vk.xv_alloc(max_t * rank * 4)
-    let b_k = vk.xv_alloc(max_t * hidden * 4)
-    let b_v = vk.xv_alloc(max_t * hidden * 4)
-    if b_raw == 0 || b_e == 0 || b_u == 0 || b_k == 0 || b_v == 0 {
-      return Err("engram scratch alloc failed: ${vk.xv_last_error()}")
-    }
+    total_ad_bytes += t_wd.size + t_wk.size + t_wv.size
+    layers.push(li)
     ads.push(VkM5Engram{
       layer_idx: li,
       rank: rank,
@@ -320,133 +804,287 @@ fn vk_load_m5_engram_adapters(fs: Fs, engram_dir: Str, adapter_path: Str, model_
       w_down: w_down,
       w_k: w_k,
       w_v: w_v,
+      owns_scratch: own_scratch,
       max_t: max_t,
       b_raw: b_raw,
-      b_e: b_e,
-      b_u: b_u,
-      b_k: b_k,
-      b_v: b_v,
+      b_e: loc_sc.b_e,
+      b_u: loc_sc.b_u,
+      b_k: loc_sc.b_k,
+      b_v: loc_sc.b_v,
       lookup: lookup,
       suffix_bytes: "".bytes(),
+      tail_ids: [],
     })
   }
-  Ok(ads)
+
+  let fmt = if ads[0].lookup.layer.row_bytes == VK_ENGRAM_MX2_ROW_BYTES { "DSV1MX20" } else { "DSV1EN41" }
+  let native = ads[0].lookup.native_ids
+  Ok((reg, VkEngramPack{
+    name: name,
+    dir: engram_dir,
+    adapter_path: apath,
+    layers: layers,
+    rank: max_r,
+    adapter_bytes: total_ad_bytes,
+    format: fmt,
+    native_ids: native,
+    ads: ads,
+  }))
 }
 
-fn vk_m5_engram_prep_all(ads_in: List[VkM5Engram], m5_ids: List[Int], reset_suffix: Bool) -> List[VkM5Engram] uses ffi {
-  if ads_in.is_empty() { return ads_in }
-  var ads = ads_in
-  let t_len = m5_ids.len()
-  let el0 = ads[0].lookup
-  let init_suf = if reset_suffix { "".bytes() } else { ads[0].suffix_bytes }
-
-  // Zero b_raw for the active token range
-  for ai in 0..ads.len() {
-    vk.xv_zero(ads[ai].b_raw)
+fn vk_free_engram_pack(pk: VkEngramPack) uses ffi {
+  for ad in pk.ads {
+    vk_free_m5_engram(ad)
   }
+}
 
-  var suffix = init_suf
-  var queued = 0
+fn vk_engram_reg_has(reg: VkEngramRegistry, name: Str) -> Bool {
+  for p in reg.packs {
+    if p.name == name { return true }
+  }
+  false
+}
 
-  if t_len == 1 {
-    let piece = el0.m5_tok.piece_bytes(m5_ids[0])
-    var bb = BytesBuilder.with_capacity(init_suf.len() + piece.len())
-    bb.write(init_suf)
-    bb.write(piece)
-    let raw = bb.freeze()
-    suffix = vk_eg_trim_suffix(raw)
-    if !raw.is_empty() && !vk_eg_utf8_incomplete_tail(raw) {
-      let ds_ids = el0.ds_tok.encode(suffix.to_str_lossy())
-      if !ds_ids.is_empty() {
-        for ai in 0..ads.len() {
-          let el = ads[ai].lookup
-          if !el.has_table { continue }
-          let rows = el.hash_tail(ds_ids)
-          if rows.len() == VK_ENGRAM_COLS {
-            let rb = el.layer.row_bytes
-            for (ci, row_id) in rows.indexed() {
-              vk.xv_fread_add(ads[ai].b_raw, ci * rb, el.layer.bin_path, VK_ENGRAM_DATA_OFFSET + row_id * rb, rb)
-              queued += 1
-            }
-          }
-        }
-      }
+fn vk_engram_reg_set_default_active(reg_in: VkEngramRegistry, names: List[Str]) -> VkEngramRegistry ! Str {
+  var reg = reg_in
+  var dedup: List[Str] = []
+  for nm in names {
+    let c = nm.trim()
+    if c == "" || c == "none" { continue }
+    if !vk_engram_reg_has(reg, c) {
+      return Err("engram pack '${c}' is not mounted")
     }
-  } else {
-    var bb = BytesBuilder.with_capacity(init_suf.len() + t_len * 8)
-    bb.write(init_suf)
-    var m5_ends: List[Int] = []
-    var cur_len = init_suf.len()
-    for t in 0..t_len {
-      let pb = el0.m5_tok.piece_bytes(m5_ids[t])
-      bb.write(pb)
-      cur_len += pb.len()
-      m5_ends.push(cur_len)
+    if !dedup.contains(c) {
+      dedup.push(c)
     }
-    let full_bytes = bb.freeze()
-    suffix = vk_eg_trim_suffix(full_bytes)
-    if t_len <= 8 {
-      for t in 0..t_len {
-        let target_b = m5_ends[t]
-        if target_b == 0 || vk_eg_utf8_incomplete_tail(full_bytes[0..target_b]) { continue }
-        let pfx_str = full_bytes[0..target_b].to_str_lossy()
-        if pfx_str.is_empty() { continue }
-        let ds_prefix = el0.ds_tok.encode(pfx_str)
-        if ds_prefix.is_empty() { continue }
-        for ai in 0..ads.len() {
-          let el = ads[ai].lookup
-          if !el.has_table { continue }
-          let rows = el.hash_tail(ds_prefix)
-          if rows.len() != VK_ENGRAM_COLS { continue }
-          let rb = el.layer.row_bytes
-          for (ci, row_id) in rows.indexed() {
-            vk.xv_fread_add(ads[ai].b_raw, (t * VK_ENGRAM_COLS + ci) * rb, el.layer.bin_path, VK_ENGRAM_DATA_OFFSET + row_id * rb, rb)
-            queued += 1
-          }
-        }
-      }
+  }
+  reg.default_active = dedup
+  Ok(reg)
+}
+
+fn vk_engram_reg_mount(
+  fs: Fs,
+  reg_in: VkEngramRegistry,
+  hidden: Int,
+  max_t: Int,
+  name: Str,
+  engram_dir: Str,
+  explicit_adapter: Str,
+  activate: Bool,
+) -> (VkEngramRegistry, VkEngramPack) ! Str uses (fs.read, ffi) {
+  var reg = reg_in
+  let clean_name = name.trim()
+  if clean_name == "" || clean_name == "none" {
+    return Err("invalid engram pack name '${name}'")
+  }
+  let (reg2, pk) = vk_engram_reg_load_pack_only(fs, reg, hidden, max_t, clean_name, engram_dir, explicit_adapter, false)?
+  reg = reg2
+  var replaced = false
+  for pi in 0..reg.packs.len() {
+    if reg.packs[pi].name == clean_name {
+      vk.xv_fread_close_all()
+      vk_free_engram_pack(reg.packs[pi])
+      reg.packs[pi] = pk
+      replaced = true
+      break
+    }
+  }
+  if !replaced {
+    reg.packs.push(pk)
+  }
+  if activate {
+    reg.default_active = [clean_name]
+  }
+  Ok((reg, pk))
+}
+
+fn vk_engram_reg_unmount(reg_in: VkEngramRegistry, name: Str) -> VkEngramRegistry ! Str uses ffi {
+  var reg = reg_in
+  let target = name.trim()
+  var found = false
+  var kept: List[VkEngramPack] = []
+  for pi in 0..reg.packs.len() {
+    if reg.packs[pi].name == target {
+      found = true
+      vk.xv_fread_close_all()
+      vk_free_engram_pack(reg.packs[pi])
     } else {
-      let full_str = full_bytes.to_str_lossy()
-      if !full_str.is_empty() {
-        let ds_ids = el0.ds_tok.encode(full_str)
-        if !ds_ids.is_empty() {
-          var ds_ends: List[Int] = []
-          var ds_bytes = 0
-          for did in ds_ids {
-            ds_bytes += if did >= 0 && did < el0.ds_tok_lens.len() { el0.ds_tok_lens[did] } else { el0.ds_tok.piece_bytes(did).len() }
-            ds_ends.push(ds_bytes)
-          }
-          var ds_ptr = 0
-          for t in 0..t_len {
-            let target_b = m5_ends[t]
-            while ds_ptr < ds_ends.len() && ds_ends[ds_ptr] <= target_b {
-              ds_ptr += 1
-            }
-            if ds_ptr == 0 { continue }
-            for ai in 0..ads.len() {
-              let el = ads[ai].lookup
-              if !el.has_table { continue }
-              let rows = el.hash_tail(ds_ids[0..ds_ptr])
-              if rows.len() != VK_ENGRAM_COLS { continue }
-              let rb = el.layer.row_bytes
-              for (ci, row_id) in rows.indexed() {
-                vk.xv_fread_add(ads[ai].b_raw, (t * VK_ENGRAM_COLS + ci) * rb, el.layer.bin_path, VK_ENGRAM_DATA_OFFSET + row_id * rb, rb)
-                queued += 1
-              }
-            }
-          }
+      kept.push(reg.packs[pi])
+    }
+  }
+  if !found {
+    return Err("engram pack '${target}' is not mounted")
+  }
+  reg.packs = kept
+  var next_act: List[Str] = []
+  for a in reg.default_active {
+    if a != target { next_act.push(a) }
+  }
+  reg.default_active = next_act
+  if reg.packs.is_empty() {
+    vk_free_engram_scratch(reg.scratch)
+    reg.scratch = VkEngramScratch{}
+  }
+  Ok(reg)
+}
+
+fn vk_engram_reg_reload(fs: Fs, reg_in: VkEngramRegistry, hidden: Int, max_t: Int, name: Str) -> (VkEngramRegistry, VkEngramPack) ! Str uses (fs.read, ffi) {
+  var reg = reg_in
+  let target = name.trim()
+  var idx = -1
+  for pi in 0..reg.packs.len() {
+    if reg.packs[pi].name == target {
+      idx = pi
+      break
+    }
+  }
+  if idx < 0 {
+    return Err("engram pack '${target}' is not mounted")
+  }
+  let old_dir = reg.packs[idx].dir
+  let old_ad = reg.packs[idx].adapter_path
+  vk.xv_fread_close_all()
+  let explicit = if (fs.exists(old_ad).ok() ?? false) { old_ad } else { "" }
+  let (reg2, new_pk) = vk_engram_reg_load_pack_only(fs, reg, hidden, max_t, target, old_dir, explicit, false)?
+  reg = reg2
+  vk_free_engram_pack(reg.packs[idx])
+  reg.packs[idx] = new_pk
+  Ok((reg, new_pk))
+}
+
+fn vk_engram_reg_resolve_names(reg: VkEngramRegistry, spec: Str) -> List[Str] ! Str {
+  let s = spec.trim()
+  if s == "" { return Ok(reg.default_active) }
+  if s == "none" { return Ok([]) }
+  let names = chat.split_engram_names(s)
+  for nm in names {
+    if !vk_engram_reg_has(reg, nm) {
+      return Err("engram pack '${nm}' is not mounted")
+    }
+  }
+  Ok(names)
+}
+
+fn vk_engram_reg_collect(reg: VkEngramRegistry, names: List[Str]) -> List[VkM5Engram] {
+  var out: List[VkM5Engram] = []
+  for nm in names {
+    for pk in reg.packs {
+      if pk.name == nm {
+        for ad in pk.ads {
+          out.push(ad)
         }
       }
     }
   }
+  out
+}
 
-  if queued > 0 {
-    let _ = vk.xv_fread_run()
+fn vk_eg_jstr(v: json.Value, key: Str) -> Str {
+  match v.get(key) {
+    Some(json.Value.Str(s)) => s.trim()
+    _ => ""
   }
-  for ai in 0..ads.len() {
-    var ad = ads[ai]
-    ad.suffix_bytes = suffix
-    ads[ai] = ad
+}
+
+fn vk_eg_parse_active_val(av: json.Value) -> List[Str] ! Str {
+  match av {
+    json.Value.Null => Ok([])
+    json.Value.Str(s) => Ok(chat.split_engram_names(s))
+    json.Value.List(items) => {
+      var names: List[Str] = []
+      for it in items {
+        match it {
+          json.Value.Str(s) => {
+            for nm in chat.split_engram_names(s) {
+              if !names.contains(nm) { names.push(nm) }
+            }
+          }
+          _ => return Err("active list must contain pack name strings")
+        }
+      }
+      Ok(names)
+    }
+    _ => Err("active must be a string or list of pack names")
   }
-  ads
+}
+
+fn vk_engram_reg_apply_json(
+  fs: Fs,
+  reg_in: VkEngramRegistry,
+  hidden: Int,
+  max_t: Int,
+  action_json: Str,
+) -> (VkEngramRegistry, Str) ! Str uses (fs.read, ffi) {
+  var reg = reg_in
+  let v = json.parse_value(action_json) ?? e => return Err("invalid JSON: ${e}")
+  var notes: List[Str] = []
+
+  let unmount = vk_eg_jstr(v, "unmount")
+  if unmount != "" {
+    reg = vk_engram_reg_unmount(reg, unmount)?
+    notes.push("unmounted '${unmount}'")
+  }
+
+  let reload = vk_eg_jstr(v, "reload")
+  if reload != "" {
+    let (r2, pk) = vk_engram_reg_reload(fs, reg, hidden, max_t, reload)?
+    reg = r2
+    notes.push("reloaded '${reload}' (${pk.layers.len()}L, rank=${pk.rank})")
+  }
+
+  match v.get("dir") {
+    Some(json.Value.Str(raw_dir)) => {
+      let dir = raw_dir.trim()
+      if dir == "" {
+        if v.get("active").is_none() {
+          reg.default_active = []
+          notes.push("deactivated engram")
+        }
+      } else {
+        let nm_raw = vk_eg_jstr(v, "name")
+        let nm = if nm_raw != "" { nm_raw } else { "base" }
+        let ad_raw = vk_eg_jstr(v, "adapter")
+        let activate = match v.get("activate") {
+          Some(json.Value.Bool(b)) => b
+          _ => v.get("active").is_none()
+        }
+        let (r2, pk) = vk_engram_reg_mount(fs, reg, hidden, max_t, nm, dir, ad_raw, activate && v.get("active").is_none())?
+        reg = r2
+        notes.push("mounted '${nm}' (${pk.layers.len()}L, rank=${pk.rank}, ${pk.format})")
+      }
+    }
+    Some(_) => return Err("dir must be a string")
+    None => {}
+  }
+
+  match v.get("active") {
+    Some(av) => {
+      let names = vk_eg_parse_active_val(av)?
+      reg = vk_engram_reg_set_default_active(reg, names)?
+      let k = if reg.default_active.is_empty() { "none" } else { reg.default_active.join("+") }
+      notes.push("active=[${k}]")
+    }
+    None => {}
+  }
+
+  if notes.is_empty() {
+    return Err("expected at least one action: dir, active, unmount, or reload")
+  }
+  Ok((reg, notes.join("; ")))
+}
+
+fn vk_engram_reg_status_json(reg: VkEngramRegistry) -> Str {
+  var act_parts: List[Str] = []
+  for a in reg.default_active {
+    act_parts.push(json.encode_str(a))
+  }
+  var pk_parts: List[Str] = []
+  for pk in reg.packs {
+    var ly_parts: List[Str] = []
+    for li in pk.layers {
+      ly_parts.push("${li}")
+    }
+    pk_parts.push("{\"name\":${json.encode_str(pk.name)},\"dir\":${json.encode_str(pk.dir)},\"layers\":[${ly_parts.join(",")}],\"rank\":${pk.rank},\"adapter_bytes\":${pk.adapter_bytes},\"format\":${json.encode_str(pk.format)},\"native_ids\":${pk.native_ids}}")
+  }
+  "{\"active\":[${act_parts.join(",")}],\"packs\":[${pk_parts.join(",")}]}"
 }

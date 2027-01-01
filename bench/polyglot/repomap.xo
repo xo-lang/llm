@@ -1,0 +1,361 @@
+// Pure-Xo Aider-style Repository Map (`--map-tokens N`, default 1024, 0 = off).
+// Walks non-editable source/test files in an exercise directory, extracts concise
+// language-specific declarations & test-call signatures for all 6 Polyglot languages
+// (cpp, go, java, javascript, python, rust), and formats a deterministic map strictly
+// capped to `map_tokens * 4` bytes for Turn-1 injection (stable across Try 2 for KV cache hits).
+
+const REPOMAP_HEADER: Str = "Here are summaries of other files in the repo (do not edit these files):\n"
+
+fn repomap_skip_dir(name: Str) -> Bool {
+  name == ".docs" || name == ".meta" || name == ".approaches" || name == ".git" ||
+  name == "build" || name == "target" || name == "node_modules" ||
+  name == "__pycache__" || name == ".gradle" || name == "gradle"
+}
+
+fn repomap_lang_of(rel_path: Str) -> Str {
+  let lo = rel_path.to_lower()
+  if lo.ends_with(".py") { return "python" }
+  if lo.ends_with(".go") { return "go" }
+  if lo.ends_with(".rs") { return "rust" }
+  if lo.ends_with(".java") { return "java" }
+  if lo.ends_with(".js") || lo.ends_with(".mjs") || lo.ends_with(".cjs") || lo.ends_with(".ts") {
+    return "javascript"
+  }
+  if lo.ends_with(".h") || lo.ends_with(".hpp") || lo.ends_with(".hh") ||
+     lo.ends_with(".cpp") || lo.ends_with(".cc") || lo.ends_with(".cxx") || lo.ends_with(".c") {
+    return "cpp"
+  }
+  ""
+}
+
+fn repomap_skip_file(rel_path: Str) -> Bool {
+  let norm = rel_path.replace("\\", "/").trim_prefix("./")
+  let lo = norm.to_lower()
+  if lo == "test/catch.hpp" || lo.ends_with("/catch.hpp") || lo == "test/tests-main.cpp" || lo.ends_with("/tests-main.cpp") {
+    return true
+  }
+  if lo == "babel.config.js" || lo == "jest.config.js" {
+    return true
+  }
+  false
+}
+
+fn repomap_list_files(fs: Fs, root_dir: Str, rel_prefix: Str = "") -> List[Str] uses fs.read {
+  let cur_dir = if rel_prefix == "" { root_dir } else { "${root_dir}/${rel_prefix}" }
+  let entries = match fs.read_dir(cur_dir) {
+    Ok(es) => es
+    Err(_) => return []
+  }
+  var out: List[Str] = []
+  for en in entries {
+    if repomap_skip_dir(en.name) { continue }
+    let rel = if rel_prefix == "" { en.name } else { "${rel_prefix}/${en.name}" }
+    let full = "${root_dir}/${rel}"
+    match fs.read_dir(full) {
+      Ok(_) => {
+        for sub in repomap_list_files(fs, root_dir, rel) {
+          out.push(sub)
+        }
+      }
+      Err(_) => out.push(rel)
+    }
+  }
+  out.sort()
+}
+
+fn repomap_trim_sig(line: Str) -> Str {
+  let s = line.trim_end()
+  if s.len() > 140 { "${utf8_prefix(s, 137)}..." } else { s }
+}
+
+fn repomap_is_ctrl_prefix(tr: Str) -> Bool {
+  tr.starts_with("if ") || tr.starts_with("if(") ||
+  tr.starts_with("else") ||
+  tr.starts_with("for ") || tr.starts_with("for(") ||
+  tr.starts_with("while ") || tr.starts_with("while(") ||
+  tr.starts_with("switch ") || tr.starts_with("switch(") ||
+  tr.starts_with("catch ") || tr.starts_with("catch(") ||
+  tr.starts_with("return ") || tr.starts_with("return;") ||
+  tr.starts_with("throw ") || tr.starts_with("delete ")
+}
+
+fn repomap_dedup_push(var out: List[Str], var seen: Map[Str, Bool], line: Str, key_prefix: Int = 32) {
+  let trimmed = repomap_trim_sig(line)
+  let tr = trimmed.trim()
+  if tr == "" { return }
+  let key = utf8_prefix(tr, key_prefix)
+  if seen.contains(key) { return }
+  seen.put(key, true)
+  out.push(trimmed)
+}
+
+fn repomap_extract_python(content: Str) -> List[Str] {
+  var out: List[Str] = []
+  var seen: Map[Str, Bool] = {}
+  var in_import = false
+  var call_cnt = 0
+  for line in content.split("\n") {
+    let tr = line.trim_start()
+    if tr == "" || tr.starts_with("#") { continue }
+    if in_import {
+      out.push(repomap_trim_sig(line))
+      if tr.contains(")") { in_import = false }
+      continue
+    }
+    if tr.starts_with("from ") && tr.contains(" import ") && !tr.starts_with("from unittest") && !tr.starts_with("from typing") {
+      out.push(repomap_trim_sig(line))
+      if tr.contains("(") && !tr.contains(")") {
+        in_import = true
+      }
+      continue
+    }
+    if tr.starts_with("class ") || tr.starts_with("def ") || tr.starts_with("async def ") {
+      out.push(repomap_trim_sig(line))
+      continue
+    }
+    if call_cnt < 36 && (tr.starts_with("self.assert") || tr.starts_with("with self.assertRaises") || (tr.contains("=") && tr.contains("(") && !tr.starts_with("expected"))) {
+      let prev = out.len()
+      repomap_dedup_push(out, seen, line, 28)
+      if out.len() > prev { call_cnt += 1 }
+    }
+  }
+  out
+}
+
+fn repomap_extract_go(content: Str) -> List[Str] {
+  var out: List[Str] = []
+  var seen: Map[Str, Bool] = {}
+  var call_cnt = 0
+  for line in content.split("\n") {
+    let tr = line.trim_start()
+    if tr == "" { continue }
+    if tr.starts_with("//") {
+      if tr.contains("Define ") || tr.contains("func ") || tr.contains("struct ") || tr.contains("type ") {
+        out.push(repomap_trim_sig(line))
+      }
+      continue
+    }
+    if tr.starts_with("package ") || tr.starts_with("func ") || tr.starts_with("type ") {
+      out.push(repomap_trim_sig(line))
+      continue
+    }
+    // Struct fields inside `type ... struct` or testCase struct + target function invocations (`got, err := ...`)
+    if !line.starts_with("\t\t") && !tr.starts_with("}") && !tr.starts_with("{") &&
+       (tr.contains("[]") || tr.contains(" string") || tr.contains(" int") || tr.contains(" bool") || tr.contains(" error") || tr.contains(" *")) &&
+       !tr.contains(":=") && !tr.starts_with("for ") && !tr.starts_with("if ") {
+      repomap_dedup_push(out, seen, line, 24)
+      continue
+    }
+    if call_cnt < 32 && (tr.contains(":=") || tr.starts_with("if err := ")) && tr.contains("(") && !tr.contains("t.Run(") && !tr.contains("fmt.") && !tr.contains("make(") {
+      let prev = out.len()
+      repomap_dedup_push(out, seen, line, 28)
+      if out.len() > prev { call_cnt += 1 }
+    }
+  }
+  out
+}
+
+fn repomap_extract_rust(content: Str) -> List[Str] {
+  var out: List[Str] = []
+  var seen: Map[Str, Bool] = {}
+  var call_cnt = 0
+  for line in content.split("\n") {
+    let tr = line.trim_start()
+    if tr == "" || tr.starts_with("//") { continue }
+    if tr.starts_with("pub fn ") || tr.starts_with("fn ") ||
+       tr.starts_with("pub struct ") || tr.starts_with("struct ") ||
+       tr.starts_with("pub enum ") || tr.starts_with("enum ") ||
+       tr.starts_with("pub trait ") || tr.starts_with("trait ") ||
+       tr.starts_with("pub type ") || tr.starts_with("impl ") || tr.starts_with("impl<") ||
+       tr.starts_with("pub mod ") || tr.starts_with("mod ") ||
+       tr.starts_with("macro_rules!") ||
+       (tr.starts_with("use ") && !tr.starts_with("use std::")) {
+      out.push(repomap_trim_sig(line))
+      continue
+    }
+    if call_cnt < 36 && (tr.starts_with("assert_eq!(") || tr.starts_with("assert!(") ||
+       (tr.starts_with("let ") && (tr.contains("::") || tr.contains("(") || tr.contains("Some(") || tr.contains("None") || tr.contains("Ok(") || tr.contains("Err("))) ||
+       (tr.contains(".") && tr.contains("(") && tr.ends_with(";"))) {
+      let prev = out.len()
+      repomap_dedup_push(out, seen, line, 26)
+      if out.len() > prev { call_cnt += 1 }
+    }
+  }
+  out
+}
+
+fn repomap_extract_java(content: Str) -> List[Str] {
+  var out: List[Str] = []
+  var seen: Map[Str, Bool] = {}
+  var next_is_test = false
+  var call_cnt = 0
+  for line in content.split("\n") {
+    let tr = line.trim_start()
+    if tr == "" || tr.starts_with("//") || tr.starts_with("/*") || tr.starts_with("*") { continue }
+    if tr.starts_with("@Test") {
+      next_is_test = true
+      continue
+    }
+    if tr.starts_with("package ") ||
+       tr.contains("class ") || tr.contains("interface ") || tr.contains("enum ") || tr.contains("record ") {
+      if !repomap_is_ctrl_prefix(tr) && !tr.starts_with("import ") && !tr.contains(".class") {
+        out.push(repomap_trim_sig(line))
+        next_is_test = false
+        continue
+      }
+    }
+    if next_is_test {
+      if tr.contains("(") && !tr.starts_with("@") {
+        out.push(repomap_trim_sig(line))
+        next_is_test = false
+      }
+      continue
+    }
+    if (tr.starts_with("public ") || tr.starts_with("protected ") || tr.starts_with("private ") || tr.starts_with("static ") || tr.starts_with("void ")) &&
+       tr.contains("(") && !repomap_is_ctrl_prefix(tr) {
+      out.push(repomap_trim_sig(line))
+      continue
+    }
+    if call_cnt < 40 && (tr.contains("new ") || tr.starts_with("assertThat") || tr.starts_with(".isThrownBy(") || tr.starts_with(".withMessage(") ||
+       (tr.contains(".") && tr.contains("(") && tr.ends_with(";") && !tr.starts_with("System."))) {
+      let prev = out.len()
+      repomap_dedup_push(out, seen, line, 28)
+      if out.len() > prev { call_cnt += 1 }
+    }
+  }
+  out
+}
+
+fn repomap_extract_js(content: Str) -> List[Str] {
+  var out: List[Str] = []
+  var seen: Map[Str, Bool] = {}
+  var call_cnt = 0
+  for line in content.split("\n") {
+    let tr = line.trim_start()
+    if tr == "" || tr.starts_with("//") || tr.starts_with("/*") || tr.starts_with("*") { continue }
+    if tr.starts_with("import ") || tr.starts_with("export ") ||
+       tr.starts_with("class ") || tr.starts_with("function ") || tr.starts_with("async function ") ||
+       tr.starts_with("describe(") || tr.starts_with("xdescribe(") ||
+       tr.starts_with("test(") || tr.starts_with("xtest(") || tr.starts_with("it(") {
+      out.push(repomap_trim_sig(line))
+      continue
+    }
+    if (tr.starts_with("const ") || tr.starts_with("let ")) && tr.contains("=>") {
+      out.push(repomap_trim_sig(line))
+      continue
+    }
+    if call_cnt < 36 && (tr.starts_with("expect(") || tr.contains("new ") || ((tr.starts_with("const ") || tr.starts_with("let ")) && tr.contains("("))) {
+      let prev = out.len()
+      repomap_dedup_push(out, seen, line, 28)
+      if out.len() > prev { call_cnt += 1 }
+    }
+  }
+  out
+}
+
+fn repomap_extract_cpp(content: Str) -> List[Str] {
+  var out: List[Str] = []
+  var seen: Map[Str, Bool] = {}
+  var call_cnt = 0
+  for line in content.split("\n") {
+    let tr = line.trim_start()
+    if tr == "" || tr.starts_with("//") || tr.starts_with("/*") || tr.starts_with("*") { continue }
+    if tr.starts_with("#include \"") && !tr.contains("catch.hpp") {
+      out.push(repomap_trim_sig(line))
+      continue
+    }
+    if tr.starts_with("namespace ") || tr.starts_with("class ") || tr.starts_with("struct ") ||
+       tr.starts_with("enum ") || tr.starts_with("template") || tr.starts_with("using ") ||
+       tr.starts_with("TEST_CASE(") || tr.starts_with("SECTION(") {
+      out.push(repomap_trim_sig(line))
+      continue
+    }
+    // Top-level C/C++ function declarations/definitions (e.g. `int foo(int x);` or `std::vector<int> bar(...) {`)
+    if !line.starts_with(" ") && !line.starts_with("\t") && !tr.starts_with("#") &&
+       !repomap_is_ctrl_prefix(tr) && tr.contains("(") && (tr.ends_with(";") || tr.ends_with("{") || tr.ends_with(")")) {
+      out.push(repomap_trim_sig(line))
+      continue
+    }
+    // Test assertions & target API calls inside Catch2 TEST_CASE blocks (deduplicated by prefix)
+    if call_cnt < 40 && !tr.starts_with("#") && !repomap_is_ctrl_prefix(tr) &&
+       (tr.starts_with("REQUIRE") || tr.starts_with("CHECK") || tr.contains("::") ||
+        (tr.contains(".") && tr.contains("(") && tr.ends_with(";"))) {
+      let prev = out.len()
+      repomap_dedup_push(out, seen, line, 26)
+      if out.len() > prev { call_cnt += 1 }
+    }
+  }
+  out
+}
+
+pub fn repomap_extract_symbols(rel_path: Str, content: Str) -> List[Str] {
+  let lang = repomap_lang_of(rel_path)
+  if lang == "python" { return repomap_extract_python(content) }
+  if lang == "go" { return repomap_extract_go(content) }
+  if lang == "rust" { return repomap_extract_rust(content) }
+  if lang == "java" { return repomap_extract_java(content) }
+  if lang == "javascript" { return repomap_extract_js(content) }
+  if lang == "cpp" { return repomap_extract_cpp(content) }
+  []
+}
+
+// Walk non-editable source/test files in `ex_dir`, extract declarations & test-call signatures,
+// and format an Aider-style repository map strictly capped to `map_tokens * 4` bytes.
+pub fn build_repo_map(
+  fs: Fs,
+  ex_dir: Str,
+  editable_files: List[Str],
+  map_tokens: Int = 1024,
+) -> Str uses fs.read {
+  if map_tokens <= 0 { return "" }
+  let max_bytes = map_tokens * 4
+  if max_bytes <= REPOMAP_HEADER.len() { return "" }
+
+  var edit_set: Map[Str, Bool] = {}
+  for ef in editable_files {
+    let norm = ef.replace("\\", "/").trim().trim_prefix("./")
+    if norm != "" { edit_set.put(norm, true) }
+  }
+
+  let all_files = repomap_list_files(fs, ex_dir)
+  var sb = StrBuilder.new()
+  sb.write(REPOMAP_HEADER)
+  var cur_bytes = REPOMAP_HEADER.len()
+  var any_added = false
+  var truncated = false
+
+  for rel in all_files {
+    let norm = rel.replace("\\", "/").trim_prefix("./")
+    if edit_set.contains(norm) { continue }
+    if repomap_skip_file(norm) { continue }
+    if repomap_lang_of(norm) == "" { continue }
+
+    let content = fs.read_text("${ex_dir}/${norm}") ?? _ => continue
+    let syms = repomap_extract_symbols(norm, content)
+    if syms.is_empty() { continue }
+
+    let file_hdr = "\n${norm}:\n│...\n"
+    if cur_bytes + file_hdr.len() > max_bytes {
+      truncated = true
+      break
+    }
+    sb.write(file_hdr)
+    cur_bytes += file_hdr.len()
+    any_added = true
+
+    for sym in syms {
+      let row = "│${sym}\n"
+      if cur_bytes + row.len() > max_bytes {
+        truncated = true
+        break
+      }
+      sb.write(row)
+      cur_bytes += row.len()
+    }
+    if truncated { break }
+  }
+
+  if !any_added { return "" }
+  let out = sb.freeze()
+  if out.len() > max_bytes { utf8_prefix(out, max_bytes) } else { out }
+}

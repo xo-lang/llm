@@ -1,6 +1,7 @@
 // Unit tests for pure-Xo Engram Metal kernels and DeepSeek-V4.1-Flash hash / UTF-8 bridge.
 
 use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
 
 fn test_engram_kernels_compile() -> () ! Str uses ffi {
   let _k0 = mk_kernel(K_ENGRAM, "engram_dequant_fp8")?
@@ -8,6 +9,10 @@ fn test_engram_kernels_compile() -> () ! Str uses ffi {
   let _k2 = mk_kernel(K_ENGRAM, "engram_gate_bwd")?
   let _k3 = mk_kernel(K_ENGRAM, "engram_fp8_to_mx2")?
   let _k4 = mk_kernel(K_ENGRAM, "engram_dequant_mx2")?
+  let _k5 = mk_kernel(K_ENGRAM, "engram_sparse_gather")?
+  let _k6 = mk_kernel(K_ENGRAM, "engram_sparse_scatter_grad")?
+  let _k7 = mk_kernel(K_ENGRAM, "engram_sparse_adamw")?
+  let _k8 = mk_kernel(K_ENGRAM, "engram_f32_to_mx2")?
   Ok(())
 }
 
@@ -132,4 +137,206 @@ test "engram fp8_to_mx2 + dequant_mx2 round-trip preserves signal (>8 dB SNR)" {
   expect(sig > 0.0) == true
   expect(sig / err > 6.3) == true // > 8.0 dB SNR
   mg.xg_free(b_fp8); mg.xg_free(b_mx2); mg.xg_free(b_ref); mg.xg_free(b_out)
+}
+
+fn write_synthetic_native_pack(fs: Fs, pack_dir: Str, tok_dir: Str, rows: Int, rank: Int, hidden: Int) -> () ! Str uses (fs.write, ffi) {
+  fs.create_dir_all(pack_dir) ?? e => return Err("mkdir ${pack_dir}: ${e}")
+  fs.create_dir_all(tok_dir) ?? e => return Err("mkdir ${tok_dir}: ${e}")
+  // Minimal valid HF BPE tokenizer.json so load_tokenizer succeeds without needing a 35 GB model dir
+  let min_tok = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"d\":3},\"merges\":[]},\"added_tokens\":[]}"
+  fs.write("${tok_dir}/tokenizer.json", min_tok.bytes()) ?? e => return Err("tok: ${e}")
+
+  let bin_path = "${pack_dir}/engram-l1-r0of1.bin"
+  let lcfg = engram_build_coprime_layer_cfg(rows, 1, bin_path)?
+  let meta_json = engram_export_pack_json(256, lcfg, [0, 1, 2, 4])
+  fs.write("${pack_dir}/engram-token-map.bin.json", meta_json.bytes()) ?? e => return Err("meta: ${e}")
+
+  // Export 2 sculpted active rows via engram_export_sparse_mx2_table
+  let b_sp = m5_alloc_f(2 * ENGRAM_HEAD_DIM)?
+  defer { mg.xg_free(b_sp) }
+  var sp_bb = BytesBuilder.with_capacity(2 * ENGRAM_HEAD_DIM * 4)
+  for i in 0..(2 * ENGRAM_HEAD_DIM) {
+    let v = Float((i % 17) - 8) * 0.125
+    sp_bb.write_le(Int(fbits(v)), 4)
+  }
+  mg.xg_write_at(b_sp, 0, sp_bb.freeze())
+  let _nb = engram_export_sparse_mx2_table(fs, bin_path, rows, [0, 7], b_sp)?
+
+  // Write BF16 engram_adapter.safetensors [rank, 6144], [hidden, rank], [hidden, rank]
+  let w_down = engram_init_param("engram.w_down", [rank, ENGRAM_DIM], false, 11, false)?
+  let w_k = engram_init_param("engram.w_k", [hidden, rank], false, 12, false)?
+  let w_v = engram_init_param("engram.w_v", [hidden, rank], true, 13, false)?
+  defer {
+    m5_free_engram_param(w_down)
+    m5_free_engram_param(w_k)
+    m5_free_engram_param(w_v)
+  }
+  var hdr = StrBuilder.new()
+  let wd_b = w_down.n * 2
+  let wk_b = w_k.n * 2
+  let wv_b = w_v.n * 2
+  hdr.write("{\"engram.w_down\":{\"dtype\":\"BF16\",\"shape\":[${rank},${ENGRAM_DIM}],\"data_offsets\":[0,${wd_b}]},")
+  hdr.write("\"engram.w_k\":{\"dtype\":\"BF16\",\"shape\":[${hidden},${rank}],\"data_offsets\":[${wd_b},${wd_b + wk_b}]},")
+  hdr.write("\"engram.w_v\":{\"dtype\":\"BF16\",\"shape\":[${hidden},${rank}],\"data_offsets\":[${wd_b + wk_b},${wd_b + wk_b + wv_b}]}}")
+  let hb = hdr.freeze().bytes()
+  var sfb = BytesBuilder.with_capacity(8 + hb.len() + wd_b + wk_b + wv_b)
+  sfb.write_le(hb.len(), 8)
+  sfb.write(hb)
+  sfb.write(Bytes.zeroed(wd_b + wk_b + wv_b))
+  fs.write("${pack_dir}/engram_adapter.safetensors", sfb.freeze()) ?? e => return Err("sf: ${e}")
+  Ok(())
+}
+
+test "M5EngramRegistry 100-cycle mount/swap/reload/unmount stress test leaks 0 Metal handles + native_ids O(1) prep" {
+  let base_dir = "xo_test_eg_reg_tmp"
+  let tok_dir = "${base_dir}/tok"
+  let p1_dir = "${base_dir}/pack_a"
+  let p2_dir = "${base_dir}/pack_b"
+  os.fs.remove_all(base_dir).ignore_err("clean pre")
+  defer { os.fs.remove_all(base_dir).ignore_err("clean post") }
+
+  write_synthetic_native_pack(os.fs, p1_dir, tok_dir, 4096, 32, 128).or_fault("write p1")
+  write_synthetic_native_pack(os.fs, p2_dir, tok_dir, 4096, 64, 128).or_fault("write p2")
+
+  // Warm kernels once so kernel cache handles are steady before measuring xg_live()
+  let _ = mk_kernel(K_ENGRAM, "engram_dequant_fp8").or_fault("k0")
+  let _ = mk_kernel(K_ENGRAM, "engram_dequant_mx2").or_fault("k1")
+  let _ = mk_kernel(K_ENGRAM, "engram_gate_fwd").or_fault("k2")
+  let _ = mk_kernel(K_ENGRAM, "engram_gate_bwd").or_fault("k3")
+  let _ = mk_kernel(K_TRAIN_M5_DFLASH2, "tdf2_f32_t_f16").or_fault("k4")
+  let _ = mk_kernel(K_M5, "m5_f2h4").or_fault("k5")
+
+  let live_before = mg.xg_live()
+  var reg = new_m5_engram_registry(tok_dir)
+
+  var live_cycle1 = -1
+  for cyc in 0..100 {
+    let (r1, _msg1) = m5_engram_reg_apply_json_dims(os.fs, reg, 128, 16, "{\"dir\":${json.encode_str(p1_dir)},\"name\":\"pack-a\",\"activate\":true}").or_fault("mount a")
+    reg = r1
+    let (r2, _msg2) = m5_engram_reg_apply_json_dims(os.fs, reg, 128, 16, "{\"dir\":${json.encode_str(p2_dir)},\"name\":\"pack-b\",\"activate\":false}").or_fault("mount b")
+    reg = r2
+    let (r3, _msg3) = m5_engram_reg_apply_json_dims(os.fs, reg, 128, 16, "{\"active\":[\"pack-a\",\"pack-b\"]}").or_fault("stack ab")
+    reg = r3
+
+    // Verify stacked prep runs native_ids hashing + NVMe pread across both packs cleanly
+    var ads = m5_engram_reg_collect(reg, reg.default_active)
+    expect(ads.len()) == 2
+    ads = m5_engram_prep_all(ads, [1, 2, 3, 2, 1], true)
+    expect(ads[0].tail_ids.len()) == 5
+    expect(ads[1].tail_ids.len()) == 5
+    // Verify streaming t_len == 1 decode step advances tail_ids causally
+    ads = m5_engram_prep_all(ads, [3], false)
+    expect(ads[0].tail_ids.len()) == 6
+
+    if cyc % 10 == 0 {
+      let (rr, _msgr) = m5_engram_reg_apply_json_dims(os.fs, reg, 128, 16, "{\"reload\":\"pack-a\"}").or_fault("reload a")
+      reg = rr
+    }
+    if cyc == 1 {
+      live_cycle1 = mg.xg_live()
+    } else if cyc == 99 {
+      expect(mg.xg_live()) == live_cycle1
+    }
+
+    let (r4, _msg4) = m5_engram_reg_apply_json_dims(os.fs, reg, 128, 16, "{\"unmount\":\"pack-b\"}").or_fault("unmount b")
+    reg = r4
+    let (r5, _msg5) = m5_engram_reg_apply_json_dims(os.fs, reg, 128, 16, "{\"unmount\":\"pack-a\"}").or_fault("unmount a")
+    reg = r5
+  }
+  mg.xg_fread_close_all()
+  // Exact 0 leaked GPU handles after 100 full mount/stack/prep/reload/unmount cycles!
+  expect(mg.xg_live()) == live_before
+}
+
+test "sparse cartridge kernels (gather, knockout, duplicate-row scatter, LazyAdamW, f32_to_mx2) are exact" {
+  let k_gath = mk_kernel(K_ENGRAM, "engram_sparse_gather").or_fault("k_gath")
+  let k_scat = mk_kernel(K_ENGRAM, "engram_sparse_scatter_grad").or_fault("k_scat")
+  let k_adam = mk_kernel(K_ENGRAM, "engram_sparse_adamw").or_fault("k_adam")
+  let k_f2mx = mk_kernel(K_ENGRAM, "engram_f32_to_mx2").or_fault("k_f2mx")
+  let k_deqm = mk_kernel(K_ENGRAM, "engram_dequant_mx2").or_fault("k_deqm")
+
+  // 3 active rows; row 0 and row 2 are touched (row 0 twice!), row 1 is untouched!
+  let n_active = 3
+  let b_w = mg.xg_alloc(n_active * 256 * 4)
+  let b_g = mg.xg_alloc(n_active * 256 * 4)
+  let b_m = mg.xg_alloc(n_active * 256 * 4)
+  let b_v = mg.xg_alloc(n_active * 256 * 4)
+  let b_t = mg.xg_alloc(n_active)
+  let b_s = mg.xg_alloc(n_active * 4)
+  let b_rids = mg.xg_alloc(4 * 4)
+  let b_e = mg.xg_alloc(4 * 256 * 4)
+  let b_de = mg.xg_alloc(4 * 256 * 4)
+  let b_mx2 = mg.xg_alloc(n_active * 72)
+  let b_rec = mg.xg_alloc(n_active * 256 * 4)
+
+  var w_bb = BytesBuilder.with_capacity(n_active * 256 * 4)
+  for r in 0..n_active {
+    for c in 0..256 {
+      let val = Float(r + 1) * (Float((c % 9) - 4) * 0.25)
+      w_bb.write_le(Int(fbits(val)), 4)
+    }
+  }
+  mg.xg_write_at(b_w, 0, w_bb.freeze())
+
+  // rids = [0, 0, 2, -1] (row 0 duplicated, row 1 untouched, slot 3 padded -1)
+  var r_bb = BytesBuilder.with_capacity(16)
+  r_bb.write_le(0, 4)
+  r_bb.write_le(0, 4)
+  r_bb.write_le(2, 4)
+  r_bb.write_le(0xFFFFFFFF, 4)
+  mg.xg_write_at(b_rids, 0, r_bb.freeze())
+
+  // Test knockout = 1 -> all zeros
+  mg.xg_begin()
+  run_plain(k_gath, [b_w, b_rids, b_e], 4 * 256, [u(4), u(1)])
+  expect(mg.xg_commit() >= 0) == true
+  let ve_ko = mg.xg_read_at(b_e, 0, 4 * 256 * 4).view[Float32]()
+  expect(Float(ve_ko[0])) == 0.0
+  expect(Float(ve_ko[513])) == 0.0
+
+  // Test knockout = 0 -> exact gather (+ slot 3 == 0.0)
+  mg.xg_begin()
+  run_plain(k_gath, [b_w, b_rids, b_e], 4 * 256, [u(4), u(0)])
+  expect(mg.xg_commit() >= 0) == true
+  let ve = mg.xg_read_at(b_e, 0, 4 * 256 * 4).view[Float32]()
+  expect((Float(ve[1]) - Float(ve[257])).abs() < 1e-6) == true
+  expect(Float(ve[3 * 256 + 5])) == 0.0
+
+  // Write constant positive gradient 0.5 into b_de, scatter, run sparse AdamW
+  var de_bb = BytesBuilder.with_capacity(4 * 256 * 4)
+  for _ in 0..(4 * 256) { de_bb.write_le(Int(fbits(0.5)), 4) }
+  mg.xg_write_at(b_de, 0, de_bb.freeze())
+
+  let w_before = mg.xg_read_at(b_w, 0, n_active * 256 * 4).view[Float32]()
+  mg.xg_begin()
+  run_plain(k_scat, [b_de, b_rids, b_g, b_t], 4 * 256, [u(4)])
+  let _sa = kadd(k_adam, [b_w, b_g, b_m, b_v, b_t, b_s], 256, n_active, 256, [u(n_active), fbits(0.05), fbits(0.0), fbits(1.0)])
+  run_plain(k_f2mx, [b_w, b_mx2], n_active * 8, [u(n_active)])
+  run_plain(k_deqm, [b_mx2, b_rec], n_active * 256, [u(n_active)])
+  expect(mg.xg_commit() >= 0) == true
+
+  let w_after = mg.xg_read_at(b_w, 0, n_active * 256 * 4).view[Float32]()
+  let steps_after = mg.xg_read_at(b_s, 0, n_active * 4).view[UInt32]()
+  // Row 0 and Row 2 moved by -0.05; untouched Row 1 did NOT move and its step stayed 0!
+  expect(Int(steps_after[0])) == 1
+  expect(Int(steps_after[1])) == 0
+  expect(Int(steps_after[2])) == 1
+  expect((Float(w_after[0]) - (Float(w_before[0]) - 0.05)).abs() < 1e-4) == true
+  expect(Float(w_after[256 + 3]) == Float(w_before[256 + 3])) == true
+
+  // Check f32_to_mx2 -> dequant_mx2 SNR > 8 dB
+  let vrec = mg.xg_read_at(b_rec, 0, n_active * 256 * 4).view[Float32]()
+  var sig = 0.0
+  var err = 0.0
+  for i in 0..(n_active * 256) {
+    let a = Float(w_after[i])
+    let d = a - Float(vrec[i])
+    sig += a * a
+    err += d * d
+  }
+  expect(sig / err > 6.3) == true
+
+  mg.xg_free(b_w); mg.xg_free(b_g); mg.xg_free(b_m); mg.xg_free(b_v)
+  mg.xg_free(b_t); mg.xg_free(b_s); mg.xg_free(b_rids); mg.xg_free(b_e)
+  mg.xg_free(b_de); mg.xg_free(b_mx2); mg.xg_free(b_rec)
 }

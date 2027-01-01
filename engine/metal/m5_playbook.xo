@@ -1,0 +1,401 @@
+// Semantic "Reasoning Playbook Cartridge" for Mistral 5 / Xo-Atlas (`--playbook` + `POST /v1/playbook`).
+//
+// Indexes problem & compiler-error semantics at Layer `tap_layer` (default 16) over the
+// prompt's `[INST]...[/INST]` tokens and injects a contrastive strategy steering vector
+// (`v_win - v_fail`, scaled by `alpha * cosine_sim`) additively into stream 0 of `b_streams`
+// at token 0 of `[THINK]` when `max_i cosine(q, keys[i]) >= threshold`.
+//
+// Zero-contamination invariant: when disabled, unloaded, or `sim < threshold`, zero GPU
+// ops are emitted and output is 100% bit-identical to baseline.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+use github.com/xo-lang/x/safetensors
+use github.com/xo-lang/llm/engine/chat
+
+pub struct M5Playbook {
+  pub path: Str = ""
+  pub enabled: Bool = false
+  pub tap_layer: Int = 16
+  pub threshold: Float = 0.70
+  pub alpha: Float = 0.50
+  pub hidden: Int = 0
+  pub n_entries: Int = 0
+  pub keys: List[Float] = []   // flattened [n_entries, hidden], L2-normalized
+  pub values: List[Float] = [] // flattened [n_entries, hidden], L2-normalized
+  pub b_tap: Int = 0           // GPU F32 [b_cap * hidden]
+  pub b_steer: Int = 0         // GPU F32 [hidden]
+  pub armed: Bool = false
+  pub capturing: Bool = false
+  pub last_sim: Float = 0.0
+  pub last_match: Int = -1
+  pub hits: Int = 0
+  pub queries: Int = 0
+}
+
+pub fn m5_pb_l2_normalize(xs: List[Float]) -> List[Float] {
+  var sq = 0.0
+  for v in xs { sq += v * v }
+  let norm = sq.sqrt()
+  var out: List[Float] = List.with_capacity(xs.len())
+  if norm <= 1e-12 {
+    for _ in 0..xs.len() { out.push(0.0) }
+    return out
+  }
+  let inv = 1.0 / norm
+  for v in xs { out.push(v * inv) }
+  out
+}
+
+pub fn m5_pb_mean_pool_norm(flat: List[Float], n_toks: Int, hidden: Int) -> List[Float] {
+  if n_toks <= 0 || hidden <= 0 || flat.len() < n_toks * hidden {
+    var z: List[Float] = List.with_capacity(if hidden > 0 { hidden } else { 0 })
+    for _ in 0..hidden { z.push(0.0) }
+    return z
+  }
+  var acc: List[Float] = List.with_capacity(hidden)
+  for _ in 0..hidden { acc.push(0.0) }
+  for t in 0..n_toks {
+    let base = t * hidden
+    for c in 0..hidden {
+      acc[c] = acc[c] + flat[base + c]
+    }
+  }
+  let inv = 1.0 / Float(n_toks)
+  for c in 0..hidden { acc[c] = acc[c] * inv }
+  m5_pb_l2_normalize(acc)
+}
+
+pub fn m5_playbook_match(pb: M5Playbook, query: List[Float]) -> (Int, Float) {
+  if pb.n_entries <= 0 || pb.hidden <= 0 || query.len() != pb.hidden {
+    return (-1, 0.0)
+  }
+  let q = m5_pb_l2_normalize(query)
+  var best_i = -1
+  var best_sim = -2.0
+  for i in 0..pb.n_entries {
+    let off = i * pb.hidden
+    var dot = 0.0
+    for c in 0..pb.hidden {
+      dot += q[c] * pb.keys[off + c]
+    }
+    if dot > best_sim {
+      best_sim = dot
+      best_i = i
+    }
+  }
+  (best_i, best_sim)
+}
+
+pub fn (var pb: M5Playbook) arm_from_query(query: List[Float]) -> Bool uses ffi {
+  pb.queries += 1
+  if !pb.enabled || pb.n_entries <= 0 || pb.b_steer == 0 {
+    pb.armed = false
+    pb.last_match = -1
+    pb.last_sim = 0.0
+    return false
+  }
+  let (idx, sim) = m5_playbook_match(pb, query)
+  pb.last_match = idx
+  pb.last_sim = sim
+  if idx < 0 || sim < pb.threshold {
+    pb.armed = false
+    return false
+  }
+  let scale = pb.alpha * sim
+  let off = idx * pb.hidden
+  var nb: NumBuf[Float32] = NumBuf.zeroed(pb.hidden)
+  for c in 0..pb.hidden {
+    nb.set(c, Float32(pb.values[off + c] * scale))
+  }
+  mg.xg_write_at(pb.b_steer, 0, nb.freeze().as_bytes())
+  pb.armed = true
+  pb.hits += 1
+  true
+}
+
+pub fn (var pb: M5Playbook) arm_from_tap(n_toks: Int) -> Bool uses ffi {
+  if !pb.enabled || pb.b_tap == 0 || n_toks <= 0 || pb.hidden <= 0 {
+    pb.armed = false
+    return false
+  }
+  let raw = mg.xg_read_at(pb.b_tap, 0, n_toks * pb.hidden * 4).view[Float32]()
+  var flat: List[Float] = List.with_capacity(n_toks * pb.hidden)
+  for i in 0..(n_toks * pb.hidden) {
+    flat.push(Float(raw[i]))
+  }
+  let q = m5_pb_mean_pool_norm(flat, n_toks, pb.hidden)
+  pb.arm_from_query(q)
+}
+
+pub fn m5_pb_free(pb: M5Playbook) uses ffi {
+  if pb.b_tap != 0 { mg.xg_free(pb.b_tap) }
+  if pb.b_steer != 0 { mg.xg_free(pb.b_steer) }
+}
+
+pub fn m5_playbook_new_in_memory(
+  keys: List[Float],
+  values: List[Float],
+  hidden: Int,
+  b_cap: Int,
+  tap_layer: Int = 16,
+  threshold: Float = 0.70,
+  alpha: Float = 0.50,
+  path: Str = "<memory>",
+) -> M5Playbook ! Str uses ffi {
+  if hidden <= 0 { return Err("playbook: hidden must be > 0") }
+  if keys.len() != values.len() || keys.len() % hidden != 0 {
+    return Err("playbook: keys/values length mismatch for hidden=${hidden}")
+  }
+  let n_entries = keys.len() / hidden
+  var norm_k: List[Float] = List.with_capacity(keys.len())
+  var norm_v: List[Float] = List.with_capacity(values.len())
+  for i in 0..n_entries {
+    let off = i * hidden
+    let kn = m5_pb_l2_normalize(keys[off..(off + hidden)])
+    let vn = m5_pb_l2_normalize(values[off..(off + hidden)])
+    for x in kn { norm_k.push(x) }
+    for x in vn { norm_v.push(x) }
+  }
+  let cap_n = if b_cap > 0 { b_cap } else { 1 }
+  let b_tap = mg.xg_alloc(cap_n * hidden * 4)
+  let b_steer = mg.xg_alloc(hidden * 4)
+  if b_tap == 0 || b_steer == 0 {
+    if b_tap != 0 { mg.xg_free(b_tap) }
+    if b_steer != 0 { mg.xg_free(b_steer) }
+    return Err("playbook: GPU alloc failed: ${mg.xg_last_error()}")
+  }
+  Ok(M5Playbook{
+    path: path,
+    enabled: true,
+    tap_layer: tap_layer,
+    threshold: threshold,
+    alpha: alpha,
+    hidden: hidden,
+    n_entries: n_entries,
+    keys: norm_k,
+    values: norm_v,
+    b_tap: b_tap,
+    b_steer: b_steer,
+  })
+}
+
+pub fn m5_playbook_save(
+  fs: Fs,
+  path: Str,
+  keys: List[Float],
+  values: List[Float],
+  hidden: Int,
+  tap_layer: Int,
+  threshold: Float,
+  alpha: Float,
+) -> Int ! Str uses fs.write {
+  if hidden <= 0 || keys.len() != values.len() || keys.len() % hidden != 0 {
+    return Err("playbook save: invalid keys/values length for hidden=${hidden}")
+  }
+  let n_entries = keys.len() / hidden
+  let kb = f32_to_bytes(keys)
+  let vb = f32_to_bytes(values)
+  let mb = f32_to_bytes([Float(tap_layer), threshold, alpha, Float(n_entries)])
+
+  let k_end = kb.len()
+  let v_end = k_end + vb.len()
+  let m_end = v_end + mb.len()
+  let hdr = "{\"keys\":{\"dtype\":\"F32\",\"shape\":[${n_entries},${hidden}],\"data_offsets\":[0,${k_end}]},\"values\":{\"dtype\":\"F32\",\"shape\":[${n_entries},${hidden}],\"data_offsets\":[${k_end},${v_end}]},\"meta\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[${v_end},${m_end}]}}"
+  let hdr_b = hdr.bytes()
+  var out = BytesBuilder.with_capacity(8 + hdr_b.len() + m_end)
+  out.write_le(hdr_b.len(), 8)
+  out.write(hdr_b)
+  out.write(kb)
+  out.write(vb)
+  out.write(mb)
+  match fs.write(path, out.freeze()) {
+    Ok(_) => Ok(n_entries)
+    Err(e) => Err("playbook save ${path}: ${e}")
+  }
+}
+
+pub fn m5_playbook_load(
+  fs: Fs,
+  path: Str,
+  expected_hidden: Int,
+  b_cap: Int,
+  n_layers: Int,
+  threshold_ov: Float = -1.0,
+  alpha_ov: Float = -1.0,
+) -> M5Playbook ! Str uses (fs.read, ffi) {
+  let f = safetensors.load(fs, path) ?? e => return Err("playbook load ${path}: ${e}")
+  var keys: List[Float] = []
+  var values: List[Float] = []
+  var hidden = expected_hidden
+  var tap_layer = 16
+  var threshold = 0.70
+  var alpha = 0.50
+
+  for t in f.tensors {
+    let raw = f.mapped(fs, t) ?? e => return Err("playbook map ${t.name}: ${e}")
+    if t.name == "keys" {
+      if t.shape.len() != 2 { return Err("playbook: keys must be 2D [N, hidden]") }
+      hidden = t.shape[1]
+      if expected_hidden > 0 && hidden != expected_hidden {
+        return Err("playbook: hidden=${hidden} does not match model hidden=${expected_hidden}")
+      }
+      let f32b = m5_lora_to_f32(raw, t.dtype, t.shape[0], t.shape[1], false)?
+      let v = f32b.view[Float32]()
+      for i in 0..(t.shape[0] * t.shape[1]) { keys.push(Float(v[i])) }
+    } else if t.name == "values" {
+      if t.shape.len() != 2 { return Err("playbook: values must be 2D [N, hidden]") }
+      let f32b = m5_lora_to_f32(raw, t.dtype, t.shape[0], t.shape[1], false)?
+      let v = f32b.view[Float32]()
+      for i in 0..(t.shape[0] * t.shape[1]) { values.push(Float(v[i])) }
+    } else if t.name == "meta" {
+      let f32b = m5_lora_to_f32(raw, t.dtype, 1, t.shape[0], false)?
+      let v = f32b.view[Float32]()
+      if t.shape[0] >= 1 { tap_layer = Int(Float(v[0])) }
+      if t.shape[0] >= 2 { threshold = Float(v[1]) }
+      if t.shape[0] >= 3 { alpha = Float(v[2]) }
+    }
+  }
+  if threshold_ov >= 0.0 { threshold = threshold_ov }
+  if alpha_ov >= 0.0 { alpha = alpha_ov }
+  if n_layers > 0 && tap_layer >= n_layers { tap_layer = n_layers - 1 }
+  if tap_layer < 0 { tap_layer = 0 }
+  m5_playbook_new_in_memory(keys, values, hidden, b_cap, tap_layer, threshold, alpha, path)
+}
+
+// Extract L2-normalized mean-pooled Layer-`tap_layer` hidden state over `ids` (or trailing slice of `ids`).
+fn m5_pb_extract_pooled(var m: M5, ids: List[Int], tap_layer: Int, pool_start: Int) -> List[Float] ! Str uses ffi {
+  let n_all = ids.len()
+  if n_all == 0 { return Err("playbook: empty token sequence") }
+  let d = m.hidden
+  let b_tap = mg.xg_alloc(m.b_cap * d * 4)
+  if b_tap == 0 { return Err("playbook: tap alloc failed") }
+  defer { mg.xg_free(b_tap) }
+
+  let pb_cap = M5Playbook{
+    enabled: true,
+    tap_layer: tap_layer,
+    hidden: d,
+    n_entries: 0,
+    b_tap: b_tap,
+    capturing: true,
+  }
+  let saved_pb = m.playbook
+  m.playbook = [pb_cap]
+  m.reset()
+
+  var acc: List[Float] = List.with_capacity(d)
+  for _ in 0..d { acc.push(0.0) }
+  var pooled_cnt = 0
+  var off = 0
+  while off < n_all {
+    var end = off + m.b_cap
+    if end > n_all { end = n_all }
+    let chunk = ids[off..end]
+    let rc = m.forward(chunk, off, false)
+    if rc < 0 {
+      m.playbook = saved_pb
+      return Err("playbook: forward failed at off=${off}")
+    }
+    let ch_n = end - off
+    if end > pool_start {
+      let raw = mg.xg_read_at(b_tap, 0, ch_n * d * 4).view[Float32]()
+      let s0 = if pool_start > off { pool_start - off } else { 0 }
+      for ti in s0..ch_n {
+        let base = ti * d
+        for c in 0..d {
+          acc[c] = acc[c] + Float(raw[base + c])
+        }
+        pooled_cnt += 1
+      }
+    }
+    off = end
+  }
+  m.playbook = saved_pb
+  if pooled_cnt > 0 {
+    let inv = 1.0 / Float(pooled_cnt)
+    for c in 0..d { acc[c] = acc[c] * inv }
+  }
+  Ok(m5_pb_l2_normalize(acc))
+}
+
+/// CLI entrypoint: `xollm build-playbook --model DIR --pairs PAIRS.jsonl --out PLAYBOOK.safetensors`
+/// Reads `(prompt, winning_think, failing_think)` pairs from self-play rollouts, extracts
+/// Layer-`tap_layer` pooled prompt keys `q` and contrastive steering vectors `normalize(h_win - h_fail)`,
+/// and writes a lightweight Reasoning Playbook Cartridge `.safetensors`.
+pub fn cmd_build_playbook(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
+  let model_dir  = parse_flag(args, "--model", "")
+  let pairs_path = parse_flag(args, "--pairs", "")
+  let out_path   = parse_flag(args, "--out", "playbook.safetensors")
+  let tap_layer  = Int.parse(parse_flag(args, "--tap-layer", "16")) ?? 16
+  let threshold  = Float.parse(parse_flag(args, "--threshold", "0.70")) ?? 0.70
+  let alpha      = Float.parse(parse_flag(args, "--alpha", "0.50")) ?? 0.50
+  let max_len    = Int.parse(parse_flag(args, "--max-len", "1024")) ?? 1024
+
+  if model_dir.len() == 0 || pairs_path.len() == 0 {
+    return Err("usage: xollm build-playbook --model DIR --pairs PAIRS.jsonl --out PLAYBOOK.safetensors [--tap-layer 16 --threshold 0.70 --alpha 0.50 --max-len 1024]")
+  }
+
+  let raw = fs.read_text(pairs_path) ?? e => return Err("read ${pairs_path}: ${e}")
+  let tk = chat.load_tokenizer(fs, model_dir)?
+  let t0 = clock.now()
+  var m = load_m5(fs, model_dir, if max_len < 64 { 64 } else { max_len })?
+  let eff_tap = if tap_layer >= m.layers.len() { m.layers.len() - 1 } else if tap_layer < 0 { 0 } else { tap_layer }
+  stdio.eprintln("[build-playbook] loaded ${model_dir} (hidden=${m.hidden}, tap_layer=${eff_tap}, threshold=${threshold}, alpha=${alpha})")
+
+  var all_keys: List[Float] = []
+  var all_vals: List[Float] = []
+  var n_built = 0
+
+  for line in raw.split("\n") {
+    let ln = line.trim()
+    if ln.len() == 0 { continue }
+    let obj = match json.parse_value(ln) {
+      Ok(v) => v
+      Err(_) => continue
+    }
+    let prompt = j_str(obj, "prompt", "")
+    var win_th = j_str(obj, "winning_think", "")
+    if win_th == "" { win_th = j_str(obj, "win_think", "") }
+    var fail_th = j_str(obj, "failing_think", "")
+    if fail_th == "" { fail_th = j_str(obj, "fail_think", "") }
+    if prompt == "" || win_th == "" || fail_th == "" { continue }
+
+    var p_ids = tk.encode("[INST]${prompt}[/INST]")
+    if p_ids.len() > max_len / 2 { p_ids = p_ids[(p_ids.len() - max_len / 2)..p_ids.len()] }
+    var w_ids: List[Int] = []
+    for id in p_ids { w_ids.push(id) }
+    w_ids.push(M5_TOK_THINK_START)
+    for id in tk.encode(win_th) {
+      if w_ids.len() >= max_len { break }
+      w_ids.push(id)
+    }
+    var f_ids: List[Int] = []
+    for id in p_ids { f_ids.push(id) }
+    f_ids.push(M5_TOK_THINK_START)
+    for id in tk.encode(fail_th) {
+      if f_ids.len() >= max_len { break }
+      f_ids.push(id)
+    }
+
+    let q = m5_pb_extract_pooled(m, p_ids, eff_tap, 0)?
+    let h_win = m5_pb_extract_pooled(m, w_ids, eff_tap, p_ids.len())?
+    let h_fail = m5_pb_extract_pooled(m, f_ids, eff_tap, p_ids.len())?
+    var diff: List[Float] = List.with_capacity(m.hidden)
+    for c in 0..m.hidden {
+      diff.push(h_win[c] - h_fail[c])
+    }
+    let v = m5_pb_l2_normalize(diff)
+    for x in q { all_keys.push(x) }
+    for x in v { all_vals.push(x) }
+    n_built += 1
+  }
+
+  if n_built == 0 {
+    return Err("build-playbook: 0 valid (prompt, winning_think, failing_think) rows in ${pairs_path}")
+  }
+  let saved = m5_playbook_save(fs, out_path, all_keys, all_vals, m.hidden, eff_tap, threshold, alpha)?
+  let dt_ms = clock.since(t0).millis()
+  stdio.eprintln("[build-playbook] saved ${saved} playbook entries to ${out_path} in ${dt_ms}ms")
+  Ok(())
+}

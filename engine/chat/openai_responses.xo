@@ -8,7 +8,7 @@
 // `response.completed` / `response.incomplete`).
 use std/http
 use std/json
-use std/sse
+use github.com/xo-lang/x/sse
 
 struct StoredResponse {
   id: Str
@@ -74,6 +74,7 @@ fn response_store_delete(store: Mutex[ResponseStore], id: Str) -> Bool uses sync
 
 struct ResponsesReq {
   model: Str
+  conductor: Str = ""
   instructions: Str
   previous_response_id: Str
   store: Bool
@@ -93,8 +94,8 @@ fn responses_content_text(v: json.Value?) -> Str ! Str {
       var out: List[Str] = []
       for p in parts {
         let pt = str_field(p, "type")
-        if pt == "input_image" || pt == "image" || pt == "input_audio" {
-          return Err("input content block of type ${pt} is not supported by this server")
+        if pt == "input_image" || pt == "image" || pt == "image_url" || pt == "video" || pt == "video_url" || pt == "input_audio" || pt == "audio" {
+          continue
         }
         let txt = str_field(p, "text")
         if txt != "" {
@@ -223,7 +224,29 @@ fn parse_responses_input_items(v: json.Value?) -> List[json.Value] ! Str {
             }
           } else {
             flush_pending_asst(out, has_asst, a_think, a_text, a_calls)
-            out.push(jobj([("role", jtext(role)), ("content", jtext(txt))]))
+            var has_img = false
+            var kept_bs: List[json.Value] = []
+            match it.get("content") {
+              Some(json.Value.List(parts)) => {
+                for p in parts {
+                  if is_image_block(p) || is_audio_block(p) {
+                    has_img = true
+                    kept_bs.push(p)
+                  } else {
+                    let t = str_field(p, "text")
+                    if t != "" {
+                      kept_bs.push(jobj([("type", jtext("text")), ("text", jtext(t))]))
+                    }
+                  }
+                }
+              }
+              _ => {}
+            }
+            if has_img {
+              out.push(jobj([("role", jtext(role)), ("content", json.Value.List(items: kept_bs))]))
+            } else {
+              out.push(jobj([("role", jtext(role)), ("content", jtext(txt))]))
+            }
           }
         } else if kind == "item_reference" {
           // Ignored gracefully when prior state is already loaded via previous_response_id.
@@ -346,8 +369,17 @@ fn parse_responses_req(
   if effort == "" {
     effort = str_field(v, "xo_effort")
   }
+  var pick = pick_of(v)
+  if msgs_have_images(msgs) {
+    pick.images = extract_msg_images(msgs) ?? e => return Err((400, e))
+  }
+  if msgs_have_audios(msgs) {
+    pick.audios = extract_msg_audios(msgs) ?? e => return Err((400, e))
+  }
+  let p_mode = str_field(v, "pantheon")
   Ok(ResponsesReq{
     model: model,
+    conductor: if p_mode != "" { p_mode } else { str_field(v, "conductor") },
     instructions: instructions,
     previous_response_id: prev_id,
     store: do_store,
@@ -356,7 +388,7 @@ fn parse_responses_req(
     max_tokens: max_tokens,
     stream: stream,
     effort: effort,
-    pick: pick_of(v),
+    pick: pick,
   })
 }
 
@@ -470,19 +502,15 @@ fn encode_responses_obj(
   jobj(fields).encode()
 }
 
-fn responses_final_view(format: Str, effort: Str, g: Gen) -> InkReply {
-  let q4_in_think = format == "qwen4" && !(effort is "off" | "none")
+fn responses_final_view(format: Str, effort: Str, g: Gen, tools: List[json.Value] = []) -> InkReply {
+  let qw_in_think = (format == "qwen4" && !(effort is "off" | "none")) || ((format is "qwen3" | "qwen3-think" | "qwen3-coder" | "qwen3-coder-think") && qwen3_think_enabled(format, effort))
   match g.parsed {
-    Some(pv) => if q4_in_think && pv.thinking == "" && pv.calls.is_empty() && !g.text.contains("</think>") {
+    Some(pv) => if qw_in_think && pv.thinking == "" && pv.calls.is_empty() && !g.text.contains("</think>") {
       InkReply{text: "", thinking: pv.text, calls: []}
     } else {
       pv
     }
-    None => if q4_in_think {
-      qwen4_view_live(g.text, true, true)
-    } else {
-      format_view_effort(format, g.text, true, effort)
-    }
+    None => format_view_effort(format, g.text, true, effort, tools)
   }
 }
 
@@ -519,7 +547,7 @@ fn answer_responses(
   if g.err != "" {
     return (g, "")
   }
-  let v = responses_final_view(format, req.effort, g)
+  let v = responses_final_view(format, req.effort, g, req.tools)
   g.how = g.how + calls_note(v)
   let status = if g.finish == "length" { "incomplete" } else { "completed" }
   let body = encode_responses_obj(id, created, req.model, req.previous_response_id, status, encode_responses_output_items(id, v), v.text, Some(g))
@@ -790,7 +818,7 @@ fn answer_responses_stream(
       var out: List[Str] = []
       if live {
         raw = raw + piece
-        out = s.update(format_view_effort(format, raw, false, req.effort))
+        out = s.update(format_view_effort(format, raw, false, req.effort, req.tools))
       } else {
         s.say("message", piece, out)
         s.text_sent = s.text_sent + piece.len()
@@ -822,7 +850,7 @@ fn answer_responses_stream(
     }
     return g
   }
-  let v = responses_final_view(format, req.effort, g)
+  let v = responses_final_view(format, req.effort, g, req.tools)
   g.how = g.how + calls_note(v)
   let status = if g.finish == "length" { "incomplete" } else { "completed" }
   let final_resp = encode_responses_obj(id, created, req.model, req.previous_response_id, status, encode_responses_output_items(id, v), v.text, Some(g))
@@ -865,6 +893,7 @@ fn responses_routes(
   be: Backend,
   reply_cap: Int,
   store: Mutex[ResponseStore],
+  cond: Conductor? = None,
 ) uses (clock, ffi, fs.read, fs.write, net.dial, stdio) {
   r.handle("POST /v1/responses", fn(req) {
     let rreq = match parse_responses_req(req.body.to_str_lossy(), reply_cap, store) {
@@ -875,6 +904,96 @@ fn responses_routes(
     let id = response_store_next_id(store, now.unix_millis())
     let created = now.unix()
     stdio.eprintln("responses: model ${rreq.model}, ${rreq.msgs.len()} messages, ${rreq.tools.len()} tools, prev ${if rreq.previous_response_id != "" { rreq.previous_response_id } else { "none" }}, stream ${rreq.stream}, max_tokens ${rreq.max_tokens}")
+    match cond {
+      Some(c) => if c.has_deep() {
+        if rreq.stream {
+          return http.stream(200, fn(w) -> () ! IoErr {
+            w.set_header("Content-Type", "text/event-stream")
+            w.set_header("Cache-Control", "no-cache")
+            let init_resp = encode_responses_obj(id, created, rreq.model, rreq.previous_response_id, "in_progress", [], "", None)
+            let st = Mutex.new(ResponsesStream{id: id})
+            let start_evs = st.with(fn(var s) {
+              var out: List[Str] = []
+              let rv = json.parse_value(init_resp) ?? _ => jobj([])
+              s.emit_ev("response.created", [("response", rv)], out)
+              s.emit_ev("response.in_progress", [("response", rv)], out)
+              out
+            })
+            for e in start_evs {
+              if !sse.send(w, e).is_ok() { return Ok(()) }
+            }
+            let cres = c.execute(
+              rreq.msgs,
+              rreq.tools,
+              rreq.max_tokens,
+              rreq.effort,
+              rreq.pick,
+              rreq.model,
+              rreq.conductor,
+              true,
+              fn(th) {
+                let evs = st.with(fn(var s) { var o: List[Str] = []; s.say("reasoning", th, o); s.thinking_sent = s.thinking_sent + th.len(); o })
+                for e in evs { if !sse.send(w, e).is_ok() { return false } }
+                true
+              },
+              fn(ct) {
+                let evs = st.with(fn(var s) { var o: List[Str] = []; s.say("message", ct, o); s.text_sent = s.text_sent + ct.len(); o })
+                for e in evs { if !sse.send(w, e).is_ok() { return false } }
+                true
+              },
+            )
+            let g = cres.gen
+            let v = cres.view
+            report_to(stdio, g)
+            if g.err != "" {
+              let err_evs = st.with(fn(var s) {
+                var o: List[Str] = []
+                s.emit_ev("response.failed", [("error", jobj([("message", jtext(g.err)), ("type", jtext("server_error"))]))], o)
+                o
+              })
+              for e in err_evs { sse.send(w, e).ignore_err("sse err") }
+              return Ok(())
+            }
+            let status = if g.finish == "length" { "incomplete" } else { "completed" }
+            let final_resp = encode_responses_obj(id, created, rreq.model, rreq.previous_response_id, status, encode_responses_output_items(id, v), v.text, Some(g))
+            if rreq.store {
+              var hist: List[json.Value] = []
+              for m in rreq.msgs { hist.push(m) }
+              hist.push(reply_as_openai_msg(id, v))
+              response_store_put(store, StoredResponse{id: "resp_${id}", msgs: hist, body_json: final_resp})
+            }
+            let tail_evs = st.with(fn(var s) {
+              s.thinking_sent = v.thinking.len()
+              s.text_sent = v.text.len()
+              var o = s.finish(v)
+              let rv = json.parse_value(final_resp) ?? _ => jobj([])
+              let done_ev = if status == "incomplete" { "response.incomplete" } else { "response.completed" }
+              s.emit_ev(done_ev, [("response", rv)], o)
+              o
+            })
+            for e in tail_evs { sse.send(w, e).ignore_err("sse tail") }
+            Ok(())
+          })
+        }
+        let cres = c.execute(rreq.msgs, rreq.tools, rreq.max_tokens, rreq.effort, rreq.pick, rreq.model, rreq.conductor, false, fn(_th) { true }, fn(_ct) { true })
+        let g = cres.gen
+        let v = cres.view
+        report_to(stdio, g)
+        if g.err != "" {
+          return api_error(500, g.err)
+        }
+        let status = if g.finish == "length" { "incomplete" } else { "completed" }
+        let body = encode_responses_obj(id, created, rreq.model, rreq.previous_response_id, status, encode_responses_output_items(id, v), v.text, Some(g))
+        if rreq.store {
+          var hist: List[json.Value] = []
+          for m in rreq.msgs { hist.push(m) }
+          hist.push(reply_as_openai_msg(id, v))
+          response_store_put(store, StoredResponse{id: "resp_${id}", msgs: hist, body_json: body})
+        }
+        return http.text(200, body).with_header("Content-Type", "application/json")
+      }
+      None => {}
+    }
     if rreq.stream {
       return http.stream(200, fn(w) -> () ! IoErr {
         w.set_header("Content-Type", "text/event-stream")
@@ -887,7 +1006,7 @@ fn responses_routes(
     let (g, body) = answer_responses(be, rreq, id, created, store)
     report_to(stdio, g)
     if g.err != "" {
-      let code = if g.err.starts_with("llguidance:") { 400 } else { 500 }
+      let code = if g.err.starts_with("llguidance:") || g.err.starts_with("engram:") { 400 } else { 500 }
       return api_error(code, g.err)
     }
     http.text(200, body).with_header("Content-Type", "application/json")

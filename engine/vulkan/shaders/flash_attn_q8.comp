@@ -1,0 +1,213 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Register-resident Q8-KV Flash Attention 2 (Br=8 queries x Bc=32 keys, Bd=64 chunks).
+// Reads uint32-aligned Q8 KV cache (9 uint32 per 32 elements: u[0]=amax, u[1..8]=packSnorm4x8).
+// Supports head_dim multiples of 32 up to 512 and subgroup_size >= 32.
+// Dispatch: gx = n_heads, gy = (n_toks + 7) / 8, gz = 1.
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { uint k_q8[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint v_q8[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float out_buf[]; };
+
+layout(push_constant) uniform Params {
+  uint n_heads;
+  uint n_kv_heads;
+  uint head_dim;
+  uint pos;
+  uint scale_bits;
+  uint n_toks;
+  uint window;
+  uint kv_cap; // 0 = linear [k_pos], >0 = ring [k_pos % kv_cap]
+} p;
+
+shared f16vec2 sQ[8][257];
+shared f16vec2 sKV[32][33];
+shared float   sS[8][33];
+
+const float NEG_INF = -1.0e38;
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint q0 = gl_WorkGroupID.y << 3u;
+  if (h >= p.n_heads || q0 >= p.n_toks) return;
+
+  uint tid = gl_LocalInvocationID.x; // 0..31
+  uint wy = gl_LocalInvocationID.y;  // 0..7
+
+  uint hd = p.head_dim;
+  uint hd2 = hd >> 1u;
+  uint nb = hd >> 5u;
+  uint chunks = (hd + 63u) >> 6u;
+  uint kv_h = h / (p.n_heads / p.n_kv_heads);
+  uint kv_stride_u = p.n_kv_heads * nb * 9u;
+  uint kv_h_u = kv_h * nb * 9u;
+  float scale = uintBitsToFloat(p.scale_bits);
+
+  uint tq = q0 + wy;
+  if (tq < p.n_toks) {
+    uint q_row = (tq * p.n_heads + h) * hd;
+    for (uint d2 = tid; d2 < hd2; d2 += 32u) {
+      uint qb = q_row + (d2 << 1u);
+      sQ[wy][d2] = f16vec2(float16_t(clamp(q[qb], -65504.0, 65504.0)), float16_t(clamp(q[qb + 1u], -65504.0, 65504.0)));
+    }
+  } else {
+    for (uint d2 = tid; d2 < hd2; d2 += 32u) {
+      sQ[wy][d2] = f16vec2(0.0);
+    }
+  }
+  barrier();
+
+  uint min_start = (p.window > 0u && (p.pos + q0 + 1u) > p.window) ? (p.pos + q0 + 1u - p.window) : 0u;
+  uint last_q = min(q0 + 7u, p.n_toks - 1u);
+  uint max_keys = p.pos + last_q + 1u;
+
+  float m_cur = NEG_INF;
+  float l_cur = 0.0;
+  vec2 o0 = vec2(0.0), o1 = vec2(0.0), o2 = vec2(0.0), o3 = vec2(0.0);
+  vec2 o4 = vec2(0.0), o5 = vec2(0.0), o6 = vec2(0.0), o7 = vec2(0.0);
+
+  for (uint k0 = min_start; k0 < max_keys; k0 += 32u) {
+    // 1) Tiled QK^T across head_dim in chunks of 64 (32 f16vec2s = 2 Q8 blocks).
+    float score = 0.0;
+    for (uint c = 0u; c < chunks; c++) {
+      uint d2_base = c << 5u;
+      uint d2 = d2_base + tid;
+      uint blk = d2 >> 4u;
+      uint w_idx = (d2 >> 1u) & 7u;
+      uint hi_half = d2 & 1u;
+      for (uint r = 0u; r < 4u; r++) {
+        uint kr = (r << 3u) | wy;
+        uint k_pos = k0 + kr;
+        if (k_pos < max_keys && d2 < hd2) {
+          uint ks = (p.kv_cap > 0u) ? (k_pos % p.kv_cap) : k_pos;
+          uint bo = ks * kv_stride_u + kv_h_u + blk * 9u;
+          float sc = uintBitsToFloat(k_q8[bo]);
+          vec4 v4 = clamp(unpackSnorm4x8(k_q8[bo + 1u + w_idx]) * sc, vec4(-65504.0), vec4(65504.0));
+          sKV[kr][tid] = (hi_half == 0u) ? f16vec2(v4.xy) : f16vec2(v4.zw);
+        } else {
+          sKV[kr][tid] = f16vec2(0.0);
+        }
+      }
+      barrier();
+
+      uint d2_lim = min(32u, hd2 - d2_base);
+      vec2 p2 = vec2(0.0);
+      if (d2_lim == 32u) {
+        for (uint i = 0u; i < 32u; i += 4u) {
+          p2 += vec2(sQ[wy][d2_base + i])      * vec2(sKV[tid][i]);
+          p2 += vec2(sQ[wy][d2_base + i + 1u]) * vec2(sKV[tid][i + 1u]);
+          p2 += vec2(sQ[wy][d2_base + i + 2u]) * vec2(sKV[tid][i + 2u]);
+          p2 += vec2(sQ[wy][d2_base + i + 3u]) * vec2(sKV[tid][i + 3u]);
+        }
+      } else {
+        for (uint i = 0u; i < d2_lim; i++) {
+          p2 += vec2(sQ[wy][d2_base + i]) * vec2(sKV[tid][i]);
+        }
+      }
+      score += p2.x + p2.y;
+      barrier();
+    }
+
+    // 2) Parallel 32-lane online softmax.
+    uint k_pos_s = k0 + tid;
+    bool valid = false;
+    if (tq < p.n_toks && k_pos_s < max_keys) {
+      uint q_pos = p.pos + tq;
+      uint q_start = (p.window > 0u && (q_pos + 1u) > p.window) ? (q_pos + 1u - p.window) : 0u;
+      valid = (k_pos_s >= q_start && k_pos_s <= q_pos);
+    }
+    float sv = valid ? (score * scale) : NEG_INF;
+
+    float tile_m = sv;
+    tile_m = max(tile_m, subgroupShuffleXor(tile_m, 1u));
+    tile_m = max(tile_m, subgroupShuffleXor(tile_m, 2u));
+    tile_m = max(tile_m, subgroupShuffleXor(tile_m, 4u));
+    tile_m = max(tile_m, subgroupShuffleXor(tile_m, 8u));
+    tile_m = max(tile_m, subgroupShuffleXor(tile_m, 16u));
+
+    float alpha = 1.0;
+    float pv = 0.0;
+    if (tile_m > -1.0e30) {
+      float m_new = max(m_cur, tile_m);
+      alpha = (m_cur > -1.0e30) ? exp(m_cur - m_new) : 0.0;
+      pv = (sv > -1.0e30) ? exp(sv - m_new) : 0.0;
+      float tile_l = pv;
+      tile_l += subgroupShuffleXor(tile_l, 1u);
+      tile_l += subgroupShuffleXor(tile_l, 2u);
+      tile_l += subgroupShuffleXor(tile_l, 4u);
+      tile_l += subgroupShuffleXor(tile_l, 8u);
+      tile_l += subgroupShuffleXor(tile_l, 16u);
+      l_cur = l_cur * alpha + tile_l;
+      m_cur = m_new;
+    }
+    sS[wy][tid] = pv;
+    barrier();
+
+    // 3) Tiled PV accumulation into registers o0..o7.
+    for (uint c = 0u; c < chunks; c++) {
+      uint d2 = (c << 5u) + tid;
+      uint blk = d2 >> 4u;
+      uint w_idx = (d2 >> 1u) & 7u;
+      uint hi_half = d2 & 1u;
+      for (uint r = 0u; r < 4u; r++) {
+        uint kr = (r << 3u) | wy;
+        uint k_pos = k0 + kr;
+        if (k_pos < max_keys && d2 < hd2) {
+          uint ks = (p.kv_cap > 0u) ? (k_pos % p.kv_cap) : k_pos;
+          uint bo = ks * kv_stride_u + kv_h_u + blk * 9u;
+          float sc = uintBitsToFloat(v_q8[bo]);
+          vec4 v4 = clamp(unpackSnorm4x8(v_q8[bo + 1u + w_idx]) * sc, vec4(-65504.0), vec4(65504.0));
+          sKV[kr][tid] = (hi_half == 0u) ? f16vec2(v4.xy) : f16vec2(v4.zw);
+        } else {
+          sKV[kr][tid] = f16vec2(0.0);
+        }
+      }
+      barrier();
+
+      vec2 acc2 = vec2(0.0);
+      if (d2 < hd2) {
+        for (uint j = 0u; j < 32u; j += 4u) {
+          acc2 += vec2(sS[wy][j])      * vec2(sKV[j][tid]);
+          acc2 += vec2(sS[wy][j + 1u]) * vec2(sKV[j + 1u][tid]);
+          acc2 += vec2(sS[wy][j + 2u]) * vec2(sKV[j + 2u][tid]);
+          acc2 += vec2(sS[wy][j + 3u]) * vec2(sKV[j + 3u][tid]);
+        }
+      }
+      if (c == 0u)      o0 = o0 * alpha + acc2;
+      else if (c == 1u) o1 = o1 * alpha + acc2;
+      else if (c == 2u) o2 = o2 * alpha + acc2;
+      else if (c == 3u) o3 = o3 * alpha + acc2;
+      else if (c == 4u) o4 = o4 * alpha + acc2;
+      else if (c == 5u) o5 = o5 * alpha + acc2;
+      else if (c == 6u) o6 = o6 * alpha + acc2;
+      else              o7 = o7 * alpha + acc2;
+      barrier();
+    }
+  }
+
+  if (tq < p.n_toks) {
+    float inv_l = (l_cur > 0.0) ? (1.0 / l_cur) : 0.0;
+    uint out_row = (tq * p.n_heads + h) * hd;
+    for (uint c = 0u; c < chunks; c++) {
+      uint d_even = ((c << 5u) + tid) << 1u;
+      if (d_even < hd) {
+        vec2 ov;
+        if (c == 0u)      ov = o0;
+        else if (c == 1u) ov = o1;
+        else if (c == 2u) ov = o2;
+        else if (c == 3u) ov = o3;
+        else if (c == 4u) ov = o4;
+        else if (c == 5u) ov = o5;
+        else if (c == 6u) ov = o6;
+        else              ov = o7;
+        out_buf[out_row + d_even]      = ov.x * inv_l;
+        out_buf[out_row + d_even + 1u] = ov.y * inv_l;
+      }
+    }
+  }
+}

@@ -380,6 +380,8 @@ fn m5_pack_togo_cli(os: Os, args: List[Str]) -> () ! Str {
   var mtp_adapt_path = ""
   var k_hot = 128
   var q4_lm_head = false
+  var keep_vision_set = false
+  var keep_vision_val = false
   var i = 0
   while i < args.len() {
     let a = args[i]
@@ -392,14 +394,17 @@ fn m5_pack_togo_cli(os: Os, args: List[Str]) -> () ! Str {
     if a == "--k-hot" && i + 1 < args.len() { k_hot = Int.parse(args[i + 1]) ?? 128; i += 2; continue }
     if a == "--q4-lm-head" { q4_lm_head = true; i += 1; continue }
     if a == "--no-q4-lm-head" { q4_lm_head = false; i += 1; continue }
+    if a == "--keep-vision" { keep_vision_set = true; keep_vision_val = true; i += 1; continue }
+    if a == "--strip-vision" { keep_vision_set = true; keep_vision_val = false; i += 1; continue }
     i += 1
   }
   if model_dir == "" || out_dir == "" {
-    return Err("usage: xollm m5-pack-togo --model BASE_DIR --out OUT_DIR [--lora ADAPTER] [--spine-q4 FILE] [--mtp GGUF] [--mtp-adapter FILE] [--k-hot 128] [--no-q4-lm-head]")
+    return Err("usage: xollm m5-pack-togo --model BASE_DIR --out OUT_DIR [--lora ADAPTER] [--spine-q4 FILE] [--mtp GGUF] [--mtp-adapter FILE] [--k-hot 128] [--no-q4-lm-head] [--keep-vision|--strip-vision]")
   }
   if k_hot < 1 || k_hot > 512 {
     return Err("m5-pack-togo: --k-hot must be in 1..512 (got ${k_hot})")
   }
+  let keep_vision = if keep_vision_set { keep_vision_val } else { true }
 
   let t0 = os.clock.now()
   os.fs.create_dir_all(out_dir) ?? e => return Err("mkdir ${out_dir}: ${e}")
@@ -527,10 +532,19 @@ fn m5_pack_togo_cli(os: Os, args: List[Str]) -> () ! Str {
   }
 
   var base_items: List[M5TogoTensor] = []
+  var vision_items: List[M5TogoTensor] = []
   for (sp, sf, dstart) in src_files {
     for t in sf.tensors {
       let tname = t.name
-      if !tname.starts_with("language_model.") { continue }
+      if !tname.starts_with("language_model.") {
+        if keep_vision {
+          vision_items.push(M5TogoTensor{
+            name: tname, dtype: t.dtype, shape: t.shape, size: t.size,
+            data: "".bytes(), src_path: sp, src_off: dstart + t.offset,
+          })
+        }
+        continue
+      }
       if tname.contains(".mlp.experts_w1.") || tname.contains(".mlp.experts_w2.") { continue }
       if q4_lm_head && tname.starts_with("language_model.lm_head.") { continue }
       // Check if replaced by spine_q4_tierab (which already has LoRA folded!)
@@ -728,6 +742,17 @@ fn m5_pack_togo_cli(os: Os, args: List[Str]) -> () ! Str {
   os.stdio.println("m5-pack-togo: packed ${moe_cnt} MoE layers (K_hot=${k_hot}/512 MXFP4, avg calibration router mass=${avg_cov}%) in ${os.clock.since(tm).millis()}ms")
   }
 
+  // 5b. Dedicated 16 KB-aligned vision/projector shard (text-only loads 0 bytes of vision!)
+  if keep_vision && !vision_items.is_empty() {
+    shard_idx += 1
+    let sn = if shard_idx < 10 { "model-0000${shard_idx}.safetensors" } else { "model-000${shard_idx}.safetensors" }
+    let sb = m5_togo_write_shard(os.fs, "${out_dir}/${sn}", vision_items)?
+    total_bytes += sb
+    shard_files.push(sn)
+    for it in vision_items { weight_map.push((it.name, sn)) }
+    os.stdio.println("m5-pack-togo: wrote ${sn} (${sb / 1048576} MB, ${vision_items.len()} vision/projector tensors)")
+  }
+
   // 6. Write model.safetensors.index.json + copy config.json & tekken.json
   var ib = StrBuilder.new()
   ib.write("{\"metadata\":{\"total_size\":${total_bytes},\"togo_k_hot\":${k_hot}},\"weight_map\":{")
@@ -893,5 +918,129 @@ fn m5_convert_mtp_mlx_cli(os: Os, args: List[Str]) -> () ! Str {
   let t0 = os.clock.now()
   let nb = m5_convert_mtp_mlx(os.fs, gguf_path, out_path, adapt_path)?
   os.stdio.println("m5-convert-mtp-mlx: wrote ${out_path} (${nb / 1048576} MB) in ${os.clock.since(t0).millis()}ms")
+  Ok(())
+}
+
+// Pure file-stream-copy helper (`< 3s`, zero GPU / 95B model load):
+// Extracts all non-`language_model.*` vision/projector tensors from `src_dir` into a dedicated
+// 16 KB-aligned `vision-00001.safetensors` inside `dst_dir` and updates `dst_dir/model.safetensors.index.json`.
+pub fn m5_append_vision(fs: Fs, src_dir: Str, dst_dir: Str) -> (Int, Int) ! Str uses (fs.read, fs.write) {
+  let src_idx_raw = fs.read_text("${src_dir}/model.safetensors.index.json") ?? e => return Err("read src index.json: ${e}")
+  let src_idx = json.parse_value(src_idx_raw) ?? e => return Err("parse src index.json: ${e}")
+  let src_wm = src_idx.get("weight_map") ?? return Err("src index.json missing weight_map")
+  var vis_shards: Set[Str] = #{}
+  match src_wm {
+    json.Value.Object(pairs) => {
+      for (k, v) in pairs {
+        if !k.starts_with("language_model.") {
+          match v {
+            json.Value.Str(sh) => vis_shards.add(sh)
+            _ => {}
+          }
+        }
+      }
+    }
+    _ => return Err("src index.json weight_map not object")
+  }
+  if vis_shards.is_empty() {
+    return Err("no non-language_model vision tensors found in ${src_dir}")
+  }
+
+  var vision_items: List[M5TogoTensor] = []
+  for sh in vis_shards {
+    let sp = "${src_dir}/${sh}"
+    let sf = safetensors.load(fs, sp) ?? e => return Err("load ${sp}: ${e}")
+    let fh = fs.open(sp) ?? e => return Err("open ${sp}: ${e}")
+    let h8 = (fh.read_at(0, 8) ?? e => return Err("hdr ${sp}: ${e}")) ?? return Err("short hdr ${sp}")
+    fh.close().ignore_err("close ${sp}")
+    let dstart = 8 + le64(h8, 0)
+    for t in sf.tensors {
+      if !t.name.starts_with("language_model.") {
+        vision_items.push(M5TogoTensor{
+          name: t.name, dtype: t.dtype, shape: t.shape, size: t.size,
+          data: "".bytes(), src_path: sp, src_off: dstart + t.offset,
+        })
+      }
+    }
+  }
+  if vision_items.is_empty() {
+    return Err("no non-language_model tensors materialized from ${src_dir}")
+  }
+
+  let dst_idx_path = "${dst_dir}/model.safetensors.index.json"
+  let dst_idx_raw = fs.read_text(dst_idx_path) ?? e => return Err("read dst index.json: ${e}")
+  let dst_idx = json.parse_value(dst_idx_raw) ?? e => return Err("parse dst index.json: ${e}")
+  let dst_wm = dst_idx.get("weight_map") ?? return Err("dst index.json missing weight_map")
+
+  var kept_wm: List[(Str, Str)] = []
+  match dst_wm {
+    json.Value.Object(pairs) => {
+      for (k, v) in pairs {
+        if !k.starts_with("language_model.") { continue }
+        match v {
+          json.Value.Str(sh) => kept_wm.push((k, sh))
+          _ => {}
+        }
+      }
+    }
+    _ => return Err("dst index.json weight_map not object")
+  }
+
+  let vis_shard = "vision-00001.safetensors"
+  let vis_bytes = m5_togo_write_shard(fs, "${dst_dir}/${vis_shard}", vision_items)?
+  for it in vision_items {
+    kept_wm.push((it.name, vis_shard))
+  }
+
+  var prev_total = 0
+  var k_hot = 512
+  var has_k_hot = false
+  match dst_idx.get("metadata") {
+    Some(meta) => {
+      match meta.get("total_size") {
+        Some(json.Value.Int(n)) => prev_total = n
+        Some(json.Value.Num(x)) => prev_total = Int(x)
+        _ => {}
+      }
+      match meta.get("togo_k_hot") {
+        Some(json.Value.Int(n)) => { k_hot = n; has_k_hot = true }
+        Some(json.Value.Num(x)) => { k_hot = Int(x); has_k_hot = true }
+        _ => {}
+      }
+    }
+    None => {}
+  }
+
+  var ib = StrBuilder.new()
+  if has_k_hot {
+    ib.write("{\"metadata\":{\"total_size\":${prev_total + vis_bytes},\"togo_k_hot\":${k_hot}},\"weight_map\":{")
+  } else {
+    ib.write("{\"metadata\":{\"total_size\":${prev_total + vis_bytes}},\"weight_map\":{")
+  }
+  for (wi, (k, sh)) in kept_wm.indexed() {
+    if wi > 0 { ib.write(",") }
+    ib.write("\"${k}\":\"${sh}\"")
+  }
+  ib.write("}}\n")
+  fs.write(dst_idx_path, ib.freeze().bytes()) ?? e => return Err("write dst index.json: ${e}")
+  Ok((vision_items.len(), vis_bytes))
+}
+
+fn m5_append_vision_cli(os: Os, args: List[Str]) -> () ! Str {
+  var src_dir = ""
+  var dst_dir = ""
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--src" && i + 1 < args.len() { src_dir = args[i + 1]; i += 2; continue }
+    if a == "--dst" && i + 1 < args.len() { dst_dir = args[i + 1]; i += 2; continue }
+    i += 1
+  }
+  if src_dir == "" || dst_dir == "" {
+    return Err("usage: xollm m5-append-vision --src BASE_DIR --dst PACKED_DIR")
+  }
+  let t0 = os.clock.now()
+  let (n_t, n_b) = m5_append_vision(os.fs, src_dir, dst_dir)?
+  os.stdio.println("m5-append-vision: appended ${n_t} vision tensors (${n_b / 1048576} MB -> vision-00001.safetensors) to ${dst_dir} in ${os.clock.since(t0).millis()}ms")
   Ok(())
 }

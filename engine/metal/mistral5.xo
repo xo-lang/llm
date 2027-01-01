@@ -73,6 +73,8 @@ struct M5Layer {
   do: M5Q8
   k16: Int
   v16: Int
+  slot_k16: List[Int] = []
+  slot_v16: List[Int] = []
   // Native DSA sparse indexer (is_linear == false, activated when pos > index_topk)
   has_indexer: Bool = false
   idx_q_norm_w: Int = 0
@@ -83,6 +85,7 @@ struct M5Layer {
   idx_k_norm_b: Int = 0
   idx_weights_proj: Int = 0
   ik16: Int = 0
+  slot_ik16: List[Int] = []
   // Dense FFN (ffn_type == 1)
   dw1: M5Q8
   dw2: M5Q8
@@ -105,6 +108,29 @@ struct M5TmplBinds {
   idx_score_steps: List[Int]
 }
 
+const M5_TOK_EOS = 2
+const M5_TOK_INST_START = 3
+const M5_TOK_THINK_START = 34
+const M5_TOK_THINK_END = 35
+
+fn m5_advance_think_state(in_think: Bool, id: Int) -> Bool {
+  if id == M5_TOK_THINK_START {
+    true
+  } else if id == M5_TOK_THINK_END || id == M5_TOK_EOS || id == M5_TOK_INST_START {
+    false
+  } else {
+    in_think
+  }
+}
+
+fn m5_think_state_of(ids: List[Int]) -> Bool {
+  var st = false
+  for id in ids {
+    st = m5_advance_think_state(st, id)
+  }
+  st
+}
+
 struct M5 {
   hidden: Int
   inter: Int
@@ -125,8 +151,22 @@ struct M5 {
   decay_lb: Float
   n_experts: Int
   top_k: Int
+  max_top_k: Int = 0
   min_k: Int = 0
   router_top_p: Float = 0.0
+  // Phase-Split MoE routing: Code Gear (`base_*`) vs Think Gear (`think_*` inside [THINK]...[/THINK]).
+  base_top_k: Int = 0
+  base_min_k: Int = 0
+  base_router_top_p: Float = 0.0
+  think_top_k: Int = 0
+  think_min_k: Int = 0
+  think_router_top_p: Float = 1.0
+  think_gear_active: Bool = false
+  think_tokens: Int = 0
+  code_tokens: Int = 0
+  think_gpu_us: Int = 0
+  code_gpu_us: Int = 0
+  playbook: List[M5Playbook] = []
   routed_scale: Float
   moe_inter: Int
   moe_latent: Int
@@ -159,9 +199,11 @@ struct M5 {
   k_lin8: Int
   k_lin8_b: Int
   k_lin8_b2: Int = 0
+  k_lin8_mv: Int = 0
   k_lin4_b2: Int = 0
   k_qkvg_b: Int
   k_qkvg_b2: Int = 0
+  k_qkvg_mv: Int = 0
   k_qkvg_q4_b2: Int = 0
   k_lin8_nax4: Int = 0
   k_qkvg_nax4: Int = 0
@@ -201,15 +243,21 @@ struct M5 {
   k_gdp_conv_snap: Int
   k_gdp_conv3: Int = 0
   k_gdp_conv3_snap: Int = 0
+  k_gdp_conv3_multi: Int = 0
   k_gdp_ssm: Int
   k_gdp_ssm_snap: Int
+  k_gdp_ssm_multi: Int = 0
   k_gnorm: Int
   k_kv_write: Int
+  k_kv_write_multi: Int = 0
   k_dsa_att: Int
   k_dsa_split: Int
   k_dsa_comb: Int
+  k_dsa_att_multi: Int = 0
+  k_dsa_comb_multi: Int = 0
   k_ln_bf16: Int = 0
   k_dsa_idx_kw: Int = 0
+  k_dsa_idx_kw_multi: Int = 0
   k_dsa_idx_score: Int = 0
   k_dsa_idx_topk: Int = 0
   k_dsa_att_sp: Int = 0
@@ -300,6 +348,12 @@ struct M5 {
   arg_pick: Int
   arg_vpicks: Int
   mtp: List[M5MTP]
+  vis_embs: Int = 0
+  vis_total: Int = 0
+  vis_cursor: Int = 0
+  b_vis_pos: Int = 0
+  b_vis_src: Int = 0
+  k_vis_inject: Int = 0
   dflash2: List[M5DFlash2] = []
   engram: List[M5EngramAdapter] = []
   train_tap_layers: List[Int] = []
@@ -310,6 +364,11 @@ struct M5 {
   gdp_total_floats: Int = 0
   gdp_total_n4: Int = 0
   vsnap_ready: Bool
+  // Multi-slot GPU-resident pool (each slot owns standalone MTLBuffers so xg_zero never clobbers neighbors!)
+  n_gpu_slots: Int = 1
+  cur_gpu_slot: Int = 0
+  slot_gdp: List[Int] = []
+  slot_hlast: List[Int] = []
   layer_start: Int = 0
   layer_end: Int = -1
   mmaps: List[mmap.MappedRegion] = []
@@ -722,9 +781,12 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int, idx_topk_override: Int = -1, skip_q8:
       a_log: a_log, dt_bias: dt_bias, o_norm_w: o_norm_w,
       q_st: q_st, k_st: k_st, v_st: v_st, ssm: ssm, gdp_off: cur_gdp_off,
       dq: dq, dk: dk, dv: dv, do: do_p, k16: k16, v16: v16,
+      slot_k16: if k16 != 0 { [k16] } else { [] },
+      slot_v16: if v16 != 0 { [v16] } else { [] },
       has_indexer: has_idx, idx_q_norm_w: idx_qn_w, idx_q_norm_b: idx_qn_b,
       idx_wq_b: idx_wq_b, idx_wk: idx_wk, idx_k_norm_w: idx_kn_w, idx_k_norm_b: idx_kn_b,
       idx_weights_proj: idx_wp, ik16: ik16,
+      slot_ik16: if ik16 != 0 { [ik16] } else { [] },
       dw1: dw1, dw2: dw2,
       sc_read_logit: sc_rl, sc_norm_w: sc_nw, gate_w: gate_w, router_bias: rbias,
       down_proj: down_p, routed_norm_w: rn_w, up_proj: up_p,
@@ -766,13 +828,14 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int, idx_topk_override: Int = -1, skip_q8:
     m5_alloc_b(4)?
   }
 
+  let alloc_top_k = if top_k < 16 && n_experts >= 16 { 16 } else { top_k }
   var m = M5{
     any_has_indexer: any_idx,
     hidden: hidden, inter: inter, head_dim: head_dim, n_heads: n_heads, n_kv: n_kv,
     eps: eps, vocab: vocab, clamp_scale: clamp_scale, n_streams: n_streams, max_forget: max_forget,
     lin_h: lin_h, lin_kd: lin_kd, lin_vd: lin_vd, lin_conv_k: lin_conv_k, lin_nh: lin_nh,
     has_decay_lb: has_decay_lb, decay_lb: decay_lb,
-    n_experts: n_experts, top_k: top_k, routed_scale: routed_scale,
+    n_experts: n_experts, top_k: top_k, max_top_k: alloc_top_k, base_top_k: top_k, routed_scale: routed_scale,
     moe_inter: moe_inter, moe_latent: moe_latent, bias_in_score: bias_in_score,
     idx_topk: idx_topk, idx_n_heads: idx_n_heads, idx_head_dim: idx_head_dim,
     idx_eps: idx_eps, idx_q_batch: idx_q_batch,
@@ -793,9 +856,11 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int, idx_topk_override: Int = -1, skip_q8:
     k_lin8: mk_kernel(src_m5, "m5_lin8_f16")?,
     k_lin8_b: mk_kernel(src_m5, "m5_lin8_f16_b")?,
     k_lin8_b2: mk_kernel(src_m5, "m5_lin8_f16_b2")?,
+    k_lin8_mv: mk_kernel(src_m5, "m5_lin8_f16_mv")?,
     k_lin4_b2: mk_kernel(src_m5, "m5_lin4_f16_b2")?,
     k_qkvg_b: mk_kernel(src_m5, "m5_qkvg_f16_b")?,
     k_qkvg_b2: mk_kernel(src_m5, "m5_qkvg_f16_b2")?,
+    k_qkvg_mv: mk_kernel(src_m5, "m5_qkvg_f16_mv")?,
     k_qkvg_q4_b2: mk_kernel(src_m5, "m5_qkvg_q4_b2")?,
     k_lin8_nax4: mk_kernel(K_M5_NAX, "m5_lin8_nax4")?,
     k_qkvg_nax4: mk_kernel(K_M5_NAX, "m5_qkvg_nax4")?,
@@ -815,15 +880,21 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int, idx_topk_override: Int = -1, skip_q8:
     k_gdp_conv_snap: mk_kernel(src_m5, "m5_gdp_conv_silu_snap")?,
     k_gdp_conv3: mk_kernel(src_m5, "m5_gdp_conv3")?,
     k_gdp_conv3_snap: mk_kernel(src_m5, "m5_gdp_conv3_snap")?,
+    k_gdp_conv3_multi: mk_kernel(src_m5, "m5_gdp_conv3_multi")?,
     k_gdp_ssm: mk_kernel(src_m5, "m5_gdp_ssm")?,
     k_gdp_ssm_snap: mk_kernel(src_m5, "m5_gdp_ssm_snap")?,
+    k_gdp_ssm_multi: mk_kernel(src_m5, "m5_gdp_ssm_multi")?,
     k_gnorm: mk_kernel(src_m5, "m5_gnorm_silu")?,
     k_kv_write: mk_kernel(src_m5, "m5_dsa_kv_write")?,
+    k_kv_write_multi: mk_kernel(src_m5, "m5_dsa_kv_write_multi")?,
     k_dsa_att: mk_kernel(src_m5, "m5_dsa_attend")?,
     k_dsa_split: mk_kernel(src_m5, "m5_dsa_attend_split")?,
     k_dsa_comb: mk_kernel(src_m5, "m5_dsa_combine")?,
+    k_dsa_att_multi: mk_kernel(src_m5, "m5_dsa_attend_multi")?,
+    k_dsa_comb_multi: mk_kernel(src_m5, "m5_dsa_combine_multi")?,
     k_ln_bf16: mk_kernel(src_m5, "m5_layernorm_bf16")?,
     k_dsa_idx_kw: mk_kernel(src_m5, "m5_dsa_idx_k_write")?,
+    k_dsa_idx_kw_multi: mk_kernel(src_m5, "m5_dsa_idx_k_write_multi")?,
     k_dsa_idx_score: mk_kernel(src_m5, "m5_dsa_idx_score")?,
     k_dsa_idx_topk: mk_kernel(src_m5, "m5_dsa_idx_topk")?,
     k_dsa_att_sp: mk_kernel(src_m5, "m5_dsa_attend_sparse")?,
@@ -879,18 +950,18 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int, idx_topk_override: Int = -1, skip_q8:
     b_on: m5_alloc_f(b_cap * o_dim)?,
     b_ffn: m5_alloc_f(b_cap * inter)?,
     b_rlog: m5_alloc_f(b_cap * n_experts)?,
-    b_eids: m5_alloc_f(b_cap * top_k)?,
-    b_ew: m5_alloc_f(b_cap * top_k)?,
+    b_eids: m5_alloc_f(b_cap * alloc_top_k)?,
+    b_ew: m5_alloc_f(b_cap * alloc_top_k)?,
     b_lat: m5_alloc_f(b_cap * moe_latent)?,
-    b_mh: m5_alloc_f(b_cap * top_k * moe_inter)?,
-    b_w2part: m5_alloc_f(b_cap * top_k * moe_latent)?,
+    b_mh: m5_alloc_f(b_cap * alloc_top_k * moe_inter)?,
+    b_w2part: m5_alloc_f(b_cap * alloc_top_k * moe_latent)?,
     b_ylat: m5_alloc_f(b_cap * moe_latent)?,
     b_ylatn: m5_alloc_f(b_cap * moe_latent)?,
-    b_g_stok: m5_alloc_f(b_cap * top_k)?,
-    b_g_sw: m5_alloc_f(b_cap * top_k)?,
-    b_g_meta: m5_alloc_f((b_cap * top_k + n_experts) * 3)?,
+    b_g_stok: m5_alloc_f(b_cap * alloc_top_k)?,
+    b_g_sw: m5_alloc_f(b_cap * alloc_top_k)?,
+    b_g_meta: m5_alloc_f((b_cap * alloc_top_k + n_experts) * 3)?,
     b_g_ind: m5_alloc_f(8)?,
-    b_g_xs: m5_alloc_f(b_cap * top_k * moe_latent)?,
+    b_g_xs: m5_alloc_f(b_cap * alloc_top_k * moe_latent)?,
     b_shh: m5_alloc_f(b_cap * moe_inter)?,
     b_sho: m5_alloc_f(b_cap * hidden)?,
     b_dsa_po: m5_alloc_f(8 * n_heads * 8 * head_dim)?,
@@ -920,11 +991,367 @@ fn load_m5(fs: Fs, dir: Str, max_pos: Int, idx_topk_override: Int = -1, skip_q8:
     gpu_us: 0,
     runs: 0,
   }
+  if m.b_gdp_state != 0 { m.slot_gdp = [m.b_gdp_state] }
+  if m.b_hlast != 0 { m.slot_hlast = [m.b_hlast] }
   m.reset()
   Ok(m)
 }
 
+fn (var m: M5) reset_cmd_templates() uses ffi { m.clear_tmpls() }
+
+fn (var m: M5) clear_tmpls() {
+  if m.tmpl_s1_short != 0 { mg.xg_tmpl_free(m.tmpl_s1_short); m.tmpl_s1_short = 0 }
+  if m.tmpl_s1_split != 0 { mg.xg_tmpl_free(m.tmpl_s1_split); m.tmpl_s1_split = 0 }
+  if m.tmpl_s1_sp != 0 { mg.xg_tmpl_free(m.tmpl_s1_sp); m.tmpl_s1_sp = 0 }
+  m.tmpl_s1_sp_steps = []
+  if m.tmpl_v3_short != 0 { mg.xg_tmpl_free(m.tmpl_v3_short); m.tmpl_v3_short = 0 }
+  if m.tmpl_v3_split != 0 { mg.xg_tmpl_free(m.tmpl_v3_split); m.tmpl_v3_split = 0 }
+  if m.tmpl_v3_sp != 0 { mg.xg_tmpl_free(m.tmpl_v3_sp); m.tmpl_v3_sp = 0 }
+  m.tmpl_v3_sp_steps = []
+  if m.tmpl_v3_r_short != 0 { mg.xg_tmpl_free(m.tmpl_v3_r_short); m.tmpl_v3_r_short = 0 }
+  if m.tmpl_v3_r_split != 0 { mg.xg_tmpl_free(m.tmpl_v3_r_split); m.tmpl_v3_r_split = 0 }
+  if m.tmpl_v3_r_sp != 0 { mg.xg_tmpl_free(m.tmpl_v3_r_sp); m.tmpl_v3_r_sp = 0 }
+  m.tmpl_v3_r_sp_steps = []
+  m.tmpl_vn = 0
+}
+
+fn (var m: M5) set_code_routing(top_k: Int, min_k: Int, router_top_p: Float) {
+  if m.max_top_k <= 0 { m.max_top_k = m.top_k }
+  var tk = top_k
+  if tk <= 0 || tk > m.max_top_k { tk = m.max_top_k }
+  m.base_top_k = tk
+  m.base_min_k = min_k
+  m.base_router_top_p = router_top_p
+  m.set_moe_gear(m.think_gear_active)
+}
+
+fn (var m: M5) configure_phase_split(think_top_k: Int, think_min_k: Int = 0, think_top_p: Float = 1.0) {
+  if m.max_top_k <= 0 { m.max_top_k = m.top_k }
+  if m.base_top_k <= 0 {
+    m.base_top_k = m.top_k
+    m.base_min_k = m.min_k
+    m.base_router_top_p = m.router_top_p
+  }
+  var tk = think_top_k
+  if tk < 0 { tk = 0 }
+  if tk > m.max_top_k { tk = m.max_top_k }
+  var mk = if think_min_k > 0 { think_min_k } else { tk }
+  if mk > tk { mk = tk }
+  var tp = think_top_p
+  if tp <= 0.0 || tp > 1.0 { tp = 1.0 }
+  if m.think_top_k == tk && m.think_min_k == mk && fbits(m.think_router_top_p) == fbits(tp) {
+    return
+  }
+  m.think_top_k = tk
+  m.think_min_k = mk
+  m.think_router_top_p = tp
+  m.set_moe_gear(m.think_gear_active)
+}
+
+fn (var m: M5) set_moe_gear(in_think: Bool) {
+  if m.max_top_k <= 0 { m.max_top_k = m.top_k }
+  if m.base_top_k <= 0 {
+    m.base_top_k = m.top_k
+    m.base_min_k = m.min_k
+    m.base_router_top_p = m.router_top_p
+  }
+  let want_think = in_think && m.think_top_k > 0
+  let want_k = if want_think { m.think_top_k } else { m.base_top_k }
+  let want_min = if want_think { m.think_min_k } else { m.base_min_k }
+  let want_p = if want_think { m.think_router_top_p } else { m.base_router_top_p }
+  m.think_gear_active = want_think
+  if m.top_k != want_k || m.min_k != want_min || fbits(m.router_top_p) != fbits(want_p) {
+    m.top_k = want_k
+    m.min_k = want_min
+    m.router_top_p = want_p
+    m.clear_tmpls()
+  }
+}
+
+fn (m: M5) has_playbook_active() -> Bool {
+  !m.playbook.is_empty() && m.playbook[0].enabled && m.playbook[0].n_entries > 0
+}
+
+fn (m: M5) has_playbook_armed() -> Bool {
+  m.has_playbook_active() && m.playbook[0].armed && m.playbook[0].b_steer != 0
+}
+
+fn (var m: M5) record_gear_stats(n_toks: Int, step_us: Int) {
+  if n_toks <= 0 { return }
+  if m.think_gear_active {
+    m.think_tokens += n_toks
+    m.think_gpu_us += step_us
+  } else {
+    m.code_tokens += n_toks
+    m.code_gpu_us += step_us
+  }
+}
+
+fn (m: M5) per_slot_gpu_bytes() -> Int {
+  var total = m.gdp_total_floats * 4 + m.hidden * 4
+  let kv_b = m.max_pos * m.n_kv * m.head_dim * 2
+  let ik_b = m.max_pos * m.idx_head_dim * 2
+  for ly in m.layers {
+    if !ly.is_linear {
+      total += kv_b * 2
+      if ly.has_indexer && ly.ik16 != 0 { total += ik_b }
+    }
+  }
+  if !m.mtp.is_empty() { total += kv_b * 2 }
+  total
+}
+
+fn (var m: M5) free_single_tmpls() {
+  for h in [m.tmpl_s1_short, m.tmpl_s1_split, m.tmpl_s1_sp, m.tmpl_v3_short, m.tmpl_v3_split, m.tmpl_v3_sp, m.tmpl_v3_r_short, m.tmpl_v3_r_split, m.tmpl_v3_r_sp] {
+    if h != 0 { mg.xg_tmpl_free(h) }
+  }
+  m.tmpl_s1_short = 0; m.tmpl_s1_split = 0; m.tmpl_s1_sp = 0; m.tmpl_s1_sp_steps = []
+  m.tmpl_v3_short = 0; m.tmpl_v3_split = 0; m.tmpl_v3_sp = 0; m.tmpl_v3_sp_steps = []
+  m.tmpl_v3_r_short = 0; m.tmpl_v3_r_split = 0; m.tmpl_v3_r_sp = 0; m.tmpl_v3_r_sp_steps = []
+  m.tmpl_vn = 0
+}
+
+// Allocate up to `want_slots` (capped at 8) standalone GPU-resident conversation slot buffers
+// and rebind `b_gdp_state`, `ly.q_st..ssm`, `ly.k16..ik16`, `mtp.k16..v16`, and `b_hlast` as
+// `xg_alias()` handles so both single-slot templates and multi-slot `step_multi` run zero-copy!
+fn (var m: M5) enable_gpu_slots(want_slots: Int) -> Int {
+  let target = if want_slots > 8 { 8 } else if want_slots < 1 { 1 } else { want_slots }
+  if m.slot_gdp.is_empty() && m.b_gdp_state != 0 { m.slot_gdp = [m.b_gdp_state] }
+  if m.slot_hlast.is_empty() && m.b_hlast != 0 { m.slot_hlast = [m.b_hlast] }
+  for i in 0..m.layers.len() {
+    var ly = m.layers[i]
+    if !ly.is_linear {
+      if ly.slot_k16.is_empty() && ly.k16 != 0 { ly.slot_k16 = [ly.k16] }
+      if ly.slot_v16.is_empty() && ly.v16 != 0 { ly.slot_v16 = [ly.v16] }
+      if ly.slot_ik16.is_empty() && ly.ik16 != 0 { ly.slot_ik16 = [ly.ik16] }
+      m.layers[i] = ly
+    }
+  }
+  if !m.mtp.is_empty() {
+    var mtp = m.mtp[0]
+    if mtp.slot_k16.is_empty() && mtp.k16 != 0 { mtp.slot_k16 = [mtp.k16] }
+    if mtp.slot_v16.is_empty() && mtp.v16 != 0 { mtp.slot_v16 = [mtp.v16] }
+    m.mtp[0] = mtp
+  }
+  if target <= 1 || m.n_gpu_slots >= target { return m.n_gpu_slots }
+
+  m.free_single_tmpls()
+  let first_expand = m.n_gpu_slots == 1
+
+  // Wrap slot 0 handles in xg_alias() on first expansion from 1 -> N slots
+  if first_expand {
+    if !m.slot_gdp.is_empty() {
+      let al = mg.xg_alias()
+      mg.xg_point_at(al, m.slot_gdp[0], 0)
+      m.b_gdp_state = al
+    }
+    if !m.slot_hlast.is_empty() {
+      let al = mg.xg_alias()
+      mg.xg_point_at(al, m.slot_hlast[0], 0)
+      m.b_hlast = al
+    }
+    for i in 0..m.layers.len() {
+      var ly = m.layers[i]
+      if !ly.is_linear {
+        if !ly.slot_k16.is_empty() {
+          let kal = mg.xg_alias()
+          mg.xg_point_at(kal, ly.slot_k16[0], 0)
+          ly.k16 = kal
+        }
+        if !ly.slot_v16.is_empty() {
+          let val = mg.xg_alias()
+          mg.xg_point_at(val, ly.slot_v16[0], 0)
+          ly.v16 = val
+        }
+        if !ly.slot_ik16.is_empty() {
+          let ikal = mg.xg_alias()
+          mg.xg_point_at(ikal, ly.slot_ik16[0], 0)
+          ly.ik16 = ikal
+        }
+        m.layers[i] = ly
+      }
+    }
+    if !m.mtp.is_empty() {
+      var mtp = m.mtp[0]
+      if !mtp.slot_k16.is_empty() {
+        let kal = mg.xg_alias()
+        mg.xg_point_at(kal, mtp.slot_k16[0], 0)
+        mtp.k16 = kal
+      }
+      if !mtp.slot_v16.is_empty() {
+        let val = mg.xg_alias()
+        mg.xg_point_at(val, mtp.slot_v16[0], 0)
+        mtp.v16 = val
+      }
+      m.mtp[0] = mtp
+    }
+  }
+
+  let kv_b = m.max_pos * m.n_kv * m.head_dim * 2
+  let ik_b = m.max_pos * m.idx_head_dim * 2
+  while m.n_gpu_slots < target {
+    var gbuf = 0
+    if m.gdp_total_floats > 0 {
+      gbuf = mg.xg_alloc(m.gdp_total_floats * 4)
+      if gbuf == 0 { break }
+      mg.xg_zero(gbuf)
+    }
+    var hlbuf = 0
+    if m.hidden > 0 && !m.slot_hlast.is_empty() {
+      hlbuf = mg.xg_alloc(m.hidden * 4)
+      if hlbuf == 0 {
+        if gbuf != 0 { mg.xg_free(gbuf) }
+        break
+      }
+      mg.xg_zero(hlbuf)
+    }
+    var lk_new: List[Int] = []
+    var lv_new: List[Int] = []
+    var lik_new: List[Int] = []
+    var alloc_ok = true
+    for ly in m.layers {
+      if ly.is_linear {
+        lk_new.push(0); lv_new.push(0); lik_new.push(0)
+      } else {
+        let kb = mg.xg_alloc(kv_b)
+        let vb = mg.xg_alloc(kv_b)
+        var ikb = 0
+        if ly.has_indexer && !ly.slot_ik16.is_empty() {
+          ikb = mg.xg_alloc(ik_b)
+          if ikb == 0 { alloc_ok = false }
+        }
+        if kb == 0 || vb == 0 { alloc_ok = false }
+        lk_new.push(kb); lv_new.push(vb); lik_new.push(ikb)
+      }
+    }
+    var mk_new = 0
+    var mv_new = 0
+    if alloc_ok && !m.mtp.is_empty() && !m.mtp[0].slot_k16.is_empty() {
+      mk_new = mg.xg_alloc(kv_b)
+      mv_new = mg.xg_alloc(kv_b)
+      if mk_new == 0 || mv_new == 0 { alloc_ok = false }
+    }
+    if !alloc_ok {
+      if gbuf != 0 { mg.xg_free(gbuf) }
+      if hlbuf != 0 { mg.xg_free(hlbuf) }
+      for h in lk_new { if h != 0 { mg.xg_free(h) } }
+      for h in lv_new { if h != 0 { mg.xg_free(h) } }
+      for h in lik_new { if h != 0 { mg.xg_free(h) } }
+      if mk_new != 0 { mg.xg_free(mk_new) }
+      if mv_new != 0 { mg.xg_free(mv_new) }
+      break
+    }
+    if gbuf != 0 { m.slot_gdp.push(gbuf) }
+    if hlbuf != 0 { m.slot_hlast.push(hlbuf) }
+    for i in 0..m.layers.len() {
+      var ly = m.layers[i]
+      if !ly.is_linear {
+        ly.slot_k16.push(lk_new[i])
+        ly.slot_v16.push(lv_new[i])
+        if lik_new[i] != 0 { ly.slot_ik16.push(lik_new[i]) }
+        m.layers[i] = ly
+      }
+    }
+    if !m.mtp.is_empty() && mk_new != 0 {
+      var mtp = m.mtp[0]
+      mtp.slot_k16.push(mk_new)
+      mtp.slot_v16.push(mv_new)
+      m.mtp[0] = mtp
+    }
+    m.n_gpu_slots += 1
+  }
+  m.bind_gpu_slot(0)
+  m.n_gpu_slots
+}
+
+fn (var m: M5) bind_gpu_slot(gs: Int) {
+  if gs < 0 || gs >= m.n_gpu_slots || m.n_gpu_slots <= 1 { return }
+  let q_dim = m.lin_h * m.lin_kd
+  let k_dim = m.lin_h * m.lin_nh * m.lin_kd
+  let v_dim = m.lin_h * m.lin_nh * m.lin_vd
+  let conv_st = m.lin_conv_k - 1
+  if gs < m.slot_gdp.len() {
+    let raw_gdp = m.slot_gdp[gs]
+    mg.xg_point_at(m.b_gdp_state, raw_gdp, 0)
+    for ly in m.layers {
+      if ly.is_linear {
+        mg.xg_point_at(ly.q_st, raw_gdp, ly.gdp_off * 4)
+        mg.xg_point_at(ly.k_st, raw_gdp, (ly.gdp_off + conv_st * q_dim) * 4)
+        mg.xg_point_at(ly.v_st, raw_gdp, (ly.gdp_off + conv_st * (q_dim + k_dim)) * 4)
+        mg.xg_point_at(ly.ssm, raw_gdp, (ly.gdp_off + conv_st * (q_dim + k_dim + v_dim)) * 4)
+      }
+    }
+  }
+  if gs < m.slot_hlast.len() {
+    mg.xg_point_at(m.b_hlast, m.slot_hlast[gs], 0)
+  }
+  for ly in m.layers {
+    if !ly.is_linear {
+      if gs < ly.slot_k16.len() { mg.xg_point_at(ly.k16, ly.slot_k16[gs], 0) }
+      if gs < ly.slot_v16.len() { mg.xg_point_at(ly.v16, ly.slot_v16[gs], 0) }
+      if gs < ly.slot_ik16.len() { mg.xg_point_at(ly.ik16, ly.slot_ik16[gs], 0) }
+    }
+  }
+  if !m.mtp.is_empty() {
+    let mtp = m.mtp[0]
+    if gs < mtp.slot_k16.len() { mg.xg_point_at(mtp.k16, mtp.slot_k16[gs], 0) }
+    if gs < mtp.slot_v16.len() { mg.xg_point_at(mtp.v16, mtp.slot_v16[gs], 0) }
+  }
+  m.cur_gpu_slot = gs
+}
+
+fn (var m: M5) reset_gpu_slot(gs: Int) {
+  if m.n_gpu_slots <= 1 {
+    m.reset()
+    return
+  }
+  if gs >= 0 && gs < m.slot_gdp.len() && m.slot_gdp[gs] != 0 {
+    mg.xg_zero(m.slot_gdp[gs])
+  }
+  if gs >= 0 && gs < m.slot_hlast.len() && m.slot_hlast[gs] != 0 {
+    mg.xg_zero(m.slot_hlast[gs])
+  }
+}
+
+fn (m: M5) copy_gpu_slot(dst_gs: Int, src_gs: Int, n_pos: Int, copy_mtp: Bool) {
+  if dst_gs == src_gs || dst_gs < 0 || src_gs < 0 || dst_gs >= m.n_gpu_slots || src_gs >= m.n_gpu_slots {
+    return
+  }
+  if dst_gs < m.slot_gdp.len() && src_gs < m.slot_gdp.len() && m.gdp_total_floats > 0 {
+    mg.xg_copy(m.slot_gdp[dst_gs], m.slot_gdp[src_gs], m.gdp_total_floats * 4)
+  }
+  if dst_gs < m.slot_hlast.len() && src_gs < m.slot_hlast.len() && m.hidden > 0 {
+    mg.xg_copy(m.slot_hlast[dst_gs], m.slot_hlast[src_gs], m.hidden * 4)
+  }
+  let kv_b = n_pos * m.n_kv * m.head_dim * 2
+  let ik_b = n_pos * m.idx_head_dim * 2
+  if n_pos > 0 {
+    for ly in m.layers {
+      if !ly.is_linear {
+        if dst_gs < ly.slot_k16.len() && src_gs < ly.slot_k16.len() && kv_b > 0 {
+          mg.xg_copy(ly.slot_k16[dst_gs], ly.slot_k16[src_gs], kv_b)
+          mg.xg_copy(ly.slot_v16[dst_gs], ly.slot_v16[src_gs], kv_b)
+        }
+        if ly.has_indexer && dst_gs < ly.slot_ik16.len() && src_gs < ly.slot_ik16.len() && ik_b > 0 {
+          mg.xg_copy(ly.slot_ik16[dst_gs], ly.slot_ik16[src_gs], ik_b)
+        }
+      }
+    }
+    if copy_mtp && !m.mtp.is_empty() {
+      let mtp = m.mtp[0]
+      if dst_gs < mtp.slot_k16.len() && src_gs < mtp.slot_k16.len() && kv_b > 0 {
+        mg.xg_copy(mtp.slot_k16[dst_gs], mtp.slot_k16[src_gs], kv_b)
+        mg.xg_copy(mtp.slot_v16[dst_gs], mtp.slot_v16[src_gs], kv_b)
+      }
+    }
+  }
+}
+
 fn (var m: M5) reset() {
+  if m.n_gpu_slots > 1 && m.cur_gpu_slot >= 0 && m.cur_gpu_slot < m.slot_gdp.len() {
+    mg.xg_zero(m.slot_gdp[m.cur_gpu_slot])
+    return
+  }
   if m.b_gdp_state != 0 {
     mg.xg_zero(m.b_gdp_state)
     return
@@ -1079,6 +1506,9 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> M5TmplBinds 
   let l1 = if m.layer_end > 0 && m.layer_end <= m.layers.len() { m.layer_end } else { m.layers.len() }
   if l0 == 0 {
     run_plain(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, m.b_ids, m.b_streams], n * d, [u(d), u(n), u(s)])
+    if !rec && m.vis_embs != 0 && m.vis_cursor < m.vis_total && m.k_vis_inject != 0 && m.b_vis_pos != 0 && m.b_vis_src != 0 {
+      let _ = m5_vision_inject_chunk(m.k_vis_inject, m.vis_embs, m.vis_total, m.vis_cursor, ids, m.b_streams, m.b_vis_pos, m.b_vis_src, d, s, m.b_cap)
+    }
   }
 
   let legacy_tap = (!m.dflash2.is_empty() && !m.dflash2[0].block_readout) || m.train_taps_buf != 0
@@ -1292,6 +1722,11 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> M5TmplBinds 
       for ad in m.engram {
         if ad.layer_idx == li + 1 { can_fuse_next = false }
       }
+      if !m.playbook.is_empty() && m.playbook[0].enabled && li == m.playbook[0].tap_layer {
+        if m.playbook[0].capturing || (m.playbook[0].armed && ids[0] == M5_TOK_THINK_START) {
+          can_fuse_next = false
+        }
+      }
     }
     if ly.ffn_type == 1 {
       let _wr = kadd(m.k_wwrite_rn, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit, ly.ffn_read_logit, ly.post_ln_w, m.b_x], 128, n, 128, [u(d), u(s), eps, mf])
@@ -1422,6 +1857,19 @@ fn (m: M5) encode_body(ids: List[Int], p0: Int, save_snap: Bool) -> M5TmplBinds 
       }
     }
 
+    // Semantic Reasoning Playbook Cartridge hook at `tap_layer`:
+    //   1. During prompt prefill (`capturing == true`): capture WideResidual readout into `b_tap`.
+    //   2. At token 0 of `[THINK]` (`armed == true && ids[0] == 34`): add contrastive steering vector to stream 0.
+    if !m.playbook.is_empty() && m.playbook[0].enabled && li == m.playbook[0].tap_layer {
+      let pb = m.playbook[0]
+      if pb.capturing && pb.b_tap != 0 {
+        let _pt = kadd(m.k_wread, [m.b_streams, m.wide_readout_logit, m.norm_w, pb.b_tap], 128, n, 128, [u(d), u(s), eps])
+      }
+      if pb.armed && ids[0] == M5_TOK_THINK_START && pb.b_steer != 0 {
+        run_plain(m.k_add, [m.b_streams, pb.b_steer], d, [u(d)])
+      }
+    }
+
     // Capture exact post-block WideResidual readout tap directly into df.taps (fused!)
     // On the final layer, also write directly into m.b_x so callers skip the redundant final k_wread!
     if !m.dflash2.is_empty() && m.dflash2[0].block_readout {
@@ -1459,7 +1907,8 @@ fn (var m: M5) forward(ids: List[Int], p0: Int, want_tok: Bool) -> Int {
     m.engram = m5_engram_prep_all(m.engram, ids, p0 == 0)
   }
 
-  if m.use_tmpl && n == 1 && want_tok && m.train_taps_buf == 0 {
+  let pb_fire = m.has_playbook_armed() && ids[0] == M5_TOK_THINK_START
+  if m.use_tmpl && n == 1 && want_tok && m.train_taps_buf == 0 && !pb_fire {
     var idb = BytesBuilder.with_capacity(4)
     idb.write_le(ids[0], 4)
     mg.xg_write_at(m.b_ids, 0, idb.freeze())
@@ -1502,8 +1951,10 @@ fn (var m: M5) forward(ids: List[Int], p0: Int, want_tok: Bool) -> Int {
       }
       let _ = mg.xg_tmpl_replay(tmpl)
       if mg.xg_commit() < 0 { return -1 }
-      m.gpu_us += mg.xg_last_gpu_us()
+      let step_us = mg.xg_last_gpu_us()
+      m.gpu_us += step_us
       m.runs += 1
+      m.record_gear_stats(1, step_us)
       if !m.mtp.is_empty() {
         mg.xg_copy_at(m.b_hlast, 0, m.b_hraw, 0, d * 4)
       }
@@ -1514,6 +1965,13 @@ fn (var m: M5) forward(ids: List[Int], p0: Int, want_tok: Bool) -> Int {
 
   mg.xg_begin()
   let _ = m.encode_body(ids, p0, false)
+  if m.vis_embs != 0 && m.vis_cursor < m.vis_total {
+    for id in ids {
+      if id == chat.M5_IMG_TOKEN_ID && m.vis_cursor < m.vis_total {
+        m.vis_cursor += 1
+      }
+    }
+  }
   if !m.dflash2.is_empty() {
     m.dflash2[0].commit_taps_in_batch(n, p0)
   }
@@ -1537,8 +1995,15 @@ fn (var m: M5) forward(ids: List[Int], p0: Int, want_tok: Bool) -> Int {
     let _ap = kadd(m.k_argp, [m.b_logits, m.arg_part], 256, 64, 256, [u(m.vocab), u(64)])
     let _ar = kadd(m.k_argr, [m.arg_part, m.arg_pick], 32, 1, 32, [u(64)])
     if mg.xg_commit() < 0 { return -1 }
-    m.gpu_us += mg.xg_last_gpu_us()
+    if pb_fire {
+      var pb = m.playbook[0]
+      pb.armed = false
+      m.playbook[0] = pb
+    }
+    let step_us = mg.xg_last_gpu_us()
+    m.gpu_us += step_us
     m.runs += 1
+    m.record_gear_stats(1, step_us)
     if !m.mtp.is_empty() {
       mg.xg_copy_at(m.b_hlast, 0, m.b_hraw, 0, d * 4)
     }
@@ -1572,7 +2037,20 @@ fn (var m: M5) prefill(ids: List[Int], p0: Int) -> Int {
   while off < total {
     var end = off + m.b_cap
     if end > total { end = total }
-    tok = m.forward(ids[off..end], p0 + off, end == total)
+    let is_last = (end == total)
+    let do_pb = is_last && m.has_playbook_active()
+    if do_pb {
+      var pb = m.playbook[0]
+      pb.capturing = true
+      m.playbook[0] = pb
+    }
+    tok = m.forward(ids[off..end], p0 + off, is_last)
+    if do_pb {
+      var pb = m.playbook[0]
+      pb.capturing = false
+      if tok >= 0 { let _ = pb.arm_from_tap(end - off) }
+      m.playbook[0] = pb
+    }
     if tok < 0 { return -1 }
     off = end
   }
@@ -1601,7 +2079,20 @@ fn (var m: M5) prefill_with_mtp(ids: List[Int], p0: Int) -> Int {
     if prev_h_valid {
       let _f0 = m.mtp[0].feed_true(m, [ids[off]], prev_h, p0 + off - 1)
     }
-    tok = m.forward(ids[off..end], p0 + off, end == total)
+    let is_last = (end == total)
+    let do_pb = is_last && m.has_playbook_active()
+    if do_pb {
+      var pb = m.playbook[0]
+      pb.capturing = true
+      m.playbook[0] = pb
+    }
+    tok = m.forward(ids[off..end], p0 + off, is_last)
+    if do_pb {
+      var pb = m.playbook[0]
+      pb.capturing = false
+      if tok >= 0 { let _ = pb.arm_from_tap(end - off) }
+      m.playbook[0] = pb
+    }
     if tok < 0 { return -1 }
     let chunk_n = end - off
     if chunk_n > 1 {
@@ -1624,6 +2115,363 @@ fn (var m: M5) step(id: Int, pos: Int) -> Int {
   m.forward([id], pos, true)
 }
 
+// Bit-exact linear projection for multi-slot decode (`1 <= n_tok <= 8`), reading weights ONCE!
+fn (m: M5) lin8_multi(q: M5Q8, x: Int, out: Int, n_tok: Int, out_dim: Int, in_dim: Int, cs: UInt32 = UInt32(0)) {
+  if q.is_q4 {
+    let _r = kadd(m.k_lin4_b2, [q.w, q.s, q.b, x, out], 128, (out_dim + 7) / 8, 128, [u(in_dim), u(out_dim), u(n_tok), cs])
+    return
+  }
+  if m.k_lin8_mv != 0 {
+    let _r = kadd(m.k_lin8_mv, [q.w, q.s, q.b, x, out], 128, (out_dim + 7) / 8, 128, [u(in_dim), u(out_dim), u(n_tok), cs])
+    return
+  }
+  m.lin8(q, x, out, n_tok, out_dim, in_dim)
+  if cs != UInt32(0) {
+    run_plain(m.k_crelu2, [out], n_tok * out_dim, [u(n_tok * out_dim), cs])
+  }
+}
+
+// True multi-slot concurrent batched decode across `B = 1..8` active conversations (`1` token/slot):
+//   - Shares ONE single weight pass across all 40 spine + MoE layers + `lm_head`!
+//   - Updates each conversation's independent GPU-resident GDP conv/SSM slab and NoPE DSA KV + indexer K cache in-place!
+//   - Populates `m.b_vlogits[0..B, vocab]` for per-slot sampling and returns `(picks, next_engram_sufs)` with 0-ULP parity vs `B=1`!
+fn (var m: M5) step_multi(
+  ids: List[Int],
+  gslots: List[Int],
+  poss: List[Int],
+  slot_sufs: List[Bytes] = [],
+) -> (List[Int], List[Bytes]) {
+  let b_n = ids.len()
+  if b_n == 0 || b_n > 8 || gslots.len() != b_n || poss.len() != b_n {
+    return ([], slot_sufs)
+  }
+  if m.slot_gdp.is_empty() && m.b_gdp_state != 0 { m.slot_gdp = [m.b_gdp_state] }
+  for bi in 0..b_n {
+    let gs = gslots[bi]
+    let p = poss[bi]
+    if gs < 0 || gs >= m.n_gpu_slots || p < 0 || p + 1 > m.max_pos {
+      return ([], slot_sufs)
+    }
+  }
+
+  var idb = BytesBuilder.with_capacity(b_n * 4)
+  for id in ids { idb.write_le(id, 4) }
+  mg.xg_write_at(m.b_ids, 0, idb.freeze())
+
+  var next_sufs = slot_sufs
+  if !m.engram.is_empty() {
+    let (egs, sufs2) = m5_engram_prep_multi(m.engram, ids, poss, slot_sufs)
+    m.engram = egs
+    next_sufs = sufs2
+  }
+
+  let d = m.hidden
+  let s = m.n_streams
+  let eps = fbits(m.eps)
+  let mf = fbits(m.max_forget)
+  let cs = fbits(m.clamp_scale)
+  let q_dim = m.lin_h * m.lin_kd
+  let k_dim = m.lin_h * m.lin_nh * m.lin_kd
+  let v_dim = m.lin_h * m.lin_nh * m.lin_vd
+  let o_dim = m.lin_h * m.lin_vd
+  let dsa_q = m.n_heads * m.head_dim
+  let dsa_kv = m.n_kv * m.head_dim
+
+  var gdp_bufs: List[Int] = List.with_capacity(8)
+  var pos_u: List[UInt32] = List.with_capacity(8)
+  for bi in 0..8 {
+    let gs = if bi < b_n { gslots[bi] } else { gslots[0] }
+    gdp_bufs.push(if gs < m.slot_gdp.len() { m.slot_gdp[gs] } else { m.b_gdp_state })
+    pos_u.push(u(if bi < b_n { poss[bi] } else { 0 }))
+  }
+
+  let l0 = if m.layer_start > 0 { m.layer_start } else { 0 }
+  let l1 = if m.layer_end > 0 && m.layer_end <= m.layers.len() { m.layer_end } else { m.layers.len() }
+
+  mg.xg_begin()
+  if l0 == 0 {
+    run_plain(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, m.b_ids, m.b_streams], b_n * d, [u(d), u(b_n), u(s)])
+  }
+
+  var skip_read_norm = false
+  for li in l0..l1 {
+    for ad in m.engram {
+      if li == ad.layer_idx {
+        ad.encode_fwd(m, m.b_streams, b_n)
+      }
+    }
+    let ly = m.layers[li]
+    if !skip_read_norm {
+      if ly.ffn_type == 2 && m.k_wread2 != 0 {
+        let _rn2 = kadd(m.k_wread2, [m.b_streams, ly.attn_read_logit, ly.input_ln_w, m.b_x, ly.sc_read_logit, ly.sc_norm_w, m.b_sc], 128, b_n, 128, [u(d), u(s), eps])
+      } else {
+        let _rn = kadd(m.k_wread, [m.b_streams, ly.attn_read_logit, ly.input_ln_w, m.b_x], 128, b_n, 128, [u(d), u(s), eps])
+      }
+      if ly.ffn_type == 2 && m.k_wread2 == 0 {
+        let _sc = kadd(m.k_wread, [m.b_streams, ly.sc_read_logit, ly.sc_norm_w, m.b_sc], 128, b_n, 128, [u(d), u(s), eps])
+      }
+    }
+    skip_read_norm = false
+
+    let do_il = m.interleave_moe && ly.ffn_type == 2
+    if do_il {
+      if m.k_bflin_b != 0 {
+        let _rg = kadd(m.k_bflin_b, [ly.gate_w, m.b_sc, m.b_rlog], 128, (m.n_experts + 3) / 4, 128, [u(d), u(m.n_experts), u(b_n)])
+      } else {
+        let _rg = kadd(m.k_bflin, [ly.gate_w, m.b_sc, m.b_rlog], 128, b_n * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(b_n)])
+      }
+      m.lin8_multi(ly.down_proj, m.b_sc, m.b_lat, b_n, m.moe_latent, d)
+    }
+
+    if ly.is_linear {
+      let tot_qkvg = q_dim + k_dim + v_dim + o_dim
+      if ly.wq.is_q4 && ly.wk.is_q4 && ly.wv.is_q4 && ly.wo_gate.is_q4 && m.k_qkvg_q4_b2 != 0 {
+        let _qkvg = kadd(m.k_qkvg_q4_b2, [m.b_x, ly.wq.w, ly.wq.s, ly.wq.b, ly.wk.w, ly.wk.s, ly.wk.b, ly.wv.w, ly.wv.s, ly.wv.b, ly.wo_gate.w, ly.wo_gate.s, ly.wo_gate.b, m.b_q, m.b_k, m.b_v, m.b_gate], 128, (tot_qkvg + 7) / 8, 128, [u(d), u(q_dim), u(k_dim), u(v_dim), u(o_dim), u(b_n)])
+      } else if !ly.wq.is_q4 && !ly.wk.is_q4 && !ly.wv.is_q4 && !ly.wo_gate.is_q4 && m.k_qkvg_mv != 0 {
+        let _qkvg = kadd(m.k_qkvg_mv, [m.b_x, ly.wq.w, ly.wq.s, ly.wq.b, ly.wk.w, ly.wk.s, ly.wk.b, ly.wv.w, ly.wv.s, ly.wv.b, ly.wo_gate.w, ly.wo_gate.s, ly.wo_gate.b, m.b_q, m.b_k, m.b_v, m.b_gate], 128, (tot_qkvg + 7) / 8, 128, [u(d), u(q_dim), u(k_dim), u(v_dim), u(o_dim), u(b_n)])
+      } else {
+        m.lin8_multi(ly.wq, m.b_x, m.b_q, b_n, q_dim, d)
+        m.lin8_multi(ly.wk, m.b_x, m.b_k, b_n, k_dim, d)
+        m.lin8_multi(ly.wv, m.b_x, m.b_v, b_n, v_dim, d)
+        m.lin8_multi(ly.wo_gate, m.b_x, m.b_gate, b_n, o_dim, d)
+      }
+      if m.k_bflin2_b != 0 {
+        let n1 = m.lin_h
+        let n2 = m.lin_h * m.lin_nh
+        let _wdb = kadd(m.k_bflin2_b, [ly.w_decay, ly.w_beta, m.b_x, m.b_decay, m.b_beta], 128, (n1 + n2 + 3) / 4, 128, [u(d), u(n1), u(n2), u(b_n)])
+      } else {
+        let _wd = kadd(m.k_bflin, [ly.w_decay, m.b_x, m.b_decay], 128, b_n * ((m.lin_h + 3) / 4), 128, [u(d), u(m.lin_h), u(b_n)])
+        let _wb = kadd(m.k_bflin, [ly.w_beta, m.b_x, m.b_beta], 128, b_n * ((m.lin_h * m.lin_nh + 3) / 4), 128, [u(d), u(m.lin_h * m.lin_nh), u(b_n)])
+      }
+      let conv_tot = q_dim + k_dim + v_dim
+      let ssm_off = ly.gdp_off + (m.lin_conv_k - 1) * conv_tot
+      run_plain(
+        m.k_gdp_conv3_multi,
+        [m.b_q, m.b_k, m.b_v, ly.q_conv_w, ly.k_conv_w, ly.v_conv_w, m.b_qc, m.b_kc, m.b_vc, gdp_bufs[0], gdp_bufs[1], gdp_bufs[2], gdp_bufs[3], gdp_bufs[4], gdp_bufs[5], gdp_bufs[6], gdp_bufs[7]],
+        b_n * conv_tot,
+        [u(q_dim), u(k_dim), u(v_dim), u(b_n), u(ly.gdp_off)],
+      )
+      let _ssm = kadd(
+        m.k_gdp_ssm_multi,
+        [m.b_qc, m.b_kc, m.b_vc, m.b_decay, m.b_beta, ly.a_log, ly.dt_bias, m.b_o, gdp_bufs[0], gdp_bufs[1], gdp_bufs[2], gdp_bufs[3], gdp_bufs[4], gdp_bufs[5], gdp_bufs[6], gdp_bufs[7]],
+        32,
+        b_n * m.lin_h * ((m.lin_vd + 3) / 4),
+        32,
+        [u(m.lin_h), u(m.lin_kd), u(m.lin_vd), u(m.lin_nh), u(b_n), u(if m.has_decay_lb { 1 } else { 0 }), fbits(m.decay_lb), u(ssm_off)],
+      )
+      let _gn = kadd(m.k_gnorm, [m.b_o, m.b_gate, ly.o_norm_w, m.b_on], 32, b_n * m.lin_h, 32, [u(m.lin_h), u(m.lin_vd), eps])
+      m.lin8_multi(ly.wo, m.b_on, m.b_upd, b_n, d, o_dim)
+    } else {
+      let want_idx_k = ly.has_indexer && m.idx_topk > 0 && m.max_pos > m.idx_topk
+      if ly.dq.is_q4 && ly.dk.is_q4 && ly.dv.is_q4 && m.k_qkvg_q4_b2 != 0 {
+        if want_idx_k && ly.idx_wk.is_q4 {
+          let tot_qkv4 = dsa_q + dsa_kv + dsa_kv + m.idx_head_dim
+          let _qkv = kadd(m.k_qkvg_q4_b2, [m.b_x, ly.dq.w, ly.dq.s, ly.dq.b, ly.dk.w, ly.dk.s, ly.dk.b, ly.dv.w, ly.dv.s, ly.dv.b, ly.idx_wk.w, ly.idx_wk.s, ly.idx_wk.b, m.b_q, m.b_k, m.b_v, m.b_idx_k], 128, (tot_qkv4 + 7) / 8, 128, [u(d), u(dsa_q), u(dsa_kv), u(dsa_kv), u(m.idx_head_dim), u(b_n)])
+        } else {
+          let tot_qkv3 = dsa_q + dsa_kv + dsa_kv
+          let _qkv = kadd(m.k_qkvg_q4_b2, [m.b_x, ly.dq.w, ly.dq.s, ly.dq.b, ly.dk.w, ly.dk.s, ly.dk.b, ly.dv.w, ly.dv.s, ly.dv.b, ly.dv.w, ly.dv.s, ly.dv.b, m.b_q, m.b_k, m.b_v, m.b_v], 128, (tot_qkv3 + 7) / 8, 128, [u(d), u(dsa_q), u(dsa_kv), u(dsa_kv), u(0), u(b_n)])
+          if want_idx_k {
+            m.lin8_multi(ly.idx_wk, m.b_x, m.b_idx_k, b_n, m.idx_head_dim, d)
+          }
+        }
+      } else if !ly.dq.is_q4 && !ly.dk.is_q4 && !ly.dv.is_q4 && (!want_idx_k || !ly.idx_wk.is_q4) && m.k_qkvg_mv != 0 {
+        let idx_d = if want_idx_k { m.idx_head_dim } else { 0 }
+        let tot_dsa = dsa_q + dsa_kv + dsa_kv + idx_d
+        let gw = if want_idx_k { ly.idx_wk } else { ly.dv }
+        let go = if want_idx_k { m.b_idx_k } else { m.b_v }
+        let _qkv = kadd(m.k_qkvg_mv, [m.b_x, ly.dq.w, ly.dq.s, ly.dq.b, ly.dk.w, ly.dk.s, ly.dk.b, ly.dv.w, ly.dv.s, ly.dv.b, gw.w, gw.s, gw.b, m.b_q, m.b_k, m.b_v, go], 128, (tot_dsa + 7) / 8, 128, [u(d), u(dsa_q), u(dsa_kv), u(dsa_kv), u(idx_d), u(b_n)])
+      } else {
+        m.lin8_multi(ly.dq, m.b_x, m.b_q, b_n, dsa_q, d)
+        m.lin8_multi(ly.dk, m.b_x, m.b_k, b_n, dsa_kv, d)
+        m.lin8_multi(ly.dv, m.b_x, m.b_v, b_n, dsa_kv, d)
+        if want_idx_k {
+          m.lin8_multi(ly.idx_wk, m.b_x, m.b_idx_k, b_n, m.idx_head_dim, d)
+        }
+      }
+
+      var k_bufs: List[Int] = List.with_capacity(8)
+      var v_bufs: List[Int] = List.with_capacity(8)
+      for bi in 0..8 {
+        let gs = if bi < b_n { gslots[bi] } else { gslots[0] }
+        k_bufs.push(if gs < ly.slot_k16.len() { ly.slot_k16[gs] } else { ly.k16 })
+        v_bufs.push(if gs < ly.slot_v16.len() { ly.slot_v16[gs] } else { ly.v16 })
+      }
+      run_plain(
+        m.k_kv_write_multi,
+        [m.b_k, m.b_v, k_bufs[0], k_bufs[1], k_bufs[2], k_bufs[3], k_bufs[4], k_bufs[5], k_bufs[6], k_bufs[7], v_bufs[0], v_bufs[1], v_bufs[2], v_bufs[3], v_bufs[4], v_bufs[5], v_bufs[6], v_bufs[7]],
+        b_n * dsa_kv,
+        [u(m.head_dim), u(b_n), pos_u[0], pos_u[1], pos_u[2], pos_u[3], pos_u[4], pos_u[5], pos_u[6], pos_u[7]],
+      )
+      if want_idx_k {
+        var ik_bufs: List[Int] = List.with_capacity(8)
+        for bi in 0..8 {
+          let gs = if bi < b_n { gslots[bi] } else { gslots[0] }
+          ik_bufs.push(if gs < ly.slot_ik16.len() { ly.slot_ik16[gs] } else { ly.ik16 })
+        }
+        let _ik = kadd(
+          m.k_dsa_idx_kw_multi,
+          [m.b_idx_k, ly.idx_k_norm_w, ly.idx_k_norm_b, ik_bufs[0], ik_bufs[1], ik_bufs[2], ik_bufs[3], ik_bufs[4], ik_bufs[5], ik_bufs[6], ik_bufs[7]],
+          32,
+          b_n,
+          32,
+          [u(m.idx_head_dim), u(b_n), fbits(m.idx_eps), pos_u[0], pos_u[1], pos_u[2], pos_u[3], pos_u[4], pos_u[5], pos_u[6], pos_u[7]],
+        )
+      }
+
+      var any_sparse = false
+      if ly.has_indexer && m.idx_topk > 0 {
+        for bi in 0..b_n {
+          if poss[bi] + 1 > m.idx_topk { any_sparse = true }
+        }
+      }
+      if any_sparse {
+        let _qn = kadd(m.k_ln_bf16, [m.b_x, ly.idx_q_norm_w, ly.idx_q_norm_b, m.b_idx_qn], 128, b_n, 128, [u(d), fbits(m.idx_eps)])
+        m.lin8_multi(ly.idx_wq_b, m.b_idx_qn, m.b_idx_q, b_n, m.idx_n_heads * m.idx_head_dim, d)
+        if m.k_bflin_b != 0 {
+          let _iw = kadd(m.k_bflin_b, [ly.idx_weights_proj, m.b_x, m.b_idx_w], 128, (m.idx_n_heads + 3) / 4, 128, [u(d), u(m.idx_n_heads), u(b_n)])
+        } else {
+          let _iw = kadd(m.k_bflin, [ly.idx_weights_proj, m.b_x, m.b_idx_w], 128, b_n * ((m.idx_n_heads + 3) / 4), 128, [u(d), u(m.idx_n_heads), u(b_n)])
+        }
+        for bi in 0..b_n {
+          if poss[bi] + 1 > m.idx_topk {
+            let lim_b = poss[bi] + 1
+            let p0_adj = (poss[bi] - bi) & 0xFFFFFFFF
+            let gs = gslots[bi]
+            let ik_b = if gs < ly.slot_ik16.len() { ly.slot_ik16[gs] } else { ly.ik16 }
+            let _sc = kadd(m.k_dsa_idx_score, [m.b_idx_q, m.b_idx_w, ik_b, m.b_idx_scores], 128, (lim_b + 3) / 4, 128, [u(m.idx_n_heads), u(m.idx_head_dim), u(p0_adj), u(bi), u(1), u(lim_b), u(lim_b)])
+            let _tk = kadd(m.k_dsa_idx_topk, [m.b_idx_scores, m.b_idx_sel], 256, 1, 256, [u(p0_adj), u(bi), u(m.idx_topk), u(lim_b)])
+          }
+        }
+      }
+
+      let eff_topk = if ly.has_indexer && m.idx_topk > 0 { m.idx_topk } else { 0 }
+      let splits = 8
+      let _am = kadd(
+        m.k_dsa_att_multi,
+        [m.b_q, m.b_idx_sel, m.b_dsa_po, m.b_dsa_ml, k_bufs[0], k_bufs[1], k_bufs[2], k_bufs[3], k_bufs[4], k_bufs[5], k_bufs[6], k_bufs[7], v_bufs[0], v_bufs[1], v_bufs[2], v_bufs[3], v_bufs[4], v_bufs[5], v_bufs[6], v_bufs[7]],
+        32,
+        b_n * m.n_heads * splits,
+        32,
+        [u(m.n_heads), u(m.head_dim), u(eff_topk), u(splits), fbits(1.0 / Float(m.head_dim).sqrt()), u(b_n), pos_u[0], pos_u[1], pos_u[2], pos_u[3], pos_u[4], pos_u[5], pos_u[6], pos_u[7]],
+      )
+      run_plain(
+        m.k_dsa_comb_multi,
+        [m.b_dsa_po, m.b_dsa_ml, m.b_o],
+        b_n * m.n_heads * m.head_dim,
+        [u(m.n_heads), u(m.head_dim), u(splits), u(b_n), u(eff_topk), pos_u[0], pos_u[1], pos_u[2], pos_u[3], pos_u[4], pos_u[5], pos_u[6], pos_u[7]],
+      )
+      m.lin8_multi(ly.do, m.b_o, m.b_upd, b_n, d, dsa_q)
+    }
+
+    var can_fuse_next = m.fuse_inter && li + 1 < l1 && m.k_wwrite_add_rn2 != 0 && m.k_wwrite_rn2 != 0 && m.k_wwrite_add_rn != 0 && m.k_wwrite_rn != 0
+    if can_fuse_next {
+      for ad in m.engram {
+        if ad.layer_idx == li + 1 { can_fuse_next = false }
+      }
+    }
+    if ly.ffn_type == 1 {
+      let _wr = kadd(m.k_wwrite_rn, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit, ly.ffn_read_logit, ly.post_ln_w, m.b_x], 128, b_n, 128, [u(d), u(s), eps, mf])
+      m.lin8_multi(ly.dw1, m.b_x, m.b_ffn, b_n, m.inter, d, cs)
+      m.lin8_multi(ly.dw2, m.b_ffn, m.b_upd, b_n, d, m.inter)
+      if can_fuse_next {
+        let nxt = m.layers[li + 1]
+        if nxt.ffn_type == 2 {
+          let _wf = kadd(m.k_wwrite_rn2, [m.b_streams, m.b_upd, ly.ffn_write_logit, ly.ffn_ret_logit, nxt.attn_read_logit, nxt.input_ln_w, m.b_x, nxt.sc_read_logit, nxt.sc_norm_w, m.b_sc], 128, b_n, 128, [u(d), u(s), eps, mf])
+        } else {
+          let _wf = kadd(m.k_wwrite_rn, [m.b_streams, m.b_upd, ly.ffn_write_logit, ly.ffn_ret_logit, nxt.attn_read_logit, nxt.input_ln_w, m.b_x], 128, b_n, 128, [u(d), u(s), eps, mf])
+        }
+        skip_read_norm = true
+      } else {
+        run_plain(m.k_wwrite, [m.b_streams, m.b_upd, ly.ffn_write_logit, ly.ffn_ret_logit], b_n * d, [u(d), u(s), u(b_n), mf])
+      }
+    } else if ly.ffn_type == 2 {
+      let _wr = kadd(m.k_wwrite_rn, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit, ly.ffn_read_logit, ly.post_ln_w, m.b_x], 128, b_n, 128, [u(d), u(s), eps, mf])
+      if !do_il {
+        if m.k_bflin_b != 0 {
+          let _rg = kadd(m.k_bflin_b, [ly.gate_w, m.b_sc, m.b_rlog], 128, (m.n_experts + 3) / 4, 128, [u(d), u(m.n_experts), u(b_n)])
+        } else {
+          let _rg = kadd(m.k_bflin, [ly.gate_w, m.b_sc, m.b_rlog], 128, b_n * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(b_n)])
+        }
+        m.lin8_multi(ly.down_proj, m.b_sc, m.b_lat, b_n, m.moe_latent, d)
+      }
+      let _rk = kadd(m.k_router, [m.b_rlog, ly.router_bias, m.b_eids, m.b_ew], 32, b_n, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale), u(m.min_k), fbits(m.router_top_p)])
+      let use_ind_moe = m.use_ind_moe && m.router_top_p > 0.0 && m.router_top_p < 1.0 && m.moe_2row && m.k_moe_compact != 0 && m.k_moe_w1_b2_ind != 0 && m.k_moe_w2_part_b2_ind != 0 && m.b_g_stok != 0 && m.b_g_ind != 0
+      m.lin8_multi(ly.sh_w1, m.b_x, m.b_shh, b_n, m.moe_inter, d, cs)
+      if use_ind_moe {
+        let _mc = kadd(m.k_moe_compact, [m.b_eids, m.b_g_stok, m.b_g_ind], 32, 1, 32, [u(b_n * m.top_k), u((m.moe_inter + 7) / 8), u((m.moe_latent + 7) / 8)])
+        if ly.exp_w1.eid_map != 0 {
+          let _mw1 = mg.xg_add_indirect(m.k_moe_mixed_w1_b2_ind, view_of([ly.exp_w1.w, ly.exp_w1.s, ly.exp_w1.w_cold, ly.exp_w1.s_cold, ly.exp_w1.eid_map, m.b_lat, m.b_eids, m.b_mh, m.b_g_stok]), m.b_g_ind, 0, 128, view_of([u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs]))
+          let _mw2p = mg.xg_add_indirect(m.k_moe_mixed_w2_part_b2_ind, view_of([ly.exp_w2.w, ly.exp_w2.s, ly.exp_w2.w_cold, ly.exp_w2.s_cold, ly.exp_w2.eid_map, m.b_mh, m.b_eids, m.b_w2part, m.b_g_stok]), m.b_g_ind, 16, 128, view_of([u(m.moe_inter), u(m.moe_latent), u(m.top_k)]))
+        } else {
+          let _mw1 = mg.xg_add_indirect(m.k_moe_w1_b2_ind, view_of([ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh, m.b_g_stok]), m.b_g_ind, 0, 128, view_of([u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs]))
+          let _mw2p = mg.xg_add_indirect(m.k_moe_w2_part_b2_ind, view_of([ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part, m.b_g_stok]), m.b_g_ind, 16, 128, view_of([u(m.moe_inter), u(m.moe_latent), u(m.top_k)]))
+        }
+      } else if ly.exp_w1.eid_map != 0 {
+        let _mw1 = kadd(m.k_moe_mixed_w1_b2, [ly.exp_w1.w, ly.exp_w1.s, ly.exp_w1.w_cold, ly.exp_w1.s_cold, ly.exp_w1.eid_map, m.b_lat, m.b_eids, m.b_mh], 128, (b_n * m.top_k) * ((m.moe_inter + 7) / 8), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+        let _mw2p = kadd(m.k_moe_mixed_w2_part_b2, [ly.exp_w2.w, ly.exp_w2.s, ly.exp_w2.w_cold, ly.exp_w2.s_cold, ly.exp_w2.eid_map, m.b_mh, m.b_eids, m.b_w2part], 128, (b_n * m.top_k) * ((m.moe_latent + 7) / 8), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+      } else if m.moe_2row && m.k_moe_w1_b2 != 0 && m.k_moe_w2_part_b2 != 0 {
+        let _mw1 = kadd(m.k_moe_w1_b2, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (b_n * m.top_k) * ((m.moe_inter + 7) / 8), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+        let _mw2p = kadd(m.k_moe_w2_part_b2, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (b_n * m.top_k) * ((m.moe_latent + 7) / 8), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+      } else {
+        let _mw1 = kadd(m.k_moe_w1, [ly.exp_w1.w, ly.exp_w1.s, m.b_lat, m.b_eids, m.b_mh], 128, (b_n * m.top_k) * ((m.moe_inter + 3) / 4), 128, [u(m.moe_latent), u(m.moe_inter), u(m.top_k), cs])
+        let _mw2p = kadd(m.k_moe_w2_part, [ly.exp_w2.w, ly.exp_w2.s, m.b_mh, m.b_eids, m.b_w2part], 128, (b_n * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+      }
+      m.lin8_multi(ly.sh_w2, m.b_shh, m.b_sho, b_n, d, m.moe_inter)
+      if m.k_moe_w2_sum_rms != 0 {
+        let _sr = kadd(m.k_moe_w2_sum_rms, [m.b_w2part, m.b_ew, ly.routed_norm_w, m.b_ylatn], 128, b_n, 128, [u(m.moe_latent), u(m.top_k), eps])
+      } else {
+        run_plain(m.k_moe_w2_sum, [m.b_w2part, m.b_ew, m.b_ylat], b_n * m.moe_latent, [u(m.moe_latent), u(m.top_k), u(b_n)])
+        let _rn2 = kadd(m.k_rms, [m.b_ylat, ly.routed_norm_w, m.b_ylatn], 128, b_n, 128, [u(m.moe_latent), eps])
+      }
+      m.lin8_multi(ly.up_proj, m.b_ylatn, m.b_upd, b_n, d, m.moe_latent)
+      if can_fuse_next {
+        let nxt = m.layers[li + 1]
+        if nxt.ffn_type == 2 {
+          let _wf = kadd(m.k_wwrite_add_rn2, [m.b_streams, m.b_upd, m.b_sho, ly.ffn_write_logit, ly.ffn_ret_logit, nxt.attn_read_logit, nxt.input_ln_w, m.b_x, nxt.sc_read_logit, nxt.sc_norm_w, m.b_sc], 128, b_n, 128, [u(d), u(s), eps, mf])
+        } else {
+          let _wf = kadd(m.k_wwrite_add_rn, [m.b_streams, m.b_upd, m.b_sho, ly.ffn_write_logit, ly.ffn_ret_logit, nxt.attn_read_logit, nxt.input_ln_w, m.b_x], 128, b_n, 128, [u(d), u(s), eps, mf])
+        }
+        skip_read_norm = true
+      } else {
+        run_plain(m.k_wwrite_add, [m.b_streams, m.b_upd, m.b_sho, ly.ffn_write_logit, ly.ffn_ret_logit], b_n * d, [u(d), u(s), u(b_n), mf])
+      }
+    } else {
+      if can_fuse_next {
+        let nxt = m.layers[li + 1]
+        if nxt.ffn_type == 2 {
+          let _wf = kadd(m.k_wwrite_rn2, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit, nxt.attn_read_logit, nxt.input_ln_w, m.b_x, nxt.sc_read_logit, nxt.sc_norm_w, m.b_sc], 128, b_n, 128, [u(d), u(s), eps, mf])
+        } else {
+          let _wf = kadd(m.k_wwrite_rn, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit, nxt.attn_read_logit, nxt.input_ln_w, m.b_x], 128, b_n, 128, [u(d), u(s), eps, mf])
+        }
+        skip_read_norm = true
+      } else {
+        run_plain(m.k_wwrite, [m.b_streams, m.b_upd, ly.attn_write_logit, ly.attn_ret_logit], b_n * d, [u(d), u(s), u(b_n), mf])
+      }
+    }
+  }
+
+  let _fo = kadd(m.k_wread, [m.b_streams, m.wide_readout_logit, m.norm_w, m.b_x], 128, b_n, 128, [u(d), u(s), eps])
+  m.lin8_multi(m.head_w(), m.b_x, m.b_vlogits, b_n, m.vocab, d)
+  let _ap = kadd(m.k_argp_rows, [m.b_vlogits, m.arg_part], 256, b_n * 64, 256, [u(m.vocab), u(64)])
+  let _ar = kadd(m.k_argr_rows, [m.arg_part, m.arg_vpicks], 32, b_n, 32, [u(64)])
+  if mg.xg_commit() < 0 {
+    return ([], next_sufs)
+  }
+  m.gpu_us += mg.xg_last_gpu_us()
+  m.runs += b_n
+
+  let raw = mg.xg_read_at(m.arg_vpicks, 0, b_n * 4).view[UInt32]()
+  var picks: List[Int] = List.with_capacity(b_n)
+  for bi in 0..b_n {
+    let tok = Int(raw[bi])
+    if tok >= m.vocab {
+      return ([], next_sufs)
+    }
+    picks.push(tok)
+  }
+  (picks, next_sufs)
+}
+
 // Single-command-buffer multi-token verify (`1 <= n <= M5_VSPEC`) with zero-replay
 // GDP snapshot rollback: returns the accepted output tokens `acc[0..kept]` (`1 <= kept <= n`),
 // restores GDP conv+SSM states to post-step `kept - 1` if `kept < n`, and updates `b_hlast`.
@@ -1635,13 +2483,16 @@ fn (var m: M5) verify_accept(batch: List[Int], p0: Int) -> List[Int] {
     return if t < 0 { [] } else { [t] }
   }
   if !m.ensure_vsnap() { return [] }
+  let pb_fire = m.has_playbook_armed() && batch[0] == M5_TOK_THINK_START
   let d = m.hidden
   let s = m.n_streams
   let eps = fbits(m.eps)
 
   var saved_sufs: List[Bytes] = []
+  var saved_tails: List[List[Int]] = []
   for ai in 0..m.engram.len() {
     saved_sufs.push(if p0 == 0 { "".bytes() } else { m.engram[ai].suffix_bytes })
+    saved_tails.push(if p0 == 0 { [] } else { m.engram[ai].tail_ids })
   }
   if !m.engram.is_empty() {
     m.engram = m5_engram_prep_all(m.engram, batch, p0 == 0)
@@ -1663,7 +2514,13 @@ fn (var m: M5) verify_accept(batch: List[Int], p0: Int) -> List[Int] {
   let _ap = kadd(m.k_argp_rows, [m.b_vlogits, m.arg_part], 256, n * 64, 256, [u(m.vocab), u(64)])
   let _ar = kadd(m.k_argr_rows, [m.arg_part, m.arg_vpicks], 32, n, 32, [u(64)])
   if mg.xg_commit() < 0 { return [] }
-  m.gpu_us += mg.xg_last_gpu_us()
+  let step_us = mg.xg_last_gpu_us()
+  if pb_fire {
+    var pb = m.playbook[0]
+    pb.armed = false
+    m.playbook[0] = pb
+  }
+  m.gpu_us += step_us
   m.runs += n
 
   let raw = mg.xg_read_at(m.arg_vpicks, 0, n * 4).view[UInt32]()
@@ -1677,6 +2534,7 @@ fn (var m: M5) verify_accept(batch: List[Int], p0: Int) -> List[Int] {
     }
   }
   let kept = acc.len()
+  m.record_gear_stats(kept, step_us)
   if !m.dflash2.is_empty() {
     var df = m.dflash2[0]
     df.pend_ingest_n = kept
@@ -1690,7 +2548,11 @@ fn (var m: M5) verify_accept(batch: List[Int], p0: Int) -> List[Int] {
     m.restore_vsnap(kept)
     for ai in 0..m.engram.len() {
       var ad = m.engram[ai]
-      ad.suffix_bytes = ad.lookup.advance_suffix(batch[0..kept], saved_sufs[ai])
+      if ad.lookup.native_ids {
+        ad.tail_ids = m5_advance_tail_ids(saved_tails[ai], batch[0..kept])
+      } else {
+        ad.suffix_bytes = ad.lookup.advance_suffix(batch[0..kept], saved_sufs[ai])
+      }
       m.engram[ai] = ad
     }
   }
@@ -1719,15 +2581,18 @@ fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int, restore_kept: I
   let eps = fbits(m.eps)
 
   var saved_sufs: List[Bytes] = []
+  var saved_tails: List[List[Int]] = []
   for ai in 0..m.engram.len() {
     saved_sufs.push(if p0 == 0 { "".bytes() } else { m.engram[ai].suffix_bytes })
+    saved_tails.push(if p0 == 0 { [] } else { m.engram[ai].tail_ids })
   }
   if !m.engram.is_empty() {
     m.engram = m5_engram_prep_all(m.engram, batch, p0 == 0, prepped_t0)
   }
 
+  let pb_fire = m.has_playbook_armed() && batch[0] == M5_TOK_THINK_START
   let has_slab_r = restore_kept > 0 && m.b_gdp_state != 0 && m.b_gdp_vsnap != 0 && m.gdp_total_n4 > 0
-  let can_tmpl_v3 = m.use_tmpl && n >= 2 && n <= M5_VSPEC && (restore_kept == 0 || has_slab_r) && (m.dflash2.is_empty() || m.dflash2[0].pend_ingest_n == 0)
+  let can_tmpl_v3 = m.use_tmpl && !pb_fire && n >= 2 && n <= M5_VSPEC && (restore_kept == 0 || has_slab_r) && (m.dflash2.is_empty() || m.dflash2[0].pend_ingest_n == 0)
   if can_tmpl_v3 {
     if m.tmpl_vn != n {
       if m.tmpl_v3_short != 0 { mg.xg_tmpl_free(m.tmpl_v3_short); m.tmpl_v3_short = 0 }
@@ -1837,7 +2702,13 @@ fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int, restore_kept: I
     let _ar = kadd(m.k_argr_rows, [m.arg_part, m.arg_vpicks], 32, n, 32, [u(64)])
     if mg.xg_commit() < 0 { return ([], 0) }
   }
-  m.gpu_us += mg.xg_last_gpu_us()
+  let step_us = mg.xg_last_gpu_us()
+  if pb_fire {
+    var pb = m.playbook[0]
+    pb.armed = false
+    m.playbook[0] = pb
+  }
+  m.gpu_us += step_us
   m.runs += n
 
   let raw = mg.xg_read_at(m.arg_vpicks, 0, n * 4).view[UInt32]()
@@ -1851,6 +2722,7 @@ fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int, restore_kept: I
     }
   }
   let kept = acc.len()
+  m.record_gear_stats(kept, step_us)
   if !m.dflash2.is_empty() {
     var df = m.dflash2[0]
     df.pend_ingest_n = kept
@@ -1863,7 +2735,11 @@ fn (var m: M5) verify_accept_deferred(batch: List[Int], p0: Int, restore_kept: I
   if kept < n {
     for ai in 0..m.engram.len() {
       var ad = m.engram[ai]
-      ad.suffix_bytes = ad.lookup.advance_suffix(batch[0..kept], saved_sufs[ai])
+      if ad.lookup.native_ids {
+        ad.tail_ids = m5_advance_tail_ids(saved_tails[ai], batch[0..kept])
+      } else {
+        ad.suffix_bytes = ad.lookup.advance_suffix(batch[0..kept], saved_sufs[ai])
+      }
       m.engram[ai] = ad
     }
   }
@@ -2025,6 +2901,14 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
     }
     None => {}
   }
+  m.set_code_routing(m.top_k, m.min_k, m.router_top_p)
+  let think_topk_env = Int.parse(os.env.get("XO_M5_THINK_TOPK") ?? "") ?? 0
+  let think_mink_env = Int.parse(os.env.get("XO_M5_THINK_MINK") ?? "") ?? 0
+  let think_topp_env = Float.parse(os.env.get("XO_M5_THINK_TOPP") ?? "") ?? 1.0
+  if think_topk_env > 0 {
+    m.configure_phase_split(think_topk_env, think_mink_env, think_topp_env)
+    os.stdio.println("m5ids: phase-split MoE routing think(top_k=${m.think_top_k}, min_k=${m.think_min_k}, top_p=${m.think_router_top_p}) -> code(top_k=${m.base_top_k}, min_k=${m.base_min_k}, top_p=${m.base_router_top_p})")
+  }
   m.nax_verify = Int.parse(os.env.get("XO_M5_NAX_VERIFY") ?? "") ?? 0
   m.dsa_nax = (os.env.get("XO_M5_DSA_NAX") ?? "0") == "1"
   m.use_tmpl = (os.env.get("XO_M5_TMPL") ?? "1") != "0"
@@ -2061,22 +2945,7 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
   if engram_dir != "" {
     let engram_adapter = chat.resolve_engram_adapter(os.fs, engram_dir, dir, engram_adapter_raw)?
     let te0 = os.clock.now()
-    let eg_rank = Int.parse(os.env.get("XO_M5_ENGRAM_RANK") ?? "") ?? 512
-    var egs: List[M5EngramAdapter] = []
-    var eg1 = init_m5_engram_adapter(os.fs, engram_dir, dir, m.hidden, eg_rank, m.b_cap, 1, 0, false)?
-    load_m5_engram_weights(os.fs, eg1, engram_adapter)?
-    eg1.pack_fp16(m)
-    egs.push(eg1)
-    if os.fs.exists("${engram_dir}/engram-l14-r0of1.bin").ok() ?? false {
-      var eg14 = init_m5_engram_adapter(os.fs, engram_dir, dir, m.hidden, eg_rank, m.b_cap, 14, 1, false, [eg1.lookup])?
-      match load_m5_engram_weights(os.fs, eg14, engram_adapter) {
-        Ok(_) => {
-          eg14.pack_fp16(m)
-          egs.push(eg14)
-        }
-        Err(_) => {}
-      }
-    }
+    let egs = load_m5_engram_pack_adapters(os.fs, m, engram_dir, engram_adapter, dir, m.b_cap)?
     m.engram = egs
     os.stdio.println("m5ids: loaded ${egs.len()}-layer SSD Engram (${engram_adapter}) in ${os.clock.since(te0).millis()}ms")
   }
@@ -2102,6 +2971,11 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
   if tok < 0 { return Err("m5ids: prefill failed") }
   let pp_gpu_ms = m.gpu_us / 1000
   m.gpu_us = 0
+  m.think_tokens = 0
+  m.code_tokens = 0
+  m.think_gpu_us = 0
+  m.code_gpu_us = 0
+  var in_think = m5_think_state_of(ids)
   var out: List[Int] = [tok]
   let tg0 = os.clock.now()
   var pos = ids.len()
@@ -2115,6 +2989,8 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
       let rem = gen - out.len()
       var dk = m.dflash2[0].block_size - 1
       if dk > rem - 1 { dk = rem - 1 }
+      in_think = m5_advance_think_state(in_think, tok)
+      m.set_moe_gear(in_think)
       if dk <= 0 {
         let pend_taps = m.dflash2[0].pend_ingest_n
         if pend_snap > 0 || pend_taps > 0 {
@@ -2149,6 +3025,7 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
       if acc.is_empty() { return Err("m5ids: verify_accept_deferred failed at pos=${pos}") }
       pend_snap = def_rk
       let kept = acc.len()
+      for j in 1..kept { in_think = m5_advance_think_state(in_think, batch[j]) }
       total_accepted += (kept - 1)
       var df2_2 = m.dflash2[0]
       df2_2.note_tokens(acc)
@@ -2161,6 +3038,8 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
     }
   } else if m.mtp.is_empty() || mtp_k <= 0 {
     for _ in 1..gen {
+      in_think = m5_advance_think_state(in_think, tok)
+      m.set_moe_gear(in_think)
       tok = m.step(tok, pos)
       if tok < 0 { return Err("m5ids: step failed at pos=${pos}") }
       out.push(tok)
@@ -2174,6 +3053,8 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
       let rem = gen - out.len()
       var dk = mtp_k
       if dk > rem - 1 { dk = rem - 1 }
+      in_think = m5_advance_think_state(in_think, tok)
+      m.set_moe_gear(in_think)
       if dk <= 0 {
         if pend_snap > 0 {
           m.restore_vsnap(pend_snap)
@@ -2201,6 +3082,7 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
       let (acc, defer_snap) = m.verify_accept_deferred(batch, pos)
       if acc.is_empty() { return Err("m5ids: verify_accept failed at pos=${pos}") }
       let kept = acc.len()
+      for j in 1..kept { in_think = m5_advance_think_state(in_think, batch[j]) }
       total_accepted += (kept - 1)
       pend_snap = defer_snap
       if kept > 1 {
@@ -2239,6 +3121,11 @@ fn m5_ids(os: Os, dir: Str, list: Str, gen: Int) -> () ! Str {
     os.stdio.println("pp=${ids.len()} (${pp_ms}ms, gpu=${pp_gpu_ms}ms, ${pp_tps} tok/s) | tg=${gen - 1} (${tg_ms}ms, gpu=${tg_gpu_ms}ms, ${tg_tps} tok/s) | mtp: ${total_accepted}/${total_drafted} (${acc_pct}%, ${mean_acc} draft/round, ${rounds} rounds)")
   } else {
     os.stdio.println("pp=${ids.len()} (${pp_ms}ms, gpu=${pp_gpu_ms}ms, ${pp_tps} tok/s) | tg=${gen - 1} (${tg_ms}ms, gpu=${tg_gpu_ms}ms, ${tg_tps} tok/s)")
+  }
+  if m.think_top_k > 0 {
+    let th_tps = if m.think_gpu_us > 0 { Float(m.think_tokens) * 1000000.0 / Float(m.think_gpu_us) } else { 0.0 }
+    let cd_tps = if m.code_gpu_us > 0 { Float(m.code_tokens) * 1000000.0 / Float(m.code_gpu_us) } else { 0.0 }
+    os.stdio.println("phase-split: think=${m.think_tokens} tok (${m.think_gpu_us / 1000}ms gpu, ${th_tps} tok/s) | code=${m.code_tokens} tok (${m.code_gpu_us / 1000}ms gpu, ${cd_tps} tok/s)")
   }
   Ok(())
 }

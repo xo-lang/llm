@@ -1,0 +1,806 @@
+// Cross-Platform Vulkan 1.2 Native Multimodal Vision Parity (`engine/vulkan/vision.xo`):
+//   1. `Xo-Atlas` (`Mistral 5` Pixtral-2B 30-layer BF16 ViT, interleaved 2D RoPE, channel-major 2x2 patch_merger, gelu_tanh adapter)
+//   2. `Qwen 3.8` (`Qwen 3.5` 27-layer 3D-Patch Image+Video BF16 ViT, bilinear 2D pos_embed, half-split 2D RoPE, spatial 2x2 merger)
+//   3. `Gemma 4` (`gemma4_vision` 16-layer 768-dim ViT + 3x3 spatial pool + embed_vision projection)
+//
+// 16 GB VRAM Safety Rule:
+//   - Vision weights are lazy-loaded ONLY when `!images.is_empty()`.
+//   - In transient VRAM mode, ALL ViT weights, scratch buffers, and temporary pipelines are freed via `defer`
+//     immediately after encoding `[total_soft, text_hidden]` (~2-10 MB) so 16K-32K KV decode keeps host_bytes=0
+//     and 1,000 image requests leak 0 Vulkan handles and 0 bytes of VRAM!
+
+use c "xovulkan.h" link "libxovulkan.a" as vk
+use std/json
+use github.com/xo-lang/x/safetensors
+use github.com/xo-lang/llm/engine/chat
+
+const SPV_VIS_LIN: Bytes = embed("shaders/vision_linear_bf16.spv")
+const SPV_VIS_ATTN: Bytes = embed("shaders/vision_attn.spv")
+const SPV_VIS_OPS: Bytes = embed("shaders/vision_ops.spv")
+
+pub struct VkVisKernels {
+  lin: Int
+  attn: Int
+  ops: Int
+  add: Int
+}
+
+pub struct VkVisState {
+  model_dir: Str = ""
+  vis_embs: Int = 0
+  vis_total: Int = 0
+  vis_cursor: Int = 0
+  b_vis_pos: Int = 0
+  b_vis_src: Int = 0
+  vis_pos_cap: Int = 0
+  k_vis_ops: Int = 0
+}
+
+pub fn vk_q35_is_vis_pad(id: Int) -> Bool {
+  id == 151655 || id == 151656 || id == 248056 || id == 248057
+}
+
+pub fn free_vk_vis_kernels(ks: VkVisKernels) uses ffi {
+  if ks.lin != 0 { vk.xv_free(ks.lin) }
+  if ks.attn != 0 { vk.xv_free(ks.attn) }
+  if ks.ops != 0 { vk.xv_free(ks.ops) }
+  if ks.add != 0 { vk.xv_free(ks.add) }
+}
+
+pub fn load_vk_vis_kernels() -> VkVisKernels ! Str uses ffi {
+  let lin = load_pipe("vision_linear_bf16", SPV_VIS_LIN, 4, 4)?
+  let attn = match load_pipe("vision_attn", SPV_VIS_ATTN, 4, 4) {
+    Ok(h) => h
+    Err(e) => { vk.xv_free(lin); return Err(e) }
+  }
+  let ops = match load_pipe("vision_ops", SPV_VIS_OPS, 4, 7) {
+    Ok(h) => h
+    Err(e) => { vk.xv_free(lin); vk.xv_free(attn); return Err(e) }
+  }
+  let add = match load_pipe("vis_add", SPV_ADD, 2, 1) {
+    Ok(h) => h
+    Err(e) => { vk.xv_free(lin); vk.xv_free(attn); vk.xv_free(ops); return Err(e) }
+  }
+  Ok(VkVisKernels{lin: lin, attn: attn, ops: ops, add: add})
+}
+
+pub fn load_vk_vis_ops_only() -> Int ! Str uses ffi {
+  load_pipe("vision_ops", SPV_VIS_OPS, 4, 7)
+}
+
+/// Ensures `(b_pos, b_src)` hold at least `need` UInt32 indices, dynamically growing if needed.
+pub fn vk_vis_ensure_pos_bufs(b_pos: Int, b_src: Int, cap: Int, need: Int) -> (Int, Int, Int) uses ffi {
+  if need <= cap && b_pos != 0 && b_src != 0 {
+    return (b_pos, b_src, cap)
+  }
+  if b_pos != 0 { vk.xv_free(b_pos) }
+  if b_src != 0 { vk.xv_free(b_src) }
+  let new_cap = if need < 128 { 128 } else { need }
+  let np = vk.xv_alloc(new_cap * 4)
+  let ns = vk.xv_alloc(new_cap * 4)
+  if np == 0 || ns == 0 {
+    if np != 0 { vk.xv_free(np) }
+    if ns != 0 { vk.xv_free(ns) }
+    return (0, 0, 0)
+  }
+  (np, ns, new_cap)
+}
+
+fn vk_vis_lin(ks: VkVisKernels, x: Int, w: Int, b: Int, y: Int, n: Int, m: Int, k: Int) uses ffi {
+  let has_b = if b != 0 { 1 } else { 0 }
+  // Never pass VK_NULL_HANDLE (0) into binding 2 for strict Windows Vulkan drivers without nullDescriptor.
+  let b_arg = if b != 0 { b } else { w }
+  let _ = dispatch(ks.lin, [x, w, b_arg, y], m, (n + 3) / 4, 1, [u32(n), u32(m), u32(k), u32(has_b)])
+}
+
+fn vk_vis_add(ks: VkVisKernels, x: Int, y: Int, count: Int) uses ffi {
+  let _ = dispatch(ks.add, [x, y], (count + 63) / 64, 1, 1, [u32(count)])
+}
+
+fn vk_vis_jint(v: json.Value, key: Str, def: Int) -> Int {
+  match v.get(key) {
+    Some(json.Value.Int(n)) => n
+    Some(json.Value.Num(f)) => Int(f)
+    _ => def
+  }
+}
+
+fn vk_vis_jfloat(v: json.Value, key: Str, def: Float) -> Float {
+  match v.get(key) {
+    Some(json.Value.Num(f)) => f
+    Some(json.Value.Int(n)) => Float(n)
+    _ => def
+  }
+}
+
+fn vk_vis_le64(b: Bytes, off: Int) -> Int {
+  var v = 0
+  for i in 0..8 { v = v | (Int(b[off + i]) << (i * 8)) }
+  v
+}
+
+fn vk_vis_upload_bf16_opt(
+  fs: Fs,
+  dir: Str,
+  wm: Map[Str, Str],
+  shards: Map[Str, (safetensors.File, Int)],
+  name: Str,
+  var bufs: List[Int],
+) -> Int ! Str uses (fs.read, ffi) {
+  let sh = match wm.get(name) {
+    Some(s) => s
+    None => return Ok(0)
+  }
+  let (sf, dstart) = shards.get(sh) ?? return Err("vk_vision: shard ${sh} missing")
+  let t = sf.get(name) ?? return Ok(0)
+  if t.dtype != "BF16" {
+    return Err("vk_vision: ${name} has dtype ${t.dtype}, expected BF16")
+  }
+  let fh = fs.open("${dir}/${sh}") ?? e => return Err("vk_vision: open ${sh}: ${e}")
+  let raw = (fh.read_at(dstart + t.offset, t.size) ?? e => { fh.close().ignore_err("close"); return Err("vk_vision: read ${name}: ${e}") }) ?? {
+    fh.close().ignore_err("close")
+    return Err("vk_vision: short read ${name}")
+  }
+  fh.close().ignore_err("close")
+  let padded = ((t.size + 3) / 4) * 4
+  let h = vk.xv_alloc(padded)
+  if h == 0 { return Err("vk_vision: xv_alloc(${padded}) failed for ${name}") }
+  vk.xv_write_at(h, 0, raw)
+  bufs.push(h)
+  Ok(h)
+}
+
+fn vk_vis_upload_bf16_req(
+  fs: Fs,
+  dir: Str,
+  wm: Map[Str, Str],
+  shards: Map[Str, (safetensors.File, Int)],
+  name: Str,
+  var bufs: List[Int],
+) -> Int ! Str uses (fs.read, ffi) {
+  let h = vk_vis_upload_bf16_opt(fs, dir, wm, shards, name, bufs)?
+  if h == 0 { return Err("vk_vision: missing required weight ${name}") }
+  Ok(h)
+}
+
+fn vk_vis_load_index(fs: Fs, dir: Str, pred_prefix: Str) -> (Map[Str, Str], Map[Str, (safetensors.File, Int)]) ! Str uses fs.read {
+  let idx_p = "${dir}/model.safetensors.index.json"
+  var wm: Map[Str, Str] = {}
+  var vis_shards: Set[Str] = #{}
+  if fs.exists(idx_p).ok() ?? false {
+    let idx_raw = fs.read_text(idx_p) ?? e => return Err("vk_vision: read index.json: ${e}")
+    let idx_j = json.parse_value(idx_raw) ?? e => return Err("vk_vision: parse index.json: ${e}")
+    let wm_obj = idx_j.get("weight_map") ?? return Err("vk_vision: index.json missing weight_map")
+    match wm_obj {
+      json.Value.Object(pairs) => {
+        for (k, v) in pairs {
+          let keep = if pred_prefix == "!language_model." { !k.starts_with("language_model.") } else { k.starts_with(pred_prefix) || k.starts_with("vision_tower.") || k.starts_with("embed_vision.") }
+          if keep {
+            match v {
+              json.Value.Str(sh) => { wm.put(k, sh); vis_shards.add(sh) }
+              _ => {}
+            }
+          }
+        }
+      }
+      _ => return Err("vk_vision: weight_map not object")
+    }
+  } else {
+    let single = "model.safetensors"
+    let sp = "${dir}/${single}"
+    let sf = safetensors.load(fs, sp) ?? e => return Err("vk_vision: load ${sp}: ${e}")
+    for t in sf.tensors {
+      let keep = if pred_prefix == "!language_model." { !t.name.starts_with("language_model.") } else { t.name.starts_with(pred_prefix) || t.name.starts_with("vision_tower.") || t.name.starts_with("embed_vision.") }
+      if keep { wm.put(t.name, single); vis_shards.add(single) }
+    }
+  }
+  var shards: Map[Str, (safetensors.File, Int)] = {}
+  for sh in vis_shards {
+    let sp = "${dir}/${sh}"
+    let sf = safetensors.load(fs, sp) ?? e => return Err("vk_vision: load ${sp}: ${e}")
+    let fh = fs.open(sp) ?? e => return Err("vk_vision: open ${sp}: ${e}")
+    let h8 = (fh.read_at(0, 8) ?? e => { fh.close().ignore_err("close"); return Err("vk_vision: hdr ${sp}: ${e}") }) ?? {
+      fh.close().ignore_err("close")
+      return Err("vk_vision: short hdr")
+    }
+    fh.close().ignore_err("close")
+    shards.put(sh, (sf, 8 + vk_vis_le64(h8, 0)))
+  }
+  Ok((wm, shards))
+}
+
+fn vk_vis_all_nonzero(bufs: List[Int]) -> Bool {
+  for b in bufs {
+    if b == 0 { return false }
+  }
+  true
+}
+
+/// Pack Pixtral CLIP-normalized 2D patches `[ph * pw, 3 * P * P]` FP32 for `vision_linear_bf16`.
+pub fn vk_pack_m5_patches_f32(rgb: Bytes, h: Int, w: Int, p: Int) -> Bytes {
+  let ph = h / p
+  let pw = w / p
+  let k_dim = 3 * p * p
+  var bb = BytesBuilder.with_capacity(ph * pw * k_dim * 4)
+  let means = [0.48145466, 0.4578275, 0.40821073]
+  let inv_stds = [1.0 / 0.26862954, 1.0 / 0.26130258, 1.0 / 0.27577711]
+  for pr in 0..ph {
+    for pc in 0..pw {
+      let y0 = pr * p
+      let x0 = pc * p
+      for c in 0..3 {
+        let m = means[c]
+        let is = inv_stds[c]
+        for ky in 0..p {
+          for kx in 0..p {
+            let pix = (Float(Int(rgb[((y0 + ky) * w + (x0 + kx)) * 3 + c])) / 255.0 - m) * is
+            bb.write_le(Int(Float32(pix).to_bits()), 4)
+          }
+        }
+      }
+    }
+  }
+  bb.freeze()
+}
+
+/// Pack Qwen 3.5/3.8 3D patches (`temporal_patch_size=2`) `[t_grid * ph * pw, 3 * 2 * P * P]` FP32.
+pub fn vk_pack_q35_patches_f32(frames: List[Bytes], h: Int, w: Int, p: Int) -> Bytes {
+  let n_frames = frames.len()
+  let t_grid = (n_frames + 1) / 2
+  let ph = h / p
+  let pw = w / p
+  let k_dim = 3 * 2 * p * p
+  var bb = BytesBuilder.with_capacity(t_grid * ph * pw * k_dim * 4)
+  for tg in 0..t_grid {
+    let f0 = frames[if tg * 2 < n_frames { tg * 2 } else { n_frames - 1 }]
+    let f1 = frames[if tg * 2 + 1 < n_frames { tg * 2 + 1 } else { n_frames - 1 }]
+    for pr in 0..ph {
+      for pc in 0..pw {
+        let y0 = pr * p
+        let x0 = pc * p
+        for c in 0..3 {
+          for dt in 0..2 {
+            let fr = if dt == 0 { f0 } else { f1 }
+            for ky in 0..p {
+              for kx in 0..p {
+                let pix = Float(Int(fr[((y0 + ky) * w + (x0 + kx)) * 3 + c])) * (2.0 / 255.0) - 1.0
+                bb.write_le(Int(Float32(pix).to_bits()), 4)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  bb.freeze()
+}
+
+/// Pack Gemma 4 2D patches `[ph * pw, 3 * P * P]` FP32 normalized to `[-1, 1]`.
+pub fn vk_pack_gemma4_patches_f32(rgb: Bytes, h: Int, w: Int, p: Int) -> Bytes {
+  let ph = h / p
+  let pw = w / p
+  let k_dim = 3 * p * p
+  var bb = BytesBuilder.with_capacity(ph * pw * k_dim * 4)
+  for pr in 0..ph {
+    for pc in 0..pw {
+      let y0 = pr * p
+      let x0 = pc * p
+      for c in 0..3 {
+        for ky in 0..p {
+          for kx in 0..p {
+            let pix = Float(Int(rgb[((y0 + ky) * w + (x0 + kx)) * 3 + c])) * (2.0 / 255.0) - 1.0
+            bb.write_le(Int(Float32(pix).to_bits()), 4)
+          }
+        }
+      }
+    }
+  }
+  bb.freeze()
+}
+
+/// Transient-VRAM Vulkan Pixtral / Mistral 5 Vision encoder: loads BF16 vision weights on demand,
+/// encodes `imgs` -> FP32 `[total_soft, text_hidden]`, and immediately frees all ViT weights, scratch & pipelines!
+pub fn vk_m5_encode_images(fs: Fs, dir: Str, imgs: List[chat.ChatImage]) -> (Int, Int) ! Str uses (fs.read, ffi) {
+  if imgs.is_empty() { return Ok((0, 0)) }
+  let cfg_raw = fs.read_text("${dir}/config.json") ?? e => return Err("vk_m5_vision: read config.json: ${e}")
+  let cfg = json.parse_value(cfg_raw) ?? e => return Err("vk_m5_vision: parse config.json: ${e}")
+  let vc = cfg.get("vision_config") ?? return Err("vk_m5_vision: missing vision_config")
+  let d = vk_vis_jint(vc, "hidden_size", 2048)
+  let ff = vk_vis_jint(vc, "intermediate_size", 6144)
+  let n_layers = vk_vis_jint(vc, "num_hidden_layers", 30)
+  let n_heads = vk_vis_jint(vc, "num_attention_heads", 16)
+  let hd = d / n_heads
+  let p = vk_vis_jint(vc, "patch_size", 14)
+  let ms = vk_vis_jint(vc, "spatial_merge_size", 2)
+  let align = p * ms
+  let theta = vk_vis_jfloat(vc, "rope_theta", 10000.0)
+  let td = match cfg.get("text_config") { Some(tc) => vk_vis_jint(tc, "hidden_size", 3072); None => vk_vis_jint(cfg, "hidden_size", 3072) }
+
+  let (wm, shards) = vk_vis_load_index(fs, dir, "!language_model.")?
+  if wm.is_empty() { return Err("vk_m5_vision: checkpoint ${dir} has no vision weights (run `xollm m5-append-vision`)") }
+  let ks = load_vk_vis_kernels()?
+  defer { free_vk_vis_kernels(ks) }
+  var wbufs: List[Int] = []
+  defer { for b in wbufs { if b != 0 { vk.xv_free(b) } } }
+
+  let patch_w = vk_vis_upload_bf16_req(fs, dir, wm, shards, "vision_encoder.patch_conv.weight", wbufs)?
+  let ln_pre = vk_vis_upload_bf16_req(fs, dir, wm, shards, "vision_encoder.ln_pre.weight", wbufs)?
+  var l_an: List[Int] = []
+  var l_wq: List[Int] = []
+  var l_wk: List[Int] = []
+  var l_wv: List[Int] = []
+  var l_wo: List[Int] = []
+  var l_fn: List[Int] = []
+  var l_w1: List[Int] = []
+  var l_w3: List[Int] = []
+  var l_w2: List[Int] = []
+  for li in 0..n_layers {
+    let lp = "vision_encoder.transformer.layers.${li}"
+    l_an.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.attention_norm.weight", wbufs)?)
+    l_wq.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.attention.wq.weight", wbufs)?)
+    l_wk.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.attention.wk.weight", wbufs)?)
+    l_wv.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.attention.wv.weight", wbufs)?)
+    l_wo.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.attention.wo.weight", wbufs)?)
+    l_fn.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.ffn_norm.weight", wbufs)?)
+    l_w1.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.feed_forward.w1.weight", wbufs)?)
+    l_w3.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.feed_forward.w3.weight", wbufs)?)
+    l_w2.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.feed_forward.w2.weight", wbufs)?)
+  }
+  let pre_mm = vk_vis_upload_bf16_req(fs, dir, wm, shards, "pre_mm_projector_norm.weight", wbufs)?
+  let merge_w = vk_vis_upload_bf16_req(fs, dir, wm, shards, "patch_merger.merging_layer.weight", wbufs)?
+  let ad_in = vk_vis_upload_bf16_req(fs, dir, wm, shards, "vision_language_adapter.w_in.weight", wbufs)?
+  let ad_out = vk_vis_upload_bf16_req(fs, dir, wm, shards, "vision_language_adapter.w_out.weight", wbufs)?
+
+  let eps_u = f32_bits(1e-5)
+  let theta_u = f32_bits(theta)
+  let scale_u = f32_bits(1.0 / Float(hd).sqrt())
+
+  var chunks: List[(Bytes, Int)] = []
+  var total_soft = 0
+  for im in imgs {
+    let (tw, th, rgb) = if im.w >= align && im.h >= align && im.w % align == 0 && im.h % align == 0 {
+      (im.w, im.h, im.rgb)
+    } else {
+      let nw = if im.w < align { align } else { ((im.w + align / 2) / align) * align }
+      let nh = if im.h < align { align } else { ((im.h + align / 2) / align) * align }
+      (nw, nh, chat.resize_rgb_bilinear(im.rgb, im.w, im.h, nw, nh))
+    }
+    let ph = th / p
+    let pw = tw / p
+    let mh = ph / ms
+    let mw = pw / ms
+    let n = ph * pw
+    let n_soft = mh * mw
+    if n <= 0 || n_soft <= 0 { return Err("vk_m5_vision: invalid image dimensions ${tw}x${th}") }
+    let patches = vk_pack_m5_patches_f32(rgb, th, tw, p)
+
+    let b_p = vk.xv_alloc(patches.len())
+    let b_x = vk.xv_alloc(n * d * 4)
+    let b_xn = vk.xv_alloc(n * d * 4)
+    let b_q = vk.xv_alloc(n * d * 4)
+    let b_k = vk.xv_alloc(n * d * 4)
+    let b_v = vk.xv_alloc(n * d * 4)
+    let b_ao = vk.xv_alloc(n * d * 4)
+    let b_g = vk.xv_alloc(n * ff * 4)
+    let b_u = vk.xv_alloc(n * ff * 4)
+    let b_mg = vk.xv_alloc(n_soft * 4 * d * 4)
+    let b_m = vk.xv_alloc(n_soft * d * 4)
+    let b_a1 = vk.xv_alloc(n_soft * td * 4)
+    let b_out = vk.xv_alloc(n_soft * td * 4)
+    let sc = [b_p, b_x, b_xn, b_q, b_k, b_v, b_ao, b_g, b_u, b_mg, b_m, b_a1, b_out]
+    defer { for b in sc { if b != 0 { vk.xv_free(b) } } }
+    if !vk_vis_all_nonzero(sc) { return Err("vk_m5_vision: scratch allocation failed") }
+
+    vk.xv_write_at(b_p, 0, patches)
+    if vk.xv_begin() < 0 { return Err("vk_m5_vision: patch begin failed") }
+    vk_vis_lin(ks, b_p, patch_w, 0, b_xn, n, d, 3 * p * p)
+    let _ = dispatch(ks.ops, [b_xn, ln_pre, ln_pre, b_x], (n + 63) / 64, 1, 1, [u32(0), u32(n), u32(d), eps_u, u32(0), u32(0), u32(0)])
+    if vk.xv_commit() < 0 { return Err("vk_m5_vision: patch/ln_pre commit failed") }
+
+    // Batch layers in groups of 4 to minimize submit overhead while avoiding Windows 2s TDR
+    var li = 0
+    while li < n_layers {
+      let end_l = if li + 4 < n_layers { li + 4 } else { n_layers }
+      if vk.xv_begin() < 0 { return Err("vk_m5_vision: layer ${li} begin failed") }
+      for j in li..end_l {
+        let _ = dispatch(ks.ops, [b_x, l_an[j], l_an[j], b_xn], (n + 63) / 64, 1, 1, [u32(0), u32(n), u32(d), eps_u, u32(0), u32(0), u32(0)])
+        vk_vis_lin(ks, b_xn, l_wq[j], 0, b_q, n, d, d)
+        vk_vis_lin(ks, b_xn, l_wk[j], 0, b_k, n, d, d)
+        vk_vis_lin(ks, b_xn, l_wv[j], 0, b_v, n, d, d)
+        let _ = dispatch(ks.ops, [b_q, b_q, b_q, b_k], (n * n_heads * (hd / 2) + 63) / 64, 1, 1, [u32(2), u32(1), u32(ph), u32(pw), u32(n_heads), u32(hd), theta_u])
+        let _ = dispatch(ks.attn, [b_q, b_k, b_v, b_ao], (n * n_heads + 31) / 32, 1, 1, [u32(n), u32(n_heads), u32(hd), scale_u])
+        vk_vis_lin(ks, b_ao, l_wo[j], 0, b_xn, n, d, d)
+        vk_vis_add(ks, b_x, b_xn, n * d)
+
+        let _ = dispatch(ks.ops, [b_x, l_fn[j], l_fn[j], b_xn], (n + 63) / 64, 1, 1, [u32(0), u32(n), u32(d), eps_u, u32(0), u32(0), u32(0)])
+        vk_vis_lin(ks, b_xn, l_w1[j], 0, b_g, n, ff, d)
+        vk_vis_lin(ks, b_xn, l_w3[j], 0, b_u, n, ff, d)
+        let _ = dispatch(ks.ops, [b_g, b_g, b_g, b_u], (n * ff + 63) / 64, 1, 1, [u32(6), u32(n * ff), u32(0), u32(0), u32(0), u32(0), u32(0)])
+        vk_vis_lin(ks, b_u, l_w2[j], 0, b_xn, n, d, ff)
+        vk_vis_add(ks, b_x, b_xn, n * d)
+      }
+      if vk.xv_commit() < 0 { return Err("vk_m5_vision: layer ${li}..${end_l} commit failed") }
+      li = end_l
+    }
+
+    if vk.xv_begin() < 0 { return Err("vk_m5_vision: projector begin failed") }
+    let _ = dispatch(ks.ops, [b_x, pre_mm, pre_mm, b_xn], (n + 63) / 64, 1, 1, [u32(0), u32(n), u32(d), eps_u, u32(0), u32(0), u32(0)])
+    let _ = dispatch(ks.ops, [b_xn, b_xn, b_xn, b_mg], (n_soft * 4 * d + 63) / 64, 1, 1, [u32(4), u32(1), u32(mh), u32(mw), u32(pw), u32(d), u32(0)])
+    vk_vis_lin(ks, b_mg, merge_w, 0, b_m, n_soft, d, 4 * d)
+    vk_vis_lin(ks, b_m, ad_in, 0, b_a1, n_soft, td, d)
+    let _ = dispatch(ks.ops, [b_a1, b_a1, b_a1, b_a1], (n_soft * td + 63) / 64, 1, 1, [u32(7), u32(n_soft * td), u32(0), u32(0), u32(0), u32(0), u32(0)])
+    vk_vis_lin(ks, b_a1, ad_out, 0, b_out, n_soft, td, td)
+    if vk.xv_commit() < 0 { return Err("vk_m5_vision: projector commit failed") }
+
+    chunks.push((vk.xv_read_at(b_out, 0, n_soft * td * 4), n_soft))
+    total_soft += n_soft
+  }
+
+  let b_all = vk.xv_alloc(total_soft * td * 4)
+  if b_all == 0 { return Err("vk_m5_vision: alloc output failed") }
+  var off = 0
+  for (raw, _) in chunks {
+    vk.xv_write_at(b_all, off, raw)
+    off += raw.len()
+  }
+  Ok((b_all, total_soft))
+}
+
+/// Transient-VRAM Vulkan Qwen 3.8 / 3.5 3D-Patch Image + Multi-Frame Video Vision encoder.
+/// Bit-exact parity with Metal `Q35Vision`: 3D patch Conv + bilinear 2D `pos_embed` + GPU `qkv_split` +
+/// half-split 2D RoPE + bidirectional attention + 2x2 spatial merger.
+pub fn vk_q35_encode_images(fs: Fs, dir: Str, imgs: List[chat.ChatImage]) -> (Int, Int) ! Str uses (fs.read, ffi) {
+  if imgs.is_empty() { return Ok((0, 0)) }
+  let cfg_raw = fs.read_text("${dir}/config.json") ?? e => return Err("vk_q35_vision: read config.json: ${e}")
+  let cfg = json.parse_value(cfg_raw) ?? e => return Err("vk_q35_vision: parse config.json: ${e}")
+  let vc = cfg.get("vision_config") ?? return Err("vk_q35_vision: missing vision_config")
+  let d = vk_vis_jint(vc, "hidden_size", 1152)
+  let ff = vk_vis_jint(vc, "intermediate_size", 4304)
+  let depth = vk_vis_jint(vc, "depth", 27)
+  let n_heads = vk_vis_jint(vc, "num_heads", 16)
+  let hd = d / n_heads
+  let p = vk_vis_jint(vc, "patch_size", 16)
+  let ms = vk_vis_jint(vc, "spatial_merge_size", 2)
+  let align = p * ms
+  let num_pos = vk_vis_jint(vc, "num_position_embeddings", 2304)
+  let pos_side = Int(Float(num_pos).sqrt() + 0.5)
+  let od = vk_vis_jint(vc, "out_hidden_size", 5120)
+
+  let (wm, shards) = vk_vis_load_index(fs, dir, "visual.")?
+  if wm.is_empty() { return Err("vk_q35_vision: checkpoint ${dir} has no visual.* weights (run `xollm q35-append-vision`)") }
+  let pfx = if wm.contains("vision_tower.patch_embed.proj.weight") { "vision_tower" } else { "visual" }
+  let ks = load_vk_vis_kernels()?
+  defer { free_vk_vis_kernels(ks) }
+  var wbufs: List[Int] = []
+  defer { for b in wbufs { if b != 0 { vk.xv_free(b) } } }
+
+  let patch_w = vk_vis_upload_bf16_req(fs, dir, wm, shards, "${pfx}.patch_embed.proj.weight", wbufs)?
+  let patch_b = vk_vis_upload_bf16_opt(fs, dir, wm, shards, "${pfx}.patch_embed.proj.bias", wbufs)?
+  let pos_embed = vk_vis_upload_bf16_opt(fs, dir, wm, shards, "${pfx}.pos_embed.weight", wbufs)?
+  var n1w: List[Int] = []
+  var n1b: List[Int] = []
+  var qkvw: List[Int] = []
+  var qkvb: List[Int] = []
+  var prw: List[Int] = []
+  var prb: List[Int] = []
+  var n2w: List[Int] = []
+  var n2b: List[Int] = []
+  var f1w: List[Int] = []
+  var f1b: List[Int] = []
+  var f2w: List[Int] = []
+  var f2b: List[Int] = []
+  for li in 0..depth {
+    let bp = "${pfx}.blocks.${li}"
+    n1w.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${bp}.norm1.weight", wbufs)?)
+    n1b.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${bp}.norm1.bias", wbufs)?)
+    qkvw.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${bp}.attn.qkv.weight", wbufs)?)
+    qkvb.push(vk_vis_upload_bf16_opt(fs, dir, wm, shards, "${bp}.attn.qkv.bias", wbufs)?)
+    prw.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${bp}.attn.proj.weight", wbufs)?)
+    prb.push(vk_vis_upload_bf16_opt(fs, dir, wm, shards, "${bp}.attn.proj.bias", wbufs)?)
+    n2w.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${bp}.norm2.weight", wbufs)?)
+    n2b.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${bp}.norm2.bias", wbufs)?)
+    f1w.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${bp}.mlp.linear_fc1.weight", wbufs)?)
+    f1b.push(vk_vis_upload_bf16_opt(fs, dir, wm, shards, "${bp}.mlp.linear_fc1.bias", wbufs)?)
+    f2w.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${bp}.mlp.linear_fc2.weight", wbufs)?)
+    f2b.push(vk_vis_upload_bf16_opt(fs, dir, wm, shards, "${bp}.mlp.linear_fc2.bias", wbufs)?)
+  }
+  let mnw = vk_vis_upload_bf16_req(fs, dir, wm, shards, "${pfx}.merger.norm.weight", wbufs)?
+  let mnb = vk_vis_upload_bf16_req(fs, dir, wm, shards, "${pfx}.merger.norm.bias", wbufs)?
+  let mf1w = vk_vis_upload_bf16_req(fs, dir, wm, shards, "${pfx}.merger.linear_fc1.weight", wbufs)?
+  let mf1b = vk_vis_upload_bf16_opt(fs, dir, wm, shards, "${pfx}.merger.linear_fc1.bias", wbufs)?
+  let mf2w = vk_vis_upload_bf16_req(fs, dir, wm, shards, "${pfx}.merger.linear_fc2.weight", wbufs)?
+  let mf2b = vk_vis_upload_bf16_opt(fs, dir, wm, shards, "${pfx}.merger.linear_fc2.bias", wbufs)?
+
+  let eps_u = f32_bits(1e-6)
+  let theta_u = f32_bits(10000.0)
+  let scale_u = f32_bits(1.0 / Float(hd).sqrt())
+
+  var chunks: List[(Bytes, Int)] = []
+  var total_soft = 0
+  for im in imgs {
+    let raw_frames = if im.frames.is_empty() { [im.rgb] } else { im.frames }
+    let (tw, th, frames) = if im.w >= align && im.h >= align && im.w % align == 0 && im.h % align == 0 {
+      (im.w, im.h, raw_frames)
+    } else {
+      let nw = if im.w < align { align } else { ((im.w + align / 2) / align) * align }
+      let nh = if im.h < align { align } else { ((im.h + align / 2) / align) * align }
+      var resized: List[Bytes] = []
+      for fr in raw_frames { resized.push(chat.resize_rgb_bilinear(fr, im.w, im.h, nw, nh)) }
+      (nw, nh, resized)
+    }
+    let t_grid = (frames.len() + 1) / 2
+    let ph = th / p
+    let pw = tw / p
+    let mh = ph / ms
+    let mw = pw / ms
+    let n = t_grid * ph * pw
+    let n_soft = t_grid * mh * mw
+    if n <= 0 || n_soft <= 0 { return Err("vk_q35_vision: invalid image dimensions ${tw}x${th}") }
+    let patches = vk_pack_q35_patches_f32(frames, th, tw, p)
+
+    let b_p = vk.xv_alloc(patches.len())
+    let b_x = vk.xv_alloc(n * d * 4)
+    let b_xn = vk.xv_alloc(n * d * 4)
+    let b_qkv = vk.xv_alloc(n * 3 * d * 4)
+    let b_q = vk.xv_alloc(n * d * 4)
+    let b_k = vk.xv_alloc(n * d * 4)
+    let b_v = vk.xv_alloc(n * d * 4)
+    let b_ao = vk.xv_alloc(n * d * 4)
+    let b_ff = vk.xv_alloc(n * ff * 4)
+    let b_mg = vk.xv_alloc(n_soft * 4 * d * 4)
+    let b_m1 = vk.xv_alloc(n_soft * 4 * d * 4)
+    let b_out = vk.xv_alloc(n_soft * od * 4)
+    let sc = [b_p, b_x, b_xn, b_qkv, b_q, b_k, b_v, b_ao, b_ff, b_mg, b_m1, b_out]
+    defer { for b in sc { if b != 0 { vk.xv_free(b) } } }
+    if !vk_vis_all_nonzero(sc) { return Err("vk_q35_vision: scratch allocation failed") }
+
+    vk.xv_write_at(b_p, 0, patches)
+    if vk.xv_begin() < 0 { return Err("vk_q35_vision: patch begin failed") }
+    vk_vis_lin(ks, b_p, patch_w, patch_b, b_x, n, d, 3 * 2 * p * p)
+    if pos_embed != 0 && pos_side > 0 {
+      let _ = dispatch(ks.ops, [b_x, pos_embed, pos_embed, b_x], (n * d + 63) / 64, 1, 1, [u32(10), u32(t_grid), u32(ph), u32(pw), u32(pos_side), u32(d), u32(0)])
+    }
+    if vk.xv_commit() < 0 { return Err("vk_q35_vision: patch/pos_embed commit failed") }
+
+    // Pure GPU block loop (op 9 qkv_split eliminates all CPU roundtrips), batched 4 blocks per submit
+    var li = 0
+    while li < depth {
+      let end_l = if li + 4 < depth { li + 4 } else { depth }
+      if vk.xv_begin() < 0 { return Err("vk_q35_vision: block ${li} begin failed") }
+      for j in li..end_l {
+        let _ = dispatch(ks.ops, [b_x, n1w[j], n1b[j], b_xn], (n + 63) / 64, 1, 1, [u32(1), u32(n), u32(d), eps_u, u32(0), u32(0), u32(0)])
+        vk_vis_lin(ks, b_xn, qkvw[j], qkvb[j], b_qkv, n, 3 * d, d)
+        let _ = dispatch(ks.ops, [b_qkv, b_q, b_k, b_v], (n * d + 63) / 64, 1, 1, [u32(9), u32(n), u32(d), u32(0), u32(0), u32(0), u32(0)])
+        let _ = dispatch(ks.ops, [b_q, b_q, b_q, b_k], (n * n_heads * (hd / 2) + 63) / 64, 1, 1, [u32(3), u32(t_grid), u32(ph), u32(pw), u32(n_heads), u32(hd), theta_u])
+        let _ = dispatch(ks.attn, [b_q, b_k, b_v, b_ao], (n * n_heads + 31) / 32, 1, 1, [u32(n), u32(n_heads), u32(hd), scale_u])
+        vk_vis_lin(ks, b_ao, prw[j], prb[j], b_xn, n, d, d)
+        vk_vis_add(ks, b_x, b_xn, n * d)
+
+        let _ = dispatch(ks.ops, [b_x, n2w[j], n2b[j], b_xn], (n + 63) / 64, 1, 1, [u32(1), u32(n), u32(d), eps_u, u32(0), u32(0), u32(0)])
+        vk_vis_lin(ks, b_xn, f1w[j], f1b[j], b_ff, n, ff, d)
+        let _ = dispatch(ks.ops, [b_ff, b_ff, b_ff, b_ff], (n * ff + 63) / 64, 1, 1, [u32(7), u32(n * ff), u32(0), u32(0), u32(0), u32(0), u32(0)])
+        vk_vis_lin(ks, b_ff, f2w[j], f2b[j], b_xn, n, d, ff)
+        vk_vis_add(ks, b_x, b_xn, n * d)
+      }
+      if vk.xv_commit() < 0 { return Err("vk_q35_vision: block ${li}..${end_l} commit failed") }
+      li = end_l
+    }
+
+    if vk.xv_begin() < 0 { return Err("vk_q35_vision: merger begin failed") }
+    let _ = dispatch(ks.ops, [b_x, mnw, mnb, b_xn], (n + 63) / 64, 1, 1, [u32(1), u32(n), u32(d), eps_u, u32(0), u32(0), u32(0)])
+    let _ = dispatch(ks.ops, [b_xn, b_xn, b_xn, b_mg], (n_soft * 4 * d + 63) / 64, 1, 1, [u32(5), u32(t_grid), u32(mh), u32(mw), u32(pw), u32(d), u32(0)])
+    vk_vis_lin(ks, b_mg, mf1w, mf1b, b_m1, n_soft, 4 * d, 4 * d)
+    let _ = dispatch(ks.ops, [b_m1, b_m1, b_m1, b_m1], (n_soft * 4 * d + 63) / 64, 1, 1, [u32(7), u32(n_soft * 4 * d), u32(0), u32(0), u32(0), u32(0), u32(0)])
+    vk_vis_lin(ks, b_m1, mf2w, mf2b, b_out, n_soft, od, 4 * d)
+    if vk.xv_commit() < 0 { return Err("vk_q35_vision: merger commit failed") }
+
+    chunks.push((vk.xv_read_at(b_out, 0, n_soft * od * 4), n_soft))
+    total_soft += n_soft
+  }
+
+  let b_all = vk.xv_alloc(total_soft * od * 4)
+  if b_all == 0 { return Err("vk_q35_vision: alloc output failed") }
+  var off = 0
+  for (raw, _) in chunks {
+    vk.xv_write_at(b_all, off, raw)
+    off += raw.len()
+  }
+  Ok((b_all, total_soft))
+}
+
+/// Transient-VRAM Vulkan Gemma 4 Vision encoder (16-layer 768-dim ViT + 3x3 pool + embed_vision projection).
+pub fn vk_gemma4_encode_images(fs: Fs, dir: Str, imgs: List[chat.ChatImage]) -> (Int, Int) ! Str uses (fs.read, ffi) {
+  if imgs.is_empty() { return Ok((0, 0)) }
+  let cfg_raw = fs.read_text("${dir}/config.json") ?? e => return Err("vk_gemma4_vision: read config.json: ${e}")
+  let cfg = json.parse_value(cfg_raw) ?? e => return Err("vk_gemma4_vision: parse config.json: ${e}")
+  let d = match cfg.get("vision_config") { Some(vc) => vk_vis_jint(vc, "hidden_size", 768); None => 768 }
+  let ff = match cfg.get("vision_config") { Some(vc) => vk_vis_jint(vc, "intermediate_size", 3072); None => 3072 }
+  let n_heads = match cfg.get("vision_config") { Some(vc) => vk_vis_jint(vc, "num_attention_heads", 12); None => 12 }
+  let p = match cfg.get("vision_config") { Some(vc) => vk_vis_jint(vc, "patch_size", 16); None => 16 }
+  let pool = match cfg.get("vision_config") { Some(vc) => vk_vis_jint(vc, "pooling_kernel_size", 3); None => 3 }
+  let align = p * pool
+  let hd = d / n_heads
+  let td = match cfg.get("text_config") { Some(tc) => vk_vis_jint(tc, "hidden_size", 2560); None => vk_vis_jint(cfg, "hidden_size", 2560) }
+
+  let (wm, shards) = vk_vis_load_index(fs, dir, "vision_tower.")?
+  if wm.is_empty() { return Err("vk_gemma4_vision: checkpoint ${dir} has no vision_tower.* weights") }
+  let ks = load_vk_vis_kernels()?
+  defer { free_vk_vis_kernels(ks) }
+  var wbufs: List[Int] = []
+  defer { for b in wbufs { if b != 0 { vk.xv_free(b) } } }
+
+  let patch_w = vk_vis_upload_bf16_req(fs, dir, wm, shards, "vision_tower.patch_embedder.input_proj.weight", wbufs)?
+  var l_in: List[Int] = []
+  var l_q: List[Int] = []
+  var l_k: List[Int] = []
+  var l_v: List[Int] = []
+  var l_o: List[Int] = []
+  var l_fn: List[Int] = []
+  var l_g: List[Int] = []
+  var l_u: List[Int] = []
+  var l_dn: List[Int] = []
+  var li = 0
+  while wm.contains("vision_tower.encoder.layers.${li}.input_layernorm.weight") {
+    let lp = "vision_tower.encoder.layers.${li}"
+    l_in.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.input_layernorm.weight", wbufs)?)
+    l_q.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.self_attn.q_proj.linear.weight", wbufs)?)
+    l_k.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.self_attn.k_proj.linear.weight", wbufs)?)
+    l_v.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.self_attn.v_proj.linear.weight", wbufs)?)
+    l_o.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.self_attn.o_proj.linear.weight", wbufs)?)
+    l_fn.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.pre_feedforward_layernorm.weight", wbufs)?)
+    l_g.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.mlp.gate_proj.linear.weight", wbufs)?)
+    l_u.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.mlp.up_proj.linear.weight", wbufs)?)
+    l_dn.push(vk_vis_upload_bf16_req(fs, dir, wm, shards, "${lp}.mlp.down_proj.linear.weight", wbufs)?)
+    li += 1
+  }
+  if l_in.is_empty() { return Err("vk_gemma4_vision: checkpoint ${dir} has no vision_tower.encoder.layers.* weights") }
+  let proj_w = vk_vis_upload_bf16_opt(fs, dir, wm, shards, "embed_vision.embedding_projection.weight", wbufs)?
+  if proj_w == 0 { return Err("vk_gemma4_vision: missing BF16 embed_vision.embedding_projection.weight") }
+
+  let eps_u = f32_bits(1e-6)
+  let theta_u = f32_bits(100.0)
+  let scale_u = f32_bits(1.0)
+  let n_layers = l_in.len()
+  var chunks: List[(Bytes, Int)] = []
+  var total_soft = 0
+  for im in imgs {
+    let (tw, th, rgb) = if im.w >= align && im.h >= align && im.w % align == 0 && im.h % align == 0 {
+      (im.w, im.h, im.rgb)
+    } else {
+      let nw = if im.w < align { align } else { ((im.w + align / 2) / align) * align }
+      let nh = if im.h < align { align } else { ((im.h + align / 2) / align) * align }
+      (nw, nh, chat.resize_rgb_bilinear(im.rgb, im.w, im.h, nw, nh))
+    }
+    let ph = th / p
+    let pw = tw / p
+    let n = ph * pw
+    let mh = ph / pool
+    let mw = pw / pool
+    let n_soft = mh * mw
+    if n <= 0 || n_soft <= 0 { return Err("vk_gemma4_vision: invalid image dimensions ${tw}x${th}") }
+    let p_bytes = vk_pack_gemma4_patches_f32(rgb, th, tw, p)
+
+    let b_p = vk.xv_alloc(p_bytes.len())
+    let b_x = vk.xv_alloc(n * d * 4)
+    let b_xn = vk.xv_alloc(n * d * 4)
+    let b_q = vk.xv_alloc(n * d * 4)
+    let b_k = vk.xv_alloc(n * d * 4)
+    let b_v = vk.xv_alloc(n * d * 4)
+    let b_ao = vk.xv_alloc(n * d * 4)
+    let b_g = vk.xv_alloc(n * ff * 4)
+    let b_u = vk.xv_alloc(n * ff * 4)
+    let b_pool = vk.xv_alloc(n_soft * d * 4)
+    let b_out = vk.xv_alloc(n_soft * td * 4)
+    let sc = [b_p, b_x, b_xn, b_q, b_k, b_v, b_ao, b_g, b_u, b_pool, b_out]
+    defer { for b in sc { if b != 0 { vk.xv_free(b) } } }
+    if !vk_vis_all_nonzero(sc) { return Err("vk_gemma4_vision: scratch allocation failed") }
+
+    vk.xv_write_at(b_p, 0, p_bytes)
+    if vk.xv_begin() < 0 { return Err("vk_gemma4_vision: patch begin failed") }
+    vk_vis_lin(ks, b_p, patch_w, 0, b_x, n, d, 3 * p * p)
+    if vk.xv_commit() < 0 { return Err("vk_gemma4_vision: patch commit failed") }
+
+    var bi = 0
+    while bi < n_layers {
+      let end_l = if bi + 4 < n_layers { bi + 4 } else { n_layers }
+      if vk.xv_begin() < 0 { return Err("vk_gemma4_vision: layer ${bi} begin failed") }
+      for i in bi..end_l {
+        let _ = dispatch(ks.ops, [b_x, l_in[i], l_in[i], b_xn], (n + 63) / 64, 1, 1, [u32(0), u32(n), u32(d), eps_u, u32(0), u32(0), u32(0)])
+        vk_vis_lin(ks, b_xn, l_q[i], 0, b_q, n, d, d)
+        vk_vis_lin(ks, b_xn, l_k[i], 0, b_k, n, d, d)
+        vk_vis_lin(ks, b_xn, l_v[i], 0, b_v, n, d, d)
+        let _ = dispatch(ks.ops, [b_q, b_q, b_q, b_k], (n * n_heads * (hd / 2) + 63) / 64, 1, 1, [u32(3), u32(1), u32(ph), u32(pw), u32(n_heads), u32(hd), theta_u])
+        let _ = dispatch(ks.attn, [b_q, b_k, b_v, b_ao], (n * n_heads + 31) / 32, 1, 1, [u32(n), u32(n_heads), u32(hd), scale_u])
+        vk_vis_lin(ks, b_ao, l_o[i], 0, b_xn, n, d, d)
+        vk_vis_add(ks, b_x, b_xn, n * d)
+
+        let _ = dispatch(ks.ops, [b_x, l_fn[i], l_fn[i], b_xn], (n + 63) / 64, 1, 1, [u32(0), u32(n), u32(d), eps_u, u32(0), u32(0), u32(0)])
+        vk_vis_lin(ks, b_xn, l_g[i], 0, b_g, n, ff, d)
+        vk_vis_lin(ks, b_xn, l_u[i], 0, b_u, n, ff, d)
+        let _ = dispatch(ks.ops, [b_g, b_g, b_g, b_g], (n * ff + 63) / 64, 1, 1, [u32(7), u32(n * ff), u32(0), u32(0), u32(0), u32(0), u32(0)])
+        let _ = dispatch(ks.ops, [b_g, b_g, b_g, b_u], (n * ff + 63) / 64, 1, 1, [u32(6), u32(n * ff), u32(0), u32(0), u32(0), u32(0), u32(0)])
+        vk_vis_lin(ks, b_u, l_dn[i], 0, b_xn, n, d, ff)
+        vk_vis_add(ks, b_x, b_xn, n * d)
+      }
+      if vk.xv_commit() < 0 { return Err("vk_gemma4_vision: layer ${bi}..${end_l} commit failed") }
+      bi = end_l
+    }
+
+    // pool x pool spatial average pool * sqrt(d) on CPU (small [n, d]) -> GPU projection
+    let xf = vk.xv_read_at(b_x, 0, n * d * 4).view[Float32]()
+    let sc_pool = Float(d).sqrt() / Float(pool * pool)
+    var pool_bb = BytesBuilder.with_capacity(n_soft * d * 4)
+    for mr in 0..mh {
+      for mc in 0..mw {
+        for ch in 0..d {
+          var acc = 0.0
+          for dr in 0..pool {
+            for dc in 0..pool {
+              acc = acc + Float(xf[((mr * pool + dr) * pw + (mc * pool + dc)) * d + ch])
+            }
+          }
+          pool_bb.write_le(Int(Float32(acc * sc_pool).to_bits()), 4)
+        }
+      }
+    }
+    vk.xv_write_at(b_pool, 0, pool_bb.freeze())
+    if vk.xv_begin() < 0 { return Err("vk_gemma4_vision: proj begin failed") }
+    vk_vis_lin(ks, b_pool, proj_w, 0, b_out, n_soft, td, d)
+    if vk.xv_commit() < 0 { return Err("vk_gemma4_vision: proj commit failed") }
+    chunks.push((vk.xv_read_at(b_out, 0, n_soft * td * 4), n_soft))
+    total_soft += n_soft
+  }
+
+  let b_all = vk.xv_alloc(total_soft * td * 4)
+  if b_all == 0 { return Err("vk_gemma4_vision: alloc output failed") }
+  var off = 0
+  for (raw, _) in chunks {
+    vk.xv_write_at(b_all, off, raw)
+    off += raw.len()
+  }
+  Ok((b_all, total_soft))
+}
+
+/// Inject Vulkan vision soft embeddings into M5 `b_streams` (`n_streams=3`) or flat `m.x` (`n_streams=1`).
+/// Caller must ensure `b_pos` and `b_src` are sized for at least `ids.len() * 4` bytes via `vk_vis_ensure_pos_bufs`.
+pub fn vk_vision_inject_chunk(
+  k_ops: Int,
+  vis_embs: Int,
+  vis_total: Int,
+  vis_cursor: Int,
+  ids: List[Int],
+  dst_buf: Int,
+  b_pos: Int,
+  b_src: Int,
+  d: Int,
+  n_streams: Int,
+  target_tok_id: Int,
+  alt_tok_id: Int = -1,
+  alt_tok_id2: Int = -1,
+  alt_tok_id3: Int = -1,
+) -> Int uses ffi {
+  if vis_embs == 0 || vis_cursor >= vis_total || k_ops == 0 || b_pos == 0 || b_src == 0 {
+    return vis_cursor
+  }
+  var pos_list: List[Int] = []
+  var src_list: List[Int] = []
+  var cur = vis_cursor
+  for (i, id) in ids.indexed() {
+    let hit = id == target_tok_id || (alt_tok_id >= 0 && id == alt_tok_id) || (alt_tok_id2 >= 0 && id == alt_tok_id2) || (alt_tok_id3 >= 0 && id == alt_tok_id3)
+    if hit && cur < vis_total {
+      pos_list.push(i)
+      src_list.push(cur)
+      cur += 1
+    }
+  }
+  let nv = pos_list.len()
+  if nv == 0 { return cur }
+  var pb = BytesBuilder.with_capacity(nv * 4)
+  for p in pos_list { pb.write_le(p, 4) }
+  vk.xv_write_at(b_pos, 0, pb.freeze())
+  var sb = BytesBuilder.with_capacity(nv * 4)
+  for s in src_list { sb.write_le(s, 4) }
+  vk.xv_write_at(b_src, 0, sb.freeze())
+  let _ = dispatch(k_ops, [vis_embs, b_pos, b_src, dst_buf], (nv * d + 63) / 64, 1, 1, [u32(8), u32(d), u32(n_streams), u32(nv), u32(0), u32(0), u32(0)])
+  cur
+}

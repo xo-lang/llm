@@ -6,8 +6,11 @@ const K_TRAIN_M5: Str = embed("kernels/train_m5.metal")
 pub struct TrainM5Kernels {
   pub deq8_h_t: Int
   pub deq8_h_t_slice: Int
+  pub deq4_h_t: Int
+  pub deq4_h_t_slice: Int
   pub f2h_slice: Int
   pub bwd_q8_dx: Int
+  pub bwd_q4_dx: Int
   pub wide_read_bwd: Int
   pub wide_write_bwd: Int
   pub bflin_bwd_dx: Int
@@ -24,6 +27,10 @@ pub struct TrainM5Kernels {
   pub moe_w1_pre: Int
   pub moe_w2_bwd: Int
   pub moe_w1_bwd: Int
+  pub moe_mixed_w1_pre: Int
+  pub moe_mixed_w2_bwd: Int
+  pub moe_mixed_w1_bwd: Int
+  pub router_bwd: Int
 }
 
 pub fn load_train_m5_kernels() -> TrainM5Kernels ! Str uses ffi {
@@ -31,8 +38,11 @@ pub fn load_train_m5_kernels() -> TrainM5Kernels ! Str uses ffi {
   Ok(TrainM5Kernels{
     deq8_h_t: mk_kernel(src, "m5_deq8_f16_h_t")?,
     deq8_h_t_slice: mk_kernel(src, "m5_deq8_f16_h_t_slice")?,
+    deq4_h_t: mk_kernel(src, "m5_deq4_f16_h_t")?,
+    deq4_h_t_slice: mk_kernel(src, "m5_deq4_f16_h_t_slice")?,
     f2h_slice: mk_kernel(src, "m5_f2h_slice")?,
     bwd_q8_dx: mk_kernel(src, "m5_bwd_q8_f16_dx")?,
+    bwd_q4_dx: mk_kernel(src, "m5_bwd_q4_f16_dx")?,
     wide_read_bwd: mk_kernel(src, "m5_wide_read_norm_bwd")?,
     wide_write_bwd: mk_kernel(src, "m5_wide_write_bwd")?,
     bflin_bwd_dx: mk_kernel(src, "m5_bflin_bwd_dx")?,
@@ -49,6 +59,10 @@ pub fn load_train_m5_kernels() -> TrainM5Kernels ! Str uses ffi {
     moe_w1_pre: mk_kernel(src, "m5_moe_mxfp4_w1_pre")?,
     moe_w2_bwd: mk_kernel(src, "m5_moe_mxfp4_w2_bwd")?,
     moe_w1_bwd: mk_kernel(src, "m5_moe_mxfp4_w1_bwd")?,
+    moe_mixed_w1_pre: mk_kernel(src, "m5_moe_mixed_w1_pre")?,
+    moe_mixed_w2_bwd: mk_kernel(src, "m5_moe_mixed_w2_bwd")?,
+    moe_mixed_w1_bwd: mk_kernel(src, "m5_moe_mixed_w1_bwd")?,
+    router_bwd: mk_kernel(src, "m5_router_bwd")?,
   })
 }
 
@@ -67,6 +81,17 @@ pub fn m5_train_lin8_fwd(
   out_dim: Int,
   in_dim: Int,
 ) uses ffi {
+  if q.is_q4 {
+    if n_tok >= 16 && out_dim * in_dim <= wh_cap {
+      let none: List[UInt32] = []
+      run_plain(m.k_f2h4, [x, xh_buf], (n_tok * in_dim) / 4, none)
+      run_plain(m.k_deq4h, [q.w, q.s, q.b, wh_buf], (out_dim * in_dim) / 4, [u(in_dim), u(out_dim)])
+      let _mm = kadd(m.k_mmhh, [xh_buf, wh_buf, out], 128 * ((out_dim + 63) / 64), (n_tok + 31) / 32, 128, [u(n_tok), u(out_dim), u(in_dim), u(0), u(0), u(0)])
+    } else {
+      let _r = kadd(m.k_lin4_b2, [q.w, q.s, q.b, x, out], 128, (out_dim + 7) / 8, 128, [u(in_dim), u(out_dim), u(n_tok), u(0)])
+    }
+    return
+  }
   if n_tok >= 16 && out_dim * in_dim <= wh_cap {
     let none: List[UInt32] = []
     run_plain(m.k_f2h4, [x, xh_buf], (n_tok * in_dim) / 4, none)
@@ -99,10 +124,13 @@ pub fn m5_train_lin8_bwd_dx(
   in_dim: Int,
   accum: Bool,
 ) uses ffi {
+  let k_deq_t = if q.is_q4 { mks.deq4_h_t } else { mks.deq8_h_t }
+  let k_deq_sl = if q.is_q4 { mks.deq4_h_t_slice } else { mks.deq8_h_t_slice }
+  let k_bwd_dx = if q.is_q4 { mks.bwd_q4_dx } else { mks.bwd_q8_dx }
   if n_tok >= 16 && out_dim * in_dim <= wh_cap {
     let none: List[UInt32] = []
     run_plain(m.k_f2h4, [dy, xh_buf], (n_tok * out_dim) / 4, none)
-    run_plain(mks.deq8_h_t, [q.w, q.s, q.b, wh_buf], out_dim * in_dim, [u(in_dim), u(out_dim)])
+    run_plain(k_deq_t, [q.w, q.s, q.b, wh_buf], out_dim * in_dim, [u(in_dim), u(out_dim)])
     let dst = if accum { dx_tmp } else { dx }
     let _mm = kadd(m.k_mmhh, [xh_buf, wh_buf, dst], 128 * ((in_dim + 63) / 64), (n_tok + 31) / 32, 128, [u(n_tok), u(in_dim), u(out_dim), u(0), u(0), u(0)])
     if accum {
@@ -116,7 +144,7 @@ pub fn m5_train_lin8_bwd_dx(
     while r0 < out_dim {
       let nr = if r0 + slab <= out_dim { slab } else { out_dim - r0 }
       run_plain(mks.f2h_slice, [dy, xh_buf], n_tok * nr, [u(n_tok), u(out_dim), u(nr), u(r0)])
-      run_plain(mks.deq8_h_t_slice, [q.w, q.s, q.b, wh_buf], nr * in_dim, [u(in_dim), u(nr), u(r0)])
+      run_plain(k_deq_sl, [q.w, q.s, q.b, wh_buf], nr * in_dim, [u(in_dim), u(nr), u(r0)])
       let first = (r0 == 0 && !accum)
       let dst = if first { dx } else { dx_tmp }
       let _mm = kadd(m.k_mmhh, [xh_buf, wh_buf, dst], 128 * ((in_dim + 63) / 64), (n_tok + 31) / 32, 128, [u(n_tok), u(in_dim), u(nr), u(0), u(0), u(0)])
@@ -127,7 +155,7 @@ pub fn m5_train_lin8_bwd_dx(
     }
   } else {
     let cgrps = (in_dim + 31) / 32
-    let _r = kadd(mks.bwd_q8_dx, [q.w, q.s, q.b, dy, dx], 32, n_tok * cgrps, 32, [u(in_dim), u(out_dim), u(n_tok), u(if accum { 1 } else { 0 })])
+    let _r = kadd(k_bwd_dx, [q.w, q.s, q.b, dy, dx], 32, n_tok * cgrps, 32, [u(in_dim), u(out_dim), u(n_tok), u(if accum { 1 } else { 0 })])
   }
 }
 
@@ -247,6 +275,23 @@ pub fn dispatch_m5_l2norm_bwd(
   kd: Int,
 ) uses ffi {
   let _r = kadd(mks.l2norm_bwd, [x, dy, dx], 32, n_rows, 32, [u(n_rows), u(kd), fbits(1e-12)])
+}
+
+pub fn dispatch_m5_router_bwd(
+  mks: TrainM5Kernels,
+  dylat: Int,
+  w2part: Int,
+  rlog: Int,
+  eids: Int,
+  ew: Int,
+  drlog: Int,
+  t_len: Int,
+  n_experts: Int,
+  moe_latent: Int,
+  top_k: Int,
+  routed_scale: Float,
+) uses ffi {
+  let _r = kadd(mks.router_bwd, [dylat, w2part, rlog, eids, ew, drlog], 32, t_len, 32, [u(n_experts), u(moe_latent), u(top_k), u(t_len), fbits(routed_scale)])
 }
 
 pub fn dispatch_m5_gnorm_bwd(
@@ -372,4 +417,51 @@ pub fn dispatch_m5_moe_w1_bwd(
   topk: Int,
 ) uses ffi {
   let _r = kadd(mks.moe_w1_bwd, [w, s, dmh, eids, dlat], 32, t_len * (l_dim / 32), 32, [u(l_dim), u(eh), u(topk), u(t_len)])
+}
+
+pub fn dispatch_m5_moe_mixed_w1_pre(
+  mks: TrainM5Kernels,
+  ex: M5MX4,
+  z: Int,
+  eids: Int,
+  pre_out: Int,
+  act_out: Int,
+  t_len: Int,
+  l_dim: Int,
+  eh: Int,
+  topk: Int,
+  clamp_scale: Float,
+) uses ffi {
+  let _r = kadd(mks.moe_mixed_w1_pre, [ex.w, ex.s, ex.w_cold, ex.s_cold, ex.eid_map, z, eids, pre_out, act_out], 128, (t_len * topk) * ((eh + 3) / 4), 128, [u(l_dim), u(eh), u(topk), fbits(clamp_scale)])
+}
+
+pub fn dispatch_m5_moe_mixed_w2_bwd(
+  mks: TrainM5Kernels,
+  ex: M5MX4,
+  dylat: Int,
+  eids: Int,
+  ew: Int,
+  pre: Int,
+  dmh: Int,
+  t_len: Int,
+  eh: Int,
+  l_dim: Int,
+  topk: Int,
+  clamp_scale: Float,
+) uses ffi {
+  let _r = kadd(mks.moe_mixed_w2_bwd, [ex.w, ex.s, ex.w_cold, ex.s_cold, ex.eid_map, dylat, eids, ew, pre, dmh], 32, (t_len * topk) * (eh / 32), 32, [u(eh), u(l_dim), u(topk), fbits(clamp_scale)])
+}
+
+pub fn dispatch_m5_moe_mixed_w1_bwd(
+  mks: TrainM5Kernels,
+  ex: M5MX4,
+  dmh: Int,
+  eids: Int,
+  dlat: Int,
+  t_len: Int,
+  l_dim: Int,
+  eh: Int,
+  topk: Int,
+) uses ffi {
+  let _r = kadd(mks.moe_mixed_w1_bwd, [ex.w, ex.s, ex.w_cold, ex.s_cold, ex.eid_map, dmh, eids, dlat], 32, t_len * (l_dim / 32), 32, [u(l_dim), u(eh), u(topk), u(t_len)])
 }

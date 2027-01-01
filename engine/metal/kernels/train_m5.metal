@@ -25,6 +25,8 @@ static inline float tm5_e8m0(uchar s) {
   return s == 0u ? as_type<float>(0x00400000u) : as_type<float>(uint(s) << 23);
 }
 
+constant float TM5_MX2_LUT[4] = { -1.510418f, -0.452780f, 0.452780f, 1.510418f };
+
 static inline float tm5_silu(float x) {
   return x / (1.0f + exp(-x));
 }
@@ -118,6 +120,72 @@ kernel void m5_bwd_q8_f16_dx(device const uchar *w [[buffer(0)]], device const h
       float bi = float(b[ulong(r) * ngrp + g]);
       float wv = float(w[ulong(r) * K + col]) * sc + bi;
       acc += dyv * wv;
+    }
+  }
+  ulong dst = ulong(tok) * K + col;
+  dx[dst] = accum != 0u ? (dx[dst] + acc) : acc;
+}
+
+// Dequantize 4-bit affine (F16 scales/biases, gs=64) W[N, K] -> transposed FP16 W_T[K, N].
+// p: K, N
+kernel void m5_deq4_f16_h_t(device const uchar *w [[buffer(0)]], device const half *s [[buffer(1)]],
+                            device const half *b [[buffer(2)]], device half *out_t [[buffer(3)]],
+                            constant uint *p [[buffer(30)]], uint t [[thread_position_in_grid]]) {
+  uint K = p[0], N = p[1];
+  if (ulong(t) >= ulong(N) * K) return;
+  uint row = t / K, col = t % K;
+  uint ngrp = K >> 6;
+  uint g = col >> 6;
+  uchar wb = w[ulong(row) * (K >> 1) + (col >> 1)];
+  uint nib = (col & 1u) != 0u ? (wb >> 4) : (wb & 15u);
+  float val = float(nib) * float(s[ulong(row) * ngrp + g]) + float(b[ulong(row) * ngrp + g]);
+  out_t[ulong(col) * N + row] = half(val);
+}
+
+// Dequantize row slice [r0 .. r0+nr) of 4-bit affine W[N, K] -> transposed FP16 W_T[K, nr].
+// p: K, nr, r0
+kernel void m5_deq4_f16_h_t_slice(device const uchar *w [[buffer(0)]], device const half *s [[buffer(1)]],
+                                  device const half *b [[buffer(2)]], device half *out_t [[buffer(3)]],
+                                  constant uint *p [[buffer(30)]], uint t [[thread_position_in_grid]]) {
+  uint K = p[0], nr = p[1], r0 = p[2];
+  if (ulong(t) >= ulong(nr) * K) return;
+  uint loc_r = t / K, col = t % K;
+  uint row = r0 + loc_r;
+  uint ngrp = K >> 6;
+  uint g = col >> 6;
+  uchar wb = w[ulong(row) * (K >> 1) + (col >> 1)];
+  uint nib = (col & 1u) != 0u ? (wb >> 4) : (wb & 15u);
+  float val = float(nib) * float(s[ulong(row) * ngrp + g]) + float(b[ulong(row) * ngrp + g]);
+  out_t[ulong(col) * nr + loc_r] = half(val);
+}
+
+// Direct streaming F32 backward for 4-bit affine (F16 scales/biases, gs=64).
+// p: K, N, T, accum
+kernel void m5_bwd_q4_f16_dx(device const uchar *w [[buffer(0)]], device const half *s [[buffer(1)]],
+                             device const half *b [[buffer(2)]], device const float *dy [[buffer(3)]],
+                             device float *dx [[buffer(4)]], constant uint *p [[buffer(30)]],
+                             uint2 gt [[thread_position_in_grid]],
+                             uint li [[thread_index_in_simdgroup]]) {
+  uint K = p[0], N = p[1], T = p[2], accum = p[3];
+  uint cgrps = (K + 31u) >> 5;
+  uint tok = gt.y / cgrps;
+  uint col = (gt.y % cgrps) * 32u + li;
+  if (tok >= T || col >= K) return;
+  uint ngrp = K >> 6;
+  uint g = col >> 6;
+  uint row_bytes = K >> 1;
+  uint byte_off = col >> 1;
+  bool hi_nib = (col & 1u) != 0u;
+  const device float *dyr = dy + ulong(tok) * N;
+  float acc = 0.0f;
+  for (uint r = 0u; r < N; r++) {
+    float dyv = dyr[r];
+    if (dyv != 0.0f) {
+      float sc = float(s[ulong(r) * ngrp + g]);
+      float bi = float(b[ulong(r) * ngrp + g]);
+      uchar wb = w[ulong(r) * row_bytes + byte_off];
+      uint nib = hi_nib ? (wb >> 4) : (wb & 15u);
+      acc += dyv * (float(nib) * sc + bi);
     }
   }
   ulong dst = ulong(tok) * K + col;
@@ -819,4 +887,248 @@ kernel void m5_moe_mxfp4_w1_bwd(device const uchar *w [[buffer(0)]], device cons
     }
   }
   dlat[ulong(tok) * L + col] = acc;
+}
+
+// ===== Mixed Hot MXFP4 / Cold MX2 MoE Training Forward & Backward (for portable Xo-Atlas-95B-A3B-MXFP4-MX2) =====
+
+// p: L, Eh, topk, clamp_scale_bits
+kernel void m5_moe_mixed_w1_pre(device const uchar *w_hot [[buffer(0)]], device const uchar *s_hot [[buffer(1)]],
+                                device const uchar *w_cold [[buffer(2)]], device const half *s_cold [[buffer(3)]],
+                                device const uint *eid_map [[buffer(4)]], device const float *z [[buffer(5)]],
+                                device const uint *eids [[buffer(6)]], device float *pre_out [[buffer(7)]],
+                                device float *act_out [[buffer(8)]], constant uint *p [[buffer(30)]],
+                                uint2 gt [[thread_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                uint li [[thread_index_in_simdgroup]]) {
+  uint L = p[0], Eh = p[1], topk = p[2];
+  float clamp_scale = as_type<float>(p[3]);
+  uint rgrps = (Eh + 3u) >> 2;
+  uint slot = gt.y / rgrps;
+  uint row = (gt.y % rgrps) * 4u + sg;
+  if (row >= Eh) return;
+  uint tok = slot / topk;
+  uint eid = eids[slot];
+  if (eid == 0xFFFFFFFFu) return;
+  uint mp = eid_map[eid];
+  uint leid = mp & 0x7FFFFFFFu;
+  const device float4 *z4 = (const device float4 *)(z + ulong(tok) * L);
+  float acc = 0.0f;
+  if ((mp & 0x80000000u) == 0u) {
+    uint ngrp = L >> 5;
+    const device uchar *wr = w_hot + (ulong(leid) * Eh + row) * (L >> 1);
+    const device uchar *sr = s_hot + (ulong(leid) * Eh + row) * ngrp;
+    uint g_sub = li >> 3;
+    uint lane8 = li & 7u;
+    for (uint g = g_sub; g < ngrp; g += 4u) {
+      uint bo = (g << 4) + (lane8 << 1);
+      uchar b0 = wr[bo], b1 = wr[bo + 1u];
+      float4 zv = z4[(g << 3) + lane8];
+      float sc = tm5_e8m0(sr[g]);
+      float d = tm5_fp4(b0 & 15u) * zv.x + tm5_fp4(b0 >> 4) * zv.y
+              + tm5_fp4(b1 & 15u) * zv.z + tm5_fp4(b1 >> 4) * zv.w;
+      acc += d * sc;
+    }
+  } else {
+    uint ngrp64 = L >> 6;
+    const device uchar *wr = w_cold + (ulong(leid) * Eh + row) * (L >> 2);
+    const device half *sr = s_cold + (ulong(leid) * Eh + row) * ngrp64;
+    uint g_sub = li >> 4;
+    uint lane16 = li & 15u;
+    for (uint g = g_sub; g < ngrp64; g += 2u) {
+      uchar qb = wr[(g << 4) + lane16];
+      float4 zv = z4[(g << 4) + lane16];
+      float sc = float(sr[g]);
+      float d = TM5_MX2_LUT[qb & 3u] * zv.x + TM5_MX2_LUT[(qb >> 2) & 3u] * zv.y
+              + TM5_MX2_LUT[(qb >> 4) & 3u] * zv.z + TM5_MX2_LUT[(qb >> 6) & 3u] * zv.w;
+      acc += d * sc;
+    }
+  }
+  acc = simd_sum(acc);
+  if (li == 0u) {
+    ulong idx = ulong(slot) * Eh + row;
+    pre_out[idx] = acc;
+    act_out[idx] = tm5_clamped_relu2_val(acc, clamp_scale);
+  }
+}
+
+// p: Eh, L, topk, clamp_scale_bits
+kernel void m5_moe_mixed_w2_bwd(device const uchar *w_hot [[buffer(0)]], device const uchar *s_hot [[buffer(1)]],
+                                device const uchar *w_cold [[buffer(2)]], device const half *s_cold [[buffer(3)]],
+                                device const uint *eid_map [[buffer(4)]], device const float *dylat [[buffer(5)]],
+                                device const uint *eids [[buffer(6)]], device const float *ew [[buffer(7)]],
+                                device const float *pre [[buffer(8)]], device float *dmh [[buffer(9)]],
+                                constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                                uint li [[thread_index_in_simdgroup]]) {
+  uint Eh = p[0], L = p[1], topk = p[2];
+  float clamp_scale = as_type<float>(p[3]);
+  uint cgrps = Eh >> 5;
+  uint slot = gt.y / cgrps;
+  uint g = gt.y % cgrps;
+  uint col = (g << 5) + li;
+  uint tok = slot / topk;
+  uint eid = eids[slot];
+  if (eid == 0xFFFFFFFFu) {
+    dmh[ulong(slot) * Eh + col] = 0.0f;
+    return;
+  }
+  float w_route = ew[slot];
+  const device float *dyr = dylat + ulong(tok) * L;
+  uint mp = eid_map[eid];
+  uint leid = mp & 0x7FFFFFFFu;
+  float acc = 0.0f;
+  if ((mp & 0x80000000u) == 0u) {
+    uint row_bytes = Eh >> 1;
+    uint byte_off = (g << 4) + (li >> 1);
+    bool hi_nib = (li & 1u) != 0u;
+    const device uchar *we = w_hot + ulong(leid) * L * row_bytes;
+    const device uchar *se = s_hot + ulong(leid) * L * cgrps;
+    for (uint r = 0u; r < L; r++) {
+      float dyv = dyr[r];
+      if (dyv != 0.0f) {
+        uchar b = we[ulong(r) * row_bytes + byte_off];
+        float qv = tm5_fp4(hi_nib ? (b >> 4) : (b & 15u));
+        float sc = tm5_e8m0(se[ulong(r) * cgrps + g]);
+        acc += dyv * qv * sc;
+      }
+    }
+  } else {
+    uint ngrp64 = Eh >> 6;
+    uint g64 = col >> 6;
+    uint row_bytes = Eh >> 2;
+    uint byte_off = col >> 2;
+    uint shift2 = (col & 3u) << 1;
+    const device uchar *we = w_cold + ulong(leid) * L * row_bytes;
+    const device half *se = s_cold + ulong(leid) * L * ngrp64;
+    for (uint r = 0u; r < L; r++) {
+      float dyv = dyr[r];
+      if (dyv != 0.0f) {
+        uchar b = we[ulong(r) * row_bytes + byte_off];
+        float qv = TM5_MX2_LUT[(b >> shift2) & 3u];
+        float sc = float(se[ulong(r) * ngrp64 + g64]);
+        acc += dyv * qv * sc;
+      }
+    }
+  }
+  ulong idx = ulong(slot) * Eh + col;
+  dmh[idx] = (acc * w_route) * tm5_clamped_relu2_grad(pre[idx], clamp_scale);
+}
+
+// p: L, Eh, topk, T
+kernel void m5_moe_mixed_w1_bwd(device const uchar *w_hot [[buffer(0)]], device const uchar *s_hot [[buffer(1)]],
+                                device const uchar *w_cold [[buffer(2)]], device const half *s_cold [[buffer(3)]],
+                                device const uint *eid_map [[buffer(4)]], device const float *dmh [[buffer(5)]],
+                                device const uint *eids [[buffer(6)]], device float *dlat [[buffer(7)]],
+                                constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                                uint li [[thread_index_in_simdgroup]]) {
+  uint L = p[0], Eh = p[1], topk = p[2], T = p[3];
+  uint cgrps = L >> 5;
+  uint tok = gt.y / cgrps;
+  uint g = gt.y % cgrps;
+  if (tok >= T) return;
+  uint col = (g << 5) + li;
+  float acc = 0.0f;
+  for (uint k = 0u; k < topk; k++) {
+    uint slot = tok * topk + k;
+    uint eid = eids[slot];
+    if (eid == 0xFFFFFFFFu) continue;
+    const device float *dmhr = dmh + ulong(slot) * Eh;
+    uint mp = eid_map[eid];
+    uint leid = mp & 0x7FFFFFFFu;
+    if ((mp & 0x80000000u) == 0u) {
+      uint row_bytes = L >> 1;
+      uint byte_off = (g << 4) + (li >> 1);
+      bool hi_nib = (li & 1u) != 0u;
+      const device uchar *we = w_hot + ulong(leid) * Eh * row_bytes;
+      const device uchar *se = s_hot + ulong(leid) * Eh * cgrps;
+      for (uint r = 0u; r < Eh; r++) {
+        float dv = dmhr[r];
+        if (dv != 0.0f) {
+          uchar b = we[ulong(r) * row_bytes + byte_off];
+          float qv = tm5_fp4(hi_nib ? (b >> 4) : (b & 15u));
+          float sc = tm5_e8m0(se[ulong(r) * cgrps + g]);
+          acc += dv * qv * sc;
+        }
+      }
+    } else {
+      uint ngrp64 = L >> 6;
+      uint g64 = col >> 6;
+      uint row_bytes = L >> 2;
+      uint byte_off = col >> 2;
+      uint shift2 = (col & 3u) << 1;
+      const device uchar *we = w_cold + ulong(leid) * Eh * row_bytes;
+      const device half *se = s_cold + ulong(leid) * Eh * ngrp64;
+      for (uint r = 0u; r < Eh; r++) {
+        float dv = dmhr[r];
+        if (dv != 0.0f) {
+          uchar b = we[ulong(r) * row_bytes + byte_off];
+          float qv = TM5_MX2_LUT[(b >> shift2) & 3u];
+          float sc = float(se[ulong(r) * ngrp64 + g64]);
+          acc += dv * qv * sc;
+        }
+      }
+    }
+  }
+  dlat[ulong(tok) * L + col] = acc;
+}
+
+// Analytical backward through top-k sigmoid-normalized MoE router:
+//   ew[t, k] = routed_scale * s_k / sum_j s_j,  s_k = sigmoid(rlog[t, eid_k])
+//   ylat[t, :] = sum_k ew[t, k] * w2part[t*topk+k, :]
+//   g_k = <dylat[t, :], w2part[t*topk+k, :]>
+//   d_sk = (routed_scale * g_k - sum_j ew[t, j] * g_j) / sum_j s_j
+//   drlog[t, eid_k] = d_sk * s_k * (1 - s_k)   (0 for inactive experts)
+// 1 simdgroup (32 threads) per token.
+// p: E, L, topk, T, routed_scale_bits
+kernel void m5_router_bwd(device const float *dylat [[buffer(0)]], device const float *w2part [[buffer(1)]],
+                          device const float *rlog [[buffer(2)]], device const uint *eids [[buffer(3)]],
+                          device const float *ew [[buffer(4)]], device float *drlog [[buffer(5)]],
+                          constant uint *p [[buffer(30)]], uint2 gt [[thread_position_in_grid]],
+                          uint li [[thread_index_in_simdgroup]]) {
+  uint E = p[0], L = p[1], topk = p[2], T = p[3];
+  float rscale = as_type<float>(p[4]);
+  uint tok = gt.y;
+  if (tok >= T) return;
+
+  device float *dr = drlog + ulong(tok) * E;
+  for (uint e = li; e < E; e += 32u) {
+    dr[e] = 0.0f;
+  }
+
+  const device float *dy = dylat + ulong(tok) * L;
+  const device float *rl = rlog + ulong(tok) * E;
+  uint active_e[16];
+  float active_s[16];
+  float active_g[16];
+  uint n_act = 0u;
+  float sum_s = 0.0f;
+  float dot_ew_g = 0.0f;
+
+  for (uint k = 0u; k < topk && k < 16u; k++) {
+    uint slot = tok * topk + k;
+    uint eid = eids[slot];
+    if (eid >= E) continue;
+    const device float *wp = w2part + ulong(slot) * L;
+    float part = 0.0f;
+    for (uint l = li; l < L; l += 32u) {
+      part += dy[l] * wp[l];
+    }
+    float gk = simd_sum(part);
+    if (li == 0u) {
+      float sk = 1.0f / (1.0f + exp(-rl[eid]));
+      active_e[n_act] = eid;
+      active_s[n_act] = sk;
+      active_g[n_act] = gk;
+      n_act++;
+      sum_s += sk;
+      dot_ew_g += ew[slot] * gk;
+    }
+  }
+
+  if (li == 0u && sum_s > 0.0f) {
+    float inv_s = 1.0f / sum_s;
+    for (uint i = 0u; i < n_act; i++) {
+      float d_sk = (rscale * active_g[i] - dot_ew_g) * inv_s;
+      float sk = active_s[i];
+      dr[active_e[i]] = d_sk * sk * (1.0f - sk);
+    }
+  }
 }

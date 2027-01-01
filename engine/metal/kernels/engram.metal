@@ -316,3 +316,165 @@ kernel void engram_dequant_mx2(
   uint q = (packed >> ((col & 3u) * 2u)) & 3u;
   out[gid] = EG_MX2_LUT[q] * sc;
 }
+
+// ===== Pure-Xo Sparse Domain Cartridge Sculpting & One-Step DSV1MX20 Export =====
+
+// Gather active FP32 N-gram rows [n_active, 256] into b_e [n_rows * 256] (= [T, 6144]).
+// Grid: (n_rows * 256), p: [n_rows, knockout]
+kernel void engram_sparse_gather(
+  const device float *sp_w [[buffer(0)]],
+  const device int *rids   [[buffer(1)]],
+  device float *out        [[buffer(2)]],
+  constant uint *p         [[buffer(30)]],
+  uint gid                 [[thread_position_in_grid]]
+) {
+  uint n_rows = p[0];
+  uint knockout = p[1];
+  uint row = gid >> 8;
+  if (row >= n_rows) return;
+  if (knockout != 0u) {
+    out[gid] = 0.0f;
+    return;
+  }
+  int rid = rids[row];
+  uint col = gid & 255u;
+  out[gid] = (rid >= 0) ? sp_w[(ulong)rid * 256ul + col] : 0.0f;
+}
+
+// Scatter-accumulate d_b_e [n_rows, 256] into sparse gradient table sp_g [n_active, 256]
+// and mark touched rows in sp_touched [n_active].
+// Grid: (n_rows * 256), p: [n_rows]
+kernel void engram_sparse_scatter_grad(
+  const device float *d_be    [[buffer(0)]],
+  const device int *rids      [[buffer(1)]],
+  device atomic_float *sp_g   [[buffer(2)]],
+  device uchar *sp_touched    [[buffer(3)]],
+  constant uint *p            [[buffer(30)]],
+  uint gid                    [[thread_position_in_grid]]
+) {
+  uint n_rows = p[0];
+  uint row = gid >> 8;
+  if (row >= n_rows) return;
+  int rid = rids[row];
+  if (rid < 0) return;
+  uint col = gid & 255u;
+  if (col == 0u) {
+    sp_touched[rid] = 1u;
+  }
+  float g = d_be[gid];
+  if (g != 0.0f) {
+    atomic_fetch_add_explicit(&sp_g[(ulong)rid * 256ul + col], g, memory_order_relaxed);
+  }
+}
+
+// Sparse LazyAdamW update on touched active N-gram rows (128 threads per active row, or 1 thread per element).
+// Increments sp_step[rid] once per touched row, updates sp_w/sp_m/sp_v, and zeroes sp_g & sp_touched.
+// Grid: (256, n_active, 1), threadgroup (256, 1, 1)
+// p: [n_active, lr_bits, wd_bits, clip_bits]
+kernel void engram_sparse_adamw(
+  device float *sp_w       [[buffer(0)]],
+  device float *sp_g       [[buffer(1)]],
+  device float *sp_m       [[buffer(2)]],
+  device float *sp_v       [[buffer(3)]],
+  device uchar *sp_touched [[buffer(4)]],
+  device uint *sp_step     [[buffer(5)]],
+  constant uint *p         [[buffer(30)]],
+  uint2 tgid               [[threadgroup_position_in_grid]],
+  uint tid                 [[thread_index_in_threadgroup]]
+) {
+  uint n_active = p[0];
+  uint rid = tgid.y;
+  if (rid >= n_active || tid >= 256u) return;
+  if (sp_touched[rid] == 0u) return;
+
+  threadgroup uint sh_step;
+  if (tid == 0u) {
+    uint s = sp_step[rid] + 1u;
+    sp_step[rid] = s;
+    sh_step = s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint step = sh_step;
+
+  float lr = as_type<float>(p[1]);
+  float wd = as_type<float>(p[2]);
+  float clip = as_type<float>(p[3]);
+
+  ulong idx = (ulong)rid * 256ul + tid;
+  float g = sp_g[idx] * clip;
+  sp_g[idx] = 0.0f;
+
+  float m = 0.9f * sp_m[idx] + 0.1f * g;
+  float v = 0.999f * sp_v[idx] + 0.001f * g * g;
+  sp_m[idx] = m;
+  sp_v[idx] = v;
+
+  float bc1 = 1.0f - pow(0.9f, float(min(step, 512u)));
+  float bc2 = 1.0f - pow(0.999f, float(min(step, 4096u)));
+  float m_hat = m / max(bc1, 1e-8f);
+  float v_hat = v / max(bc2, 1e-12f);
+
+  float w = sp_w[idx];
+  w = w * (1.0f - lr * wd) - lr * (m_hat / (sqrt(v_hat) + 1e-8f));
+  sp_w[idx] = w;
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    sp_touched[rid] = 0u;
+  }
+}
+
+// One-step GPU quantizer: N rows of 256 FP32 values -> N rows of 72 B/row DSV1MX20.
+// 1 thread per 32-weight sub-block (8 sub-blocks/row). Grid: (N * 8), p: [N]
+kernel void engram_f32_to_mx2(
+  const device float *src [[buffer(0)]],
+  device uchar *dst       [[buffer(1)]],
+  constant uint *p        [[buffer(30)]],
+  uint gid                [[thread_position_in_grid]]
+) {
+  uint n_rows = p[0];
+  uint row = gid >> 3;
+  if (row >= n_rows) return;
+  uint blk = gid & 7u;
+  const device float *rp = src + (ulong)row * 256ul + (ulong)blk * 32ul;
+  device uchar *dp = dst + (ulong)row * 72ul;
+
+  float v[32];
+  float sum2 = 0.0f;
+  for (uint i = 0u; i < 32u; i++) {
+    float val = rp[i];
+    v[i] = val;
+    sum2 += val * val;
+  }
+  float s = sqrt(sum2 / 32.0f) * 1.0645f;
+  if (s <= 1e-7f) {
+    for (uint k = 0u; k < 8u; k++) dp[blk * 8u + k] = 0u;
+    dp[64u + blk] = 0u;
+    return;
+  }
+  for (uint it = 0u; it < 3u; it++) {
+    float thr = 0.981599f * s;
+    float num = 0.0f, den = 0.0f;
+    for (uint i = 0u; i < 32u; i++) {
+      float x = v[i];
+      uint q = (x >= 0.0f) ? ((x > thr) ? 3u : 2u) : ((-x > thr) ? 0u : 1u);
+      float c = EG_MX2_LUT[q];
+      num += x * c;
+      den += c * c;
+    }
+    if (den > 0.0f) s = max(num / den, 1e-7f);
+  }
+  uchar sb = eg_encode_ue4m4(s);
+  float sh = eg_decode_ue4m4(sb);
+  float thr = 0.981599f * sh;
+  for (uint k = 0u; k < 8u; k++) {
+    uchar packed = 0u;
+    for (uint j = 0u; j < 4u; j++) {
+      float x = v[k * 4u + j];
+      uint q = (x >= 0.0f) ? ((x > thr) ? 3u : 2u) : ((-x > thr) ? 0u : 1u);
+      packed |= uchar(q << (j * 2u));
+    }
+    dp[blk * 8u + k] = packed;
+  }
+  dp[64u + blk] = sb;
+}

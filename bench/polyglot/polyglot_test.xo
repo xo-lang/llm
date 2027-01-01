@@ -1,0 +1,498 @@
+// Comprehensive pure-Xo unit tests for official Aider 0.86.2 Polyglot 225 parity:
+//   1. `.meta/config.json` filtering (no test files, `.meta`, `.docs`, `CMakeLists.txt`, or `Cargo.toml` leaked)
+//   2. `diff` (`SEARCH/REPLACE`) parsing & 5-tier matching (exact, missing leading whitespace,
+//      spurious leading blank line, `...` elision, fuzzy line-chunk similarity, new file creation,
+//      multi-block, cross-file fallback, and `SearchReplaceNoExactMatch` `Did you mean...` reflection)
+//   3. `whole` file listing parsing (multi-file, prose backtick `saw_fname`, path-prefix normalization,
+//      quadruple-backtick fences, reasoning tag stripping)
+//   4. Official Aider prompt assembly (`examples_as_sys_msg=true`, `reminder="user"`) & JS/Java test unskippers.
+
+use std/testing
+use std/json
+
+test "polyglot_select_files filters tests examples CMakeLists and Cargo.toml" {
+  let cfg_cpp = """
+  {
+    "files": {
+      "solution": ["all_your_base.cpp", "all_your_base.h", "CMakeLists.txt", ".meta/secret.cpp", "all_your_base_test.cpp"],
+      "test": ["all_your_base_test.cpp"],
+      "example": [".meta/example.cpp"]
+    }
+  }
+  """
+  let (sol_cpp, tests_cpp) = polyglot_select_files(cfg_cpp, ["all_your_base.cpp", "all_your_base.h", "CMakeLists.txt", "all_your_base_test.cpp"]) ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(sol_cpp) == ["all_your_base.cpp", "all_your_base.h"]
+  expect(tests_cpp) == ["all_your_base_test.cpp"]
+
+  let cfg_rust = """
+  {
+    "files": {
+      "solution": ["src/lib.rs", "Cargo.toml"],
+      "test": ["tests/accumulate.rs"],
+      "example": [".meta/example.rs"]
+    }
+  }
+  """
+  let (sol_rs, tests_rs) = polyglot_select_files(cfg_rust) ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(sol_rs) == ["src/lib.rs"]
+  expect(tests_rs) == ["tests/accumulate.rs"]
+}
+
+test "parse_and_apply_diff_exact_multi_block_and_new_file" {
+  let fence = ("```", "```")
+  let reply = """[THINK]We need to add helper.py and update src/app.py.[/THINK]
+Let's create `src/helper.py` and update `src/app.py`:
+
+```bash
+pytest -q
+```
+
+src/helper.py
+```python
+<<<<<<< SEARCH
+=======
+def double(x):
+    return x * 2
+>>>>>>> REPLACE
+```
+
+src/app.py
+```python
+<<<<<<< SEARCH
+def compute(v):
+    return v + 1
+=======
+from helper import double
+
+def compute(v):
+    return double(v) + 1
+>>>>>>> REPLACE
+```
+"""
+  let blocks = parse_diff_blocks(reply, fence, ["src/app.py"]) ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(blocks.len()) == 2
+  expect(blocks[0].path) == "src/helper.py"
+  expect(blocks[0].original) == ""
+  expect(blocks[1].path) == "src/app.py"
+
+  let init_map: Map[Str, Str] = {
+    "src/app.py": "# header\n\ndef compute(v):\n    return v + 1\n",
+  }
+  let (updated, edited, err) = apply_diff_blocks(init_map, ["src/app.py"], blocks, fence)
+  expect(err) == ""
+  expect(edited) == ["src/helper.py", "src/app.py"]
+  expect(updated.get("src/helper.py") ?? "") == "def double(x):\n    return x * 2\n"
+  expect(updated.get("src/app.py") ?? "") == "# header\n\nfrom helper import double\n\ndef compute(v):\n    return double(v) + 1\n"
+}
+
+test "apply_diff_flexible_leading_whitespace_blank_line_elision_and_fuzzy" {
+  let fence = ("```", "```")
+
+  // 1. Missing 4-space class indentation in SEARCH/REPLACE -> preserved uniformly!
+  let src_indent = "class Cipher:\n    def encode(self, s):\n        out = []\n        return ''.join(out)\n"
+  let res_ws = do_diff_replace(
+    "cipher.py",
+    true,
+    src_indent,
+    "def encode(self, s):\n    out = []\n    return ''.join(out)\n",
+    "def encode(self, s):\n    return s[::-1]\n",
+    fence,
+  )
+  expect(res_ws ?? "") == "class Cipher:\n    def encode(self, s):\n        return s[::-1]\n"
+
+  // 2. Spurious leading blank line in SEARCH block (Aider issue #25)
+  let res_blank = do_diff_replace(
+    "cipher.py",
+    true,
+    src_indent,
+    "\n    def encode(self, s):\n        out = []\n        return ''.join(out)\n",
+    "    def encode(self, s):\n        return s.upper()\n",
+    fence,
+  )
+  expect(res_blank ?? "") == "class Cipher:\n    def encode(self, s):\n        return s.upper()\n"
+
+  // 3. `...` elision matching in SEARCH and REPLACE
+  let src_dots = "fn a() -> Int {\n  let x = 1\n  let keep1 = 10\n  let keep2 = 20\n  let y = 2\n  x + y\n}\n"
+  let res_dots = do_diff_replace(
+    "a.xo",
+    true,
+    src_dots,
+    "  let x = 1\n  ...\n  let y = 2\n",
+    "  let x = 100\n  ...\n  let y = 200\n",
+    fence,
+  )
+  expect(res_dots ?? "") == "fn a() -> Int {\n  let x = 100\n  let keep1 = 10\n  let keep2 = 20\n  let y = 200\n  x + y\n}\n"
+
+  // 4. Fuzzy chunk similarity (>= 0.80 when a minor comment/whitespace typo occurred in SEARCH)
+  let src_fuzzy = "pub fn translate(rna: &str) -> Option<Vec<&str>> {\n    // Translate RNA codons into proteins\n    todo!(\"implement rna translation\")\n}\n"
+  let res_fuzzy = do_diff_replace(
+    "src/lib.rs",
+    true,
+    src_fuzzy,
+    "pub fn translate(rna: &str) -> Option<Vec<&str>> {\n    // Translate RNA codon into proteins\n    todo!(\"implement rna translation\")\n}\n",
+    "pub fn translate(rna: &str) -> Option<Vec<&str>> {\n    Some(vec![])\n}\n",
+    fence,
+    true,
+  )
+  expect(res_fuzzy ?? "") == "pub fn translate(rna: &str) -> Option<Vec<&str>> {\n    Some(vec![])\n}\n"
+}
+
+test "apply_diff_no_match_produces_official_did_you_mean_reflection_and_keeps_passed" {
+  let fence = ("```", "```")
+  let init_map: Map[Str, Str] = {
+    "lib.py": "def alpha():\n    return 1\n\ndef beta(value):\n    total = value * 3 + 7\n    return total\n",
+  }
+  let blocks = [
+    DiffBlock{path: "lib.py", original: "def alpha():\n    return 1\n", updated: "def alpha():\n    return 42\n"},
+    DiffBlock{path: "lib.py", original: "def beta(value):\n    completely_wrong_line = 999\n    return total\n", updated: "def beta(value):\n    return value\n"},
+  ]
+  let (updated, edited, err) = apply_diff_blocks(init_map, ["lib.py"], blocks, fence, false)
+  expect(edited) == ["lib.py"]
+  expect((updated.get("lib.py") ?? "").contains("return 42")) == true
+  expect(err.contains("1 SEARCH/REPLACE block failed to match!")) == true
+  expect(err.contains("SearchReplaceNoExactMatch")) == true
+  expect(err.contains("Did you mean to match some of these actual lines from lib.py?")) == true
+  expect(err.contains("The other 1 SEARCH/REPLACE block were applied successfully.")) == true
+}
+
+test "parse_whole_edits_multi_file_basename_and_quad_fence" {
+  let files = [
+    PolyFile{rel_path: "src/main/java/AffineCipher.java", content: "public class AffineCipher {\n```\n}\n"},
+    PolyFile{rel_path: "src/main/java/Helper.java", content: "class Helper {}\n"},
+  ]
+  let fence = choose_fence(files)
+  expect(fence.0) == "````"
+  expect(fence.1) == "````"
+
+  let reply = """<think>Writing both Java files.</think>
+First update **path/to/AffineCipher.java**:
+````java
+public class AffineCipher {
+    public String encode(String text, int a, int b) { return text; }
+}
+````
+
+And update `Helper.java`:
+
+````java
+class Helper {
+    static int gcd(int a, int b) { return b == 0 ? a : gcd(b, a % b); }
+}
+````
+"""
+  let edits = parse_whole_edits(reply, fence, ["src/main/java/AffineCipher.java", "src/main/java/Helper.java"]) ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(edits.len()) == 2
+  expect(edits[0].path) == "src/main/java/AffineCipher.java"
+  expect(edits[0].content.contains("public String encode")) == true
+  expect(edits[1].path) == "src/main/java/Helper.java"
+  expect(edits[1].content.contains("static int gcd")) == true
+
+  // Verify WholeFileCoder forward deduplication: a trailing unlabeled snippet does not overwrite Block 1!
+  let single_reply = "affine-cipher.js\n```javascript\nexport const encode = (s) => s;\nexport const decode = (s) => s;\n```\n\nExample usage:\n```javascript\nencode('abc');\n```\n"
+  let single_edits = parse_whole_edits(single_reply, ("```", "```"), ["affine-cipher.js"]) ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(single_edits.len()) == 1
+  expect(single_edits[0].content.contains("export const decode")) == true
+}
+
+test "build_aider_messages_matches_official_0_86_2_layout_and_unskippers" {
+  let files = [PolyFile{rel_path: "protein_translation.go", content: "package protein\n"}]
+  let instr = build_exercise_instructions("Intro.", "Solve codons.", "", files)
+  expect(instr.contains("Use the above instructions to modify the supplied files: protein_translation.go")) == true
+
+  // 1. Default Official Aider 0.86.2 `ModelSettings` (`examples_as_sys_msg=false`, multi-turn examples):
+  let (msgs_mt, fence_mt) = build_aider_messages("diff", [], files, [PolyMsg{role: "user", content: instr}])
+  expect(fence_mt.0) == "```"
+  expect(msgs_mt.len()) == 10
+  expect(msgs_mt[0].role) == "system"
+  expect(msgs_mt[0].content.contains("# Example conversations:")) == false
+  expect(msgs_mt[0].content.contains("# *SEARCH/REPLACE block* Rules:")) == true
+  expect(msgs_mt[1].role) == "user"
+  expect(msgs_mt[2].role) == "assistant"
+  expect(msgs_mt[2].content.contains("<<<<<<< SEARCH")) == true
+  expect(msgs_mt[5].role) == "user"
+  expect(msgs_mt[5].content.starts_with("I switched to a new code base.")) == true
+  expect(msgs_mt[6].role) == "assistant"
+  expect(msgs_mt[6].content) == "Ok."
+  expect(msgs_mt[7].content.starts_with("I have *added these files to the chat*")) == true
+  expect(msgs_mt[9].content.contains("ONLY EVER RETURN CODE IN A *SEARCH/REPLACE BLOCK*!")) == true
+
+  // 2. `examples_as_sys_msg=true` mode (examples embedded inside system message):
+  let (msgs, fence) = build_aider_messages("diff", [], files, [PolyMsg{role: "user", content: instr}], true)
+  expect(fence.0) == "```"
+  expect(msgs.len()) == 4
+  expect(msgs[0].role) == "system"
+  expect(msgs[0].content.contains("# Example conversations:")) == true
+  expect(msgs[0].content.contains("# *SEARCH/REPLACE block* Rules:")) == true
+  expect(msgs[1].role) == "user"
+  expect(msgs[1].content.starts_with("I have *added these files to the chat*")) == true
+  expect(msgs[2].role) == "assistant"
+  expect(msgs[2].content) == "Ok, any changes I propose will be to those files."
+  expect(msgs[3].role) == "user"
+  expect(msgs[3].content.contains("ONLY EVER RETURN CODE IN A *SEARCH/REPLACE BLOCK*!")) == true
+
+  // Verify JS & Java test unskippers don't corrupt identifiers like `my_xtest`
+  let js_in = "describe('suite', () => {\n  test('t1', () => {});\n  xtest('t2', () => { my_xtest(1); });\n  xdescribe('sub', () => {});\n});\n"
+  let js_out = unskip_js_spec(js_in)
+  expect(js_out.contains("  test('t2', () => { my_xtest(1); });")) == true
+  expect(js_out.contains("  describe('sub', () => {});")) == true
+
+  let java_in = "class FooTest {\n    @Disabled(\"Remove to run test\")\n    @Test\n    void second() {}\n}\n"
+  expect(unskip_java_test(java_in).contains("// @Disabled(\"Remove to run test\")")) == true
+
+  // CLI flag parser check
+  let cli_cfg = parse_poly_cli(["--url", "http://127.0.0.1:18825", "--edit-format", "diff", "--concurrency", "4", "--effort", "high", "--max-tokens", "8192", "--only", "cpp/all-your-base,go/protein-translation"], "/Users/test") ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(cli_cfg.edit_format) == "diff"
+  expect(cli_cfg.concurrency) == 4
+  expect(cli_cfg.effort) == "high"
+  expect(cli_cfg.max_tokens) == 8192
+  expect(cli_cfg.only) == ["cpp/all-your-base", "go/protein-translation"]
+  expect(cli_cfg.polyglot_dir) == "/Users/test/.cache/xollm/polyglot-benchmark"
+}
+
+test "parse_diff_blocks_pinpoints_missing_divider_at_replace_tail" {
+  let fence = ("```", "```")
+  // Malformed block missing `=======` before `>>>>>>> REPLACE` pinpoints error directly at `>>>>>>> REPLACE`
+  // rather than scanning past trailing code blocks to EOF.
+  let bad_reply = "affine-cipher.js\n```javascript\n<<<<<<< SEARCH\nfoo();\n>>>>>>> REPLACE\n```\n\n```javascript\nbar();\n```\nDone!\n"
+  match parse_diff_blocks(bad_reply, fence, ["affine-cipher.js"]) {
+    Ok(_) => expect("should have failed") == ""
+    Err(err) => {
+      expect(err.contains("Expected `=======` divider between `<<<<<<< SEARCH` and `>>>>>>> REPLACE`")) == true
+      expect(err.contains("bar();")) == false
+      expect(err.contains("Done!")) == false
+    }
+  }
+}
+
+test "bin_shims_env_and_noop_execution" {
+  let env_plain = build_test_runner_env("/usr/bin:/bin", "/tmp/xollm_shims")
+  expect(env_plain.len()) == 1
+  expect(env_plain[0].0) == "PATH"
+  expect(env_plain[0].1) == "/tmp/xollm_shims:/usr/bin:/bin"
+
+  let env_java = build_test_runner_env("/usr/bin:/bin", "/tmp/xollm_shims", "/opt/jdk")
+  expect(env_java.len()) == 2
+  expect(env_java[0].1) == "/tmp/xollm_shims:/opt/jdk/bin:/usr/bin:/bin"
+  expect(env_java[1].0) == "JAVA_HOME"
+  expect(env_java[1].1) == "/opt/jdk"
+
+  let env_rust = build_test_runner_env("/usr/bin:/bin", "/tmp/xollm_shims", "", [("CARGO_TARGET_DIR", "/tmp/cargo")])
+  expect(env_rust.len()) == 2
+  expect(env_rust[0].1) == "/tmp/xollm_shims:/usr/bin:/bin"
+  expect(env_rust[1].0) == "CARGO_TARGET_DIR"
+  expect(env_rust[1].1) == "/tmp/cargo"
+}
+
+test "run_timed_cmd_kills_descendant_process_group_on_timeout" {
+  expect(TIMED_CMD_PERL.contains("setpgid(0, 0)")) == true
+  expect(TIMED_CMD_PERL.contains("kill -9, $pid")) == true
+  expect(TIMED_CMD_PERL.contains("exit 142")) == true
+}
+
+test "parse_poly_cli supports --try2-edit-format and wave stage flags" {
+  let cfg = parse_poly_cli(
+    [
+      "--edit-format", "whole",
+      "--try2-edit-format", "diff",
+      "--stage", "try1-save",
+      "--state-dir", "/tmp/wave_state",
+      "--plans-dir", "/tmp/wave_plans",
+    ],
+    "/Users/test",
+  ) ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(cfg.edit_format) == "whole"
+  expect(cfg.try2_edit_format) == "diff"
+  expect(cfg.stage) == "try1-save"
+  expect(cfg.state_dir) == "/tmp/wave_state"
+  expect(cfg.plans_dir) == "/tmp/wave_plans"
+
+  // Round-trip wave state JSON encoding
+  let st_raw = encode_wave_state(
+    false,
+    ["app.go"],
+    [PolyMsg{role: "user", content: "hi"}, PolyMsg{role: "assistant", content: "ok"}],
+    "--- FAIL: TestAdd",
+    1,
+    1200,
+    400,
+    300,
+    5000000,
+    1200000,
+    "stop",
+  )
+  let st_v = json.parse_value(st_raw) ?? _ => json.Value.Null
+  expect(j_bool(st_v, "passed_try1")) == false
+  expect(j_str_list(st_v, "chat_fnames")) == ["app.go"]
+  expect(j_msg_list(st_v, "done_msgs").len()) == 2
+  expect(j_str(st_v, "test_out")) == "--- FAIL: TestAdd"
+  expect(j_int(st_v, "toks_out")) == 300
+}
+
+test "build_repo_map_covers_all_six_languages_skips_ignored_and_caps_bytes" {
+  let rc = testing.run_main(fn(os: Os) -> () ! Error {
+  let fs = os.fs
+  let root = "/ex"
+  fs.create_dir_all("${root}/.docs").ignore_err("mkdir .docs")
+  fs.create_dir_all("${root}/.meta").ignore_err("mkdir .meta")
+  fs.create_dir_all("${root}/node_modules/pkg").ignore_err("mkdir nm")
+  fs.create_dir_all("${root}/build").ignore_err("mkdir build")
+  fs.create_dir_all("${root}/target/debug").ignore_err("mkdir target")
+  fs.create_dir_all("${root}/test").ignore_err("mkdir test")
+  fs.create_dir_all("${root}/src/test/java").ignore_err("mkdir java test")
+  fs.create_dir_all("${root}/tests").ignore_err("mkdir rs tests")
+
+  // Files that MUST be skipped (editable, .docs, .meta, node_modules, build, target, catch.hpp)
+  fs.write("${root}/solution.py", "def should_not_appear_editable():\n    pass\n".bytes()).ignore_err("w")
+  fs.write("${root}/.docs/instructions.py", "def secret_doc():\n    pass\n".bytes()).ignore_err("w")
+  fs.write("${root}/.meta/example.py", "def secret_example():\n    pass\n".bytes()).ignore_err("w")
+  fs.write("${root}/node_modules/pkg/index.js", "export function noise() {}\n".bytes()).ignore_err("w")
+  fs.write("${root}/build/gen.cpp", "void gen_noise() {}\n".bytes()).ignore_err("w")
+  fs.write("${root}/target/debug/out.rs", "pub fn target_noise() {}\n".bytes()).ignore_err("w")
+  fs.write("${root}/test/catch.hpp", "class CatchNoise {};\n".bytes()).ignore_err("w")
+
+  // 6-language non-editable source/test files that MUST be summarized
+  fs.write("${root}/bank_account_test.cpp", "#include \"bank_account.h\"\n#include \"test/catch.hpp\"\nnamespace bank {\nTEST_CASE(\"open_account\") {\n  REQUIRE(true);\n}\n}\n".bytes()).ignore_err("w")
+  fs.write("${root}/alphametics_test.go", "package alphametics\n\ntype testCase struct {}\nfunc TestSolve(t *testing.T) {}\n".bytes()).ignore_err("w")
+  fs.write("${root}/src/test/java/CircularBufferTest.java", "package buf;\npublic class CircularBufferTest {\n    @Test\n    void readingEmptyBufferShouldFail() {}\n}\n".bytes()).ignore_err("w")
+  fs.write("${root}/grep.spec.js", "import { grep } from './grep';\ndescribe('grep', () => {\n  test('matches a single line', () => {});\n});\n".bytes()).ignore_err("w")
+  fs.write("${root}/zebra_puzzle_test.py", "from zebra_puzzle import drinks_water, owns_zebra\nclass ZebraPuzzleTest(unittest.TestCase):\n    def test_resident_who_drinks_water(self):\n        pass\n".bytes()).ignore_err("w")
+  fs.write("${root}/tests/macros.rs", "use macros::hashmap;\n#[test]\nfn test_empty() {}\n".bytes()).ignore_err("w")
+
+  // 1. map_tokens == 0 -> disabled
+  expect(build_repo_map(fs, root, ["solution.py"], 0)) == ""
+
+  // 2. Default budget (1024 tokens = 4096 bytes) includes all 6 languages & skips ignored files
+  let rmap = build_repo_map(fs, root, ["solution.py"], 1024)
+  expect(rmap.starts_with("Here are summaries of other files in the repo (do not edit these files):\n")) == true
+  expect(rmap.len() <= 4096) == true
+
+  // Excluded files must never appear
+  expect(rmap.contains("should_not_appear_editable")) == false
+  expect(rmap.contains("secret_doc")) == false
+  expect(rmap.contains("secret_example")) == false
+  expect(rmap.contains("noise")) == false
+  expect(rmap.contains("CatchNoise")) == false
+
+  // All 6 languages must be represented
+  expect(rmap.contains("bank_account_test.cpp:")) == true
+  expect(rmap.contains("TEST_CASE(\"open_account\")")) == true
+  expect(rmap.contains("alphametics_test.go:")) == true
+  expect(rmap.contains("func TestSolve(t *testing.T) {}")) == true
+  expect(rmap.contains("src/test/java/CircularBufferTest.java:")) == true
+  expect(rmap.contains("void readingEmptyBufferShouldFail() {}")) == true
+  expect(rmap.contains("grep.spec.js:")) == true
+  expect(rmap.contains("import { grep } from './grep';")) == true
+  expect(rmap.contains("zebra_puzzle_test.py:")) == true
+  expect(rmap.contains("from zebra_puzzle import drinks_water, owns_zebra")) == true
+  expect(rmap.contains("tests/macros.rs:")) == true
+  expect(rmap.contains("use macros::hashmap;")) == true
+
+  // 3. Strict byte cap: map_tokens = 64 -> <= 256 bytes
+  let capped = build_repo_map(fs, root, ["solution.py"], 64)
+  expect(capped != "") == true
+  expect(capped.len() <= 256) == true
+
+  // 4. Prefix stability across Turn 1 and Try 2 when repo_map is injected
+  let files = [PolyFile{rel_path: "solution.py", content: "pass\n"}]
+  let (m1, _) = build_aider_messages("diff", [], files, [PolyMsg{role: "user", content: "Try 1"}], true, rmap)
+  let done1 = move_back_done_messages([], [PolyMsg{role: "user", content: "Try 1"}, PolyMsg{role: "assistant", content: "Reply 1"}], true)
+  let (m2, _) = build_aider_messages("diff", done1, files, [PolyMsg{role: "user", content: "Try 2"}], true, rmap)
+  // Messages 0 (system), 1 (repo_map user), 2 (repo_map assistant) must be 100% identical across Turn 1 and Try 2!
+  expect(m1[1].role) == "user"
+  expect(m1[1].content) == rmap
+  expect(m1[2].role) == "assistant"
+  expect(m2[0].content) == m1[0].content
+  expect(m2[1].content) == m1[1].content
+  expect(m2[2].content) == m1[2].content
+  Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "mini18_suite_stratification_cli_and_bucket_report" {
+  let cases = mini18_cases()
+  expect(cases.len()) == 18
+
+  var lang_cnt: Map[Str, Int] = {}
+  var bucket_cnt: Map[Str, Int] = {}
+  var seen: Map[Str, Bool] = {}
+  for c in cases {
+    let id = "${c.lang}/${c.exercise}"
+    expect(seen.contains(id)) == false
+    seen.put(id, true)
+    lang_cnt.put(c.lang, (lang_cnt.get(c.lang) ?? 0) + 1)
+    bucket_cnt.put(c.bucket, (bucket_cnt.get(c.bucket) ?? 0) + 1)
+    expect(mini18_bucket_of(c.lang, c.exercise)) == c.bucket
+    if c.bucket == "A" {
+      expect(c.hist_1a || c.hist_1b) == true
+      expect(c.hist_q38) == false
+    } else if c.bucket == "B" {
+      expect(!c.hist_1a && !c.hist_1b) == true
+      expect(c.hist_q38) == true
+    } else {
+      expect(c.bucket) == "C"
+      expect(!c.hist_1a && !c.hist_1b && !c.hist_q38) == true
+    }
+  }
+  for lang in ["cpp", "go", "java", "javascript", "python", "rust"] {
+    expect(lang_cnt.get(lang) ?? 0) == 3
+  }
+  expect(bucket_cnt.get("A") ?? 0) == 6
+  expect(bucket_cnt.get("B") ?? 0) == 6
+  expect(bucket_cnt.get("C") ?? 0) == 6
+
+  // CLI parsing for --suite mini18 and --map-tokens
+  let cfg = parse_poly_cli(["--suite", "mini18", "--map-tokens", "512"], "/Users/test") ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(cfg.suite) == "mini18"
+  expect(cfg.map_tokens) == 512
+
+  let cfg_def = parse_poly_cli([], "/Users/test") ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(cfg_def.map_tokens) == 1024
+  expect(cfg_def.suite) == ""
+
+  match parse_poly_cli(["--suite", "bogus"], "/Users/test") {
+    Ok(_) => expect("should fail on unknown suite") == ""
+    Err(e) => expect(e.contains("unknown --suite")) == true
+  }
+
+  // Verify Markdown report renders Bucket A/B/C breakdown when suite == "mini18"
+  let sample_results = [
+    PolyResult{lang: "cpp", exercise: "bank-account", edit_format: "diff", effort: "default", pass1: true, pass2: true, malformed: 0, toks_in: 100, toks_cached: 50, toks_out: 40, llm_sec: 1.0, test_sec: 0.5, total_sec: 1.5, finish_reason: "stop", err: ""},
+    PolyResult{lang: "go", exercise: "tree-building", edit_format: "diff", effort: "default", pass1: false, pass2: true, malformed: 0, toks_in: 120, toks_cached: 60, toks_out: 50, llm_sec: 1.2, test_sec: 0.4, total_sec: 1.6, finish_reason: "stop", err: ""},
+    PolyResult{lang: "rust", exercise: "doubly-linked-list", edit_format: "diff", effort: "default", pass1: false, pass2: false, malformed: 0, toks_in: 150, toks_cached: 70, toks_out: 60, llm_sec: 1.5, test_sec: 0.8, total_sec: 2.3, finish_reason: "stop", err: "failed"},
+  ]
+  let md = render_markdown_report(cfg, sample_results, 5.0)
+  expect(md.contains("## Mini-18 Stratified Bucket Breakdown")) == true
+  expect(md.contains("| **Bucket A** |")) == true
+  expect(md.contains("| **Bucket B** |")) == true
+  expect(md.contains("| **Bucket C** |")) == true
+  expect(md.contains("**Map Tokens**: `512`")) == true
+  expect(md.contains("**Suite**: `mini18`")) == true
+}

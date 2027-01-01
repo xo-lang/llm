@@ -162,7 +162,32 @@ pub fn mistral5_prompt_tokens_with_marks(tk: Tokenizer, msgs: List[json.Value], 
     let role = str_field(m, "role")
     if role == "user" {
       m5_push_tag(tk, ids, M5_INST_S)
-      m5_push_plain(tk, ids, text_blocks(m.get("content"), "\n"))
+      match m.get("content") {
+        Some(json.Value.List(bs)) => {
+          var first_txt = true
+          for b in bs {
+            if is_image_block(b) {
+              match image_block_b64(b) {
+                Some(b64) => {
+                  match decode_chat_image_b64(b64) {
+                    Ok(img) => m5_push_image_tokens(ids, img)
+                    Err(_) => {}
+                  }
+                }
+                None => {}
+              }
+            } else if str_field(b, "type") == "text" {
+              let t = str_field(b, "text")
+              if t != "" {
+                if !first_txt { m5_push_plain(tk, ids, "\n") }
+                m5_push_plain(tk, ids, t)
+                first_txt = false
+              }
+            }
+          }
+        }
+        _ => m5_push_plain(tk, ids, text_blocks(m.get("content"), "\n"))
+      }
       m5_push_tag(tk, ids, M5_INST_E)
     } else if role == "assistant" {
       let reasoning = str_field(m, "reasoning_content")
@@ -232,9 +257,10 @@ pub fn mistral5_reply(raw: Str) -> MistralReply {
   if s.ends_with(M5_EOS) {
     s = s[0..s.len() - M5_EOS.len()]
   }
+  let s_trim = q4_trim_leading_ws(s)
   var thinking = ""
-  if s.starts_with(M5_THINK_S) {
-    let after = s[M5_THINK_S.len()..s.len()]
+  if s_trim.starts_with(M5_THINK_S) {
+    let after = s_trim[M5_THINK_S.len()..s_trim.len()]
     match after.find(M5_THINK_E) {
       Some(end_i) => {
         thinking = after[0..end_i].trim()
@@ -244,6 +270,16 @@ pub fn mistral5_reply(raw: Str) -> MistralReply {
         thinking = after.trim()
         s = ""
       }
+    }
+  } else {
+    // Open-Think Relay continuation: prompt already opened `[THINK]\n...`, so raw output
+    // starts mid-thought and closes with `[/THINK]`.
+    match s_trim.find(M5_THINK_E) {
+      Some(end_i) => {
+        thinking = s_trim[0..end_i].trim()
+        s = s_trim[end_i + M5_THINK_E.len()..s_trim.len()]
+      }
+      None => {}
     }
   }
 
@@ -299,6 +335,63 @@ pub fn mistral5_reply(raw: Str) -> MistralReply {
     }
   }
   MistralReply{thinking: thinking, text: text, calls: calls}
+}
+
+const M5_THINK_MARKS: List[Str] = ["[/THINK]", "</s>"]
+const M5_TEXT_MARKS: List[Str] = ["[TOOL_CALLS]", "</s>"]
+
+// Live streaming parser for Mistral v15 assistant output: separates
+// `[THINK]...[/THINK]`, visible prose, and `[TOOL_CALLS]...` while holding
+// back partial delimiter prefixes across streamed token boundaries so raw
+// `[THINK]`, `[/THINK]`, or `[TOOL_CALLS]` never leak into visible text.
+pub fn mistral5_view_live(raw: Str, whole: Bool) -> InkReply {
+  if whole {
+    let mr = mistral5_reply(raw)
+    return InkReply{text: mr.text, thinking: mr.thinking, calls: mr.calls}
+  }
+  let s = q4_trim_leading_ws(raw)
+  if s == "" {
+    return InkReply{text: "", thinking: "", calls: []}
+  }
+  // Hold back partial leading `[THINK]` prefix (e.g. "[", "[T", "[THINK")
+  if s.len() < M5_THINK_S.len() && M5_THINK_S.starts_with(s) {
+    return InkReply{text: "", thinking: "", calls: []}
+  }
+  var thinking = ""
+  var rest = s
+  if s.starts_with(M5_THINK_S) {
+    let after = s[M5_THINK_S.len()..s.len()]
+    match after.find(M5_THINK_E) {
+      None => {
+        let hold = mark_tail(after, M5_THINK_MARKS)
+        let safe = after[0..after.len() - hold]
+        return InkReply{text: "", thinking: q4_trim_leading_ws(safe), calls: []}
+      }
+      Some(end_i) => {
+        thinking = after[0..end_i].trim()
+        rest = q4_trim_leading_ws(after[end_i + M5_THINK_E.len()..after.len()])
+      }
+    }
+  } else {
+    match s.find(M5_THINK_E) {
+      Some(end_i) => {
+        thinking = s[0..end_i].trim()
+        rest = q4_trim_leading_ws(s[end_i + M5_THINK_E.len()..s.len()])
+      }
+      None => {}
+    }
+  }
+  var vis = ""
+  match rest.find(M5_TCALL) {
+    Some(tc_i) => {
+      vis = rest[0..tc_i].trim()
+    }
+    None => {
+      let hold = mark_tail(rest, M5_TEXT_MARKS)
+      vis = rest[0..rest.len() - hold]
+    }
+  }
+  InkReply{text: vis, thinking: thinking, calls: []}
 }
 
 // Render Mistral v15 training spans as `(text, supervised)` pairs for SFT/GRPO

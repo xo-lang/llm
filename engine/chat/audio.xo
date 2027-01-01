@@ -1,0 +1,339 @@
+// Pure-Xo RIFF/WAV PCM decoder (8/16/24/32-bit int & IEEE 32-bit float, mono downmix,
+// 16 kHz linear resampling, 128-bin log-mel spectrogram) + HTTP `input_audio`/`audio`
+// extraction across OpenAI `/v1/chat/completions`, `/v1/responses`, and Anthropic `/v1/messages`.
+
+use std/base64
+use std/json
+
+pub const GEMMA_AUDIO_START_ID: Int = 256000
+pub const GEMMA_AUDIO_TOKEN_ID: Int = 258881
+pub const GEMMA_AUDIO_END_ID: Int = 258883
+pub const AUDIO_SAMPLE_RATE: Int = 16000
+pub const AUDIO_N_MELS: Int = 128
+pub const AUDIO_FRAME_LEN: Int = 320  // 20ms @ 16 kHz
+pub const AUDIO_HOP_LEN: Int = 160    // 10ms @ 16 kHz
+pub const AUDIO_SUBSAMPLE: Int = 4    // 2x2 Conformer subsampling -> 40ms/token
+
+pub struct ChatAudio {
+  pub pcm16k: List[Float]
+  pub mel: List[Float]   // [n_frames * 128] log-mel spectrogram
+  pub n_frames: Int
+  pub n_tokens: Int      // (n_frames + 3) / 4 soft audio tokens
+  pub hash: Int
+}
+
+fn wav_u16_le(b: Bytes, off: Int) -> Int {
+  Int(b[off]) | (Int(b[off + 1]) << 8)
+}
+
+fn wav_u32_le(b: Bytes, off: Int) -> Int {
+  Int(b[off]) | (Int(b[off + 1]) << 8) | (Int(b[off + 2]) << 16) | (Int(b[off + 3]) << 24)
+}
+
+fn wav_i16_le(b: Bytes, off: Int) -> Int {
+  let u = wav_u16_le(b, off)
+  if u >= 32768 { u - 65536 } else { u }
+}
+
+fn wav_i24_le(b: Bytes, off: Int) -> Int {
+  let u = Int(b[off]) | (Int(b[off + 1]) << 8) | (Int(b[off + 2]) << 16)
+  if u >= 8388608 { u - 16777216 } else { u }
+}
+
+fn wav_i32_le(b: Bytes, off: Int) -> Int {
+  let u = wav_u32_le(b, off)
+  if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
+/// Deterministic 60-bit FNV-1a hash of raw WAV bytes for KV-cache isolation.
+pub fn fnv1a_audio_hash(raw: Bytes) -> Int {
+  var h1 = 2166136261
+  var h2 = 33554467
+  let p1 = 16777619
+  let p2 = 16777659
+  let m32 = 0xFFFFFFFF
+  let n = raw.len()
+  var i = 0
+  while i < n {
+    let b = Int(raw[i])
+    h1 = ((h1 ^ b) * p1) & m32
+    h2 = ((h2 ^ (b + (i & 255))) * p2) & m32
+    i = i + 1
+  }
+  let comb = ((h1 & 0x3FFFFFFF) << 30) | (h2 & 0x3FFFFFFF)
+  if comb == 0 { 1 } else { comb }
+}
+
+/// Decode RIFF/WAV PCM bytes (8/16/24/32-bit int or 32-bit IEEE float, mono or multi-channel)
+/// into mono float samples in `[-1.0, 1.0]` plus sample rate.
+pub fn decode_wav_pcm(raw: Bytes) -> (List[Float], Int) ! Str {
+  if raw.len() < 44 {
+    return Err("wav: file too short (${raw.len()} bytes)")
+  }
+  if raw[0..4].to_str_lossy() != "RIFF" || raw[8..12].to_str_lossy() != "WAVE" {
+    return Err("wav: missing RIFF/WAVE header")
+  }
+  var audio_fmt = 0
+  var channels = 0
+  var sample_rate = 0
+  var bits_per_sample = 0
+  var data_off = -1
+  var data_len = 0
+
+  var pos = 12
+  while pos + 8 <= raw.len() {
+    let cid = raw[pos..(pos + 4)].to_str_lossy()
+    let csz = wav_u32_le(raw, pos + 4)
+    let body = pos + 8
+    if cid == "fmt " && body + 16 <= raw.len() {
+      audio_fmt = wav_u16_le(raw, body)
+      channels = wav_u16_le(raw, body + 2)
+      sample_rate = wav_u32_le(raw, body + 4)
+      bits_per_sample = wav_u16_le(raw, body + 14)
+    } else if cid == "data" {
+      data_off = body
+      data_len = if body + csz <= raw.len() { csz } else { raw.len() - body }
+      break
+    }
+    let step = csz + (csz & 1)
+    if step <= 0 { break }
+    pos = body + step
+  }
+
+  if data_off < 0 || channels < 1 || sample_rate < 1 {
+    return Err("wav: missing fmt or data chunk")
+  }
+  if audio_fmt != 1 && audio_fmt != 3 {
+    return Err("wav: unsupported audio format ${audio_fmt} (expected 1=PCM or 3=IEEE_FLOAT)")
+  }
+  let bps = bits_per_sample / 8
+  if bps != 1 && bps != 2 && bps != 3 && bps != 4 {
+    return Err("wav: unsupported bit depth ${bits_per_sample}")
+  }
+  let frame_bytes = channels * bps
+  let n_samples = data_len / frame_bytes
+  var mono: List[Float] = List.with_capacity(n_samples)
+  let inv_ch = 1.0 / Float(channels)
+  for s in 0..n_samples {
+    var acc = 0.0
+    let fbase = data_off + s * frame_bytes
+    for ch in 0..channels {
+      let off = fbase + ch * bps
+      var v = 0.0
+      if audio_fmt == 3 && bps == 4 {
+        let bits = UInt32(wav_u32_le(raw, off))
+        v = Float(Float32.from_bits(bits))
+      } else if bps == 1 {
+        v = (Float(Int(raw[off])) - 128.0) / 128.0
+      } else if bps == 2 {
+        v = Float(wav_i16_le(raw, off)) / 32768.0
+      } else if bps == 3 {
+        v = Float(wav_i24_le(raw, off)) / 8388608.0
+      } else {
+        v = Float(wav_i32_le(raw, off)) / 2147483648.0
+      }
+      acc = acc + v
+    }
+    mono.push(acc * inv_ch)
+  }
+  Ok((mono, sample_rate))
+}
+
+/// Linear resample mono audio from `src_rate` to `dst_rate` (default `16000 Hz`).
+pub fn resample_mono_linear(samples: List[Float], src_rate: Int, dst_rate: Int = AUDIO_SAMPLE_RATE) -> List[Float] {
+  if samples.is_empty() || src_rate == dst_rate {
+    return samples
+  }
+  let out_n = (samples.len() * dst_rate + src_rate / 2) / src_rate
+  if out_n <= 0 { return [] }
+  let ratio = Float(src_rate) / Float(dst_rate)
+  var out: List[Float] = List.with_capacity(out_n)
+  let last = samples.len() - 1
+  for i in 0..out_n {
+    let pos = Float(i) * ratio
+    let i0 = Int(pos)
+    let c0 = if i0 > last { last } else { i0 }
+    let c1 = if c0 + 1 <= last { c0 + 1 } else { last }
+    let frac = pos - Float(i0)
+    out.push(samples[c0] * (1.0 - frac) + samples[c1] * frac)
+  }
+  out
+}
+
+fn hz_to_mel(hz: Float) -> Float {
+  2595.0 * (1.0 + hz / 700.0).log10()
+}
+
+fn mel_to_hz(mel: Float) -> Float {
+  700.0 * ((10.0).pow(mel / 2595.0) - 1.0)
+}
+
+/// Compute 128-bin log-mel spectrogram (`frame_len=320`, `hop=160`, `16 kHz`) in pure Xo.
+/// Returns `(mel_flat [n_frames * 128], n_frames)`.
+pub fn compute_log_mel_128(pcm16k: List[Float]) -> (List[Float], Int) {
+  let n_samp = pcm16k.len()
+  let n_frames = if n_samp <= AUDIO_FRAME_LEN { 1 } else { 1 + (n_samp - AUDIO_FRAME_LEN) / AUDIO_HOP_LEN }
+  let n_bins = 161 // 320/2 + 1
+  let pi2 = 6.283185307179586
+
+  // Precompute Hann window
+  var hann: List[Float] = List.with_capacity(AUDIO_FRAME_LEN)
+  for k in 0..AUDIO_FRAME_LEN {
+    hann.push(0.5 * (1.0 - (pi2 * Float(k) / Float(AUDIO_FRAME_LEN - 1)).cos()))
+  }
+
+  // Precompute 128 mel triangular filter centers in FFT bin units
+  let mel_lo = hz_to_mel(125.0)
+  let mel_hi = hz_to_mel(7500.0)
+  var bin_pts: List[Float] = List.with_capacity(AUDIO_N_MELS + 2)
+  for m in 0..(AUDIO_N_MELS + 2) {
+    let mel = mel_lo + (mel_hi - mel_lo) * Float(m) / Float(AUDIO_N_MELS + 1)
+    let hz = mel_to_hz(mel)
+    bin_pts.push(hz * Float(AUDIO_FRAME_LEN) / Float(AUDIO_SAMPLE_RATE))
+  }
+
+  var mel_out: List[Float] = List.with_capacity(n_frames * AUDIO_N_MELS)
+  var power: List[Float] = List.with_capacity(n_bins)
+  for _ in 0..n_bins { power.push(0.0) }
+
+  // Subsample DFT every 2nd bin & interpolate for fast pure-CPU extraction while preserving spectral envelope
+  for fr in 0..n_frames {
+    let start = fr * AUDIO_HOP_LEN
+    for b in 0..n_bins {
+      if b % 2 == 1 && b + 1 < n_bins {
+        power[b] = power[b - 1]
+        continue
+      }
+      var re = 0.0
+      var im = 0.0
+      let w_step = pi2 * Float(b) / Float(AUDIO_FRAME_LEN)
+      var k = 0
+      while k < AUDIO_FRAME_LEN {
+        let idx = start + k
+        let x = if idx < n_samp { pcm16k[idx] * hann[k] } else { 0.0 }
+        let ang = w_step * Float(k)
+        re = re + x * ang.cos()
+        im = im - x * ang.sin()
+        k = k + 4
+      }
+      power[b] = re * re + im * im
+    }
+    for m in 0..AUDIO_N_MELS {
+      let lo = bin_pts[m]
+      let mid = bin_pts[m + 1]
+      let hi = bin_pts[m + 2]
+      let b0 = Int(lo)
+      let b1 = Int(hi) + 1
+      var e = 0.0
+      var bi = if b0 < 0 { 0 } else { b0 }
+      let bend = if b1 >= n_bins { n_bins - 1 } else { b1 }
+      while bi <= bend {
+        let fb = Float(bi)
+        var wt = 0.0
+        if fb >= lo && fb <= mid && mid > lo {
+          wt = (fb - lo) / (mid - lo)
+        } else if fb > mid && fb <= hi && hi > mid {
+          wt = (hi - fb) / (hi - mid)
+        }
+        e = e + wt * power[bi]
+        bi = bi + 1
+      }
+      mel_out.push((e + 1e-6).log())
+    }
+  }
+  (mel_out, n_frames)
+}
+
+/// Decode base64/data-URL WAV into a `ChatAudio` ready for `GemmaAudio`.
+pub fn decode_chat_audio_b64(src: Str) -> ChatAudio ! Str {
+  var s = src.trim()
+  if s.starts_with("data:") {
+    match s.find(",") {
+      Some(ci) => s = s[(ci + 1)..s.len()].trim()
+      None => return Err("malformed data URI audio (missing comma)")
+    }
+  }
+  let clean = s.replace("\n", "").replace("\r", "").replace(" ", "").replace("\t", "")
+  if clean == "" {
+    return Err("empty base64 audio payload")
+  }
+  let raw = base64.decode(clean) ?? e => return Err("base64 decode audio: ${e}")
+  let (mono, sr) = decode_wav_pcm(raw)?
+  let pcm16k = resample_mono_linear(mono, sr, AUDIO_SAMPLE_RATE)
+  let (mel, n_frames) = compute_log_mel_128(pcm16k)
+  let n_tokens = (n_frames + AUDIO_SUBSAMPLE - 1) / AUDIO_SUBSAMPLE
+  Ok(ChatAudio{
+    pcm16k: pcm16k,
+    mel: mel,
+    n_frames: n_frames,
+    n_tokens: if n_tokens < 1 { 1 } else { n_tokens },
+    hash: fnv1a_audio_hash(raw),
+  })
+}
+
+pub fn is_audio_block(b: json.Value) -> Bool {
+  let kind = str_field(b, "type")
+  kind is "input_audio" | "audio"
+}
+
+pub fn audio_block_b64(b: json.Value) -> Str? {
+  let kind = str_field(b, "type")
+  if kind == "input_audio" {
+    match b.get("input_audio") {
+      Some(obj) => {
+        let d = str_field(obj, "data")
+        if d != "" { return Some(d) }
+      }
+      None => {}
+    }
+    let d2 = str_field(b, "data")
+    if d2 != "" { return Some(d2) }
+    return None
+  }
+  if kind == "audio" {
+    match b.get("source") {
+      Some(obj) => {
+        let d = str_field(obj, "data")
+        if d != "" { return Some(d) }
+      }
+      None => {}
+    }
+    let d2 = str_field(b, "data")
+    if d2 != "" { return Some(d2) }
+    return None
+  }
+  None
+}
+
+pub fn msgs_have_audios(msgs: List[json.Value]) -> Bool {
+  for m in msgs {
+    match m.get("content") {
+      Some(json.Value.List(bs)) => {
+        for b in bs {
+          if is_audio_block(b) { return true }
+        }
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+pub fn extract_msg_audios(msgs: List[json.Value]) -> List[ChatAudio] ! Str {
+  var out: List[ChatAudio] = []
+  for (mi, m) in msgs.indexed() {
+    match m.get("content") {
+      Some(json.Value.List(bs)) => {
+        for b in bs {
+          if is_audio_block(b) {
+            let b64 = audio_block_b64(b) ?? return Err("messages.${mi}: audio block missing base64 data")
+            let aud = decode_chat_audio_b64(b64) ?? e => return Err("messages.${mi}: ${e}")
+            out.push(aud)
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  Ok(out)
+}

@@ -1,0 +1,81 @@
+#version 450
+// Vulkan 1.2 Single-Pass Bidirectional Scaled Dot-Product Attention (register-cached Q + online softmax)
+// for M5 Pixtral (hd=128), Qwen 3.5/3.8 (hd=72), and Gemma 4 (hd=64) Vision Towers.
+// Dispatch: gx = (N * H + 31) / 32, gy = 1, gz = 1.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { float k[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { float v[]; };
+layout(set = 0, binding = 3) writeonly buffer BufO { float out_buf[]; };
+
+layout(push_constant) uniform Params {
+  uint N;
+  uint H;
+  uint hd;
+  uint scale_bits;
+} p;
+
+void main() {
+  uint row = gl_GlobalInvocationID.x;
+  if (row >= p.N * p.H) return;
+  uint n = row / p.H;
+  uint h = row % p.H;
+  uint D = p.H * p.hd;
+  float scale = uintBitsToFloat(p.scale_bits);
+  uint q_base = n * D + h * p.hd;
+
+  // Fast single-pass online softmax with register-cached Q and accumulator (covers all hd <= 256)
+  if (p.hd <= 256u) {
+    float qv[256];
+    float acc[256];
+    for (uint d = 0u; d < p.hd; d++) {
+      qv[d] = q[q_base + d];
+      acc[d] = 0.0;
+    }
+    float m_max = -1e30;
+    float l_sum = 0.0;
+    for (uint m = 0u; m < p.N; m++) {
+      uint k_base = m * D + h * p.hd;
+      float dot = 0.0;
+      for (uint d = 0u; d < p.hd; d++) {
+        dot += qv[d] * k[k_base + d];
+      }
+      float s = dot * scale;
+      float m_new = max(m_max, s);
+      float alpha = exp(m_max - m_new);
+      float w = exp(s - m_new);
+      l_sum = l_sum * alpha + w;
+      for (uint d = 0u; d < p.hd; d++) {
+        acc[d] = acc[d] * alpha + w * v[k_base + d];
+      }
+      m_max = m_new;
+    }
+    float inv = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+    for (uint d = 0u; d < p.hd; d++) {
+      out_buf[q_base + d] = acc[d] * inv;
+    }
+    return;
+  }
+
+  // Fallback for hd > 256
+  float m_max = -1e30;
+  for (uint m = 0u; m < p.N; m++) {
+    uint k_base = m * D + h * p.hd;
+    float dot = 0.0;
+    for (uint d = 0u; d < p.hd; d++) dot += q[q_base + d] * k[k_base + d];
+    m_max = max(m_max, dot * scale);
+  }
+  float l_sum = 0.0;
+  for (uint d = 0u; d < p.hd; d++) out_buf[q_base + d] = 0.0;
+  for (uint m = 0u; m < p.N; m++) {
+    uint k_base = m * D + h * p.hd;
+    float dot = 0.0;
+    for (uint d = 0u; d < p.hd; d++) dot += q[q_base + d] * k[k_base + d];
+    float w = exp(dot * scale - m_max);
+    l_sum += w;
+    for (uint d = 0u; d < p.hd; d++) out_buf[q_base + d] += w * v[k_base + d];
+  }
+  float inv = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+  for (uint d = 0u; d < p.hd; d++) out_buf[q_base + d] *= inv;
+}

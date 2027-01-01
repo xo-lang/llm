@@ -1,0 +1,546 @@
+// Multimodal image decoding, Pixtral/Mistral-5 preprocessing (`28px` multiple resize),
+// `[IMG]`/`[IMG_BREAK]`/`[IMG_END]` token layout, base64/data-URL extraction across
+// Anthropic `/v1/messages`, OpenAI `/v1/chat/completions`, and OpenAI `/v1/responses`,
+// and FNV-1a image-hash KV-cache isolation keys.
+
+use std/base64
+use std/json
+use github.com/xo-lang/x/image/png
+use github.com/xo-lang/x/image/jpeg
+
+pub const M5_IMG_TOKEN_ID: Int = 10
+pub const M5_IMG_BREAK_TOKEN_ID: Int = 12
+pub const M5_IMG_END_TOKEN_ID: Int = 13
+pub const M5_IMG_PATCH_SIZE: Int = 14
+pub const M5_IMG_MERGE_SIZE: Int = 2
+pub const M5_IMG_ALIGN: Int = 28
+pub const M5_IMG_MAX_SIZE: Int = 1540
+
+pub const GEMMA_IMG_START_ID: Int = 255999
+pub const GEMMA_IMG_TOKEN_ID: Int = 258880
+pub const GEMMA_IMG_END_ID: Int = 258882
+pub const GEMMA_IMG_ALIGN: Int = 48
+pub const GEMMA_IMG_DEFAULT_BUDGET: Int = 280
+
+pub const Q35_VISION_START_ID: Int = 248053
+pub const Q35_VISION_END_ID: Int = 248054
+pub const Q35_IMG_TOKEN_ID: Int = 248056
+pub const Q35_VID_TOKEN_ID: Int = 248057
+pub const Q35_IMG_ALIGN: Int = 32
+pub const Q35_IMG_MAX_SIZE: Int = 1536
+
+pub const MUSE_IMG_START_ID: Int = 200080
+pub const MUSE_IMG_END_ID: Int = 200081
+pub const MUSE_VID_START_ID: Int = 200082
+pub const MUSE_VID_END_ID: Int = 200083
+pub const MUSE_VID_TOKEN_ID: Int = 200091
+pub const MUSE_IMG_TOKEN_ID: Int = 200092
+
+pub struct ChatImage {
+  pub rgb: Bytes
+  pub w: Int
+  pub h: Int
+  pub hash: Int
+  pub frames: List[Bytes] = []
+  pub is_video: Bool = false
+  pub orig_rgb: Bytes = b""
+  pub orig_w: Int = 0
+  pub orig_h: Int = 0
+}
+
+/// Deterministic 60-bit positive dual-lane FNV-1a hash of RGB pixels + dimensions for KV-cache isolation.
+pub fn fnv1a_image_hash(rgb: Bytes, w: Int, h: Int) -> Int {
+  var h1 = 2166136261
+  var h2 = 33554467
+  let p1 = 16777619
+  let p2 = 16777659
+  let m32 = 0xFFFFFFFF
+  h1 = ((h1 ^ (w & m32)) * p1) & m32
+  h1 = ((h1 ^ (h & m32)) * p1) & m32
+  h2 = ((h2 ^ (h & m32)) * p2) & m32
+  h2 = ((h2 ^ (w & m32)) * p2) & m32
+  let n = rgb.len()
+  var i = 0
+  while i < n {
+    let b = Int(rgb[i])
+    h1 = ((h1 ^ b) * p1) & m32
+    h2 = ((h2 ^ (b + (i & 255))) * p2) & m32
+    i = i + 1
+  }
+  let comb = ((h1 & 0x3FFFFFFF) << 30) | (h2 & 0x3FFFFFFF)
+  if comb == 0 { 1 } else { comb }
+}
+
+/// Aspect-preserving target `(new_w, new_h)` for Pixtral / Mistral 5 Vision:
+/// both sides are positive multiples of `28` (`patch_size=14 * spatial_merge_size=2`)
+/// and `<= max_size` (`1540`).
+pub fn m5_image_target_dims(w: Int, h: Int, max_size: Int = M5_IMG_MAX_SIZE) -> (Int, Int) {
+  let align = M5_IMG_ALIGN
+  let cap = if max_size < align { align } else { (max_size / align) * align }
+  var fw = Float(if w < 1 { 1 } else { w })
+  var fh = Float(if h < 1 { 1 } else { h })
+  if fw > Float(cap) || fh > Float(cap) {
+    let sx = Float(cap) / fw
+    let sy = Float(cap) / fh
+    let sc = if sx < sy { sx } else { sy }
+    fw = fw * sc
+    fh = fh * sc
+  }
+  var nw = ((Int(fw + 0.5) + align / 2) / align) * align
+  var nh = ((Int(fh + 0.5) + align / 2) / align) * align
+  if nw < align { nw = align }
+  if nh < align { nh = align }
+  if nw > cap { nw = cap }
+  if nh > cap { nh = cap }
+  (nw, nh)
+}
+
+/// Aspect-preserving target `(new_w, new_h)` for Qwen 3.8 / Qwen 4 Vision:
+/// both sides are positive multiples of `32` (`patch_size=16 * spatial_merge_size=2`) and `<= max_size`.
+pub fn q35_image_target_dims(w: Int, h: Int, max_size: Int = Q35_IMG_MAX_SIZE) -> (Int, Int) {
+  let align = Q35_IMG_ALIGN
+  let cap = if max_size < align { align } else { (max_size / align) * align }
+  var fw = Float(if w < 1 { 1 } else { w })
+  var fh = Float(if h < 1 { 1 } else { h })
+  if fw > Float(cap) || fh > Float(cap) {
+    let sx = Float(cap) / fw
+    let sy = Float(cap) / fh
+    let sc = if sx < sy { sx } else { sy }
+    fw = fw * sc
+    fh = fh * sc
+  }
+  var nw = ((Int(fw + 0.5) + align / 2) / align) * align
+  var nh = ((Int(fh + 0.5) + align / 2) / align) * align
+  if nw < align { nw = align }
+  if nh < align { nh = align }
+  if nw > cap { nw = cap }
+  if nh > cap { nh = cap }
+  (nw, nh)
+}
+
+/// Emit Qwen 3.8 / Qwen 4 `<|vision_start|>` + `t_grid * mh * mw` `<|image_pad|>`/`<|video_pad|>` + `<|vision_end|>`.
+pub fn q35_push_vision_tokens(tk: Tokenizer, var ids: List[Int], img: ChatImage) {
+  let vs0 = tk.special_id("<|vision_start|>")
+  let ve0 = tk.special_id("<|vision_end|>")
+  let vs = if vs0 >= 0 { vs0 } else { Q35_VISION_START_ID }
+  let ve = if ve0 >= 0 { ve0 } else { Q35_VISION_END_ID }
+  let pad0 = if img.is_video { tk.special_id("<|video_pad|>") } else { tk.special_id("<|image_pad|>") }
+  let pad_id = if pad0 >= 0 { pad0 } else if img.is_video { Q35_VID_TOKEN_ID } else { Q35_IMG_TOKEN_ID }
+  let (tw, th) = q35_image_target_dims(img.w, img.h)
+  let mh = th / Q35_IMG_ALIGN
+  let mw = tw / Q35_IMG_ALIGN
+  let n_frames = if img.frames.is_empty() { 1 } else { img.frames.len() }
+  let t_grid = (n_frames + 1) / 2
+  ids.push(vs)
+  for _ in 0..(t_grid * mh * mw) { ids.push(pad_id) }
+  ids.push(ve)
+}
+
+/// Emit Muse-Glimmer `<|image_start|>`/`<|vid_start|>` + `t_grid * mh * mw` `<|patch|>`/`<|video|>` + `<|image_end|>`/`<|vid_end|>`.
+pub fn muse_push_vision_tokens(var ids: List[Int], img: ChatImage) {
+  let (tw, th) = m5_image_target_dims(img.w, img.h)
+  let mh = th / M5_IMG_ALIGN
+  let mw = tw / M5_IMG_ALIGN
+  let n_frames = if img.frames.is_empty() { 1 } else { img.frames.len() }
+  let t_grid = (n_frames + 1) / 2
+  let start_id = if img.is_video { MUSE_VID_START_ID } else { MUSE_IMG_START_ID }
+  let end_id = if img.is_video { MUSE_VID_END_ID } else { MUSE_IMG_END_ID }
+  let tid = if img.is_video { MUSE_VID_TOKEN_ID } else { MUSE_IMG_TOKEN_ID }
+  ids.push(start_id)
+  for _ in 0..(t_grid * mh * mw) { ids.push(tid) }
+  ids.push(end_id)
+}
+
+/// Aspect-preserving target `(new_w, new_h)` for Gemma 4 Vision:
+/// both sides are positive multiples of `48` (`patch_size=16 * pool=3`) and
+/// `(new_w / 48) * (new_h / 48) <= max_budget` (default `280` soft tokens).
+pub fn gemma_image_target_dims(w: Int, h: Int, max_budget: Int = GEMMA_IMG_DEFAULT_BUDGET) -> (Int, Int) {
+  let align = GEMMA_IMG_ALIGN
+  let fw = Float(if w < 1 { 1 } else { w })
+  let fh = Float(if h < 1 { 1 } else { h })
+  let cur_toks = (fw / Float(align)) * (fh / Float(align))
+  var sc = 1.0
+  if cur_toks > Float(max_budget) {
+    sc = (Float(max_budget) / cur_toks).sqrt()
+  }
+  var mw = Int(fw * sc / Float(align) + 0.5)
+  var mh = Int(fh * sc / Float(align) + 0.5)
+  if mw < 1 { mw = 1 }
+  if mh < 1 { mh = 1 }
+  while mw * mh > max_budget {
+    if mw >= mh && mw > 1 { mw = mw - 1 } else if mh > 1 { mh = mh - 1 } else { break }
+  }
+  (mw * align, mh * align)
+}
+
+/// Bilinear RGB resize (`w x h -> nw x nh`, packed 3 bytes/pixel) using precomputed
+/// horizontal lookup tables + 8-bit fixed-point arithmetic (0 float ops in inner pixel loop).
+pub fn resize_rgb_bilinear(rgb: Bytes, w: Int, h: Int, nw: Int, nh: Int) -> Bytes {
+  if w == nw && h == nh {
+    return rgb
+  }
+  var out = BytesBuilder.with_capacity(nw * nh * 3)
+  let x_ratio = if nw > 1 { Float(w - 1) / Float(nw - 1) } else { 0.0 }
+  let y_ratio = if nh > 1 { Float(h - 1) / Float(nh - 1) } else { 0.0 }
+
+  // Precompute horizontal byte offsets and 8-bit weights (0..256) once outside the y loop.
+  var x0_off: List[Int] = List.with_capacity(nw)
+  var x1_off: List[Int] = List.with_capacity(nw)
+  var wx0_t: List[Int] = List.with_capacity(nw)
+  var wx1_t: List[Int] = List.with_capacity(nw)
+  for x in 0..nw {
+    let sx = Float(x) * x_ratio
+    let x0 = Int(sx)
+    let x1 = if x0 + 1 < w { x0 + 1 } else { w - 1 }
+    let wx1 = Int((sx - Float(x0)) * 256.0 + 0.5)
+    x0_off.push(x0 * 3)
+    x1_off.push(x1 * 3)
+    wx1_t.push(wx1)
+    wx0_t.push(256 - wx1)
+  }
+
+  let row_stride = w * 3
+  for y in 0..nh {
+    let sy = Float(y) * y_ratio
+    let y0 = Int(sy)
+    let y1 = if y0 + 1 < h { y0 + 1 } else { h - 1 }
+    let wy1 = Int((sy - Float(y0)) * 256.0 + 0.5)
+    let wy0 = 256 - wy1
+    let r0 = y0 * row_stride
+    let r1 = y1 * row_stride
+    var x = 0
+    while x < nw {
+      let xo0 = x0_off[x]
+      let xo1 = x1_off[x]
+      let wx0 = wx0_t[x]
+      let wx1 = wx1_t[x]
+      let i00 = r0 + xo0
+      let i01 = r0 + xo1
+      let i10 = r1 + xo0
+      let i11 = r1 + xo1
+      let tr0 = Int(rgb[i00]) * wx0 + Int(rgb[i01]) * wx1
+      let br0 = Int(rgb[i10]) * wx0 + Int(rgb[i11]) * wx1
+      let tr1 = Int(rgb[i00 + 1]) * wx0 + Int(rgb[i01 + 1]) * wx1
+      let br1 = Int(rgb[i10 + 1]) * wx0 + Int(rgb[i11 + 1]) * wx1
+      let tr2 = Int(rgb[i00 + 2]) * wx0 + Int(rgb[i01 + 2]) * wx1
+      let br2 = Int(rgb[i10 + 2]) * wx0 + Int(rgb[i11 + 2]) * wx1
+      out.write_byte(UInt8((tr0 * wy0 + br0 * wy1 + 32768) >> 16))
+      out.write_byte(UInt8((tr1 * wy0 + br1 * wy1 + 32768) >> 16))
+      out.write_byte(UInt8((tr2 * wy0 + br2 * wy1 + 32768) >> 16))
+      x = x + 1
+    }
+  }
+  out.freeze()
+}
+
+/// Decode raw PNG or JPEG bytes into a `28px`-aligned `ChatImage` (`RGB` bytes + FNV-1a hash).
+pub fn decode_chat_image_bytes(raw: Bytes, max_size: Int = M5_IMG_MAX_SIZE) -> ChatImage ! Str {
+  if raw.len() < 4 {
+    return Err("image data too short (${raw.len()} bytes)")
+  }
+  let is_png = Int(raw[0]) == 137 && Int(raw[1]) == 80 && Int(raw[2]) == 78 && Int(raw[3]) == 71
+  let is_jpg = Int(raw[0]) == 255 && Int(raw[1]) == 216
+  let img = if is_png {
+    png.decode(raw) ?? e => return Err("png decode: ${e.display()}")
+  } else if is_jpg {
+    jpeg.decode(raw) ?? e => return Err("jpeg decode: ${e.display()}")
+  } else {
+    return Err("unsupported image format (expected PNG or JPEG)")
+  }
+  let rgba = img.to_nrgba()
+  let w = rgba.width
+  let h = rgba.height
+  if w <= 0 || h <= 0 {
+    return Err("decoded image has invalid dimensions ${w}x${h}")
+  }
+  let stride = if rgba.stride > 0 { rgba.stride } else { w * 4 }
+  var rgb_b = BytesBuilder.with_capacity(w * h * 3)
+  for y in 0..h {
+    let row = y * stride
+    for x in 0..w {
+      let p = row + x * 4
+      rgb_b.write_byte(rgba.pix[p])
+      rgb_b.write_byte(rgba.pix[p + 1])
+      rgb_b.write_byte(rgba.pix[p + 2])
+    }
+  }
+  let rgb0 = rgb_b.freeze()
+  let (nw, nh) = m5_image_target_dims(w, h, max_size)
+  let rgb = resize_rgb_bilinear(rgb0, w, h, nw, nh)
+  let hval = fnv1a_image_hash(rgb0, w, h)
+  Ok(ChatImage{rgb: rgb, w: nw, h: nh, hash: hval, orig_rgb: rgb0, orig_w: w, orig_h: h})
+}
+
+/// Resize decoded `ChatImage`s to the exact spatial alignment required by `fmt`:
+///   - `qwen*`: `32px` multiples (`patch_size=16 * merge=2`)
+///   - `gemma`: `48px` multiples (`patch_size=16 * pool=3`, `<= 280` soft tokens)
+///   - `mistral5` / `muse` / other: `28px` multiples (`patch_size=14 * merge=2`)
+pub fn align_chat_images(fmt: Str, imgs: List[ChatImage]) -> List[ChatImage] {
+  if imgs.is_empty() { return imgs }
+  var out: List[ChatImage] = List.with_capacity(imgs.len())
+  for im in imgs {
+    let src_w = if im.orig_w > 0 { im.orig_w } else { im.w }
+    let src_h = if im.orig_h > 0 { im.orig_h } else { im.h }
+    let src_rgb = if im.orig_rgb.len() > 0 { im.orig_rgb } else { im.rgb }
+    let (tw, th) = if fmt.starts_with("qwen") {
+      q35_image_target_dims(src_w, src_h)
+    } else if fmt == "gemma" {
+      gemma_image_target_dims(src_w, src_h)
+    } else {
+      m5_image_target_dims(src_w, src_h)
+    }
+    if tw == im.w && th == im.h {
+      out.push(im)
+      continue
+    }
+    let rgb2 = resize_rgb_bilinear(src_rgb, src_w, src_h, tw, th)
+    var fr2: List[Bytes] = []
+    if !im.frames.is_empty() {
+      for fr in im.frames {
+        fr2.push(resize_rgb_bilinear(fr, im.w, im.h, tw, th))
+      }
+    }
+    out.push(ChatImage{
+      rgb: rgb2, w: tw, h: th, hash: im.hash, frames: fr2, is_video: im.is_video,
+      orig_rgb: src_rgb, orig_w: src_w, orig_h: src_h,
+    })
+  }
+  out
+}
+
+/// Strip optional `data:image/...;base64,` URI prefix and whitespace, then base64 + PNG/JPEG decode.
+pub fn decode_chat_image_b64(src: Str, max_size: Int = M5_IMG_MAX_SIZE) -> ChatImage ! Str {
+  var s = src.trim()
+  if s.starts_with("data:") {
+    match s.find(",") {
+      Some(ci) => s = s[(ci + 1)..s.len()].trim()
+      None => return Err("malformed data URI image (missing comma)")
+    }
+  }
+  let clean = s.replace("\n", "").replace("\r", "").replace(" ", "").replace("\t", "")
+  if clean == "" {
+    return Err("empty base64 image payload")
+  }
+  let raw = base64.decode(clean) ?? e => return Err("base64 decode image: ${e}")
+  decode_chat_image_bytes(raw, max_size)
+}
+
+/// Merged spatial grid `(mh, mw)` for a `28px`-aligned `ChatImage`.
+pub fn m5_image_grid(img: ChatImage) -> (Int, Int) {
+  (img.h / M5_IMG_ALIGN, img.w / M5_IMG_ALIGN)
+}
+
+/// Emit Mistral 3 / Pixtral `[IMG]` (`10`), `[IMG_BREAK]` (`12`), `[IMG_END]` (`13`) tokens:
+/// `mh` rows of `mw` `[IMG]` tokens, separated by `[IMG_BREAK]` on rows `0..mh-2` and closed
+/// by `[IMG_END]` after row `mh-1`.
+pub fn m5_push_image_tokens(var ids: List[Int], img: ChatImage) {
+  let (mh, mw) = m5_image_grid(img)
+  for r in 0..mh {
+    for _ in 0..mw {
+      ids.push(M5_IMG_TOKEN_ID)
+    }
+    if r + 1 < mh {
+      ids.push(M5_IMG_BREAK_TOKEN_ID)
+    } else {
+      ids.push(M5_IMG_END_TOKEN_ID)
+    }
+  }
+}
+
+/// Extract the base64/data-URL string from a single content block if it is an image block
+/// in any of the 3 supported formats:
+///   - Anthropic `/v1/messages`: `{"type":"image","source":{"type":"base64","data":"..."}}`
+///   - OpenAI `/v1/chat/completions`: `{"type":"image_url","image_url":{"url":"data:..."}}`
+///   - OpenAI `/v1/responses`: `{"type":"input_image","image_url":"data:..."}`
+pub fn image_block_b64(b: json.Value) -> Str? {
+  let kind = str_field(b, "type")
+  if kind == "image" {
+    match b.get("source") {
+      Some(src) => {
+        let data = str_field(src, "data")
+        if data != "" { return Some(data) }
+        let url = str_field(src, "url")
+        if url != "" { return Some(url) }
+      }
+      None => {}
+    }
+    let data = str_field(b, "data")
+    if data != "" { return Some(data) }
+    return None
+  }
+  if kind == "image_url" || kind == "input_image" {
+    match b.get("image_url") {
+      Some(json.Value.Str(u)) => if u != "" { return Some(u) }
+      Some(obj) => {
+        let u = str_field(obj, "url")
+        if u != "" { return Some(u) }
+      }
+      None => {}
+    }
+    let u2 = str_field(b, "url")
+    if u2 != "" { return Some(u2) }
+    return None
+  }
+  None
+}
+
+/// Whether a block is an image or video content block (in any of the supported API formats).
+pub fn is_image_block(b: json.Value) -> Bool {
+  let kind = str_field(b, "type")
+  kind is "image" | "image_url" | "input_image" | "video" | "video_url"
+}
+
+fn decode_video_block(b: json.Value, max_size: Int) -> ChatImage ! Str {
+  var frame_b64s: List[Str] = []
+  match b.get("frames") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        match x {
+          json.Value.Str(s) => if s.trim() != "" { frame_b64s.push(s) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  if frame_b64s.is_empty() {
+    match b.get("video_url") {
+      Some(json.Value.Str(u)) => if u != "" { frame_b64s.push(u) }
+      Some(obj) => {
+        let u = str_field(obj, "url")
+        if u != "" { frame_b64s.push(u) }
+      }
+      None => {}
+    }
+  }
+  if frame_b64s.is_empty() {
+    return Err("video block missing `frames` or `video_url`")
+  }
+  let first = decode_chat_image_b64(frame_b64s[0], max_size)?
+  var frames: List[Bytes] = [first.rgb]
+  var combined_hash = first.hash
+  for i in 1..frame_b64s.len() {
+    let fi = decode_chat_image_b64(frame_b64s[i], max_size)?
+    let resized = resize_rgb_bilinear(fi.rgb, fi.w, fi.h, first.w, first.h)
+    frames.push(resized)
+    combined_hash = ((((combined_hash ^ fi.hash) & 0x00FFFFFFFFFFFFFF) * 31) + i) & 0x3FFFFFFFFFFFFFFF
+  }
+  if combined_hash == 0 { combined_hash = 1 }
+  Ok(ChatImage{rgb: first.rgb, w: first.w, h: first.h, hash: combined_hash, frames: frames, is_video: true})
+}
+
+/// Whether any message in `msgs` contains an image content block.
+pub fn msgs_have_images(msgs: List[json.Value]) -> Bool {
+  for m in msgs {
+    match m.get("content") {
+      Some(json.Value.List(bs)) => {
+        for b in bs {
+          if is_image_block(b) { return true }
+        }
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+/// Decode all image blocks across `msgs` in exact prompt order.
+pub fn extract_msg_images(msgs: List[json.Value], max_size: Int = M5_IMG_MAX_SIZE) -> List[ChatImage] ! Str {
+  var out: List[ChatImage] = []
+  for (mi, m) in msgs.indexed() {
+    match m.get("content") {
+      Some(json.Value.List(bs)) => {
+        for b in bs {
+          if is_image_block(b) {
+            let kind = str_field(b, "type")
+            if kind is "video" | "video_url" {
+              let vid = decode_video_block(b, max_size) ?? e => return Err("messages.${mi}: ${e}")
+              out.push(vid)
+            } else {
+              let b64 = image_block_b64(b) ?? return Err("messages.${mi}: image block missing base64 data or data URL")
+              let img = decode_chat_image_b64(b64, max_size) ?? e => return Err("messages.${mi}: ${e}")
+              out.push(img)
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  Ok(out)
+}
+
+/// Build the KV-cache session key ID sequence for `(ids, images)`:
+/// When `images` is empty, returns `ids` verbatim (0 overhead for text-only requests).
+/// When `images` is non-empty, replaces the first `[IMG]` token of each image `k` in the
+/// session key with a negative synthetic tag `-(images[k].hash | 1)` so two different images
+/// of identical `(mh, mw)` grid size NEVER falsely share each other's KV prefix, while the
+/// same image across multi-turn follow-ups hits the KV cache cleanly!
+fn is_any_vision_pad_token(id: Int) -> Bool {
+  id == M5_IMG_TOKEN_ID || id == GEMMA_IMG_TOKEN_ID ||
+  id == Q35_IMG_TOKEN_ID || id == Q35_VID_TOKEN_ID ||
+  id == 151655 || id == 151656 ||
+  id == MUSE_IMG_TOKEN_ID || id == MUSE_VID_TOKEN_ID
+}
+
+fn is_any_vision_end_token(id: Int) -> Bool {
+  id == M5_IMG_END_TOKEN_ID || id == GEMMA_IMG_END_ID ||
+  id == Q35_VISION_END_ID || id == 151653 ||
+  id == MUSE_IMG_END_ID || id == MUSE_VID_END_ID
+}
+
+pub fn session_cache_key_ids(ids: List[Int], images: List[ChatImage], audios: List[ChatAudio] = []) -> List[Int] {
+  if images.is_empty() && audios.is_empty() {
+    return ids
+  }
+  var key: List[Int] = List.with_capacity(ids.len())
+  var img_idx = 0
+  var in_img = false
+  var aud_idx = 0
+  var in_aud = false
+  for id in ids {
+    if is_any_vision_pad_token(id) {
+      if !in_img && img_idx < images.len() {
+        let tag = -(images[img_idx].hash | 1)
+        key.push(tag)
+        in_img = true
+      } else {
+        key.push(id)
+      }
+    } else if id == M5_IMG_BREAK_TOKEN_ID {
+      // Keep `in_img = true` across Pixtral `[IMG_BREAK]` row separators inside a single image!
+      key.push(id)
+    } else if is_any_vision_end_token(id) {
+      key.push(id)
+      if in_img {
+        in_img = false
+        img_idx = img_idx + 1
+      }
+    } else if id == GEMMA_AUDIO_TOKEN_ID {
+      if !in_aud && aud_idx < audios.len() {
+        let tag = -((audios[aud_idx].hash | 1) ^ 0x55555555)
+        key.push(tag)
+        in_aud = true
+      } else {
+        key.push(id)
+      }
+    } else if id == GEMMA_AUDIO_END_ID {
+      key.push(id)
+      if in_aud {
+        in_aud = false
+        aud_idx = aud_idx + 1
+      }
+    } else {
+      key.push(id)
+      if in_img {
+        in_img = false
+        img_idx = img_idx + 1
+      }
+      if in_aud {
+        in_aud = false
+        aud_idx = aud_idx + 1
+      }
+    }
+  }
+  key
+}

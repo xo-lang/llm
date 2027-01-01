@@ -1,0 +1,238 @@
+// Unit & GPU tests for Vulkan 1.2 multimodal vision encoders, shaders, injection, and zero-leak invariants (`engine/vulkan/vision.xo`).
+use c "xovulkan.h" link "libxovulkan.a" as vk
+use github.com/xo-lang/llm/engine/chat
+
+fn vk_test_bf16_varied(count: Int, seed: Int) -> Bytes {
+  var bb = BytesBuilder.with_capacity(count * 2)
+  for i in 0..count {
+    let v = Float(((i * 17 + seed * 31) % 29) - 14) * 0.05 + 0.1
+    let bits = Int(Float32(v).to_bits()) >> 16
+    bb.write_byte(UInt8(bits & 0xFF))
+    bb.write_byte(UInt8((bits >> 8) & 0xFF))
+  }
+  bb.freeze()
+}
+
+fn vk_test_write_safetensors(fs: Fs, path: Str, tensors: List[(Str, List[Int], Bytes)]) ! Str uses fs.write {
+  var off = 0
+  var hdr = "{"
+  for (idx, (name, shape, raw)) in tensors.indexed() {
+    if idx > 0 { hdr = hdr + "," }
+    var sh_s = "["
+    for (si, dim) in shape.indexed() {
+      if si > 0 { sh_s = sh_s + "," }
+      sh_s = sh_s + "${dim}"
+    }
+    sh_s = sh_s + "]"
+    let end = off + raw.len()
+    hdr = hdr + "\"${name}\":{\"dtype\":\"BF16\",\"shape\":${sh_s},\"data_offsets\":[${off},${end}]}"
+    off = end
+  }
+  hdr = hdr + "}"
+  let hb = hdr.bytes()
+  var out = BytesBuilder.with_capacity(8 + hb.len() + off)
+  out.write_le(hb.len(), 8)
+  out.write(hb)
+  for (_, _, raw) in tensors { out.write(raw) }
+  fs.write(path, out.freeze()) ?? e => return Err("write ${path}: ${e}")
+  Ok(())
+}
+
+fn vk_test_check_finite_nonzero(buf: Int, count: Int) -> Bool uses ffi {
+  let fv = vk.xv_read_at(buf, 0, count * 4).view[Float32]()
+  if fv.len() != count { return false }
+  var any_nz = false
+  for i in 0..count {
+    let x = Float(fv[i])
+    if x != x || x > 1e20 || x < -1e20 { return false }
+    if x > 1e-6 || x < -1e-6 { any_nz = true }
+  }
+  any_nz
+}
+
+test "vulkan_vision: embedded SPIR-V binaries have valid magic and patch packers match exact dimensions" {
+  for spv in [SPV_VIS_LIN, SPV_VIS_ATTN, SPV_VIS_OPS] {
+    expect(spv.len() > 256) == true
+    expect(Int(spv[0])) == 0x03
+    expect(Int(spv[1])) == 0x02
+    expect(Int(spv[2])) == 0x23
+    expect(Int(spv[3])) == 0x07
+  }
+
+  // M5 2D CLIP-normalized patch packer: 28x28 with P=14 -> 4 patches x (3*14*14 = 588) floats
+  var rgb28 = BytesBuilder.with_capacity(28 * 28 * 3)
+  for i in 0..(28 * 28 * 3) { rgb28.write_byte(UInt8((i * 11) % 256)) }
+  let m5_p = vk_pack_m5_patches_f32(rgb28.freeze(), 28, 28, 14)
+  expect(m5_p.len()) == 4 * 588 * 4
+
+  // Q35 3D video patch packer: 4 frames of 32x32 with P=16 -> t_grid=2, 4 spatial -> 8 patches x (3*2*16*16 = 1536) floats
+  var frames: List[Bytes] = []
+  for f in 0..4 {
+    var bf = BytesBuilder.with_capacity(32 * 32 * 3)
+    for i in 0..(32 * 32 * 3) { bf.write_byte(UInt8((i * 7 + f * 19) % 256)) }
+    frames.push(bf.freeze())
+  }
+  let q35_p = vk_pack_q35_patches_f32(frames, 32, 32, 16)
+  expect(q35_p.len()) == 8 * 1536 * 4
+
+  // Gemma 4 2D patch packer: 48x48 with P=16 -> 9 patches x (3*16*16 = 768) floats
+  var rgb48 = BytesBuilder.with_capacity(48 * 48 * 3)
+  for i in 0..(48 * 48 * 3) { rgb48.write_byte(UInt8((i * 13) % 256)) }
+  let g4_p = vk_pack_gemma4_patches_f32(rgb48.freeze(), 48, 48, 16)
+  expect(g4_p.len()) == 9 * 768 * 4
+}
+
+test "vulkan_vision: GPU encoders (M5, Q35 image+video, Gemma4), stream injection, and zero-handle-leak invariant" {
+  if vk.xv_device() == "" { return }
+  let fs = os.fs
+  let tmp = os.env.get("TEMP") ?? (os.env.get("TMPDIR") ?? "/tmp")
+  let base_handles = vk.xv_live()
+
+  // 1. M5 Pixtral Vision GPU test (d=16, ff=32, layers=1, heads=2, p=2, ms=2, td=12; 4x4 image -> 1 soft token)
+  let m5_dir = "${tmp}/xo_vk_test_m5_vis"
+  fs.create_dir_all(m5_dir).ignore_err("mkdir")
+  defer { fs.remove_all(m5_dir).ignore_err("rm") }
+  let m5_cfg = "{\"vision_config\":{\"hidden_size\":16,\"intermediate_size\":32,\"num_hidden_layers\":1,\"num_attention_heads\":2,\"patch_size\":2,\"spatial_merge_size\":2,\"rope_theta\":10000.0},\"text_config\":{\"hidden_size\":12}}"
+  fs.write("${m5_dir}/config.json", m5_cfg.bytes()).ignore_err("cfg")
+  let m5_tensors: List[(Str, List[Int], Bytes)] = [
+    ("vision_encoder.patch_conv.weight", [16, 12], vk_test_bf16_varied(16 * 12, 1)),
+    ("vision_encoder.ln_pre.weight", [16], vk_test_bf16_varied(16, 2)),
+    ("vision_encoder.transformer.layers.0.attention_norm.weight", [16], vk_test_bf16_varied(16, 3)),
+    ("vision_encoder.transformer.layers.0.attention.wq.weight", [16, 16], vk_test_bf16_varied(16 * 16, 4)),
+    ("vision_encoder.transformer.layers.0.attention.wk.weight", [16, 16], vk_test_bf16_varied(16 * 16, 5)),
+    ("vision_encoder.transformer.layers.0.attention.wv.weight", [16, 16], vk_test_bf16_varied(16 * 16, 6)),
+    ("vision_encoder.transformer.layers.0.attention.wo.weight", [16, 16], vk_test_bf16_varied(16 * 16, 7)),
+    ("vision_encoder.transformer.layers.0.ffn_norm.weight", [16], vk_test_bf16_varied(16, 8)),
+    ("vision_encoder.transformer.layers.0.feed_forward.w1.weight", [32, 16], vk_test_bf16_varied(32 * 16, 9)),
+    ("vision_encoder.transformer.layers.0.feed_forward.w3.weight", [32, 16], vk_test_bf16_varied(32 * 16, 10)),
+    ("vision_encoder.transformer.layers.0.feed_forward.w2.weight", [16, 32], vk_test_bf16_varied(16 * 32, 11)),
+    ("pre_mm_projector_norm.weight", [16], vk_test_bf16_varied(16, 12)),
+    ("patch_merger.merging_layer.weight", [16, 64], vk_test_bf16_varied(16 * 64, 13)),
+    ("vision_language_adapter.w_in.weight", [12, 16], vk_test_bf16_varied(12 * 16, 14)),
+    ("vision_language_adapter.w_out.weight", [12, 12], vk_test_bf16_varied(12 * 12, 15)),
+  ]
+  expect(vk_test_write_safetensors(fs, "${m5_dir}/model.safetensors", m5_tensors).is_ok()) == true
+  var rgb4 = BytesBuilder.with_capacity(4 * 4 * 3)
+  for i in 0..(4 * 4 * 3) { rgb4.write_byte(UInt8((i * 23 + 5) % 256)) }
+  let img4 = chat.ChatImage{w: 4, h: 4, rgb: rgb4.freeze(), frames: [], hash: 1}
+  let (m5_buf, m5_tot) = match vk_m5_encode_images(fs, m5_dir, [img4]) {
+    Ok(r) => r
+    Err(e) => { expect(e) == ""; (0, 0) }
+  }
+  expect(m5_tot) == 1
+  expect(m5_buf != 0) == true
+  expect(vk_test_check_finite_nonzero(m5_buf, 12)) == true
+  vk.xv_free(m5_buf)
+  expect(vk.xv_live()) == base_handles
+
+  // 2. Q35 Vision GPU test (image + 4-frame video + bilinear pos_embed + GPU qkv_split)
+  let q35_dir = "${tmp}/xo_vk_test_q35_vis"
+  fs.create_dir_all(q35_dir).ignore_err("mkdir")
+  defer { fs.remove_all(q35_dir).ignore_err("rm") }
+  let q35_cfg = "{\"vision_config\":{\"hidden_size\":16,\"intermediate_size\":32,\"depth\":1,\"num_heads\":2,\"patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":4,\"out_hidden_size\":12}}"
+  fs.write("${q35_dir}/config.json", q35_cfg.bytes()).ignore_err("cfg")
+  let q35_tensors: List[(Str, List[Int], Bytes)] = [
+    ("visual.patch_embed.proj.weight", [16, 24], vk_test_bf16_varied(16 * 24, 21)),
+    ("visual.patch_embed.proj.bias", [16], vk_test_bf16_varied(16, 22)),
+    ("visual.pos_embed.weight", [4, 16], vk_test_bf16_varied(4 * 16, 23)),
+    ("visual.blocks.0.norm1.weight", [16], vk_test_bf16_varied(16, 24)),
+    ("visual.blocks.0.norm1.bias", [16], vk_test_bf16_varied(16, 25)),
+    ("visual.blocks.0.attn.qkv.weight", [48, 16], vk_test_bf16_varied(48 * 16, 26)),
+    ("visual.blocks.0.attn.qkv.bias", [48], vk_test_bf16_varied(48, 27)),
+    ("visual.blocks.0.attn.proj.weight", [16, 16], vk_test_bf16_varied(16 * 16, 28)),
+    ("visual.blocks.0.attn.proj.bias", [16], vk_test_bf16_varied(16, 29)),
+    ("visual.blocks.0.norm2.weight", [16], vk_test_bf16_varied(16, 30)),
+    ("visual.blocks.0.norm2.bias", [16], vk_test_bf16_varied(16, 31)),
+    ("visual.blocks.0.mlp.linear_fc1.weight", [32, 16], vk_test_bf16_varied(32 * 16, 32)),
+    ("visual.blocks.0.mlp.linear_fc1.bias", [32], vk_test_bf16_varied(32, 33)),
+    ("visual.blocks.0.mlp.linear_fc2.weight", [16, 32], vk_test_bf16_varied(16 * 32, 34)),
+    ("visual.blocks.0.mlp.linear_fc2.bias", [16], vk_test_bf16_varied(16, 35)),
+    ("visual.merger.norm.weight", [16], vk_test_bf16_varied(16, 36)),
+    ("visual.merger.norm.bias", [16], vk_test_bf16_varied(16, 37)),
+    ("visual.merger.linear_fc1.weight", [64, 64], vk_test_bf16_varied(64 * 64, 38)),
+    ("visual.merger.linear_fc1.bias", [64], vk_test_bf16_varied(64, 39)),
+    ("visual.merger.linear_fc2.weight", [12, 64], vk_test_bf16_varied(12 * 64, 40)),
+    ("visual.merger.linear_fc2.bias", [12], vk_test_bf16_varied(12, 41)),
+  ]
+  expect(vk_test_write_safetensors(fs, "${q35_dir}/model.safetensors", q35_tensors).is_ok()) == true
+  let vid4 = chat.ChatImage{w: 4, h: 4, rgb: img4.rgb, frames: [img4.rgb, img4.rgb, img4.rgb, img4.rgb], hash: 2}
+  let (q35_buf, q35_tot) = match vk_q35_encode_images(fs, q35_dir, [img4, vid4]) {
+    Ok(r) => r
+    Err(e) => { expect(e) == ""; (0, 0) }
+  }
+  // img4 -> 1 soft tok, vid4 (4 frames -> t_grid=2) -> 2 soft toks => 3 total soft toks
+  expect(q35_tot) == 3
+  expect(q35_buf != 0) == true
+  expect(vk_test_check_finite_nonzero(q35_buf, 3 * 12)) == true
+  vk.xv_free(q35_buf)
+  expect(vk.xv_live()) == base_handles
+
+  // 3. Gemma 4 Vision GPU test (d=16, ff=32, layers=1, heads=2, p=2, pool=3, td=12; 6x6 image -> 1 soft token)
+  let g4_dir = "${tmp}/xo_vk_test_g4_vis"
+  fs.create_dir_all(g4_dir).ignore_err("mkdir")
+  defer { fs.remove_all(g4_dir).ignore_err("rm") }
+  let g4_cfg = "{\"vision_config\":{\"hidden_size\":16,\"intermediate_size\":32,\"num_attention_heads\":2,\"patch_size\":2,\"pooling_kernel_size\":3},\"text_config\":{\"hidden_size\":12}}"
+  fs.write("${g4_dir}/config.json", g4_cfg.bytes()).ignore_err("cfg")
+  let g4_tensors: List[(Str, List[Int], Bytes)] = [
+    ("vision_tower.patch_embedder.input_proj.weight", [16, 12], vk_test_bf16_varied(16 * 12, 51)),
+    ("vision_tower.encoder.layers.0.input_layernorm.weight", [16], vk_test_bf16_varied(16, 52)),
+    ("vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight", [16, 16], vk_test_bf16_varied(16 * 16, 53)),
+    ("vision_tower.encoder.layers.0.self_attn.k_proj.linear.weight", [16, 16], vk_test_bf16_varied(16 * 16, 54)),
+    ("vision_tower.encoder.layers.0.self_attn.v_proj.linear.weight", [16, 16], vk_test_bf16_varied(16 * 16, 55)),
+    ("vision_tower.encoder.layers.0.self_attn.o_proj.linear.weight", [16, 16], vk_test_bf16_varied(16 * 16, 56)),
+    ("vision_tower.encoder.layers.0.pre_feedforward_layernorm.weight", [16], vk_test_bf16_varied(16, 57)),
+    ("vision_tower.encoder.layers.0.mlp.gate_proj.linear.weight", [32, 16], vk_test_bf16_varied(32 * 16, 58)),
+    ("vision_tower.encoder.layers.0.mlp.up_proj.linear.weight", [32, 16], vk_test_bf16_varied(32 * 16, 59)),
+    ("vision_tower.encoder.layers.0.mlp.down_proj.linear.weight", [16, 32], vk_test_bf16_varied(16 * 32, 60)),
+    ("embed_vision.embedding_projection.weight", [12, 16], vk_test_bf16_varied(12 * 16, 61)),
+  ]
+  expect(vk_test_write_safetensors(fs, "${g4_dir}/model.safetensors", g4_tensors).is_ok()) == true
+  var rgb6 = BytesBuilder.with_capacity(6 * 6 * 3)
+  for i in 0..(6 * 6 * 3) { rgb6.write_byte(UInt8((i * 19 + 3) % 256)) }
+  let img6 = chat.ChatImage{w: 6, h: 6, rgb: rgb6.freeze(), frames: [], hash: 3}
+  let (g4_buf, g4_tot) = match vk_gemma4_encode_images(fs, g4_dir, [img6]) {
+    Ok(r) => r
+    Err(e) => { expect(e) == ""; (0, 0) }
+  }
+  expect(g4_tot) == 1
+  expect(g4_buf != 0) == true
+  expect(vk_test_check_finite_nonzero(g4_buf, 12)) == true
+  vk.xv_free(g4_buf)
+  expect(vk.xv_live()) == base_handles
+
+  // 4. Error-path handle-leak invariant: missing weights must leak 0 handles
+  let bad_res = vk_m5_encode_images(fs, g4_dir, [img4])
+  expect(bad_res.is_err()) == true
+  expect(vk.xv_live()) == base_handles
+
+  // 5. Stream injection GPU test (n_streams=3 for M5, n_streams=1 for Q35 4-pad-ID + cursor advance)
+  let k_ops = match load_vk_vis_ops_only() { Ok(h) => h; Err(_) => 0 }
+  expect(k_ops != 0) == true
+  let b_vis = vk.xv_alloc(2 * 4 * 4)
+  let b_dst = vk.xv_alloc(4 * 3 * 4 * 4)
+  let (b_pos, b_src, b_cap) = vk_vis_ensure_pos_bufs(0, 0, 0, 4)
+  expect(b_cap >= 4) == true
+  var vb = BytesBuilder.with_capacity(8 * 4)
+  for i in 0..8 { vb.write_le(Int(Float32(Float(i + 1) * 10.0).to_bits()), 4) }
+  vk.xv_write_at(b_vis, 0, vb.freeze())
+  var zb = BytesBuilder.with_capacity(4 * 3 * 4 * 4)
+  for _ in 0..(4 * 3 * 4) { zb.write_le(0, 4) }
+  vk.xv_write_at(b_dst, 0, zb.freeze())
+  expect(vk.xv_begin() == 0) == true
+  let c1 = vk_vision_inject_chunk(k_ops, b_vis, 2, 0, [7, 151655, 9, 248057], b_dst, b_pos, b_src, 4, 3, 151655, 151656, 248056, 248057)
+  expect(vk.xv_commit() >= 0) == true
+  expect(c1) == 2
+  let out_v = vk.xv_read_at(b_dst, 0, 4 * 3 * 4 * 4).view[Float32]()
+  // Token 0 untouched (0.0), Token 1 all 3 streams == [10,20,30,40], Token 3 all 3 streams == [50,60,70,80]
+  expect(Float(out_v[0])) == 0.0
+  expect(Float(out_v[(1 * 3 + 0) * 4 + 0])) == 10.0
+  expect(Float(out_v[(1 * 3 + 2) * 4 + 3])) == 40.0
+  expect(Float(out_v[(3 * 3 + 1) * 4 + 0])) == 50.0
+  expect(Float(out_v[(3 * 3 + 2) * 4 + 3])) == 80.0
+  vk.xv_free(b_vis)
+  vk.xv_free(b_dst)
+  vk.xv_free(b_pos)
+  vk.xv_free(b_src)
+  vk.xv_free(k_ops)
+  expect(vk.xv_live()) == base_handles
+}

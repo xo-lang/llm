@@ -24,6 +24,11 @@ struct Q4Run {
   pend_tap_pos: Int = 0
   pend_hbuf_slot: Int = -1
   pend_hbuf_kept: Int = 0
+  model_dir: Str = ""
+  vision: List[Q35Vision] = []
+  vis_embs: Int = 0
+  vis_total: Int = 0
+  vis_cursor: Int = 0
 }
 
 fn q4_opts_gpu_ok(o: SampleOpts) -> Bool {
@@ -271,7 +276,7 @@ fn load_q4lm_opts(
   }
   let mkey = q4_str_hash("${dir}|${m.lora_dir}|${m.lora_rank}")
   Ok(Q4Lm{
-    cell: Mutex.new(Q4Run{m: m, sampler: sampler, held: held, pend_pos: pend_pos, pend_in: pend_in, pend_out: pend_out, model_key: mkey}),
+    cell: Mutex.new(Q4Run{m: m, sampler: sampler, held: held, pend_pos: pend_pos, pend_in: pend_in, pend_out: pend_out, model_key: mkey, model_dir: dir}),
     open: Mutex.new(all),
     slots: slots,
     eos: [248046, 248044],
@@ -1120,6 +1125,53 @@ fn (n: Q4Lm) id() -> Str { n.name }
 
 fn (n: Q4Lm) room() -> Int { n.cap }
 
+fn (n: Q4Lm) set_think_routing(_cache: Cache, _top_k: Int, _min_k: Int, _top_p: Float) {}
+fn (n: Q4Lm) embed(ids: List[Int]) -> List[Float] ! Str uses ffi {
+  if ids.is_empty() { return Err("embed: empty token list") }
+  let use_ids = if ids.len() > n.cap { ids[0..n.cap] } else { ids }
+  var c = chat.Cache{keys: [], values: [], len: 0}
+  if use_ids.len() > 1 {
+    let (ok, c1) = n.feed(use_ids[0..(use_ids.len() - 1)], c)
+    c = c1
+    if !ok { n.free(c); return Err("embed: feed failed") }
+  }
+  let (tok, c2) = n.read([use_ids[use_ids.len() - 1]], c)
+  if tok < 0 { n.free(c2); return Err("embed: read failed") }
+  let vec = n.cell.with(fn(r) { metal_read_l2_embed(r.m.x, r.m.hidden) })
+  n.free(c2)
+  Ok(vec)
+}
+
+fn (n: Q4Lm) set_playbook(_fs: Fs, _path: Str, _enabled: Bool, _threshold: Float, _alpha: Float) -> Str ! Str { Err("playbook supported on Mistral 5 / Xo-Atlas") }
+fn (n: Q4Lm) set_images(fs: Fs, _cache: chat.Cache, images: List[chat.ChatImage], skip_prefix_imgs: Int) -> () ! Str uses (ffi, fs.read) {
+  let err_msg = n.cell.with(fn(var r) {
+    if r.vis_embs != 0 {
+      mg.xg_free(r.vis_embs)
+      r.vis_embs = 0
+      r.vis_total = 0
+      r.vis_cursor = 0
+    }
+    if images.is_empty() { return "" }
+    if r.vision.is_empty() {
+      match load_q35_vision(fs, r.model_dir) {
+        Ok(v) => r.vision = [v]
+        Err(e) => return e
+      }
+    }
+    match q35_vision_encode_all(r.vision[0], images) {
+      Ok((b_all, tot)) => {
+        r.vis_embs = b_all
+        r.vis_total = tot
+        r.vis_cursor = skip_prefix_imgs
+        ""
+      }
+      Err(e) => e
+    }
+  })
+  if err_msg != "" { Err(err_msg) } else { Ok(()) }
+}
+fn (n: Q4Lm) set_audios(_fs: Fs, _cache: chat.Cache, audios: List[chat.ChatAudio], _skip: Int) -> () ! Str { if audios.is_empty() { Ok(()) } else { Err("audio supported on Gemma 4") } }
+
 fn (n: Q4Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str {
   let (ok, changed, msg) = n.cell.with(fn(var r) {
     r.flush_deferred()
@@ -1173,3 +1225,6 @@ fn (n: Q4Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str {
   }
   if ok { Ok(msg) } else { Err(msg) }
 }
+fn (n: Q4Lm) set_engram(_fs: Fs, _action_json: Str) -> Str ! Str { Err("engram hot-swap is supported on Xo-Atlas / Mistral 5") }
+fn (n: Q4Lm) select_engram(spec: Str) -> Str ! Str { if spec == "" || spec == "none" { Ok("none") } else { Err("engram is supported on Xo-Atlas / Mistral 5") } }
+fn (n: Q4Lm) engram_status() -> Str { "{\"active\":[],\"packs\":[]}" }

@@ -1,0 +1,1275 @@
+// Xo-Pantheon (formerly Xo-Conductor): Multi-Model Co-Resident & Peer Council + Mid-Stream `<think>` Relay.
+//
+// Coordinates a fast local engine (e.g. Xo-Atlas 95B-A3B) with a deep reasoning engine
+// (e.g. Qwen 3.8 27B, either co-resident in-process via `--deep-model DIR` / `pantheon.json`
+// sharing the process GPU mutex, or over HTTP via `--deep-url URL`).
+//
+// Modes (`--pantheon` / `--conductor` or virtual models `xo-pantheon`, `xo-pantheon-relay`, etc.):
+//   - "off"     : disabled (direct Fast engine)
+//   - "auto"    : signal-fused turn router + auto-domain Engram mounting + quality guard
+//   - "relay"   : mid-turn Deep `<think>` architect -> Fast MoE coder handoff on one stream
+//                 with 0-ms prefill Deep fallback if Stage 2 stumbles
+//   - "verify"  : Fast draft -> structural/diff/confidence validator -> Deep repair if suspect
+//   - "cascade" : Fast draft -> escalate to Deep if quality/confidence guard flags suspect
+//   - "fast"    : force Fast engine
+//   - "deep"    : force Deep engine
+
+use std/http
+use std/json
+use github.com/xo-lang/x/sse
+
+pub struct ConductorConfig {
+  pub mode: Str = "off"
+  pub deep_url: Str = ""
+  pub deep_model_name: Str = ""
+  pub relay_think_tokens: Int = 1024
+  pub deep_think_budget: Int = 3072
+  pub fast_scout_max_tokens: Int = 0
+  pub min_mtp_accept: Float = 0.0
+}
+
+pub struct ConductorStats {
+  conductor_mode: Str = "off"
+  fast_turns: Int = 0
+  deep_turns: Int = 0
+  relay_turns: Int = 0
+  escalations: Int = 0
+  pulse_escalations: Int = 0
+  engram_auto_switches: Int = 0
+  fast_output_tokens: Int = 0
+  deep_output_tokens: Int = 0
+}
+
+pub fn (s: ConductorStats) json_members() -> Str {
+  let em = json.encode_str(s.conductor_mode)
+  "\"pantheon_mode\":${em},\"conductor_mode\":${em},\"fast_turns\":${s.fast_turns},\"deep_turns\":${s.deep_turns},\"relay_turns\":${s.relay_turns},\"escalations\":${s.escalations},\"pulse_escalations\":${s.pulse_escalations},\"engram_auto_switches\":${s.engram_auto_switches},\"fast_output_tokens\":${s.fast_output_tokens},\"deep_output_tokens\":${s.deep_output_tokens}"
+}
+
+pub fn (s: ConductorStats) json_obj() -> Str {
+  "{${s.json_members()}}"
+}
+
+/// Extract live `(mtp_accept_rate, mean_logit_margin)` confidence telemetry from
+/// `Engine.stats()` JSON members, defaulting to `(1.0, 10.0)` when unavailable.
+pub fn engine_confidence(m: Engine) -> (Float, Float) uses ffi {
+  let raw = m.stats().trim()
+  if raw == "" {
+    return (1.0, 10.0)
+  }
+  let v = json.parse_value("{${raw}}") ?? _ => return (1.0, 10.0)
+  let acc = match v.get("mtp_accept_rate") {
+    Some(json.Value.Num(x)) => x
+    Some(json.Value.Int(n)) => Float(n)
+    _ => 1.0
+  }
+  let margin = match v.get("mean_logit_margin") {
+    Some(json.Value.Num(x)) => x
+    Some(json.Value.Int(n)) => Float(n)
+    _ => 10.0
+  }
+  (acc, margin)
+}
+
+/// Extract cumulative `(accepted, proposed)` speculative counts from `Engine.stats()`
+/// so Xo-Conductor can compute exact per-turn delta MTP acceptance rates.
+pub fn engine_mtp_counts(m: Engine) -> (Int, Int) uses ffi {
+  let raw = m.stats().trim()
+  if raw == "" {
+    return (0, 0)
+  }
+  let v = json.parse_value("{${raw}}") ?? _ => return (0, 0)
+  let p1 = llama_int(v, "mtp_proposed")
+  if p1 > 0 {
+    return (llama_int(v, "mtp_accepted"), p1)
+  }
+  let p2 = llama_int(v, "spec_drafted")
+  if p2 > 0 {
+    return (llama_int(v, "spec_accepted"), p2)
+  }
+  (0, 0)
+}
+
+fn conductor_turn_confidence(fast_engine: Engine?, pre_counts: (Int, Int)) -> (Float, Float) uses ffi {
+  let fe = match fast_engine {
+    Some(e) => e
+    None => return (1.0, 10.0)
+  }
+  let base = engine_confidence(fe)
+  let (post_acc, post_prop) = engine_mtp_counts(fe)
+  let d_prop = post_prop - pre_counts.1
+  let d_acc = post_acc - pre_counts.0
+  if d_prop >= 16 && d_acc >= 0 {
+    return (Float(d_acc) / Float(d_prop), base.1)
+  }
+  base
+}
+
+/// Extract live Xo-Pulse spiral probe state `(triggered, signal, step)` from `Engine.stats()`.
+pub fn engine_pulse_triggered(m: Engine) -> (Bool, Float, Int) uses ffi {
+  let raw = m.stats().trim()
+  if raw == "" {
+    return (false, 0.0, 0)
+  }
+  let v = json.parse_value("{${raw}}") ?? _ => return (false, 0.0, 0)
+  let trig = match v.get("pulse_triggered") {
+    Some(json.Value.Bool(b)) => b
+    _ => false
+  }
+  let sig = match v.get("pulse_signal") {
+    Some(json.Value.Num(x)) => x
+    Some(json.Value.Int(n)) => Float(n)
+    _ => 0.0
+  }
+  let step = llama_int(v, "pulse_step")
+  (trig, sig, step)
+}
+
+/// Single-directory `pantheon.json` manifest allowing zero-flag multi-model startup
+/// (`xollm serve ./xo-pantheon 127.0.0.1:8080`).
+pub struct PantheonManifest {
+  pub fast_model: Str = ""
+  pub deep_model: Str = ""
+  pub deep_url: Str = ""
+  pub engram_dir: Str = ""
+  pub engram_packs: List[(Str, Str)] = []
+  pub pulse_path: Str = ""
+  pub pulse_action: Str = ""
+  pub mode: Str = "auto"
+  pub relay_think_tokens: Int = 0
+  pub ctx: Int = 0
+}
+
+fn pantheon_resolve_path(base_dir: Str, raw: Str) -> Str {
+  let p = raw.trim()
+  if p == "" { return "" }
+  if p.starts_with("/") || (p.len() >= 2 && p[1..2] == ":") {
+    return p
+  }
+  let clean_base = base_dir.trim_suffix("/")
+  let clean_rel = p.trim_prefix("./")
+  "${clean_base}/${clean_rel}"
+}
+
+pub fn parse_pantheon_manifest(raw_json: Str, base_dir: Str) -> PantheonManifest ! Str {
+  let v = json.parse_value(raw_json) ?? e => return Err("pantheon.json: ${e}")
+  let fast_raw = str_field(v, "fast_model")
+  if fast_raw == "" {
+    return Err("pantheon.json: missing required \"fast_model\" path")
+  }
+  var packs: List[(Str, Str)] = []
+  match v.get("engram_packs") {
+    Some(json.Value.Object(fields)) => {
+      for (k, pv) in fields {
+        match pv {
+          json.Value.Str(ps) => {
+            if k.trim() != "" && ps.trim() != "" {
+              packs.push((k.trim(), pantheon_resolve_path(base_dir, ps)))
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  let mode_raw = str_field(v, "mode")
+  Ok(PantheonManifest{
+    fast_model: pantheon_resolve_path(base_dir, fast_raw),
+    deep_model: pantheon_resolve_path(base_dir, str_field(v, "deep_model")),
+    deep_url: str_field(v, "deep_url").trim(),
+    engram_dir: pantheon_resolve_path(base_dir, str_field(v, "engram")),
+    engram_packs: packs,
+    pulse_path: pantheon_resolve_path(base_dir, str_field(v, "pulse")),
+    pulse_action: str_field(v, "pulse_action").trim(),
+    mode: if mode_raw != "" { mode_raw } else { "auto" },
+    relay_think_tokens: llama_int(v, "relay_think_tokens"),
+    ctx: llama_int(v, "ctx"),
+  })
+}
+
+pub fn load_pantheon_manifest(fs: Fs, dir: Str) -> PantheonManifest? ! Str uses fs.read {
+  let clean_dir = dir.trim_suffix("/")
+  let mpath = "${clean_dir}/pantheon.json"
+  let raw = match fs.read_text(mpath) {
+    Ok(t) => t
+    Err(_) => return Ok(None)
+  }
+  let pm = parse_pantheon_manifest(raw, clean_dir)?
+  Ok(Some(pm))
+}
+
+/// Resolve effective routing mode from server default, per-request `"pantheon"` / `"conductor"`,
+/// and virtual model aliases (`xo-pantheon`, `xo-pantheon-relay`, `xo-pantheon-verify`,
+/// `xo-pantheon-cascade`, `xo-pantheon-fast`, `xo-pantheon-deep`, plus legacy `xo-*` aliases).
+pub fn conductor_resolve_mode(default_mode: Str, req_conductor: Str, req_model: Str, has_deep: Bool) -> Str {
+  if !has_deep {
+    return "fast"
+  }
+  let rc = req_conductor.trim().to_lower()
+  if rc is "off" | "auto" | "relay" | "verify" | "cascade" | "fast" | "deep" {
+    return rc
+  }
+  let rm = req_model.trim().to_lower()
+  if rm is "xo-pantheon" | "xo-pantheon-auto" | "xo-auto" { return "auto" }
+  if rm is "xo-pantheon-relay" | "xo-relay" { return "relay" }
+  if rm is "xo-pantheon-verify" | "xo-verify" { return "verify" }
+  if rm is "xo-pantheon-cascade" | "xo-cascade" { return "cascade" }
+  if rm is "xo-pantheon-fast" | "xo-fast" { return "fast" }
+  if rm is "xo-pantheon-deep" | "xo-deep" { return "deep" }
+  let dm = default_mode.trim().to_lower()
+  if dm is "off" | "auto" | "relay" | "verify" | "cascade" | "fast" | "deep" {
+    return dm
+  }
+  "auto"
+}
+
+/// Detect the active programming language domain from recent conversation turns
+/// for automatic Engram cartridge stacking.
+pub fn conductor_detect_domain(msgs: List[json.Value]) -> Str {
+  var i = msgs.len() - 1
+  var checked = 0
+  while i >= 0 && checked < 6 {
+    let txt = text_blocks(msgs[i].get("content"), "\n")
+    if txt.contains(".xo") || txt.contains("```xo") { return "xo" }
+    if txt.contains(".rs") || txt.contains("```rust") || txt.contains("Cargo.toml") { return "rust" }
+    if txt.contains(".go") || txt.contains("```go") || txt.contains("go.mod") { return "go" }
+    if txt.contains(".cpp") || txt.contains(".cc") || txt.contains(".hpp") || txt.contains("```cpp") || txt.contains("CMakeLists.txt") { return "cpp" }
+    if txt.contains(".py") || txt.contains("```python") || txt.contains("pytest") { return "python" }
+    if txt.contains(".java") || txt.contains("```java") || txt.contains("gradlew") { return "java" }
+    if txt.contains(".ts") || txt.contains(".tsx") || txt.contains(".js") || txt.contains("```js") || txt.contains("```javascript") || txt.contains("```ts") { return "js" }
+    i = i - 1
+    checked = checked + 1
+  }
+  ""
+}
+
+/// Auto-select a mounted domain Engram stack (`base+<lang>` or `<lang>`) on the Fast engine
+/// if the user did not explicitly specify an `engram_spec` override.
+pub fn conductor_auto_engram(fast_engine: Engine?, msgs: List[json.Value], var pick: Pick, stats: Mutex[ConductorStats]) -> Pick uses ffi {
+  if pick.engram_spec != "" {
+    return pick
+  }
+  let m = match fast_engine {
+    Some(e) => e
+    None => return pick
+  }
+  let lang = conductor_detect_domain(msgs)
+  if lang == "" {
+    return pick
+  }
+  let st = json.parse_value(m.engram_status()) ?? _ => return pick
+  var has_base = false
+  var has_lang = false
+  match st.get("packs") {
+    Some(json.Value.List(packs)) => {
+      for p in packs {
+        let pname = match p {
+          json.Value.Str(s) => s
+          _ => str_field(p, "name")
+        }
+        if pname == "base" { has_base = true }
+        if pname == lang { has_lang = true }
+      }
+    }
+    _ => {}
+  }
+  if has_lang {
+    pick.engram_spec = if has_base { "base+${lang}" } else { lang }
+    stats.with(fn(var s) { s.engram_auto_switches = s.engram_auto_switches + 1 })
+  }
+  pick
+}
+
+const CONDUCTOR_ERR_SIGNALS: List[Str] = [
+  "FAIL",
+  "FAILED",
+  "--- FAIL:",
+  "FAIL:",
+  "error:",
+  "error[E",
+  "Error:",
+  "panic:",
+  "Traceback",
+  "Traceback (most recent call last)",
+  "AssertionError",
+  "SyntaxError",
+  "SyntaxError:",
+  "TypeError:",
+  "ValueError:",
+  "undefined:",
+  "cannot find symbol",
+  "CMake Error",
+  "compilation failed",
+  "BUILD FAILED",
+  "test result: FAILED",
+  "with expansion:",
+  "REQUIRE(",
+  "CHECK(",
+  "expect(received)",
+  "exit status ",
+  "See the testing errors above.",
+  "didn't see any properly formatted edits",
+  "failed to match",
+  "SearchReplace",
+  "SEARCH/REPLACE",
+  "malformed",
+]
+
+/// Return true if recent user/system prompt instructions request Aider `<<<<<<< SEARCH` diffs.
+pub fn conductor_wants_search_replace(msgs: List[json.Value]) -> Bool {
+  var i = msgs.len() - 1
+  var checked = 0
+  while i >= 0 && checked < 4 {
+    let role = str_field(msgs[i], "role")
+    if role == "user" || role == "system" || role == "developer" {
+      let txt = text_blocks(msgs[i].get("content"), "\n")
+      if txt.contains("<<<<<<< SEARCH") {
+        return true
+      }
+      checked = checked + 1
+    }
+    i = i - 1
+  }
+  false
+}
+
+/// Return true if `line` looks like a clean relative source/header file path header
+/// immediately preceding a code fence (e.g. `foo.h`, `src/bar.cpp`, `pkg/main.go`).
+fn conductor_is_file_header_line(line: Str) -> Bool {
+  let s = line.trim()
+  if s == "" || s.len() > 160 { return false }
+  if s.contains(" ") || s.contains("\t") || s.contains("`") { return false }
+  if s.starts_with("#") || s.starts_with("-") || s.starts_with("*") || s.starts_with(">") || s.starts_with("<") {
+    return false
+  }
+  let dot = match s.find(".") {
+    Some(i) => i
+    None => return false
+  }
+  dot > 0 && dot + 1 < s.len()
+}
+
+/// Count distinct `filename.ext\n```...` editable file blocks inside a single message text.
+fn conductor_count_file_blocks(txt: Str) -> Int {
+  let lines = txt.split("\n")
+  var seen: Map[Str, Bool] = {}
+  var in_fence = false
+  var fence_tok = ""
+  var prev_line = ""
+  for raw_ln in lines {
+    let ln = raw_ln.trim()
+    if !in_fence {
+      let is_open = ln.starts_with("```") || ln == "<source>" || ln == "<code>" || ln == "<codeblock>" || ln == "<sourcecode>"
+      if is_open {
+        in_fence = true
+        fence_tok = if ln.starts_with("````") { "````" } else if ln.starts_with("```") { "```" } else if ln == "<source>" { "</source>" } else if ln == "<code>" { "</code>" } else if ln == "<codeblock>" { "</codeblock>" } else { "</sourcecode>" }
+        if conductor_is_file_header_line(prev_line) {
+          seen.put(prev_line.trim(), true)
+        }
+      }
+      prev_line = ln
+    } else {
+      if (fence_tok.starts_with("```") && ln.starts_with(fence_tok)) || ln == fence_tok {
+        in_fence = false
+        prev_line = ""
+      }
+    }
+  }
+  seen.len()
+}
+
+/// Return true if active user context supplies `2+` distinct editable files (e.g. interdependent
+/// `.h` + `.cpp` headers/implementations or multi-module edits) where cross-file signature
+/// consistency benefits from routing Turn 1 directly to the Deep engine.
+pub fn conductor_has_multi_edit_files(msgs: List[json.Value]) -> Bool {
+  var start_i = 0
+  for (idx, m) in msgs.indexed() {
+    let txt = text_blocks(m.get("content"), "\n")
+    if txt.contains("switched to a new code base") {
+      start_i = idx + 1
+    }
+  }
+  var i = msgs.len() - 1
+  var checked = 0
+  while i >= start_i && checked < 5 {
+    let role = str_field(msgs[i], "role")
+    if role == "user" {
+      let txt = text_blocks(msgs[i].get("content"), "\n")
+      if !txt.contains("summaries of other files") && !txt.contains("do not edit these files") {
+        if conductor_count_file_blocks(txt) >= 2 {
+          return true
+        }
+      }
+      checked = checked + 1
+    }
+    i = i - 1
+  }
+  false
+}
+
+/// Return true if any `role == "tool"` message since the last `"assistant"` turn
+/// matches `CONDUCTOR_ERR_SIGNALS`.
+pub fn conductor_has_tool_error(msgs: List[json.Value]) -> Bool {
+  var i = msgs.len() - 1
+  while i >= 0 {
+    let role = str_field(msgs[i], "role")
+    if role == "assistant" {
+      break
+    }
+    if role == "tool" {
+      let txt = text_blocks(msgs[i].get("content"), "\n")
+      for sig in CONDUCTOR_ERR_SIGNALS {
+        if txt.contains(sig) {
+          return true
+        }
+      }
+    }
+    i = i - 1
+  }
+  false
+}
+
+/// Count real `"assistant"` attempt turns after the last `"switched to a new code base"`
+/// user marker, ignoring Aider's canned `"Ok, "` file-add acknowledgments
+/// (Try 1 = 0, Try 2 = 1, Try 3+ = 2+).
+pub fn conductor_real_attempts(msgs: List[json.Value]) -> Int {
+  var start = 0
+  for (i, m) in msgs.indexed() {
+    if str_field(m, "role") == "user" {
+      let txt = text_blocks(m.get("content"), "\n").to_lower()
+      if txt.contains("switched to a new code base") {
+        start = i + 1
+      }
+    }
+  }
+  var count = 0
+  for i in start..msgs.len() {
+    if str_field(msgs[i], "role") == "assistant" {
+      let txt = text_blocks(msgs[i].get("content"), "\n").trim()
+      if !txt.starts_with("Ok, ") {
+        count = count + 1
+      }
+    }
+  }
+  count
+}
+
+/// Return true if the latest user or tool turn(s) contain compiler, runtime,
+/// test-failure, or malformed-edit signals warranting Deep Surgeon escalation.
+pub fn conductor_has_error_signal(msgs: List[json.Value]) -> Bool {
+  var i = msgs.len() - 1
+  var checked = 0
+  while i >= 0 && checked < 3 {
+    let role = str_field(msgs[i], "role")
+    if role == "assistant" {
+      break
+    }
+    if role == "user" || role == "tool" {
+      let txt = text_blocks(msgs[i].get("content"), "\n")
+      for sig in CONDUCTOR_ERR_SIGNALS {
+        if txt.contains(sig) {
+          return true
+        }
+      }
+      checked = checked + 1
+    }
+    i = i - 1
+  }
+  false
+}
+
+/// Structural & confidence quality guard for Fast engine replies.
+/// Returns `true` if the reply is truncated, empty, has unclosed code fences or
+/// unbalanced `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` blocks, or low MTP confidence.
+pub fn conductor_quality_suspect(g: Gen, v: InkReply, fast_conf: (Float, Float), min_acc: Float, wants_search_replace: Bool = false, max_tokens: Int = 4096) -> Bool {
+  if g.err != "" {
+    return true
+  }
+  // Tiny probe/classification calls (e.g. Aider's `max_tokens=1` prefix pre-warm)
+  // intentionally stop at `finish == "length"` without code blocks; never double-run them on Deep.
+  if max_tokens <= 16 {
+    return false
+  }
+  if g.finish == "length" {
+    return true
+  }
+  if v.text.trim() == "" && v.calls.is_empty() {
+    return true
+  }
+  // Check balanced fenced code blocks (` ``` `)
+  var fence_cnt = 0
+  for line in v.text.split("\n") {
+    if line.trim_start().starts_with("```") {
+      fence_cnt = fence_cnt + 1
+    }
+  }
+  if fence_cnt % 2 != 0 {
+    return true
+  }
+  // Check balanced SEARCH/REPLACE diff markers
+  var n_search = 0
+  var n_div = 0
+  var n_replace = 0
+  for line in v.text.split("\n") {
+    let tr = line.trim()
+    if tr == "<<<<<<< SEARCH" { n_search = n_search + 1 }
+    if tr == "=======" { n_div = n_div + 1 }
+    if tr == ">>>>>>> REPLACE" { n_replace = n_replace + 1 }
+  }
+  if n_search != n_replace || (n_search > 0 && n_div < n_search) {
+    return true
+  }
+  if wants_search_replace && v.calls.is_empty() && n_search == 0 {
+    return true
+  }
+  // Optional confidence threshold on longer generations (only when explicitly configured > 0;
+  // multi-slot concurrent decode shares global `spec_accepted/spec_drafted` across slots around 14-17%)
+  if min_acc > 0.0 && g.tokens >= 64 && fast_conf.0 < min_acc {
+    return true
+  }
+  false
+}
+
+/// Build the Fast Coder Stage-2 prompt by pre-filling the Deep Architect's thinking plan
+/// inside a closed thinking block (`close_think == true`) so Fast goes straight to code/diffs,
+/// OR inside an open thinking block (`close_think == false`, Open-Think Co-Reasoning Handoff)
+/// when Deep hit its thinking budget mid-derivation so Fast seamlessly finishes the thought.
+pub fn conductor_inject_relay_plan(format: Str, msgs: List[json.Value], tools: List[json.Value], plan: Str, close_think: Bool = true) -> Str {
+  let clean_plan = plan.trim()
+  if format == "mistral5" {
+    if clean_plan == "" {
+      return format_prompt_effort(format, msgs, tools, "off")
+    }
+    // IMPORTANT: use effort="" (ends at `[/INST]` WITHOUT `[THINK][/THINK]`) so we emit
+    // a single clean `[THINK]...[/THINK]` block instead of `[THINK][/THINK][THINK]...`!
+    let base = format_prompt_effort(format, msgs, tools, "")
+    if close_think {
+      return "${base}[THINK]\n${clean_plan}\n[/THINK]\n"
+    }
+    return "${base}[THINK]\n${clean_plan}\n"
+  }
+  if format is "qwen3" | "qwen3-think" | "qwen3-coder" | "qwen3-coder-think" {
+    let base = format_prompt_effort(format, msgs, tools, "off")
+    if clean_plan == "" {
+      return base
+    }
+    let tail = if close_think { "<think>\n${clean_plan}\n</think>\n\n" } else { "<think>\n${clean_plan}\n" }
+    if base.ends_with("<think>\n\n</think>\n\n") {
+      return base[0..base.len() - "<think>\n\n</think>\n\n".len()] + tail
+    }
+    return "${base}${tail}"
+  }
+  if format == "qwen4" {
+    let base = format_prompt_effort(format, msgs, tools, "off")
+    if clean_plan == "" {
+      return base
+    }
+    let tail = if close_think { "<think>${clean_plan}</think>" } else { "<think>${clean_plan}\n" }
+    if base.ends_with("<think></think>") {
+      return base[0..base.len() - "<think></think>".len()] + tail
+    }
+    return "${base}${tail}"
+  }
+  // Generic fallback: append plan as an assistant reasoning note in messages
+  var aug: List[json.Value] = []
+  for m in msgs { aug.push(m) }
+  if clean_plan != "" {
+    aug.push(jobj([("role", jtext("system")), ("content", jtext("Execution plan:\n${clean_plan}"))]))
+  }
+  format_prompt_effort(format, aug, tools, "off")
+}
+
+/// Build the Fast Coder Stage-2 pre-encoded token IDs (when `encode_plain` is supported)
+/// matching `conductor_inject_relay_plan`.
+fn conductor_relay_pre_ids(be: EngineBackend, msgs: List[json.Value], tools: List[json.Value], plan: Str, close_think: Bool = true) -> List[Int] {
+  let fmt = be.format()
+  let clean_plan = plan.trim()
+  if fmt == "mistral5" {
+    if clean_plan == "" {
+      return mistral5_prompt_tokens(be.tk, msgs, tools, "off")
+    }
+    // Use effort="" so `mistral5_prompt_tokens` does NOT emit `[THINK][/THINK]` before `[THINK]`!
+    var ids = mistral5_prompt_tokens(be.tk, msgs, tools, "")
+    q4_push_special(ids, be.tk, "[THINK]")
+    q4_push_plain(ids, be.tk, "\n${clean_plan}\n")
+    if close_think {
+      q4_push_special(ids, be.tk, "[/THINK]")
+      q4_push_plain(ids, be.tk, "\n")
+    }
+    return ids
+  }
+  if fmt is "qwen3-coder" | "qwen3-coder-think" {
+    var ids = qwen3_coder_prompt_tokens(be.tk, msgs, tools, false, "off")
+    if clean_plan == "" { return ids }
+    let tail_len = be.tk.encode("<think>\n\n</think>\n\n").len()
+    if ids.len() >= tail_len {
+      ids = ids[0..ids.len() - tail_len]
+    }
+    q4_push_special(ids, be.tk, "<think>")
+    q4_push_plain(ids, be.tk, "\n${clean_plan}\n")
+    if close_think {
+      q4_push_special(ids, be.tk, "</think>")
+      q4_push_plain(ids, be.tk, "\n\n")
+    }
+    return ids
+  }
+  []
+}
+
+/// Peer OpenAI-compatible HTTP client (`--deep-url URL`) for cross-process or multi-host
+/// Xo-Conductor routing (e.g. M5 Ultra Fast + MBP/Windows Deep).
+pub struct PeerOpenAIBackend {
+  c: http.Client
+  url: Str
+  model: Str
+}
+
+pub fn peer_openai_backend(net: Net, url: Str, model: Str = "deep") -> PeerOpenAIBackend {
+  let norm = url.trim_suffix("/")
+  PeerOpenAIBackend{c: http.client(net, timeout: 7200s), url: norm, model: if model != "" { model } else { "deep" }}
+}
+
+fn (p: PeerOpenAIBackend) call_chat(
+  msgs: List[json.Value],
+  tools: List[json.Value],
+  max_tokens: Int,
+  effort: Str,
+  pick: Pick,
+  stream: Bool,
+  on_thinking: fn(Str) -> Bool uses sync,
+  on_content: fn(Str) -> Bool uses sync,
+) -> (Gen, InkReply) uses (net.dial, sync) {
+  var body_fields: List[(Str, json.Value)] = [
+    ("model", jtext(p.model)),
+    ("messages", json.Value.List(items: msgs)),
+    ("max_tokens", json.Value.Int(n: max_tokens)),
+    ("temperature", json.Value.Num(n: pick.temp)),
+    ("top_p", json.Value.Num(n: pick.top_p)),
+    ("stream", json.Value.Bool(b: stream)),
+  ]
+  if !tools.is_empty() {
+    body_fields.push(("tools", json.Value.List(items: tools)))
+  }
+  if effort != "" {
+    body_fields.push(("reasoning_effort", jtext(effort)))
+  }
+  if pick.thinking_budget > 0 {
+    body_fields.push(("thinking_budget", json.Value.Int(n: pick.thinking_budget)))
+  }
+  let body_str = jobj(body_fields).encode()
+  let endpoint = if p.url.ends_with("/v1/chat/completions") { p.url } else { "${p.url}/v1/chat/completions" }
+  var g = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "stop", prefill_us: 0, how: "peer:${p.url}", emitted: false, err: ""}
+  if !stream {
+    let resp = p.c.send(http.new_request("POST", endpoint, headers: {"Content-Type": "application/json"}, body: body_str.bytes())) ?? e => {
+      g.err = "peer deep (${endpoint}): ${e}"
+      return (g, InkReply{text: "", thinking: "", calls: []})
+    }
+    if resp.status != 200 {
+      g.err = "peer deep (${endpoint}): status ${resp.status}: ${resp.body.to_str_lossy()}"
+      return (g, InkReply{text: "", thinking: "", calls: []})
+    }
+    let v = json.parse_value(resp.body.to_str_lossy()) ?? e => {
+      g.err = "peer deep invalid JSON: ${e}"
+      return (g, InkReply{text: "", thinking: "", calls: []})
+    }
+    match v.get("usage") {
+      Some(u) => {
+        g.prompt_tokens = llama_int(u, "prompt_tokens")
+        g.tokens = llama_int(u, "completion_tokens")
+        match u.get("prompt_tokens_details") {
+          Some(pd) => g.cached_tokens = llama_int(pd, "cached_tokens")
+          None => {}
+        }
+      }
+      None => {}
+    }
+    var txt = ""
+    var th = ""
+    var calls: List[Call] = []
+    match v.get("choices") {
+      Some(json.Value.List(cs)) => {
+        if !cs.is_empty() {
+          let fr = str_field(cs[0], "finish_reason")
+          if fr != "" { g.finish = fr }
+          match cs[0].get("message") {
+            Some(msg) => {
+              txt = str_field(msg, "content")
+              th = str_field(msg, "reasoning_content")
+              match msg.get("tool_calls") {
+                Some(json.Value.List(tcs)) => {
+                  for tc in tcs {
+                    let f = tc.get("function") ?? tc
+                    let fname = str_field(f, "name")
+                    let args_v = qc_decode_args(f)
+                    let cid = str_field(tc, "id")
+                    if fname != "" {
+                      calls.push(Call{name: fname, args: if args_v is json.Value.Object(_) { args_v } else { json.Value.Object(fields: []) }, id: cid})
+                    }
+                  }
+                }
+                _ => {}
+              }
+            }
+            None => {}
+          }
+        }
+      }
+      _ => {}
+    }
+    let rep = InkReply{text: txt, thinking: th, calls: calls}
+    g.text = if th != "" { "<think>\n${th}\n</think>\n\n${txt}" } else { txt }
+    g.parsed = Some(rep)
+    g.emitted = true
+    return (g, rep)
+  }
+
+  // Streaming SSE path to peer Deep server
+  let st = p.c.open(http.new_request("POST", endpoint, headers: {"Content-Type": "application/json"}, body: body_str.bytes())) ?? e => {
+    g.err = "peer deep (${endpoint}): ${e}"
+    return (g, InkReply{text: "", thinking: "", calls: []})
+  }
+  if st.head().status != 200 {
+    let rest = st.read_all(65536) ?? _ => "".bytes()
+    g.err = "peer deep (${endpoint}): status ${st.head().status}: ${rest.to_str_lossy()}"
+    st.close()
+    return (g, InkReply{text: "", thinking: "", calls: []})
+  }
+  var parser = sse.parser()
+  var th_sb = StrBuilder.new()
+  var txt_sb = StrBuilder.new()
+  var tc_names: Map[Int, Str] = {}
+  var tc_ids: Map[Int, Str] = {}
+  var tc_args: Map[Int, Str] = {}
+  var go = true
+  var done = false
+  while go && !done {
+    let chunk = match st.read() {
+      Ok(Some(c)) => c
+      Ok(None) => break
+      Err(e) => {
+        g.err = "peer deep read: ${e}"
+        break
+      }
+    }
+    let evs = parser.feed(chunk) ?? _ => []
+    for ev in evs {
+      let data = ev.data.trim()
+      if data == "" { continue }
+      if data == "[DONE]" {
+        done = true
+        break
+      }
+      let v = json.parse_value(data) ?? _ => continue
+      match v.get("choices") {
+        Some(json.Value.List(cs)) => {
+          if cs.is_empty() { continue }
+          let fr = str_field(cs[0], "finish_reason")
+          if fr != "" { g.finish = fr }
+          match cs[0].get("delta") {
+            Some(delta) => {
+              let rc = str_field(delta, "reasoning_content")
+              if rc != "" {
+                th_sb.write(rc)
+                g.tokens = g.tokens + 1
+                g.emitted = true
+                if !on_thinking(rc) {
+                  go = false
+                  break
+                }
+              }
+              let ct = str_field(delta, "content")
+              if ct != "" {
+                txt_sb.write(ct)
+                g.tokens = g.tokens + 1
+                g.emitted = true
+                if !on_content(ct) {
+                  go = false
+                  break
+                }
+              }
+              match delta.get("tool_calls") {
+                Some(json.Value.List(tcs)) => {
+                  for tc in tcs {
+                    let idx = llama_int(tc, "index")
+                    let cid = str_field(tc, "id")
+                    if cid != "" { tc_ids.put(idx, cid) }
+                    match tc.get("function") {
+                      Some(f) => {
+                        let fnm = str_field(f, "name")
+                        if fnm != "" { tc_names.put(idx, fnm) }
+                        let farg = str_field(f, "arguments")
+                        if farg != "" {
+                          let prev = tc_args.get(idx) ?? ""
+                          tc_args.put(idx, prev + farg)
+                        }
+                      }
+                      None => {}
+                    }
+                  }
+                }
+                _ => {}
+              }
+            }
+            None => {}
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  st.close()
+  var calls: List[Call] = []
+  var idx = 0
+  while tc_names.get(idx).is_some() {
+    let fname = tc_names.get(idx) ?? ""
+    let cid = tc_ids.get(idx) ?? ""
+    let raw_a = tc_args.get(idx) ?? "{}"
+    let av = json.parse_value(raw_a) ?? _ => json.Value.Object(fields: [])
+    calls.push(Call{name: fname, args: if av is json.Value.Object(_) { av } else { json.Value.Object(fields: []) }, id: cid})
+    idx = idx + 1
+  }
+  let th = th_sb.freeze().trim()
+  let txt = txt_sb.freeze()
+  let rep = InkReply{text: txt, thinking: th, calls: calls}
+  g.text = if th != "" { "<think>\n${th}\n</think>\n\n${txt}" } else { txt }
+  g.parsed = Some(rep)
+  (g, rep)
+}
+
+/// Unified Xo-Conductor router supporting co-resident (`deep: Some(Backend)`) and
+/// peer HTTP (`peer: Some(PeerOpenAIBackend)`) Deep engines.
+pub struct Conductor {
+  fast: Backend
+  deep: Backend?
+  peer: PeerOpenAIBackend?
+  fast_engine: Engine?
+  cfg: ConductorConfig
+  stats: Mutex[ConductorStats]
+}
+
+pub struct ConductorResult {
+  gen: Gen
+  view: InkReply
+  route: Str
+}
+
+pub fn new_conductor(
+  fast: Backend,
+  deep: Backend?,
+  peer: PeerOpenAIBackend?,
+  fast_engine: Engine?,
+  cfg: ConductorConfig,
+) -> Conductor {
+  let has_deep = deep.is_some() || peer.is_some()
+  let eff_mode = if !has_deep { "off" } else if cfg.mode == "" || cfg.mode == "off" { "auto" } else { cfg.mode }
+  let c2 = ConductorConfig{
+    mode: eff_mode,
+    deep_url: cfg.deep_url,
+    deep_model_name: cfg.deep_model_name,
+    relay_think_tokens: if cfg.relay_think_tokens > 0 { cfg.relay_think_tokens } else { 1024 },
+    deep_think_budget: if cfg.deep_think_budget > 0 { cfg.deep_think_budget } else { 3072 },
+    fast_scout_max_tokens: if cfg.fast_scout_max_tokens > 0 { cfg.fast_scout_max_tokens } else { 0 },
+    min_mtp_accept: if cfg.min_mtp_accept > 0.0 { cfg.min_mtp_accept } else { 0.0 },
+  }
+  Conductor{
+    fast: fast,
+    deep: deep,
+    peer: peer,
+    fast_engine: fast_engine,
+    cfg: c2,
+    stats: Mutex.new(ConductorStats{conductor_mode: eff_mode}),
+  }
+}
+
+pub fn (c: Conductor) has_deep() -> Bool {
+  c.deep.is_some() || c.peer.is_some()
+}
+
+pub fn (c: Conductor) stats_json_members() -> Str {
+  c.stats.with_read(fn(s) { s.json_members() })
+}
+
+pub fn (c: Conductor) stats_json_obj() -> Str {
+  c.stats.with_read(fn(s) { s.json_obj() })
+}
+
+fn conductor_run_backend(
+  be: Backend,
+  msgs: List[json.Value],
+  tools: List[json.Value],
+  max_tokens: Int,
+  effort: Str,
+  pick0: Pick,
+  override_prompt: Str,
+  stream: Bool,
+  on_thinking: fn(Str) -> Bool uses sync,
+  on_content: fn(Str) -> Bool uses sync,
+  stop_after_think: Bool = false,
+  override_pre_ids: List[Int] = [],
+) -> (Gen, InkReply) uses (ffi, clock, fs.read, fs.write, net.dial, sync) {
+  let fmt = be.format()
+  let prompt = if override_prompt != "" { override_prompt } else { format_prompt_effort(fmt, msgs, tools, effort) }
+  var pick = pick0
+  pick.tools = tools
+  if !override_pre_ids.is_empty() {
+    pick.pre_ids = override_pre_ids
+    pick.pre_stops = []
+  } else if override_prompt == "" {
+    let ask = Ask{model: be.id(), msgs: msgs, tools: tools, max_tokens: max_tokens, stream: stream, pick: pick, marks: [], stops: [], effort: effort}
+    let (pre_ids, pre_stops) = be.pre_encode(ask)
+    pick.pre_ids = pre_ids
+    pick.pre_stops = pre_stops
+  }
+  let live_st = Mutex.new(("", 0, 0))
+  let g = be.generate(prompt, [], max_tokens, pick, fn(piece) {
+    if !stream && !stop_after_think {
+      return true
+    }
+    let (th_d, tx_d, done_think) = live_st.with(fn(var tri) {
+      var (raw, st_th, st_tx) = tri
+      raw = raw + piece
+      let v = format_view_effort(fmt, raw, false, effort, tools)
+      var d_th = ""
+      var d_tx = ""
+      if v.thinking.len() > st_th {
+        d_th = v.thinking[st_th..v.thinking.len()]
+        st_th = v.thinking.len()
+      }
+      if v.text.len() > st_tx {
+        d_tx = v.text[st_tx..v.text.len()]
+        st_tx = v.text.len()
+      }
+      let hit_close = stop_after_think && (raw.contains("</think>") || raw.contains("[/THINK]"))
+      tri = (raw, st_th, st_tx)
+      (d_th, d_tx, hit_close)
+    })
+    if stream && th_d != "" {
+      if !on_thinking(th_d) { return false }
+    }
+    if stream && !stop_after_think && tx_d != "" {
+      if !on_content(tx_d) { return false }
+    }
+    !done_think
+  })
+  let v = g.parsed ?? format_view_effort(fmt, g.text, true, effort, tools)
+  // Flush any remaining thinking delta for live stream if stop_after_think ended on </think>
+  if stream && !stop_after_think {
+    let (rem_th, rem_tx) = live_st.with(fn(var tri) {
+      var (raw, st_th, st_tx) = tri
+      let d_th = if v.thinking.len() > st_th { v.thinking[st_th..v.thinking.len()] } else { "" }
+      let d_tx = if v.text.len() > st_tx { v.text[st_tx..v.text.len()] } else { "" }
+      tri = (raw, v.thinking.len(), v.text.len())
+      (d_th, d_tx)
+    })
+    if rem_th != "" { let _ = on_thinking(rem_th) }
+    if rem_tx != "" { let _ = on_content(rem_tx) }
+  } else if stream && stop_after_think {
+    let rem_th = live_st.with(fn(var tri) {
+      var (raw, st_th, st_tx) = tri
+      let d_th = if v.thinking.len() > st_th { v.thinking[st_th..v.thinking.len()] } else { "" }
+      tri = (raw, v.thinking.len(), st_tx)
+      d_th
+    })
+    if rem_th != "" { let _ = on_thinking(rem_th) }
+  }
+  (g, v)
+}
+
+fn (c: Conductor) run_deep(
+  msgs: List[json.Value],
+  tools: List[json.Value],
+  max_tokens: Int,
+  effort: Str,
+  pick0: Pick,
+  stream: Bool,
+  on_thinking: fn(Str) -> Bool uses sync,
+  on_content: fn(Str) -> Bool uses sync,
+  stop_after_think: Bool = false,
+) -> (Gen, InkReply) uses (ffi, clock, fs.read, fs.write, net.dial, sync) {
+  var pick = pick0
+  pick.engram_spec = ""
+  pick.repeat_breaker = true
+  if !stop_after_think && pick.thinking_budget <= 0 && c.cfg.deep_think_budget > 0 && max_tokens > c.cfg.deep_think_budget + 512 {
+    pick.thinking_budget = c.cfg.deep_think_budget
+  }
+  match c.deep {
+    Some(dbe) => conductor_run_backend(dbe, msgs, tools, max_tokens, effort, pick, "", stream, on_thinking, on_content, stop_after_think)
+    None => match c.peer {
+      Some(p) => {
+        if stop_after_think {
+          // Stream from peer and abort as soon as first content token arrives (reasoning complete)
+          let saw_content = Mutex.new(false)
+          return p.call_chat(msgs, tools, max_tokens, effort, pick, true, on_thinking, fn(_ct) {
+            saw_content.with(fn(var x) { x = true })
+            false
+          })
+        }
+        p.call_chat(msgs, tools, max_tokens, effort, pick, stream, on_thinking, on_content)
+      }
+      None => conductor_run_backend(c.fast, msgs, tools, max_tokens, effort, pick, "", stream, on_thinking, on_content, stop_after_think)
+    }
+  }
+}
+
+/// Execute a chat request through Xo-Conductor across all modes (`auto`, `relay`, `verify`,
+/// `cascade`, `fast`, `deep`, `off`) for both streaming SSE and non-streaming JSON.
+pub fn (c: Conductor) execute(
+  msgs: List[json.Value],
+  tools: List[json.Value],
+  max_tokens: Int,
+  effort: Str,
+  pick0: Pick,
+  req_model: Str,
+  req_conductor: Str,
+  stream: Bool,
+  on_thinking: fn(Str) -> Bool uses sync,
+  on_content: fn(Str) -> Bool uses sync,
+) -> ConductorResult uses (ffi, clock, fs.read, fs.write, net.dial, sync) {
+  let mode = conductor_resolve_mode(c.cfg.mode, req_conductor, req_model, c.has_deep())
+  var pick1 = pick0
+  let pick = conductor_auto_engram(c.fast_engine, msgs, pick1, c.stats)
+  let deep_eff = if effort == "" || effort == "default" { "high" } else { effort }
+  let wants_sr = conductor_wants_search_replace(msgs)
+
+  // 0. Multimodal Vision/Audio Path: Fast has native multimodal support, whereas Deep is text-only!
+  if (!pick.images.is_empty() || !pick.audios.is_empty() || msgs_have_images(msgs) || msgs_have_audios(msgs)) && mode != "deep" {
+    let (g, v) = conductor_run_backend(c.fast, msgs, tools, max_tokens, effort, pick, "", stream, on_thinking, on_content, false)
+    c.stats.with(fn(var s) {
+      s.fast_turns = s.fast_turns + 1
+      s.fast_output_tokens = s.fast_output_tokens + g.tokens
+    })
+    var g2 = g
+    g2.how = "${g2.how}, conductor=vision->fast"
+    g2.parsed = Some(v)
+    return ConductorResult{gen: g2, view: v, route: "fast"}
+  }
+
+  // 1. Forced Deep path
+  if mode == "deep" && c.has_deep() {
+    let (g, v) = c.run_deep(msgs, tools, max_tokens, deep_eff, pick, stream, on_thinking, on_content, false)
+    c.stats.with(fn(var s) {
+      s.deep_turns = s.deep_turns + 1
+      s.deep_output_tokens = s.deep_output_tokens + g.tokens
+    })
+    var g2 = g
+    g2.how = "${g2.how}, conductor=deep"
+    g2.parsed = Some(v)
+    return ConductorResult{gen: g2, view: v, route: "deep"}
+  }
+
+  // 2. Forced Fast / Off path
+  if mode == "fast" || mode == "off" || !c.has_deep() {
+    let (g, v) = conductor_run_backend(c.fast, msgs, tools, max_tokens, effort, pick, "", stream, on_thinking, on_content, false)
+    c.stats.with(fn(var s) {
+      s.fast_turns = s.fast_turns + 1
+      s.fast_output_tokens = s.fast_output_tokens + g.tokens
+    })
+    var g2 = g
+    g2.how = "${g2.how}, conductor=${mode}"
+    g2.parsed = Some(v)
+    return ConductorResult{gen: g2, view: v, route: "fast"}
+  }
+
+  // 3. Relay Mode: Try-2 Error Surgeon -> Deep; Try-1 Deep `<think>` Architect -> Fast MoE Coder on ONE stream!
+  if mode == "relay" {
+    if conductor_has_error_signal(msgs) {
+      let (g, v) = c.run_deep(msgs, tools, max_tokens, deep_eff, pick, stream, on_thinking, on_content, false)
+      c.stats.with(fn(var s) {
+        s.deep_turns = s.deep_turns + 1
+        s.escalations = s.escalations + 1
+        s.deep_output_tokens = s.deep_output_tokens + g.tokens
+      })
+      var g2 = g
+      g2.how = "${g2.how}, conductor=relay->deep_surgeon"
+      g2.parsed = Some(v)
+      return ConductorResult{gen: g2, view: v, route: "relay-deep-surgeon"}
+    }
+
+    var s1_pick = pick
+    s1_pick.thinking_budget = c.cfg.relay_think_tokens
+    let s1_cap = c.cfg.relay_think_tokens + 16
+    let s1_eff = if effort == "" || effort == "default" || effort == "off" || effort == "none" { "high" } else { effort }
+    let (g1, v1) = c.run_deep(msgs, tools, s1_cap, s1_eff, s1_pick, stream, on_thinking, fn(_ct) { false }, true)
+    let plan = if v1.thinking != "" { v1.thinking } else { v1.text.trim() }
+    c.stats.with(fn(var s) {
+      s.relay_turns = s.relay_turns + 1
+      s.deep_output_tokens = s.deep_output_tokens + g1.tokens
+    })
+
+    // Stage 2: If Deep naturally finished `</think>` before hitting `relay_think_tokens`,
+    // seal `[/THINK]` so Fast goes straight to code (`close_think = true`).
+    // If Deep hit `relay_think_tokens` mid-derivation, leave `[THINK]` OPEN (`close_think = false`)
+    // with a 768-token continuation budget so Fast co-finishes the thought cleanly!
+    let close_think = plan == "" || g1.tokens < c.cfg.relay_think_tokens
+    var s2_pick = pick
+    if !close_think {
+      s2_pick.thinking_budget = 768
+    }
+    let s2_eff = if close_think { "off" } else { "high" }
+    let s2_prompt = conductor_inject_relay_plan(c.fast.format(), msgs, tools, plan, close_think)
+    let s2_pre_ids = c.fast.pre_encode_relay(msgs, tools, plan, close_think)
+    let pre_counts = match c.fast_engine {
+      Some(fe) => engine_mtp_counts(fe)
+      None => (0, 0)
+    }
+    let fast_emitted = Mutex.new(false)
+    let (g2, v2) = conductor_run_backend(
+      c.fast,
+      msgs,
+      tools,
+      max_tokens,
+      s2_eff,
+      s2_pick,
+      s2_prompt,
+      stream,
+      fn(th) {
+        if !close_think { on_thinking(th) } else { true }
+      },
+      fn(ct) {
+        fast_emitted.with(fn(var x) { x = true })
+        on_content(ct)
+      },
+      false,
+      s2_pre_ids,
+    )
+    c.stats.with(fn(var s) { s.fast_output_tokens = s.fast_output_tokens + g2.tokens })
+
+    // Stage-2 Safety Fallback: if Fast stumbled (empty, length cutoff, or malformed) and
+    // hasn't emitted partial text on SSE, let Deep finish from its already-cached `<think>` KV!
+    let fast_conf = conductor_turn_confidence(c.fast_engine, pre_counts)
+    let stage2_bad = conductor_quality_suspect(g2, v2, fast_conf, c.cfg.min_mtp_accept, wants_sr)
+    let already_streamed = stream && fast_emitted.with_read(fn(x) { x })
+    if stage2_bad && !already_streamed {
+      c.stats.with(fn(var s) { s.escalations = s.escalations + 1 })
+      // Resume Deep from its cached `[prompt + <think>plan</think>]` KV state (0 ms prefill!)
+      let (g3, v3) = match c.deep {
+        Some(dbe) => {
+          var deep_pick = pick
+          deep_pick.engram_spec = ""
+          let resume_prompt = conductor_inject_relay_plan(dbe.format(), msgs, tools, plan, true)
+          let resume_pre_ids = dbe.pre_encode_relay(msgs, tools, plan, true)
+          conductor_run_backend(dbe, msgs, tools, max_tokens, "off", deep_pick, resume_prompt, stream, fn(_th) { true }, on_content, false, resume_pre_ids)
+        }
+        None => c.run_deep(msgs, tools, max_tokens, deep_eff, pick, stream, fn(_th) { true }, on_content, false)
+      }
+      c.stats.with(fn(var s) {
+        s.deep_turns = s.deep_turns + 1
+        s.deep_output_tokens = s.deep_output_tokens + g3.tokens
+      })
+      let comb_v = InkReply{text: v3.text, thinking: if plan != "" { plan } else { v3.thinking }, calls: v3.calls}
+      var g_out = g3
+      g_out.tokens = g1.tokens + g3.tokens
+      g_out.how = "${g3.how}, conductor=relay->deep_fallback"
+      g_out.parsed = Some(comb_v)
+      return ConductorResult{gen: g_out, view: comb_v, route: "relay-fallback"}
+    }
+
+    let full_plan = if !close_think && v2.thinking != "" { "${plan}\n${v2.thinking}".trim() } else { plan }
+    let comb_v = InkReply{text: v2.text, thinking: full_plan, calls: v2.calls}
+    var g_out = g2
+    g_out.tokens = g1.tokens + g2.tokens
+    g_out.how = "${g2.how}, conductor=relay(deep_think=${g1.tokens},fast_code=${g2.tokens})"
+    g_out.parsed = Some(comb_v)
+    return ConductorResult{gen: g_out, view: comb_v, route: "relay"}
+  }
+
+  // 4. Auto Mode: Signal-Fused Turn Router (Xo-Pantheon v2 calibration)
+  if mode == "auto" {
+    let lang = conductor_detect_domain(msgs)
+    let multi_files = wants_sr && conductor_has_multi_edit_files(msgs)
+    let has_err = conductor_has_error_signal(msgs)
+    let tool_err = conductor_has_tool_error(msgs)
+    let attempts = conductor_real_attempts(msgs)
+    let err_to_deep = has_err && (wants_sr || tool_err || lang == "xo" || lang == "go" || attempts >= 2)
+    let escalate_upfront = err_to_deep || multi_files || effort == "high" || effort == "max" || effort == "xhigh"
+    if escalate_upfront {
+      let (g, v) = c.run_deep(msgs, tools, max_tokens, deep_eff, pick, stream, on_thinking, on_content, false)
+      c.stats.with(fn(var s) {
+        s.deep_turns = s.deep_turns + 1
+        s.escalations = s.escalations + 1
+        s.deep_output_tokens = s.deep_output_tokens + g.tokens
+      })
+      var g2 = g
+      g2.how = if multi_files { "${g2.how}, conductor=auto->deep(multi_file)" } else { "${g2.how}, conductor=auto->deep" }
+      g2.parsed = Some(v)
+      return ConductorResult{gen: g2, view: v, route: "auto-deep"}
+    }
+  }
+
+  // 5. Fast Draft -> Xo-Pulse Early Spiral Abort / Quality Guard / Verify / Cascade Escalation
+  let buffer_fast = mode == "verify" || !stream
+  let fast_max_toks = if mode == "auto" && c.cfg.fast_scout_max_tokens > 0 && max_tokens > c.cfg.fast_scout_max_tokens {
+    c.cfg.fast_scout_max_tokens
+  } else {
+    max_tokens
+  }
+  let pre_counts = match c.fast_engine {
+    Some(fe) => engine_mtp_counts(fe)
+    None => (0, 0)
+  }
+  let fast_content_emitted = Mutex.new(false)
+  let (g_fast, v_fast) = conductor_run_backend(
+    c.fast,
+    msgs,
+    tools,
+    fast_max_toks,
+    effort,
+    pick,
+    "",
+    !buffer_fast && stream,
+    on_thinking,
+    fn(ct) {
+      fast_content_emitted.with(fn(var x) { x = true })
+      on_content(ct)
+    },
+    false,
+  )
+  c.stats.with(fn(var s) {
+    s.fast_turns = s.fast_turns + 1
+    s.fast_output_tokens = s.fast_output_tokens + g_fast.tokens
+  })
+  let fast_conf = conductor_turn_confidence(c.fast_engine, pre_counts)
+  let (pulse_trig, pulse_sig, pulse_step) = match c.fast_engine {
+    Some(fe) => engine_pulse_triggered(fe)
+    None => (false, 0.0, 0)
+  }
+  let suspect = pulse_trig || conductor_quality_suspect(g_fast, v_fast, fast_conf, c.cfg.min_mtp_accept, wants_sr, fast_max_toks)
+  let can_escalate = buffer_fast || !fast_content_emitted.with_read(fn(x) { x })
+  if can_escalate && suspect {
+    if !buffer_fast && stream && pulse_trig {
+      let _ = on_thinking("\n[Xo-Pulse: spiral detected at step ${pulse_step}; escalating to Deep reasoner...]\n")
+    }
+    c.stats.with(fn(var s) {
+      s.escalations = s.escalations + 1
+      if pulse_trig { s.pulse_escalations = s.pulse_escalations + 1 }
+      s.deep_turns = s.deep_turns + 1
+    })
+    var deep_msgs = msgs
+    if mode == "verify" && !pulse_trig && v_fast.text.trim() != "" {
+      deep_msgs = []
+      for m in msgs { deep_msgs.push(m) }
+      deep_msgs.push(jobj([("role", jtext("assistant")), ("content", jtext(v_fast.text))]))
+      deep_msgs.push(jobj([("role", jtext("user")), ("content", jtext("The previous draft appears incomplete or has malformed code/diff formatting. Please provide a complete, clean, properly formatted response."))]))
+    }
+    let (g_deep, v_deep) = c.run_deep(deep_msgs, tools, max_tokens, deep_eff, pick, stream, on_thinking, on_content, false)
+    c.stats.with(fn(var s) { s.deep_output_tokens = s.deep_output_tokens + g_deep.tokens })
+    var g2 = g_deep
+    g2.how = if pulse_trig {
+      "${g2.how}, conductor=${mode}->pulse_escalate(sig=${pulse_sig},step=${pulse_step})"
+    } else {
+      "${g2.how}, conductor=${mode}->deep_repair"
+    }
+    g2.parsed = Some(v_deep)
+    return ConductorResult{gen: g2, view: v_deep, route: if pulse_trig { "${mode}-pulse-escalated" } else { "${mode}-escalated" }}
+  }
+
+  // If `verify` buffered a clean Fast draft on a streaming request, emit it now
+  if buffer_fast && stream {
+    if v_fast.thinking != "" { let _ = on_thinking(v_fast.thinking) }
+    if v_fast.text != "" { let _ = on_content(v_fast.text) }
+  }
+  var g_ok = g_fast
+  g_ok.how = "${g_ok.how}, conductor=${mode}->fast"
+  g_ok.parsed = Some(v_fast)
+  ConductorResult{gen: g_ok, view: v_fast, route: "${mode}-fast"}
+}

@@ -45,6 +45,7 @@ struct PluginTestEngine {
   after_close: List[Int]
   rescue_tok: Int
   eos_tok: Int
+  room_cap: Int = 4096
 }
 
 fn (e: PluginTestEngine) next_tok(var st: PluginEngineState) -> Int {
@@ -142,8 +143,16 @@ fn (e: PluginTestEngine) is_gemma() -> Bool { false }
 fn (e: PluginTestEngine) last_error() -> Str { "" }
 fn (e: PluginTestEngine) stats() -> Str { "" }
 fn (e: PluginTestEngine) id() -> Str { "qwen3-think" }
-fn (e: PluginTestEngine) room() -> Int { 4096 }
+fn (e: PluginTestEngine) room() -> Int { e.room_cap }
 fn (e: PluginTestEngine) set_lora(_fs: Fs, _dir: Str) -> Str ! Str { Err("not supported") }
+fn (e: PluginTestEngine) set_engram(_fs: Fs, _action_json: Str) -> Str ! Str { Err("not supported") }
+fn (e: PluginTestEngine) select_engram(spec: Str) -> Str ! Str { if spec == "" || spec == "none" { Ok("none") } else { Err("not supported") } }
+fn (e: PluginTestEngine) engram_status() -> Str { "{\"active\":[],\"packs\":[]}" }
+fn (e: PluginTestEngine) set_think_routing(_cache: Cache, _top_k: Int, _min_k: Int, _top_p: Float) {}
+fn (e: PluginTestEngine) set_playbook(_fs: Fs, _path: Str, _enabled: Bool, _threshold: Float, _alpha: Float) -> Str ! Str { Err("not supported") }
+fn (e: PluginTestEngine) set_images(_fs: Fs, _cache: Cache, _images: List[ChatImage], _skip: Int) -> () ! Str { Ok(()) }
+fn (e: PluginTestEngine) set_audios(_fs: Fs, _cache: Cache, _audios: List[ChatAudio], _skip: Int) -> () ! Str { Ok(()) }
+fn (e: PluginTestEngine) embed(_ids: List[Int]) -> List[Float] ! Str { Ok([1.0, 0.0, 0.0, 0.0]) }
 
 test "pick_of parses thinking_budget, reasoning_budget, Anthropic thinking, repeat_breaker, and no_plugins" {
   let v1 = json.parse_value("{\"temperature\":0.6,\"thinking_budget\":2048,\"repeat_breaker\":true}") ?? _ => jobj([])
@@ -212,6 +221,66 @@ test "ThinkingBudgetPlugin forces </think> at budget and rescues answer inside g
   expect(gen_out.text.contains("</think>")) == true
   expect(gen_out.text.ends_with("OK")) == true
   expect(gen_out.how.contains("thinking_budget:force")) == true
+}
+
+test "auto thinking_budget guards qwen3 when max_tokens <= 2048 and thinking_budget == 0" {
+  let tk = qwen_test_tokenizer()
+  let close_tok = tk.encode("</think>")[0]
+  let eos_tok = tk.encode("<|im_end|>")[0]
+  let loop_ids = tk.encode("a b c d e f g h ")
+  let answer_ids = tk.encode("OK")
+  let eng = PluginTestEngine{
+    cell: Mutex.new(PluginEngineState{held: [], banned_seen: [], saw_close: false, after_close_idx: 0}),
+    loop_pat: loop_ids,
+    close_tok: close_tok,
+    after_close: answer_ids,
+    rescue_tok: eos_tok,
+    eos_tok: eos_tok,
+  }
+  let sh = Shared{
+    guess: false,
+    times: false,
+    piece: 64,
+    fs: os.fs,
+    kvdir: "",
+    gate: Mutex.new(Store{sessions: [], max: 0, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0}),
+    q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}),
+    work: Chan.new(64),
+    gpu: Mutex.new(0),
+  }
+  // Explicit thinking_budget=0, max_tokens=512 -> auto budget=256 forces </think> and rescues "OK"
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1, thinking_budget: 0}
+  var gen_out = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "", prefill_us: 0, how: "", emitted: false, err: ""}
+  scope s {
+    s.spawn_background(fn() { drive(eng, sh, os.clock) })
+    gen_out = generate(eng, tk, sh, os.clock, "user\n<think>\n", [], 512, pick, fn(_p, _f) { true })
+  }
+  expect(gen_out.finish) == "stop"
+  expect(gen_out.text.contains("</think>")) == true
+  expect(gen_out.text.ends_with("OK")) == true
+  expect(gen_out.how.contains("thinking_budget:force")) == true
+
+  // Large agentic max_tokens=32000 clamps cleanly to m.room() - prompt_tokens (768 - prompt)
+  // and 75% auto thinking_budget still forces </think> and rescues final answer!
+  let eng2 = PluginTestEngine{
+    cell: Mutex.new(PluginEngineState{held: [], banned_seen: [], saw_close: false, after_close_idx: 0}),
+    loop_pat: loop_ids,
+    close_tok: close_tok,
+    after_close: answer_ids,
+    rescue_tok: eos_tok,
+    eos_tok: eos_tok,
+    room_cap: 768,
+  }
+  var gen_big = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "", prefill_us: 0, how: "", emitted: false, err: ""}
+  scope s2 {
+    s2.spawn_background(fn() { drive(eng2, sh, os.clock) })
+    gen_big = generate(eng2, tk, sh, os.clock, "user\n<think>\n", [], 32000, pick, fn(_p, _f) { true })
+  }
+  expect(gen_big.finish) == "stop"
+  expect(gen_big.tokens < 768) == true
+  expect(gen_big.text.contains("</think>")) == true
+  expect(gen_big.text.ends_with("OK")) == true
+  expect(gen_big.how.contains("thinking_budget:force")) == true
 }
 
 test "RepeatBreakerPlugin bans repeating token via sample_last and no_plugins disables it" {
@@ -440,4 +509,255 @@ test "RepeatBreakerPlugin ignores repetitive code inside <tool_call>...</tool_ca
     }
   }
   expect(caught) == true
+}
+
+fn mistral_no_tool_test_tokenizer() -> Tokenizer {
+  let byte_rune = byte_table()
+  var vocab: Map[Str, Int] = {}
+  var tokens: List[Str] = []
+  var rune_byte: Map[Int, Int] = {}
+  for (b, r) in byte_rune.indexed() {
+    let s = span([r], 0, 1)
+    vocab.put(s, b)
+    tokens.push(s)
+    rune_byte.put(Int(r), b)
+  }
+  var specials: List[(Str, Int)] = []
+  for name in ["[TOOL_CALLS]", "</s>"] {
+    let id = tokens.len()
+    specials.push((name, id))
+    vocab.put(name, id)
+    tokens.push(name)
+  }
+  Tokenizer{vocab: vocab, tokens: tokens, ranks: {}, specials: specials, byte_rune: byte_rune, rune_byte: rune_byte}
+}
+
+struct ToolBanEngineState {
+  held: List[Int]
+  step_idx: Int
+  banned_seen: List[List[Int]]
+}
+
+struct ToolBanTestEngine {
+  cell: Mutex[ToolBanEngineState]
+  script: List[Int]
+  rescue_tok: Int
+  eos_tok: Int
+  room_cap: Int = 4096
+}
+
+fn (e: ToolBanTestEngine) read(ids: List[Int], cache: Cache) -> (Int, Cache) {
+  let tok = e.cell.with(fn(var st) {
+    for id in ids {
+      st.held.push(id)
+    }
+    let idx = st.step_idx
+    st.step_idx = st.step_idx + 1
+    if idx < e.script.len() { e.script[idx] } else { e.eos_tok }
+  })
+  (tok, Cache{keys: [0], values: [], len: cache.len + ids.len()})
+}
+fn (e: ToolBanTestEngine) step(ids: List[Int], cache: Cache) -> (Int, Cache) { e.read(ids, cache) }
+fn (e: ToolBanTestEngine) feed(ids: List[Int], cache: Cache) -> (Bool, Cache) {
+  let (t, c) = e.read(ids, cache)
+  (t >= 0, c)
+}
+fn (e: ToolBanTestEngine) snapshot(_ids: List[Int], _cache: Cache, _part: Int) -> Bytes { BytesBuilder.with_capacity(0).freeze() }
+fn (e: ToolBanTestEngine) key() -> Int { 0 }
+fn (e: ToolBanTestEngine) load(_fs: Fs, _path: Str) -> (List[Int], Cache) { ([], Cache{keys: [], values: [], len: 0}) }
+fn (e: ToolBanTestEngine) multi(toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cache]) {
+  var outs: List[Int] = []
+  var cs: List[Cache] = []
+  for (i, t) in toks.indexed() {
+    let (nt, nc) = e.step([t], caches[i])
+    outs.push(nt)
+    cs.push(nc)
+  }
+  (outs, cs)
+}
+fn (e: ToolBanTestEngine) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
+  let (t, c) = e.step([toks[0]], cache)
+  ([t], c)
+}
+fn (e: ToolBanTestEngine) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) {
+  var outs: List[List[Int]] = []
+  var cs: List[Cache] = []
+  for (i, ts) in toks.indexed() {
+    let (nt, nc) = e.ahead(ts, caches[i])
+    outs.push(nt)
+    cs.push(nc)
+  }
+  (outs, cs)
+}
+fn (e: ToolBanTestEngine) multi_sample(toks: List[Int], caches: List[Cache], has_opts: List[Bool], opts: List[SampleOpts]) -> (List[Int], List[Cache]) {
+  default_multi_sample(e, toks, caches, has_opts, opts)
+}
+fn (e: ToolBanTestEngine) sample_last(opts: SampleOpts) -> Int {
+  if opts.banned.is_empty() { return -1 }
+  e.cell.with(fn(var st) {
+    st.banned_seen.push(opts.banned)
+    e.rescue_tok
+  })
+}
+fn (e: ToolBanTestEngine) truncate(cache: Cache, n: Int) -> Cache {
+  e.cell.with(fn(var st) {
+    if n < st.held.len() { st.held = st.held[0..n] }
+    0
+  })
+  Cache{keys: cache.keys, values: [], len: n}
+}
+fn (e: ToolBanTestEngine) fork(cache: Cache, _n: Int) -> Cache { cache }
+fn (e: ToolBanTestEngine) free(_cache: Cache) {}
+fn (e: ToolBanTestEngine) mark(_cache: Cache) {}
+fn (e: ToolBanTestEngine) resume(_ids: List[Int], _marks: List[Int], _cache: Cache) -> (Cache, Int) { (Cache{keys: [], values: [], len: 0}, -1) }
+fn (e: ToolBanTestEngine) is_eos(tok: Int) -> Bool { tok == e.eos_tok }
+fn (e: ToolBanTestEngine) is_gemma() -> Bool { false }
+fn (e: ToolBanTestEngine) last_error() -> Str { "" }
+fn (e: ToolBanTestEngine) stats() -> Str { "" }
+fn (e: ToolBanTestEngine) id() -> Str { "mistral5-nano" }
+fn (e: ToolBanTestEngine) room() -> Int { 4096 }
+fn (e: ToolBanTestEngine) set_lora(_fs: Fs, _dir: Str) -> Str ! Str { Err("not supported") }
+fn (e: ToolBanTestEngine) set_engram(_fs: Fs, _action_json: Str) -> Str ! Str { Err("not supported") }
+fn (e: ToolBanTestEngine) select_engram(spec: Str) -> Str ! Str { if spec == "" || spec == "none" { Ok("none") } else { Err("not supported") } }
+fn (e: ToolBanTestEngine) engram_status() -> Str { "{\"active\":[],\"packs\":[]}" }
+fn (e: ToolBanTestEngine) set_think_routing(_cache: Cache, _top_k: Int, _min_k: Int, _top_p: Float) {}
+fn (e: ToolBanTestEngine) set_playbook(_fs: Fs, _path: Str, _enabled: Bool, _threshold: Float, _alpha: Float) -> Str ! Str { Err("not supported") }
+fn (e: ToolBanTestEngine) set_images(_fs: Fs, _cache: Cache, _images: List[ChatImage], _skip: Int) -> () ! Str { Ok(()) }
+fn (e: ToolBanTestEngine) set_audios(_fs: Fs, _cache: Cache, _audios: List[ChatAudio], _skip: Int) -> () ! Str { Ok(()) }
+fn (e: ToolBanTestEngine) embed(_ids: List[Int]) -> List[Float] ! Str { Ok([1.0, 0.0, 0.0, 0.0]) }
+
+test "no_tool_ban_resamples_TOOL_CALLS_when_tools_empty_and_allows_when_tools_present" {
+  let tk = mistral_no_tool_test_tokenizer()
+  let tc_id = tk.special_id("[TOOL_CALLS]")
+  let eos_id = tk.special_id("</s>")
+  let ok_a = tk.encode("a")[0]
+  let ok_b = tk.encode("b")[0]
+  let ok_c = tk.encode("c")[0]
+
+  // Case 1: tools is empty -> proposing [TOOL_CALLS] mid-reply triggers resample with [TOOL_CALLS] banned
+  let eng1 = ToolBanTestEngine{
+    cell: Mutex.new(ToolBanEngineState{held: [], step_idx: 0, banned_seen: []}),
+    script: [ok_a, tc_id, tc_id, ok_c, eos_id],
+    rescue_tok: ok_b,
+    eos_tok: eos_id,
+  }
+  let sh1 = Shared{
+    guess: false,
+    times: false,
+    piece: 64,
+    fs: os.fs,
+    kvdir: "",
+    gate: Mutex.new(Store{sessions: [], max: 0, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0}),
+    q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}),
+    work: Chan.new(64),
+    gpu: Mutex.new(0),
+  }
+  let pick_no_tools = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1, no_plugins: true}
+  var r1 = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "", prefill_us: 0, how: "", emitted: false, err: ""}
+  scope s {
+    s.spawn_background(fn() { drive(eng1, sh1, os.clock) })
+    r1 = generate(eng1, tk, sh1, os.clock, "hi", [], 16, pick_no_tools, fn(_p, _f) { true })
+  }
+  expect(r1.finish) == "stop"
+  expect(r1.text) == "abc"
+  let seen1 = eng1.cell.with(fn(st) { st.banned_seen })
+  expect(seen1.len()) == 1
+  expect(seen1[0].contains(tc_id)) == true
+
+  // Case 2: tools is non-empty -> [TOOL_CALLS] is NOT banned and passes through
+  let eng2 = ToolBanTestEngine{
+    cell: Mutex.new(ToolBanEngineState{held: [], step_idx: 0, banned_seen: []}),
+    script: [ok_a, tc_id, ok_c, eos_id],
+    rescue_tok: ok_b,
+    eos_tok: eos_id,
+  }
+  let sh2 = Shared{
+    guess: false,
+    times: false,
+    piece: 64,
+    fs: os.fs,
+    kvdir: "",
+    gate: Mutex.new(Store{sessions: [], max: 0, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0}),
+    q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}),
+    work: Chan.new(64),
+    gpu: Mutex.new(0),
+  }
+  let dummy_tool = json.parse_value("{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{}}}") ?? _ => jobj([])
+  let pick_with_tools = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1, tools: [dummy_tool], no_plugins: true}
+  var r2 = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "", prefill_us: 0, how: "", emitted: false, err: ""}
+  scope s {
+    s.spawn_background(fn() { drive(eng2, sh2, os.clock) })
+    r2 = generate(eng2, tk, sh2, os.clock, "hi", [], 16, pick_with_tools, fn(_p, _f) { true })
+  }
+  expect(r2.finish) == "stop"
+  expect(r2.text.contains("[TOOL_CALLS]")) == true
+  let seen2 = eng2.cell.with(fn(st) { st.banned_seen })
+  expect(seen2.len()) == 0
+}
+
+test "mistral5 auto thinking_budget and think_only repeat_breaker rescue [THINK] loops without banning post-think code" {
+  let tk = mistral_no_tool_test_tokenizer()
+  let eos_id = tk.special_id("</s>")
+  let open_ids = tk.encode("[THINK]")
+  let close_ids = tk.encode("[/THINK]")
+  let pat_ids = tk.encode("0123456789abcdef")
+  var script: List[Int] = []
+  for id in open_ids { script.push(id) }
+  // 20 repeats * 16 tokens = 320 thinking tokens (>= min_len=256, period=16, repeats>=4) -> rescued via [/THINK]
+  for _r in 0..20 {
+    for id in pat_ids { script.push(id) }
+  }
+  let eng = ToolBanTestEngine{
+    cell: Mutex.new(ToolBanEngineState{held: [], step_idx: 0, banned_seen: []}),
+    script: script,
+    rescue_tok: eos_id,
+    eos_tok: eos_id,
+  }
+  let sh = Shared{
+    guess: false,
+    times: false,
+    piece: 64,
+    fs: os.fs,
+    kvdir: "",
+    gate: Mutex.new(Store{sessions: [], max: 0, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0}),
+    q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}),
+    work: Chan.new(64),
+    gpu: Mutex.new(0),
+  }
+  let ch = build_sampler_chain(Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}, sh, "<s>[INST]Mention [THINK] tag[/INST]", eng, tk, 4096) ?? _ => SamplerChain{plugins: []}
+  expect(ch.plugins.len()) == 2
+  // Also verify think_only RepeatBreakerPlugin forces [/THINK] inside [THINK] and deactivates cleanly after [/THINK]
+  let rb = new_repeat_breaker_plugin("mistral5-nano", tk, "<s>[INST]hi[/INST]", 64, 12, 64, 4, 0, true)
+  var out_toks: List[Int] = []
+  for id in open_ids {
+    out_toks.push(id)
+    let _ = rb.on_token(id, out_toks)
+  }
+  var rescued = false
+  for _r in 0..6 {
+    for id in pat_ids {
+      out_toks.push(id)
+      match rb.on_token(id, out_toks) {
+        SamplerAction.Force(_) => {
+          rescued = true
+          break
+        }
+        SamplerAction.Pass | SamplerAction.Ban(_) | SamplerAction.Allow(_) | SamplerAction.AllowMask(_) | SamplerAction.Stop(_) => {}
+      }
+    }
+    if rescued { break }
+  }
+  expect(rescued) == true
+  expect(rb.is_active()) == false
+  // Post-[/THINK] repetitive lookup table tokens must NEVER trigger Ban or Stop
+  for id in close_ids { out_toks.push(id) }
+  for _r in 0..10 {
+    for id in pat_ids {
+      out_toks.push(id)
+      match rb.on_token(id, out_toks) {
+        SamplerAction.Pass => {}
+        SamplerAction.Force(_) | SamplerAction.Ban(_) | SamplerAction.Allow(_) | SamplerAction.AllowMask(_) | SamplerAction.Stop(_) => expect(false) == true
+      }
+    }
+  }
 }

@@ -4,7 +4,7 @@
 // read back into text, thinking and tool_use blocks, the stream's
 // events) is tested with a scripted backend and no model.
 use std/json
-use std/sse
+use github.com/xo-lang/x/sse
 
 // What answers a prompt. `format` names the chat format the prompt is
 // written in and the reply is read by (formats below). generate gives
@@ -22,7 +22,10 @@ pub interface Backend {
   fn format(self) -> Str
   fn count(self, prompt: Str) -> Int uses net.dial
   fn pre_encode(self, ask: Ask) -> (List[Int], List[Int])
+  fn pre_encode_relay(self, msgs: List[json.Value], tools: List[json.Value], plan: Str, close_think: Bool = true) -> List[Int]
   fn generate(self, prompt: Str, marks: List[Int], max_tokens: Int, pick: Pick, emit: fn(Str) -> Bool uses sync) -> Gen uses (ffi, clock, fs.read, fs.write, net.dial, sync)
+  fn embed(self, ids: List[Int]) -> List[Float] ! Str uses (ffi, sync)
+  fn tokenizer(self) -> Tokenizer?
 }
 
 // A model in this process (serve.xo's generate over an Engine).
@@ -44,6 +47,9 @@ fn (b: EngineBackend) format() -> Str {
   }
   if id.starts_with("qwen4") {
     return "qwen4"
+  }
+  if id == "qwen3-coder-think" {
+    return "qwen3-coder-think"
   }
   if id == "qwen3-coder" {
     return "qwen3-coder"
@@ -71,20 +77,53 @@ fn (b: EngineBackend) count(prompt: Str) -> Int {
 }
 
 fn (b: EngineBackend) pre_encode(ask: Ask) -> (List[Int], List[Int]) {
-  if b.format() == "qwen4" {
+  let fmt = b.format()
+  if fmt == "gemma" {
+    return gemma_prompt_tokens_with_marks(b.tk, ask.msgs, ask.tools, ask.marks)
+  }
+  if fmt == "qwen4" {
     return qwen4_prompt_tokens_with_marks(b.tk, ask.msgs, ask.tools, ask.effort, ask.marks)
   }
-  if b.format() == "mistral5" {
+  if fmt is "qwen3-coder" | "qwen3-coder-think" {
+    return qwen3_coder_prompt_tokens_with_marks(b.tk, ask.msgs, ask.tools, qwen3_think_enabled(fmt, ask.effort), ask.effort, ask.marks)
+  }
+  if fmt is "qwen3" | "qwen3-think" {
+    return qwen3_prompt_tokens_with_marks(b.tk, ask.msgs, ask.tools, qwen3_think_enabled(fmt, ask.effort), ask.marks)
+  }
+  if fmt == "mistral5" {
     return mistral5_prompt_tokens_with_marks(b.tk, ask.msgs, ask.tools, ask.effort, ask.marks)
   }
-  if b.format() == "muse" {
+  if fmt == "muse" {
     return muse_prompt_tokens_with_marks(b.tk, ask.msgs, ask.tools, ask.effort, ask.marks)
   }
   ([], [])
 }
 
+fn (b: EngineBackend) pre_encode_relay(msgs: List[json.Value], tools: List[json.Value], plan: Str, close_think: Bool = true) -> List[Int] {
+  conductor_relay_pre_ids(b, msgs, tools, plan, close_think)
+}
+
 fn (b: EngineBackend) generate(prompt: Str, marks: List[Int], max_tokens: Int, pick: Pick, emit: fn(Str) -> Bool uses sync) -> Gen uses (ffi, clock, fs.read, fs.write, sync) {
-  generate(b.m, b.tk, b.sh, b.clock, prompt, marks, max_tokens, pick, fn(piece, _first) { emit(piece) })
+  var p2 = pick
+  if !p2.images.is_empty() {
+    p2.images = align_chat_images(b.format(), p2.images)
+  }
+  generate(b.m, b.tk, b.sh, b.clock, prompt, marks, max_tokens, p2, fn(piece, _first) { emit(piece) })
+}
+
+fn (b: EngineBackend) tokenizer() -> Tokenizer? {
+  Some(b.tk)
+}
+
+fn (b: EngineBackend) embed(ids: List[Int]) -> List[Float] ! Str uses (ffi, sync) {
+  let (ok, vec, err) = b.sh.gpu.with(fn(var n) {
+    n = n + 1
+    match b.m.embed(ids) {
+      Ok(v) => (true, v, "")
+      Err(e) => (false, [], e)
+    }
+  })
+  if ok { Ok(vec) } else { Err(err) }
 }
 
 // A backend for tests: the reply is `pieces`, and the prompts it was
@@ -122,6 +161,24 @@ fn (b: FakeBackend) count(prompt: Str) -> Int {
 
 fn (b: FakeBackend) pre_encode(_ask: Ask) -> (List[Int], List[Int]) {
   ([], [])
+}
+
+fn (b: FakeBackend) pre_encode_relay(_msgs: List[json.Value], _tools: List[json.Value], _plan: Str, _close_think: Bool = true) -> List[Int] {
+  []
+}
+
+fn (b: FakeBackend) embed(ids: List[Int]) -> List[Float] ! Str {
+  var v: List[Float] = []
+  var acc = 1
+  for id in ids { acc = (acc * 31 + id + 7) % 997 }
+  for d in 0..8 {
+    v.push(Float(((acc + d * 13) % 101) - 50) / 50.0)
+  }
+  Ok(l2_normalize_vec(v))
+}
+
+fn (b: FakeBackend) tokenizer() -> Tokenizer? {
+  None
 }
 
 fn (b: FakeBackend) generate(prompt: Str, marks: List[Int], max_tokens: Int, _pick: Pick, emit: fn(Str) -> Bool uses sync) -> Gen uses sync {
@@ -254,6 +311,24 @@ fn (b: ScriptBackend) pre_encode(_ask: Ask) -> (List[Int], List[Int]) {
   ([], [])
 }
 
+fn (b: ScriptBackend) pre_encode_relay(_msgs: List[json.Value], _tools: List[json.Value], _plan: Str, _close_think: Bool = true) -> List[Int] {
+  []
+}
+
+fn (b: ScriptBackend) embed(ids: List[Int]) -> List[Float] ! Str {
+  var v: List[Float] = []
+  var acc = 1
+  for id in ids { acc = (acc * 31 + id + 7) % 997 }
+  for d in 0..8 {
+    v.push(Float(((acc + d * 13) % 101) - 50) / 50.0)
+  }
+  Ok(l2_normalize_vec(v))
+}
+
+fn (b: ScriptBackend) tokenizer() -> Tokenizer? {
+  if b.tk.is_empty() { None } else { Some(b.tk[0]) }
+}
+
 fn (b: ScriptBackend) generate(prompt: Str, marks: List[Int], max_tokens: Int, _pick: Pick, emit: fn(Str) -> Bool uses sync) -> Gen uses sync {
   var n = 0
   var text = ""
@@ -281,10 +356,20 @@ fn (b: ScriptBackend) generate(prompt: Str, marks: List[Int], max_tokens: Int, _
 
 // ---- formats ----
 
+fn qwen3_think_enabled(format: Str, effort: Str) -> Bool {
+  if effort is "off" | "none" {
+    false
+  } else if effort is "think" | "low" | "medium" | "high" | "xhigh" | "max" {
+    true
+  } else {
+    format == "qwen3-think" || format == "qwen3-coder-think"
+  }
+}
+
 // Whether a format's reply is read while it is written (the backend's
 // pieces are raw text and format_view says what of it shows).
 fn format_live(format: Str) -> Bool {
-  format == "ink" || format == "qwen4" || format == "muse"
+  format == "ink" || format == "qwen4" || format == "mistral5" || format == "muse" || format is "qwen3" | "qwen3-think" | "qwen3-coder" | "qwen3-coder-think"
 }
 
 // The prompt of a conversation in a format. Tools reach only a format
@@ -302,17 +387,12 @@ fn format_prompt_effort(format: Str, msgs: List[json.Value], tools: List[json.Va
   if format == "qwen4" {
     return qwen4_prompt(msgs, tools, effort)
   }
-  if format == "qwen3-coder" {
-    return qwen_coder_prompt(msgs, tools)
+  if format is "qwen3-coder" | "qwen3-coder-think" {
+    let think = qwen3_think_enabled(format, effort)
+    return qwen_coder_prompt_think(msgs, tools, think, effort)
   }
   if format is "qwen3" | "qwen3-think" {
-    let think = if effort == "none" {
-      false
-    } else if effort is "think" | "high" {
-      true
-    } else {
-      format == "qwen3-think"
-    }
+    let think = qwen3_think_enabled(format, effort)
     return qwen_prompt(msgs, tools, think)
   }
   if format == "mistral5" {
@@ -337,10 +417,9 @@ fn format_view(format: Str, raw: Str, whole: Bool) -> InkReply {
   format_view_effort(format, raw, whole, "")
 }
 
-fn format_view_effort(format: Str, raw: Str, whole: Bool, effort: Str) -> InkReply {
+fn format_view_effort(format: Str, raw: Str, whole: Bool, effort: Str, tools: List[json.Value] = []) -> InkReply {
   if format == "mistral5" {
-    let mr = mistral5_reply(raw)
-    return InkReply{text: mr.text, thinking: mr.thinking, calls: mr.calls}
+    return mistral5_view_live(raw, whole)
   }
   if format == "muse" {
     return muse_view_live(raw, whole)
@@ -348,21 +427,21 @@ fn format_view_effort(format: Str, raw: Str, whole: Bool, effort: Str) -> InkRep
   if format == "ink" {
     return ink_view(raw, whole)
   }
+  let ptypes = if tools.is_empty() { {} } else { qc_tool_param_types(tools) }
   if format == "qwen4" {
     let in_think = !(effort is "off" | "none")
-    return if whole {
-      qwen4_view(raw)
-    } else {
-      qwen4_view_live(raw, false, in_think)
-    }
+    return qwen4_view_live(raw, whole, in_think, ptypes)
   }
   if format is "qwen3" | "qwen3-think" {
-    return qwen_view(raw)
+    let in_think = qwen3_think_enabled(format, effort)
+    return qwen_view_live(raw, whole, in_think, ptypes)
+  }
+  if format is "qwen3-coder" | "qwen3-coder-think" {
+    let in_think = qwen3_think_enabled(format, effort)
+    return qwen4_view_live(raw, whole, in_think, ptypes)
   }
   let r = if format == "gemma" {
     parse_reply(raw)
-  } else if format == "qwen3-coder" {
-    qwen_coder_reply(raw)
   } else {
     Reply{text: raw, calls: []}
   }
@@ -624,7 +703,7 @@ fn answer(b: Backend, ask: Ask, id: Str) -> (Gen, Str) uses (ffi, clock, fs.read
   if g.err != "" {
     return (g, "")
   }
-  let base_v = g.parsed ?? format_view(format, g.text, true)
+  let base_v = g.parsed ?? format_view_effort(format, g.text, true, ask.effort, ask.tools)
   let (v, hit) = view_cut(base_v, stops, true)
   g.how = g.how + calls_note(v)
   var extra = ""
@@ -690,18 +769,14 @@ fn answer_stream(b: Backend, ask: Ask, id: Str, send: fn(Str) -> Bool uses sync)
     // (the client left: nothing more is sent)
     return g
   }
-  let q4_in_think = format == "qwen4" && !(ask.effort is "off" | "none")
+  let qw_in_think = (format == "qwen4" && !(ask.effort is "off" | "none")) || ((format is "qwen3" | "qwen3-think" | "qwen3-coder" | "qwen3-coder-think") && qwen3_think_enabled(format, ask.effort))
   let base_v = match g.parsed {
-    Some(pv) => if q4_in_think && pv.thinking == "" && pv.calls.is_empty() && !g.text.contains("</think>") {
+    Some(pv) => if qw_in_think && pv.thinking == "" && pv.calls.is_empty() && !g.text.contains("</think>") {
       InkReply{text: "", thinking: pv.text, calls: []}
     } else {
       pv
     }
-    None => if q4_in_think {
-      qwen4_view_live(g.text, true, true)
-    } else {
-      format_view_effort(format, g.text, true, ask.effort)
-    }
+    None => format_view_effort(format, g.text, true, ask.effort, ask.tools)
   }
   let (v, hit) = view_cut(base_v, stops, true)
   g.how = g.how + calls_note(v)

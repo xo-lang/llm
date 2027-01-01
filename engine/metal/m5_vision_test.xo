@@ -1,0 +1,228 @@
+// Lightweight (< 4 MB GPU) synthetic unit tests for native Metal Pixtral / Mistral 5 Vision (`M5Vision`):
+//   1. Compiles all 10 `m5_vision.metal` kernels (`m5v_compile_kernels`)
+//   2. Runs a synthetic 2-layer `M5Vision` forward pass (`hidden=64, inter=128, n_heads=4, text_hidden=96`)
+//      including 2D RoPE, bidirectional attention, 2x2 spatial patch merger, and gelu_tanh adapter
+//      on a 28x56 (`mh=2, mw=1` -> 2 soft tokens) RGB image and verifies finite non-zero output.
+//   3. Runs `m5_vision_inject_chunk` into a 3-stream `[4, 3, 96]` `b_streams` buffer for `ids=[1, 10, 10, 13]`
+//      and verifies positions 1 & 2 across all 3 streams match the soft embeddings bit-for-bit while
+//      positions 0 & 3 remain untouched.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use github.com/xo-lang/llm/engine/chat
+
+fn m5v_test_bf16_buf(count: Int, val_f32: Float) -> Int uses ffi {
+  let bits = Float32(val_f32).to_bits()
+  let bf = Int(bits >> 16) & 0xFFFF
+  let lo = UInt8(bf & 0xFF)
+  let hi = UInt8((bf >> 8) & 0xFF)
+  var bb = BytesBuilder.with_capacity(count * 2)
+  for _ in 0..count {
+    bb.write_byte(lo)
+    bb.write_byte(hi)
+  }
+  let buf = mg.xg_alloc(count * 2)
+  mg.xg_write_at(buf, 0, bb.freeze())
+  buf
+}
+
+test "m5_vision: synthetic 2-layer forward pass + 2x2 patch merger + 3-stream injection" {
+  let ks = m5v_compile_kernels() ?? e => {
+    expect(e) == ""
+    return
+  }
+
+  let d = 64
+  let ff = 128
+  let n_heads = 4
+  let hd = d / n_heads
+  let p = 14
+  let ms = 2
+  let td = 96
+
+  var all_bufs: List[Int] = []
+  let patch_conv = m5v_test_bf16_buf(d * 3 * p * p, 0.02); all_bufs.push(patch_conv)
+  let ln_pre = m5v_test_bf16_buf(d, 1.0); all_bufs.push(ln_pre)
+  var layers: List[M5VisLayer] = []
+  for _ in 0..2 {
+    let an = m5v_test_bf16_buf(d, 1.0); all_bufs.push(an)
+    let wq = m5v_test_bf16_buf(d * d, 0.05); all_bufs.push(wq)
+    let wk = m5v_test_bf16_buf(d * d, 0.05); all_bufs.push(wk)
+    let wv = m5v_test_bf16_buf(d * d, 0.05); all_bufs.push(wv)
+    let wo = m5v_test_bf16_buf(d * d, 0.05); all_bufs.push(wo)
+    let fn_ = m5v_test_bf16_buf(d, 1.0); all_bufs.push(fn_)
+    let w1 = m5v_test_bf16_buf(ff * d, 0.05); all_bufs.push(w1)
+    let w3 = m5v_test_bf16_buf(ff * d, 0.05); all_bufs.push(w3)
+    let w2 = m5v_test_bf16_buf(d * ff, 0.05); all_bufs.push(w2)
+    layers.push(M5VisLayer{attn_norm: an, wq: wq, wk: wk, wv: wv, wo: wo, ffn_norm: fn_, w1: w1, w3: w3, w2: w2})
+  }
+  let pre_mm_norm = m5v_test_bf16_buf(d, 1.0); all_bufs.push(pre_mm_norm)
+  let merge_w = m5v_test_bf16_buf(d * (4 * d), 0.03); all_bufs.push(merge_w)
+  let adapt_in = m5v_test_bf16_buf(td * d, 0.04); all_bufs.push(adapt_in)
+  let adapt_out = m5v_test_bf16_buf(td * td, 0.04); all_bufs.push(adapt_out)
+
+  let vis = M5Vision{
+    ks: ks,
+    hidden: d,
+    inter: ff,
+    n_heads: n_heads,
+    head_dim: hd,
+    patch_size: p,
+    merge_size: ms,
+    text_hidden: td,
+    max_image_size: 1540,
+    rope_theta: 10000.0,
+    eps: 1e-5,
+    patch_conv: patch_conv,
+    ln_pre: ln_pre,
+    layers: layers,
+    pre_mm_norm: pre_mm_norm,
+    merge_w: merge_w,
+    adapt_in: adapt_in,
+    adapt_out: adapt_out,
+    all_bufs: all_bufs,
+  }
+  defer { free_m5_vision(vis) }
+
+  // Synthetic 28x56 RGB image (w=28, h=56 -> ph=4, pw=2, mh=2, mw=1 -> 2 soft tokens)
+  let w = 28
+  let h = 56
+  var rgb_b = BytesBuilder.with_capacity(w * h * 3)
+  for y in 0..h {
+    for x in 0..w {
+      rgb_b.write_byte(UInt8((x * 7 + y * 3) % 256))
+      rgb_b.write_byte(UInt8((x * 5 + y * 11) % 256))
+      rgb_b.write_byte(UInt8((x * 13 + y * 2) % 256))
+    }
+  }
+  let rgb = rgb_b.freeze()
+  let img = chat.ChatImage{rgb: rgb, w: w, h: h, hash: chat.fnv1a_image_hash(rgb, w, h)}
+
+  let (b_embs, n_soft) = m5_vision_encode_one(vis, img) ?? e => {
+    expect(e) == ""
+    return
+  }
+  defer { mg.xg_free(b_embs) }
+  expect(n_soft) == 2
+
+  let embs_f = mg.xg_read_at(b_embs, 0, n_soft * td * 4).view[Float32]()
+  var any_nonzero = false
+  for i in 0..(n_soft * td) {
+    let v = Float(embs_f[i])
+    expect(v == v) == true // non-NaN
+    if v != 0.0 { any_nonzero = true }
+  }
+  expect(any_nonzero) == true
+
+  // Test 3-stream injection into b_streams [4, 3, 96] with ids = [1, 10, 10, 13]
+  let n_tok = 4
+  let n_streams = 3
+  let b_streams = mg.xg_alloc(n_tok * n_streams * td * 4)
+  let b_pos = mg.xg_alloc(n_tok * 4)
+  let b_src = mg.xg_alloc(n_tok * 4)
+  defer {
+    mg.xg_free(b_streams)
+    mg.xg_free(b_pos)
+    mg.xg_free(b_src)
+  }
+  // Initialize all stream values to sentinel 42.0
+  var init_b = BytesBuilder.with_capacity(n_tok * n_streams * td * 4)
+  let s42 = Int(Float32(42.0).to_bits())
+  for _ in 0..(n_tok * n_streams * td) { init_b.write_le(s42, 4) }
+  mg.xg_write_at(b_streams, 0, init_b.freeze())
+
+  mg.xg_begin()
+  let next_cur = m5_vision_inject_chunk(ks.inject_streams, b_embs, n_soft, 0, [1, 10, 10, 13], b_streams, b_pos, b_src, td, n_streams)
+  expect(mg.xg_commit() >= 0) == true
+  expect(next_cur) == 2
+
+  let st_f = mg.xg_read_at(b_streams, 0, n_tok * n_streams * td * 4).view[Float32]()
+  // Position 0 and 3 must stay sentinel 42.0
+  expect(Float(st_f[0])) == 42.0
+  expect(Float(st_f[(3 * n_streams + 2) * td + (td - 1)])) == 42.0
+  // Positions 1 and 2 must equal embs_f[0..td] and embs_f[td..2*td] across ALL 3 streams!
+  for st in 0..n_streams {
+    expect(Float(st_f[(1 * n_streams + st) * td + 0])) == Float(embs_f[0])
+    expect(Float(st_f[(1 * n_streams + st) * td + (td - 1)])) == Float(embs_f[td - 1])
+    expect(Float(st_f[(2 * n_streams + st) * td + 0])) == Float(embs_f[td])
+    expect(Float(st_f[(2 * n_streams + st) * td + (td - 1)])) == Float(embs_f[2 * td - 1])
+  }
+}
+
+test "m5_vision: CPU oracle parity for channel-major patch_merge and interleaved 2D RoPE" {
+  let ks = m5v_compile_kernels() ?? e => {
+    expect(e) == ""
+    return
+  }
+
+  // 1. Channel-major `m5v_patch_merge` oracle: out[(cell * D + d) * 4 + quad] = x[(sr * pw + sc) * D + d]
+  let ph = 2
+  let pw = 4
+  let mh = 1
+  let mw = 2
+  let d = 3
+  var x_bb = BytesBuilder.with_capacity(ph * pw * d * 4)
+  for r in 0..ph {
+    for c in 0..pw {
+      for ch in 0..d {
+        let val = Float(r * 100 + c * 10 + ch + 1)
+        x_bb.write_le(Int(Float32(val).to_bits()), 4)
+      }
+    }
+  }
+  let bx = mg.xg_alloc(ph * pw * d * 4)
+  let bo = mg.xg_alloc(mh * mw * 4 * d * 4)
+  defer { mg.xg_free(bx); mg.xg_free(bo) }
+  mg.xg_write_at(bx, 0, x_bb.freeze())
+  mg.xg_begin()
+  run_plain(ks.patch_merge, [bx, bo], mh * mw * 4 * d, [u(mh), u(mw), u(pw), u(d)])
+  expect(mg.xg_commit() >= 0) == true
+  let out_f = mg.xg_read_at(bo, 0, mh * mw * 4 * d * 4).view[Float32]()
+  for cell in 0..(mh * mw) {
+    let mr = cell / mw
+    let mc = cell % mw
+    for ch in 0..d {
+      for quad in 0..4 {
+        let sr = mr * 2 + (quad / 2)
+        let sc = mc * 2 + (quad % 2)
+        let want = Float(sr * 100 + sc * 10 + ch + 1)
+        let got = Float(out_f[(cell * d + ch) * 4 + quad])
+        expect(got) == want
+      }
+    }
+  }
+
+  // 2. Interleaved complex-pair `m5v_rope_2d` oracle: rotates (2*j, 2*j + 1)
+  let r_ph = 2
+  let r_pw = 2
+  let r_h = 1
+  let r_hd = 8
+  let theta = 10000.0
+  let n = r_ph * r_pw
+  var q_bb = BytesBuilder.with_capacity(n * r_h * r_hd * 4)
+  for idx in 0..(n * r_h * r_hd) {
+    let val = Float(idx % 7 + 1) * 0.25
+    q_bb.write_le(Int(Float32(val).to_bits()), 4)
+  }
+  let q_bytes = q_bb.freeze()
+  let bq = mg.xg_alloc(n * r_h * r_hd * 4)
+  let bk = mg.xg_alloc(n * r_h * r_hd * 4)
+  defer { mg.xg_free(bq); mg.xg_free(bk) }
+  mg.xg_write_at(bq, 0, q_bytes)
+  mg.xg_write_at(bk, 0, q_bytes)
+  mg.xg_begin()
+  run_plain(ks.rope_2d, [bq, bk], n * r_h * (r_hd / 2), [u(r_ph), u(r_pw), u(r_h), u(r_hd), fbits(theta)])
+  expect(mg.xg_commit() >= 0) == true
+  let q_out = mg.xg_read_at(bq, 0, n * r_h * r_hd * 4).view[Float32]()
+  // Check patch (row_y=1, col_x=1), j=0 (height pair (0,1)) and j=2 (width pair (4,5))
+  let p3 = 3
+  let base3 = p3 * r_hd
+  let q0_in = Float((base3 + 0) % 7 + 1) * 0.25
+  let q1_in = Float((base3 + 1) % 7 + 1) * 0.25
+  let ang_h = 1.0 * theta.pow(0.0) // j=0 -> theta^0 = 1.0 rad
+  let want_q0 = q0_in * ang_h.cos() - q1_in * ang_h.sin()
+  let want_q1 = q1_in * ang_h.cos() + q0_in * ang_h.sin()
+  let diff0 = (Float(q_out[base3 + 0]) - want_q0).abs()
+  let diff1 = (Float(q_out[base3 + 1]) - want_q1).abs()
+  expect(diff0 < 1e-4) == true
+  expect(diff1 < 1e-4) == true
+}

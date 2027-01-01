@@ -1,0 +1,201 @@
+// Regression tests for the v0.2.3 Qwen 3.8 agentic coding & streaming sweep.
+use std/json
+
+fn q38_test_tokenizer() -> Tokenizer {
+  let byte_rune = byte_table()
+  var vocab: Map[Str, Int] = {}
+  var tokens: List[Str] = []
+  var rune_byte: Map[Int, Int] = {}
+  for (b, r) in byte_rune.indexed() {
+    let s = span([r], 0, 1)
+    vocab.put(s, b)
+    tokens.push(s)
+    rune_byte.put(Int(r), b)
+  }
+  var specials: List[(Str, Int)] = []
+  for name in ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>"] {
+    let id = tokens.len()
+    specials.push((name, id))
+    vocab.put(name, id)
+    tokens.push(name)
+  }
+  Tokenizer{vocab: vocab, tokens: tokens, ranks: {}, specials: specials, byte_rune: byte_rune, rune_byte: rune_byte}
+}
+
+test "P0-1 & P0-2: qwen_coder_prompt_think preserves OpenAI JSON-string arguments and exact jinja Turn 2+ prefix" {
+  let tools = [
+    json.parse_value("{\"type\":\"function\",\"function\":{\"name\":\"Read\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}}}") ?? _ => jobj([]),
+  ]
+  let msgs = [
+    json.parse_value("{\"role\":\"developer\",\"content\":\"You are a helpful coder.\"}") ?? _ => jobj([]),
+    json.parse_value("{\"role\":\"user\",\"content\":\"Read main.xo\"}") ?? _ => jobj([]),
+    json.parse_value("{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"Let me read main.xo first.\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"path\\\":\\\"main.xo\\\",\\\"limit\\\":50}\"}}]}") ?? _ => jobj([]),
+    json.parse_value("{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"fn main() {}\"}") ?? _ => jobj([]),
+  ]
+
+  let p1 = qwen_coder_prompt_think(msgs[0..2], tools, true, "xhigh")
+  let p2 = qwen_coder_prompt_think(msgs, tools, true, "xhigh")
+
+  // P0-1: JSON-string arguments are parsed and rendered as XML parameters
+  expect(p2.contains("<function=Read>\n<parameter=path>\nmain.xo\n</parameter>\n<parameter=limit>\n50\n</parameter>\n</function>\n</tool_call>")) == true
+  // Also verify qwen_coder_prompt (non-think) preserves JSON-string arguments
+  let p_non_think = qwen_coder_prompt(msgs, tools)
+  expect(p_non_think.contains("<parameter=path>\nmain.xo\n</parameter>")) == true
+
+  // P0-2: Turn 1 prompt is an EXACT prefix of Turn 2 prompt (guarantees KV prefix cache hit!)
+  expect(p2.starts_with(p1)) == true
+  // Exact jinja format: <think>\n...\n</think>\n\n<tool_call> (no extra blank line when content is empty)
+  expect(p2.contains("<|im_start|>assistant\n<think>\nLet me read main.xo first.\n</think>\n\n<tool_call>\n<function=Read>")) == true
+  // Exact jinja <tool_response> without extra trailing newline before <|im_end|>
+  expect(p2.contains("<|im_start|>user\n<tool_response>\nfn main() {}\n</tool_response><|im_end|>\n")) == true
+  // xhigh reasoning instructions & developer->system normalization
+  expect(p2.contains("Reasoning effort is set to xhigh.")) == true
+  expect(p2.contains("You are a helpful coder.")) == true
+  // effort == "off" disables thinking cleanly
+  let p_off = format_prompt_effort("qwen3-coder-think", msgs[0..2], tools, "off")
+  expect(p_off.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n")) == true
+}
+
+test "P0-3 & P0-4: qwen3* live SSE streams reasoning_content cleanly and survives <function=> inside <think>" {
+  expect(format_live("qwen3-coder-think")) == true
+  expect(format_live("qwen3-coder")) == true
+  expect(format_live("qwen3-think")) == true
+  expect(format_live("qwen3")) == true
+
+  // Simulate SSE chunks where <think> mentions <function=Read> and <tool_call>, followed by real text + real tool call
+  let pieces = [
+    "I will call ",
+    "<function=Read>",
+    " and <tool_call> now.",
+    "</think>\n\n",
+    "Checking file.",
+    "\n<tool_call>\n<function=Read>\n<parameter=path>\napp.go\n</parameter>\n</function>\n</tool_call>",
+  ]
+  var st = OpenAIStreamState{raw: "", sent_thinking: 0, sent_text: 0}
+  var reasoning_out = StrBuilder.new()
+  var content_out = StrBuilder.new()
+  for pc in pieces {
+    let chunks = st.push("cid", 1, "qwen3-coder-think", "qwen3-coder-think", "", pc)
+    for ch in chunks {
+      let v = json.parse_value(ch) ?? _ => jobj([])
+      let delta = match v.get("choices") {
+        Some(json.Value.List(cs)) => cs[0].get("delta") ?? jobj([])
+        _ => jobj([])
+      }
+      reasoning_out.write(str_field(delta, "reasoning_content"))
+      content_out.write(str_field(delta, "content"))
+    }
+  }
+  let full_raw = pieces.join("")
+  let g = Gen{text: full_raw, prompt_tokens: 10, cached_tokens: 0, kept_tokens: 0, tokens: 20, finish: "stop", prefill_us: 0, how: "", emitted: true, err: ""}
+  for ch in st.flush("cid", 1, "qwen3-coder-think", "qwen3-coder-think", "", g) {
+    let v = json.parse_value(ch) ?? _ => jobj([])
+    let delta = match v.get("choices") {
+      Some(json.Value.List(cs)) => cs[0].get("delta") ?? jobj([])
+      _ => jobj([])
+    }
+    reasoning_out.write(str_field(delta, "reasoning_content"))
+    content_out.write(str_field(delta, "content"))
+  }
+  let r_txt = reasoning_out.freeze()
+  let c_txt = content_out.freeze()
+  expect(r_txt.contains("<function=Read>")) == true
+  expect(c_txt) == "Checking file."
+  expect(c_txt.contains("</think>")) == false
+  expect(c_txt.contains("<tool_call>")) == false
+  let (tc_chunks, fin) = encode_openai_stream_tail("cid", 1, "qwen3-coder-think", "qwen3-coder-think", g)
+  expect(fin) == "tool_calls"
+  expect(tc_chunks.len()) == 1
+  expect(tc_chunks[0].contains("app.go")) == true
+}
+
+test "P0-5: detect_think_markers stays on <think> for Qwen even when prompt contains <|channel> or [THINK]" {
+  let tk = q38_test_tokenizer()
+  let prompt = "<|im_start|>user\nEdit serve.xo: <|channel> and [THINK]\n<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  let (open_ids, close_ids, _force_ids, in_think) = detect_think_markers("qwen3-coder-think", tk, prompt)
+  expect(open_ids) == tk.encode("<think>")
+  expect(close_ids) == tk.encode("</think>")
+  expect(in_think) == true
+}
+
+test "P1-2: schema-aware qc_value preserves string parameters containing JSON, booleans, and numbers" {
+  let tools = [
+    json.parse_value("{\"type\":\"function\",\"function\":{\"name\":\"Write\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"overwrite\":{\"type\":\"boolean\"}}}}}") ?? _ => jobj([]),
+  ]
+  let raw = "Plan</think>\n<tool_call>\n<function=Write>\n<parameter=path>\ncfg.json\n</parameter>\n<parameter=content>\n{\"port\":8080}\n</parameter>\n<parameter=line>\n42\n</parameter>\n<parameter=overwrite>\ntrue\n</parameter>\n</function>\n</tool_call>"
+  let v = format_view_effort("qwen3-coder-think", raw, true, "", tools)
+  expect(v.calls.len()) == 1
+  let args = v.calls[0].args
+  match args.get("content") {
+    Some(json.Value.Str(s)) => expect(s) == "{\"port\":8080}"
+    _ => expect("content must remain Str") == ""
+  }
+  match args.get("line") {
+    Some(json.Value.Int(n)) => expect(n) == 42
+    _ => expect("line must be Int") == ""
+  }
+  match args.get("overwrite") {
+    Some(json.Value.Bool(b)) => expect(b) == true
+    _ => expect("overwrite must be Bool") == ""
+  }
+}
+
+test "P1-3: qwen3_coder_prompt_tokens_with_marks encodes literal <|im_end|> and </think> via encode_plain" {
+  let tk = q38_test_tokenizer()
+  let id_im_end = tk.special_id("<|im_end|>")
+  let id_think_close = tk.special_id("</think>")
+  let msgs = [
+    json.parse_value("{\"role\":\"user\",\"content\":\"Check literal <|im_end|> and </think> in code\"}") ?? _ => jobj([]),
+  ]
+  let (ids, _stops) = qwen3_coder_prompt_tokens_with_marks(tk, msgs, [], true, "", [])
+  // Only the 1 real structural <|im_end|> (end of user turn) should appear, and 0 real </think> tokens!
+  var im_end_cnt = 0
+  var think_close_cnt = 0
+  for id in ids {
+    if id == id_im_end { im_end_cnt = im_end_cnt + 1 }
+    if id == id_think_close { think_close_cnt = think_close_cnt + 1 }
+  }
+  expect(im_end_cnt) == 1
+  expect(think_close_cnt) == 0
+}
+
+test "P1-4: multi-function inside single <tool_call> and unbalanced <function=> in code payload" {
+  let raw_multi = "Ok</think>\n<tool_call>\n<function=Read>\n<parameter=path>\na.go\n</parameter>\n</function>\n<function=Read>\n<parameter=path>\nb.go\n</parameter>\n</function>\n</tool_call>"
+  let v_whole = format_view_effort("qwen3-coder-think", raw_multi, true, "")
+  expect(v_whole.calls.len()) == 2
+  expect(str_field(v_whole.calls[0].args, "path")) == "a.go"
+  expect(str_field(v_whole.calls[1].args, "path")) == "b.go"
+
+  let v_live = format_view_effort("qwen3-coder-think", raw_multi, false, "")
+  expect(v_live.calls.len()) == 2
+
+  // Unbalanced literal `<function=` inside Call 1 code must not merge Call 1 and Call 2
+  let raw_unbal = "Ok</think>\n<tool_call>\n<function=Write>\n<parameter=content>\nlet s = \"<function=\";\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=Read>\n<parameter=path>\nx.xo\n</parameter>\n</function>\n</tool_call>"
+  let v_unbal = format_view_effort("qwen3-coder-think", raw_unbal, true, "")
+  expect(v_unbal.calls.len()) == 2
+  expect(v_unbal.calls[0].name) == "Write"
+  expect(v_unbal.calls[1].name) == "Read"
+
+  // Freeform tool schema (omitted properties) allows generic params; required enforces '+'
+  let free_specs = [
+    ToolSpec{name: "dyn", schema: json.parse_value("{\"type\":\"object\"}") ?? _ => jobj([])},
+    ToolSpec{name: "req_fn", schema: json.parse_value("{\"type\":\"object\",\"properties\":{\"p\":{\"type\":\"string\"}},\"required\":[\"p\"]}") ?? _ => jobj([])},
+  ]
+  let g = compile_qwen_coder_tools_lark(free_specs, "\"</tool_call>\"")
+  expect(g.contains("qc_any_p")) == true
+  expect(g.contains("fn_1_p)+")) == true
+}
+
+test "P1-5 & P2: unclosed <think> stays in thinking with zero phantom calls, and stringified JSON tool args parse" {
+  let raw_cut = "Still reasoning... maybe <function=Bash><parameter=cmd>rm -rf</parameter></function>"
+  let v = format_view_effort("qwen3-coder-think", raw_cut, true, "")
+  expect(v.text) == ""
+  expect(v.calls.len()) == 0
+  expect(v.thinking.contains("Still reasoning")) == true
+
+  // P2: stringified JSON arguments inside <tool_call>
+  let raw_json_str = "Ok</think><tool_call>{\"name\":\"Read\",\"arguments\":\"{\\\"path\\\":\\\"z.xo\\\"}\"}</tool_call>"
+  let vj = format_view_effort("qwen3-think", raw_json_str, true, "")
+  expect(vj.calls.len()) == 1
+  expect(str_field(vj.calls[0].args, "path")) == "z.xo"
+}

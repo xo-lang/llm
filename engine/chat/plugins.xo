@@ -256,7 +256,9 @@ pub fn detect_think_markers(model_id: Str, tk: Tokenizer, prompt: Str) -> (List[
   var open_s = "<think>"
   var close_s = "</think>"
   var force_s = "\n</think>\n"
-  if model_id.contains("gemma") || prompt.contains("<|channel>") {
+  if model_id.starts_with("qwen") {
+    // Always use Qwen's native <think>/<\/think> regardless of code/tool payloads in prompt.
+  } else if model_id.contains("gemma") || prompt.contains("<|channel>") {
     open_s = "<|channel>"
     close_s = "<channel|>"
     force_s = "<channel|>"
@@ -275,7 +277,8 @@ pub fn detect_think_markers(model_id: Str, tk: Tokenizer, prompt: Str) -> (List[
   }
   let last_open = last_substr_pos(prompt, open_s)
   let last_close = last_substr_pos(prompt, close_s)
-  let in_think = last_open >= 0 && last_open > last_close
+  let after_user = if model_id.starts_with("mistral5") { last_substr_pos(prompt, "[/INST]") } else { -1 }
+  let in_think = last_open >= 0 && last_open > last_close && last_open > after_user
   (tk.encode(open_s), tk.encode(close_s), tk.encode(force_s), in_think)
 }
 
@@ -414,6 +417,7 @@ pub struct RepeatBreakerPlugin {
   max_period: Int
   repeats: Int
   max_bans: Int
+  think_only: Bool = false
   open_ids: List[Int]
   close_ids: List[Int]
   force_ids: List[Int]
@@ -431,6 +435,7 @@ pub fn new_repeat_breaker_plugin(
   max_period: Int = 128,
   repeats: Int = 4,
   max_bans: Int = 3,
+  think_only: Bool = false,
 ) -> RepeatBreakerPlugin {
   let (open_ids, close_ids, force_ids, in_think) = detect_think_markers(model_id, tk, prompt)
   let tc_open_s = if model_id.contains("gemma") || prompt.contains("<|tool_call>") {
@@ -459,6 +464,7 @@ pub fn new_repeat_breaker_plugin(
     max_period: max_period,
     repeats: repeats,
     max_bans: max_bans,
+    think_only: think_only,
     open_ids: open_ids,
     close_ids: close_ids,
     force_ids: force_ids,
@@ -491,6 +497,9 @@ pub fn (p: RepeatBreakerPlugin) on_forced(fids: List[Int], all_out: List[Int]) -
         s.in_think = true
       } else if s.in_think && (ends_with_ids(all_out, p.close_ids) || contains_subseq_ids(tail, p.close_ids)) {
         s.in_think = false
+        if p.think_only {
+          s.done = true
+        }
       }
     }
   })
@@ -508,6 +517,13 @@ pub fn (p: RepeatBreakerPlugin) on_token(_tok: Int, all_out: List[Int]) -> Sampl
       s.in_think = true
     } else if s.in_think && ends_with_ids(all_out, p.close_ids) {
       s.in_think = false
+      if p.think_only {
+        s.done = true
+        return SamplerAction.Pass
+      }
+    }
+    if p.think_only && !s.in_think {
+      return SamplerAction.Pass
     }
     if !s.in_think && !p.tc_open_ids.is_empty() && ends_with_ids(all_out, p.tc_open_ids) {
       s.in_tool_call = true
@@ -527,6 +543,9 @@ pub fn (p: RepeatBreakerPlugin) on_token(_tok: Int, all_out: List[Int]) -> Sampl
     if s.in_think && !s.think_rescued && !p.force_ids.is_empty() {
       s.in_think = false
       s.think_rescued = true
+      if p.think_only {
+        s.done = true
+      }
       return SamplerAction.Force(ids: p.force_ids)
     }
     if s.bans_used < p.max_bans {
@@ -541,22 +560,43 @@ pub fn (p: RepeatBreakerPlugin) on_token(_tok: Int, all_out: List[Int]) -> Sampl
 
 /// Construct the active sampler plugin chain for one request.
 /// Validates any requested LLGuidance grammar/schema up front.
-fn build_sampler_chain(pick: Pick, sh: Shared, prompt: Str, m: Engine, tk: Tokenizer) -> SamplerChain ! Str uses ffi {
+fn build_sampler_chain(pick: Pick, sh: Shared, prompt: Str, m: Engine, tk: Tokenizer, limit: Int = 0) -> SamplerChain ! Str uses ffi {
   let model_id = m.id()
   var plugins: List[SamplerPlugin] = []
   if !pick.no_plugins {
-    let budget = if pick.thinking_budget > 0 { pick.thinking_budget } else { sh.default_thinking_budget }
+    var budget = if pick.thinking_budget > 0 { pick.thinking_budget } else { sh.default_thinking_budget }
+    if budget == 0 && limit >= 512 && (model_id == "qwen3" || model_id == "qwen3-think" || model_id == "qwen3-coder" || model_id == "qwen3-coder-think") && prompt.ends_with("<think>\n") {
+      let reserve = if limit / 4 > 256 { limit / 4 } else { 256 }
+      budget = limit - reserve
+      if budget < 128 { budget = 128 }
+    } else if budget == 0 && limit >= 512 && model_id.starts_with("mistral5") && !prompt.ends_with("[/THINK]") {
+      let reserve = if limit >= 4096 { 1024 } else if limit / 4 > 256 { limit / 4 } else { 256 }
+      budget = limit - reserve
+      if budget > 3072 { budget = 3072 }
+      if budget < 128 { budget = 128 }
+    }
     if budget > 0 {
       plugins.push(new_thinking_budget_plugin(budget, model_id, tk, prompt))
     }
     if pick.repeat_breaker || sh.default_repeat_breaker {
       plugins.push(new_repeat_breaker_plugin(model_id, tk, prompt))
+    } else if !sh.no_auto_repeat_breaker && model_id.starts_with("mistral5") && !prompt.ends_with("[/THINK]") {
+      plugins.push(new_repeat_breaker_plugin(model_id, tk, prompt, 256, 12, 128, 4, 0, true))
     }
     if pick.xo_syntax_guard || sh.default_xo_syntax_guard {
       plugins.push(new_xo_syntax_stdlib_plugin(model_id, tk, prompt))
     }
     if !pick.edit_files.is_empty() {
       plugins.push(new_verbatim_edit_plugin(model_id, tk, prompt, pick.edit_files))
+    }
+  } else {
+    // Explicit per-request / Conductor overrides (`thinking_budget > 0` or `repeat_breaker == true`)
+    // remain active even when `no_plugins: true` suppresses server-wide default grammar/edit plugins.
+    if pick.thinking_budget > 0 {
+      plugins.push(new_thinking_budget_plugin(pick.thinking_budget, model_id, tk, prompt))
+    }
+    if pick.repeat_breaker {
+      plugins.push(new_repeat_breaker_plugin(model_id, tk, prompt))
     }
   }
   if pick.llg_kind != "" {

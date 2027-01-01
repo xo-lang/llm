@@ -635,6 +635,34 @@ int64_t xg_make_resident_all(void) {
       [lock lock];
       NSArray *vals = [objs allValues];
       [lock unlock];
+      uint64_t total_bytes = 0;
+      for (id obj in vals) {
+        if ([obj conformsToProtocol:@protocol(MTLBuffer)]) {
+          total_bytes += (uint64_t)((id<MTLBuffer>)obj).allocatedSize;
+        }
+      }
+      uint64_t max_ws = (uint64_t)dev.recommendedMaxWorkingSetSize;
+      uint64_t cur_wired = sys_wired_at_init;
+      if (cur_wired == 0) {
+        vm_size_t page_sz = 16384;
+        host_page_size(mach_host_self(), &page_sz);
+        vm_statistics64_data_t vm;
+        mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) == KERN_SUCCESS) {
+          cur_wired = (uint64_t)vm.wire_count * (uint64_t)page_sz;
+        }
+      }
+      uint64_t margin = (4ULL << 30);
+      if (max_ws > 0 && (total_bytes + margin > max_ws || total_bytes + cur_wired + (2ULL << 30) > max_ws)) {
+        // Co-resident multi-model footprint exceeds IOGPU wired working-set limit:
+        // do not attach an oversized global residency set to `queue` (which would
+        // force IOGPU to fault/wire both models on every single command buffer).
+        if (res_set) {
+          [queue removeResidencySet:res_set];
+          res_set = nil;
+        }
+        return 0;
+      }
       if (!res_set) {
         MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
         desc.initialCapacity = vals.count + 256;

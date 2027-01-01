@@ -4,6 +4,10 @@
 use std/json
 
 struct OpenAIChatInput {
+  model: Str = ""
+  conductor: Str = ""
+  relay_plan: Str = ""
+  stop_after_think: Bool = false
   messages: List[json.Value]
   tools: List[json.Value]
   max_tokens: Int
@@ -12,7 +16,7 @@ struct OpenAIChatInput {
   pick: Pick
 }
 
-fn parse_openai_chat_req(raw_body: Str) -> OpenAIChatInput ! Str {
+fn parse_openai_chat_req(raw_body: Str, default_max_tokens: Int = MAX_REPLY) -> OpenAIChatInput ! Str {
   let v = json.parse_value(raw_body) ?? e => return Err("invalid JSON: ${e}")
   let messages = match v.get("messages") {
     Some(json.Value.List(items)) => items
@@ -22,9 +26,26 @@ fn parse_openai_chat_req(raw_body: Str) -> OpenAIChatInput ! Str {
     Some(json.Value.List(items)) => items
     _ => []
   }
-  let max_tokens = match v.get("max_tokens") {
-    Some(json.Value.Int(n)) => if n > 0 { n } else { 256 }
-    _ => 256
+  let fallback_max = if default_max_tokens > 0 { default_max_tokens } else { MAX_REPLY }
+  var max_tokens = 0
+  match v.get("max_completion_tokens") {
+    Some(json.Value.Int(n)) => if n > 0 { max_tokens = n }
+    _ => {}
+  }
+  if max_tokens <= 0 {
+    match v.get("max_tokens") {
+      Some(json.Value.Int(n)) => if n > 0 { max_tokens = n }
+      _ => {}
+    }
+  }
+  if max_tokens <= 0 {
+    match v.get("max_output_tokens") {
+      Some(json.Value.Int(n)) => if n > 0 { max_tokens = n }
+      _ => {}
+    }
+  }
+  if max_tokens <= 0 {
+    max_tokens = fallback_max
   }
   let stream = match v.get("stream") {
     Some(json.Value.Bool(b)) => b
@@ -32,18 +53,35 @@ fn parse_openai_chat_req(raw_body: Str) -> OpenAIChatInput ! Str {
   }
   let e1 = str_field(v, "reasoning_effort")
   let effort = if e1 != "" { e1 } else { str_field(v, "xo_effort") }
+  let stop_after_think = match v.get("xo_stop_after_think") {
+    Some(json.Value.Bool(b)) => b
+    _ => false
+  }
+  var pick = pick_of(v)
+  pick.tools = tools
+  if msgs_have_images(messages) {
+    pick.images = extract_msg_images(messages)?
+  }
+  if msgs_have_audios(messages) {
+    pick.audios = extract_msg_audios(messages)?
+  }
+  let p_mode = str_field(v, "pantheon")
   Ok(OpenAIChatInput{
+    model: str_field(v, "model"),
+    conductor: if p_mode != "" { p_mode } else { str_field(v, "conductor") },
+    relay_plan: str_field(v, "xo_relay_plan"),
+    stop_after_think: stop_after_think,
     messages: messages,
     tools: tools,
     max_tokens: max_tokens,
     stream: stream,
     effort: effort,
-    pick: pick_of(v),
+    pick: pick,
   })
 }
 
-fn encode_openai_chat_resp(cid: Str, created: Int, mid: Str, format: Str, g: Gen) -> Str {
-  let v = g.parsed ?? format_view(format, g.text, true)
+fn encode_openai_chat_resp(cid: Str, created: Int, mid: Str, format: Str, g: Gen, effort: Str = "", tools: List[json.Value] = []) -> Str {
+  let v = g.parsed ?? format_view_effort(format, g.text, true, effort, tools)
   var msg_fields: List[(Str, json.Value)] = [
     ("role", jtext("assistant")),
     ("content", jtext(v.text)),
@@ -91,8 +129,8 @@ fn encode_openai_chat_resp(cid: Str, created: Int, mid: Str, format: Str, g: Gen
 
 /// Build OpenAI streaming `delta.tool_calls` JSON payloads and final `finish_reason`
 /// for a completed generation, so `stream: true` never silently drops tool calls.
-fn encode_openai_stream_tail(cid: Str, created: Int, mid: Str, format: Str, g: Gen) -> (List[Str], Str) {
-  let v = g.parsed ?? format_view(format, g.text, true)
+fn encode_openai_stream_tail(cid: Str, created: Int, mid: Str, format: Str, g: Gen, effort: Str = "", tools: List[json.Value] = []) -> (List[Str], Str) {
+  let v = g.parsed ?? format_view_effort(format, g.text, true, effort, tools)
   if v.calls.is_empty() {
     return ([], g.finish)
   }
@@ -122,4 +160,60 @@ fn encode_openai_stream_tail(cid: Str, created: Int, mid: Str, format: Str, g: G
     payloads.push(chunk.encode())
   }
   (payloads, "tool_calls")
+}
+
+struct OpenAIStreamState {
+  raw: Str
+  sent_thinking: Int
+  sent_text: Int
+}
+
+fn openai_stream_chunk(cid: Str, created: Int, mid: Str, field: Str, delta: Str) -> Str {
+  jobj([
+    ("id", jtext(cid)),
+    ("object", jtext("chat.completion.chunk")),
+    ("created", json.Value.Int(n: created)),
+    ("model", jtext(mid)),
+    ("choices", json.Value.List(items: [jobj([
+      ("index", json.Value.Int(n: 0)),
+      ("delta", jobj([(field, jtext(delta))])),
+      ("finish_reason", json.Value.Null),
+    ])])),
+  ]).encode()
+}
+
+/// Advance a live-format OpenAI SSE stream by `piece`, emitting `delta.reasoning_content`
+/// and `delta.content` chunks without leaking raw thinking/tool delimiters.
+fn (var st: OpenAIStreamState) push(cid: Str, created: Int, mid: Str, format: Str, effort: Str, piece: Str, tools: List[json.Value] = []) -> List[Str] {
+  st.raw = st.raw + piece
+  let v = format_view_effort(format, st.raw, false, effort, tools)
+  var out: List[Str] = []
+  if v.thinking.len() > st.sent_thinking {
+    let d = v.thinking[st.sent_thinking..v.thinking.len()]
+    st.sent_thinking = v.thinking.len()
+    out.push(openai_stream_chunk(cid, created, mid, "reasoning_content", d))
+  }
+  if v.text.len() > st.sent_text {
+    let d = v.text[st.sent_text..v.text.len()]
+    st.sent_text = v.text.len()
+    out.push(openai_stream_chunk(cid, created, mid, "content", d))
+  }
+  out
+}
+
+/// Flush any remaining thinking/content delta from the completed generation `g`.
+fn (var st: OpenAIStreamState) flush(cid: Str, created: Int, mid: Str, format: Str, effort: Str, g: Gen, tools: List[json.Value] = []) -> List[Str] {
+  let v = g.parsed ?? format_view_effort(format, g.text, true, effort, tools)
+  var out: List[Str] = []
+  if v.thinking.len() > st.sent_thinking {
+    let d = v.thinking[st.sent_thinking..v.thinking.len()]
+    st.sent_thinking = v.thinking.len()
+    out.push(openai_stream_chunk(cid, created, mid, "reasoning_content", d))
+  }
+  if v.text.len() > st.sent_text {
+    let d = v.text[st.sent_text..v.text.len()]
+    st.sent_text = v.text.len()
+    out.push(openai_stream_chunk(cid, created, mid, "content", d))
+  }
+  out
 }

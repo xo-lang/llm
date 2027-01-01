@@ -1,0 +1,862 @@
+// Official Aider 0.86.2 `diff` (`SEARCH/REPLACE` EditBlockCoder) and `whole` (WholeFileCoder)
+// parsers and flexible whitespace / blank-line / `...`-elision / fuzzy-similarity replacers in pure Xo.
+
+pub struct DiffBlock {
+  path: Str
+  original: Str
+  updated: Str
+}
+
+pub struct WholeEdit {
+  path: Str
+  source: Str
+  content: Str
+}
+
+// Strip residual `<think>...</think>` or `[THINK]...[/THINK]` reasoning prefix if present in raw text.
+pub fn strip_reasoning_tags(raw: Str) -> Str {
+  var s = raw
+  while true {
+    let trimmed = poly_lstrip_ws(s)
+    if trimmed.starts_with("[THINK]") {
+      let after = trimmed[7..trimmed.len()]
+      match after.find("[/THINK]") {
+        Some(idx) => {
+          s = after[(idx + 8)..after.len()]
+          continue
+        }
+        None => break
+      }
+    }
+    if trimmed.starts_with("<think>") {
+      let after = trimmed[7..trimmed.len()]
+      match after.find("</think>") {
+        Some(idx) => {
+          s = after[(idx + 8)..after.len()]
+          continue
+        }
+        None => break
+      }
+    }
+    break
+  }
+  s
+}
+
+pub fn poly_lstrip_ws(s: Str) -> Str {
+  let bs = s.bytes()
+  var i = 0
+  while i < bs.len() {
+    let c = Int(bs[i])
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      i += 1
+    } else {
+      break
+    }
+  }
+  if i == 0 { s } else if i >= bs.len() { "" } else { s[i..s.len()] }
+}
+
+fn poly_lstrip_line(s: Str) -> Str {
+  let bs = s.bytes()
+  var i = 0
+  while i < bs.len() {
+    let c = Int(bs[i])
+    if c == 32 || c == 9 {
+      i += 1
+    } else {
+      break
+    }
+  }
+  if i == 0 { s } else if i >= bs.len() { "" } else { s[i..s.len()] }
+}
+
+// Split string into lines keeping trailing `\n` (exact Python `splitlines(keepends=True)` for `\n` / `\r\n`).
+pub fn split_keepends(s: Str) -> List[Str] {
+  if s == "" { return [] }
+  let norm = s.replace("\r\n", "\n")
+  var out: List[Str] = []
+  let parts = norm.split("\n")
+  let n = parts.len()
+  for i in 0..n {
+    if i + 1 < n {
+      out.push("${parts[i]}\n")
+    } else if parts[i] != "" {
+      out.push(parts[i])
+    }
+  }
+  out
+}
+
+fn split_noends(s: Str) -> List[Str] {
+  if s == "" { return [] }
+  let norm = s.replace("\r\n", "\n")
+  let trimmed = if norm.ends_with("\n") { norm[0..(norm.len() - 1)] } else { norm }
+  if trimmed == "" { [""] } else { trimmed.split("\n") }
+}
+
+fn prep_lines(content: Str) -> (Str, List[Str]) {
+  let norm = content.replace("\r\n", "\n")
+  let c = if norm != "" && !norm.ends_with("\n") { "${norm}\n" } else { norm }
+  (c, split_keepends(c))
+}
+
+fn is_repeat_char(s: Str, ch: Int, min_n: Int, max_n: Int) -> Bool {
+  let bs = s.bytes()
+  if bs.len() < min_n || bs.len() > max_n { return false }
+  for i in 0..bs.len() {
+    if Int(bs[i]) != ch { return false }
+  }
+  true
+}
+
+// `^<{5,9} SEARCH>?\s*$`
+pub fn is_search_head(line: Str) -> Bool {
+  let t = line.trim()
+  let s = if t.ends_with(">") { t[0..(t.len() - 1)] } else { t }
+  if !s.ends_with(" SEARCH") { return false }
+  let pfx = s[0..(s.len() - 7)]
+  is_repeat_char(pfx, 60, 5, 9) // '<' == 60
+}
+
+// `^={5,9}\s*$`
+pub fn is_search_divider(line: Str) -> Bool {
+  is_repeat_char(line.trim(), 61, 5, 9) // '=' == 61
+}
+
+// `^>{5,9} REPLACE\s*$`
+pub fn is_replace_tail(line: Str) -> Bool {
+  let t = line.trim()
+  if !t.ends_with(" REPLACE") { return false }
+  let pfx = t[0..(t.len() - 8)]
+  is_repeat_char(pfx, 62, 5, 9) // '>' == 62
+}
+
+fn is_shell_fence_start(line: Str) -> Bool {
+  let t = line.trim()
+  for p in ["```bash", "```sh", "```shell", "```cmd", "```batch", "```powershell", "```ps1", "```zsh", "```fish", "```ksh", "```csh", "```tcsh"] {
+    if t.starts_with(p) { return true }
+  }
+  false
+}
+
+fn strip_diff_filename(raw_line: Str, fence_open: Str) -> Str {
+  var f = raw_line.trim()
+  if f == "" || f == "..." { return "" }
+  if f.starts_with(fence_open) {
+    let cand = f[fence_open.len()..f.len()].trim()
+    return if cand != "" && (cand.contains(".") || cand.contains("/")) { cand } else { "" }
+  }
+  if f.starts_with("```") {
+    let cand = f[3..f.len()].trim()
+    return if cand != "" && (cand.contains(".") || cand.contains("/")) { cand } else { "" }
+  }
+  while f.ends_with(":") { f = f[0..(f.len() - 1)] }
+  while f.starts_with("#") { f = f[1..f.len()] }
+  f = f.trim()
+  while f.starts_with("`") { f = f[1..f.len()] }
+  while f.ends_with("`") { f = f[0..(f.len() - 1)] }
+  while f.starts_with("*") { f = f[1..f.len()] }
+  while f.ends_with("*") { f = f[0..(f.len() - 1)] }
+  f.trim()
+}
+
+// Byte-level LCS similarity ratio `2 * M / (|a| + |b|)` matching `difflib.SequenceMatcher.ratio()`.
+pub fn str_similarity(a: Str, b: Str) -> Float {
+  let ab = a.bytes()
+  let bb = b.bytes()
+  let na = ab.len()
+  let nb = bb.len()
+  if na == 0 && nb == 0 { return 1.0 }
+  if na == 0 || nb == 0 { return 0.0 }
+  if a == b { return 1.0 }
+  // Cap DP size on huge chunks using line-level ratio to stay fast
+  if na * nb > 400000 {
+    return lines_similarity(split_noends(a), split_noends(b))
+  }
+  var prev: List[Int] = List.filled(nb + 1, 0)
+  var curr: List[Int] = List.filled(nb + 1, 0)
+  for i in 0..na {
+    curr[0] = 0
+    let ca = ab[i]
+    for j in 0..nb {
+      if ca == bb[j] {
+        curr[j + 1] = prev[j] + 1
+      } else {
+        let up = prev[j + 1]
+        let lf = curr[j]
+        curr[j + 1] = if up >= lf { up } else { lf }
+      }
+    }
+    let tmp = prev
+    prev = curr
+    curr = tmp
+  }
+  Float(2 * prev[nb]) / Float(na + nb)
+}
+
+pub fn lines_similarity(a: List[Str], b: List[Str]) -> Float {
+  let na = a.len()
+  let nb = b.len()
+  if na == 0 && nb == 0 { return 1.0 }
+  if na == 0 || nb == 0 { return 0.0 }
+  var prev: List[Int] = List.filled(nb + 1, 0)
+  var curr: List[Int] = List.filled(nb + 1, 0)
+  for i in 0..na {
+    curr[0] = 0
+    let la = a[i]
+    for j in 0..nb {
+      if la == b[j] {
+        curr[j + 1] = prev[j] + 1
+      } else {
+        let up = prev[j + 1]
+        let lf = curr[j]
+        curr[j + 1] = if up >= lf { up } else { lf }
+      }
+    }
+    let tmp = prev
+    prev = curr
+    curr = tmp
+  }
+  Float(2 * prev[nb]) / Float(na + nb)
+}
+
+fn find_diff_filename(preceding: List[Str], fence_open: Str, valid_fnames: List[Str], allow_valid: Bool) -> Str {
+  var cands: List[Str] = []
+  var idx = preceding.len() - 1
+  var steps = 0
+  while idx >= 0 && steps < 3 {
+    let raw = preceding[idx]
+    let fnm = strip_diff_filename(raw, fence_open)
+    if fnm != "" {
+      cands.push(fnm)
+    }
+    let tr = raw.trim_start()
+    if !tr.starts_with(fence_open) && !tr.starts_with("```") {
+      break
+    }
+    idx -= 1
+    steps += 1
+  }
+  if cands.is_empty() { return "" }
+
+  if allow_valid && !valid_fnames.is_empty() {
+    for c in cands {
+      if valid_fnames.contains(c) { return c }
+    }
+    for c in cands {
+      let cbn = poly_basename(c)
+      for vf in valid_fnames {
+        if cbn == poly_basename(vf) || c == poly_basename(vf) { return vf }
+      }
+    }
+    for c in cands {
+      var best_vf = ""
+      var best_sc = 0.0
+      for vf in valid_fnames {
+        let sc = str_similarity(c, vf)
+        if sc >= 0.8 && sc > best_sc {
+          best_sc = sc
+          best_vf = vf
+        }
+      }
+      if best_vf != "" { return best_vf }
+    }
+  }
+  for c in cands {
+    if c.contains(".") || c.contains("/") { return c }
+  }
+  cands[0]
+}
+
+// Parse all `<<<<<<< SEARCH / ======= / >>>>>>> REPLACE` blocks from an assistant reply.
+// Matches `aider/coders/editblock_coder.py:find_original_update_blocks`.
+pub fn parse_diff_blocks(content: Str, fence: (Str, Str), valid_fnames: List[Str]) -> List[DiffBlock] ! Str {
+  let clean = strip_reasoning_tags(content)
+  let lines = split_keepends(clean)
+  var blocks: List[DiffBlock] = []
+  var cur_fname = ""
+  var i = 0
+  while i < lines.len() {
+    let line = lines[i]
+    let next_is_eb = (i + 1 < lines.len() && is_search_head(lines[i + 1])) || (i + 2 < lines.len() && is_search_head(lines[i + 2]))
+    if is_shell_fence_start(line) && !next_is_eb {
+      i += 1
+      while i < lines.len() && !lines[i].trim().starts_with("```") {
+        i += 1
+      }
+      if i < lines.len() && lines[i].trim().starts_with("```") {
+        i += 1
+      }
+      continue
+    }
+
+    if is_search_head(line) {
+      let p0 = if i >= 3 { i - 3 } else { 0 }
+      let prec = lines[p0..i]
+      let is_new_file = i + 1 < lines.len() && is_search_divider(lines[i + 1])
+      var fname = find_diff_filename(prec, fence.0, valid_fnames, !is_new_file)
+      if fname == "" {
+        if cur_fname != "" {
+          fname = cur_fname
+        } else if !is_new_file && valid_fnames.len() == 1 {
+          fname = valid_fnames[0]
+        } else {
+          let ctx = lines[0..(i + 1)].join("")
+          return Err("${ctx}\n^^^ Bad/missing filename. The filename must be alone on the line before the opening fence ${fence.0}")
+        }
+      }
+      cur_fname = fname
+
+      var orig_parts: List[Str] = []
+      i += 1
+      while i < lines.len() && !is_search_divider(lines[i]) && !is_replace_tail(lines[i]) {
+        orig_parts.push(lines[i])
+        i += 1
+      }
+      if i < lines.len() && is_replace_tail(lines[i]) {
+        let ctx = lines[0..(i + 1)].join("")
+        return Err("${ctx}\n^^^ Expected `=======` divider between `<<<<<<< SEARCH` and `>>>>>>> REPLACE`")
+      }
+      if i >= lines.len() || !is_search_divider(lines[i]) {
+        let ctx = lines[0..lines.len()].join("")
+        return Err("${ctx}\n^^^ Expected `=======`")
+      }
+
+      var upd_parts: List[Str] = []
+      i += 1
+      while i < lines.len() && !is_replace_tail(lines[i]) && !is_search_divider(lines[i]) {
+        upd_parts.push(lines[i])
+        i += 1
+      }
+      if i >= lines.len() || (!is_replace_tail(lines[i]) && !is_search_divider(lines[i])) {
+        let ctx = lines[0..lines.len()].join("")
+        return Err("${ctx}\n^^^ Expected `>>>>>>> REPLACE` or `=======`")
+      }
+
+      blocks.push(DiffBlock{
+        path: fname,
+        original: orig_parts.join(""),
+        updated: upd_parts.join(""),
+      })
+    }
+    i += 1
+  }
+  Ok(blocks)
+}
+
+fn strip_quoted_wrapping(res: Str, fname: Str, fence: (Str, Str)) -> Str {
+  if res == "" { return res }
+  var ls = split_noends(res)
+  if ls.is_empty() { return res }
+  let bn = poly_basename(fname)
+  if bn != "" && ls[0].trim().ends_with(bn) {
+    ls = ls[1..ls.len()]
+  }
+  if ls.len() >= 2 && ls[0].starts_with(fence.0) && ls[ls.len() - 1].starts_with(fence.1) {
+    ls = ls[1..(ls.len() - 1)]
+  }
+  if ls.is_empty() { return "" }
+  let out = ls.join("\n")
+  if out != "" && !out.ends_with("\n") { "${out}\n" } else { out }
+}
+
+fn perfect_replace(whole_lines: List[Str], part_lines: List[Str], replace_lines: List[Str]) -> Option[Str] {
+  let plen = part_lines.len()
+  if plen == 0 || plen > whole_lines.len() { return None }
+  let lim = whole_lines.len() - plen
+  for i in 0..(lim + 1) {
+    var eq = true
+    for j in 0..plen {
+      if whole_lines[i + j] != part_lines[j] {
+        eq = false
+        break
+      }
+    }
+    if eq {
+      var out: List[Str] = []
+      for k in 0..i { out.push(whole_lines[k]) }
+      for r in replace_lines { out.push(r) }
+      for k in (i + plen)..whole_lines.len() { out.push(whole_lines[k]) }
+      return Some(out.join(""))
+    }
+  }
+  None
+}
+
+fn match_but_for_leading_ws(w_slice: List[Str], p_lines: List[Str]) -> Option[Str] {
+  let n = w_slice.len()
+  for i in 0..n {
+    if poly_lstrip_line(w_slice[i]) != poly_lstrip_line(p_lines[i]) {
+      return None
+    }
+  }
+  var has_add = false
+  var add_pfx = ""
+  for i in 0..n {
+    if w_slice[i].trim() != "" {
+      if w_slice[i].len() < p_lines[i].len() { return None }
+      let pfx = w_slice[i][0..(w_slice[i].len() - p_lines[i].len())]
+      // Ensure pfx is purely whitespace so we never slice non-whitespace
+      if pfx.trim() != "" { return None }
+      if !has_add {
+        add_pfx = pfx
+        has_add = true
+      } else if add_pfx != pfx {
+        return None
+      }
+    }
+  }
+  if !has_add { None } else { Some(add_pfx) }
+}
+
+fn replace_missing_leading_ws(whole_lines: List[Str], part_in: List[Str], replace_in: List[Str]) -> Option[Str] {
+  var min_lead = -1
+  for p in part_in {
+    if p.trim() != "" {
+      let lead = p.len() - poly_lstrip_line(p).len()
+      if min_lead < 0 || lead < min_lead { min_lead = lead }
+    }
+  }
+  for r in replace_in {
+    if r.trim() != "" {
+      let lead = r.len() - poly_lstrip_line(r).len()
+      if min_lead < 0 || lead < min_lead { min_lead = lead }
+    }
+  }
+  var part_lines: List[Str] = []
+  var replace_lines: List[Str] = []
+  if min_lead > 0 {
+    for p in part_in {
+      part_lines.push(if p.trim() != "" { p[min_lead..p.len()] } else { p })
+    }
+    for r in replace_in {
+      replace_lines.push(if r.trim() != "" { r[min_lead..r.len()] } else { r })
+    }
+  } else {
+    part_lines = part_in
+    replace_lines = replace_in
+  }
+
+  let plen = part_lines.len()
+  if plen == 0 || plen > whole_lines.len() { return None }
+  let lim = whole_lines.len() - plen
+  for i in 0..(lim + 1) {
+    match match_but_for_leading_ws(whole_lines[i..(i + plen)], part_lines) {
+      Some(add_lead) => {
+        var out: List[Str] = []
+        for k in 0..i { out.push(whole_lines[k]) }
+        for r in replace_lines {
+          out.push(if r.trim() != "" { "${add_lead}${r}" } else { r })
+        }
+        for k in (i + plen)..whole_lines.len() { out.push(whole_lines[k]) }
+        return Some(out.join(""))
+      }
+      None => {}
+    }
+  }
+  None
+}
+
+fn perfect_or_whitespace(whole_lines: List[Str], part_lines: List[Str], replace_lines: List[Str]) -> Option[Str] {
+  match perfect_replace(whole_lines, part_lines, replace_lines) {
+    Some(s) => Some(s)
+    None => replace_missing_leading_ws(whole_lines, part_lines, replace_lines)
+  }
+}
+
+fn split_dotdotdots(text: Str) -> (List[Str], List[Str]) {
+  let ls = split_keepends(text)
+  var pieces: List[Str] = []
+  var dots: List[Str] = []
+  var cur: List[Str] = []
+  for l in ls {
+    if l.trim() == "..." {
+      pieces.push(cur.join(""))
+      dots.push(l)
+      cur = []
+    } else {
+      cur.push(l)
+    }
+  }
+  pieces.push(cur.join(""))
+  (pieces, dots)
+}
+
+fn count_occurrences(hay: Str, needle: Str) -> Int {
+  if needle == "" { return 0 }
+  var cnt = 0
+  var pos = 0
+  while pos + needle.len() <= hay.len() {
+    match hay[pos..hay.len()].find(needle) {
+      Some(rel) => {
+        cnt += 1
+        pos += rel + needle.len()
+      }
+      None => break
+    }
+  }
+  cnt
+}
+
+fn replace_first(hay: Str, needle: Str, rep: Str) -> Str {
+  match hay.find(needle) {
+    Some(idx) => "${hay[0..idx]}${rep}${hay[(idx + needle.len())..hay.len()]}"
+    None => hay
+  }
+}
+
+fn try_dotdotdots(whole_in: Str, part: Str, replace: Str) -> Option[Str] {
+  let (p_pieces, p_dots) = split_dotdotdots(part)
+  let (r_pieces, r_dots) = split_dotdotdots(replace)
+  if p_dots.is_empty() || p_dots.len() != r_dots.len() || p_pieces.len() != r_pieces.len() {
+    return None
+  }
+  for i in 0..p_dots.len() {
+    if p_dots[i] != r_dots[i] { return None }
+  }
+  var whole = whole_in
+  for i in 0..p_pieces.len() {
+    let pp = p_pieces[i]
+    let rp = r_pieces[i]
+    if pp == "" && rp == "" { continue }
+    if pp == "" && rp != "" {
+      if whole != "" && !whole.ends_with("\n") { whole = "${whole}\n" }
+      whole = "${whole}${rp}"
+      continue
+    }
+    if count_occurrences(whole, pp) != 1 {
+      return None
+    }
+    whole = replace_first(whole, pp, rp)
+  }
+  Some(whole)
+}
+
+fn replace_closest_edit_distance(whole_lines: List[Str], part: Str, part_lines: List[Str], replace_lines: List[Str]) -> Option[Str] {
+  let plen = part_lines.len()
+  if plen == 0 || whole_lines.is_empty() { return None }
+  var min_len = Int((Float(plen) * 0.9).floor())
+  var max_len = Int((Float(plen) * 1.1).ceil())
+  if min_len < 1 { min_len = 1 }
+  if max_len < min_len { max_len = min_len }
+
+  var best_sim = 0.0
+  var best_s = -1
+  var best_e = -1
+  var length = min_len
+  while length <= max_len {
+    if length <= whole_lines.len() {
+      let lim = whole_lines.len() - length
+      for i in 0..(lim + 1) {
+        let chunk = whole_lines[i..(i + length)].join("")
+        let sim = str_similarity(chunk, part)
+        if sim > best_sim {
+          best_sim = sim
+          best_s = i
+          best_e = i + length
+        }
+      }
+    }
+    length += 1
+  }
+  if best_sim < 0.80 || best_s < 0 {
+    return None
+  }
+  var out: List[Str] = []
+  for k in 0..best_s { out.push(whole_lines[k]) }
+  for r in replace_lines { out.push(r) }
+  for k in best_e..whole_lines.len() { out.push(whole_lines[k]) }
+  Some(out.join(""))
+}
+
+// Single-block replacement on `content` matching `aider/coders/editblock_coder.py:do_replace`
+// (+ fuzzy fallback `>= 0.80` when exact / leading-whitespace / leading-blank-line / `...`-elision all miss).
+pub fn do_diff_replace(fname: Str, file_exists: Bool, content_in: Str, before_raw: Str, after_raw: Str, fence: (Str, Str), allow_fuzzy: Bool = true) -> Option[Str] {
+  let before = strip_quoted_wrapping(before_raw, fname, fence)
+  let after = strip_quoted_wrapping(after_raw, fname, fence)
+  var content = content_in
+  if !file_exists && before.trim() == "" {
+    content = ""
+  } else if !file_exists {
+    return None
+  }
+  if before.trim() == "" {
+    return Some("${content}${after}")
+  }
+  let (whole, whole_lines) = prep_lines(content)
+  let (part, part_lines) = prep_lines(before)
+  let (rep, replace_lines) = prep_lines(after)
+
+  match perfect_or_whitespace(whole_lines, part_lines, replace_lines) {
+    Some(res) => return Some(res)
+    None => {}
+  }
+  if part_lines.len() > 2 && part_lines[0].trim() == "" {
+    match perfect_or_whitespace(whole_lines, part_lines[1..part_lines.len()], replace_lines) {
+      Some(res) => return Some(res)
+      None => {}
+    }
+  }
+  match try_dotdotdots(whole, part, rep) {
+    Some(res) => return Some(res)
+    None => {}
+  }
+  if allow_fuzzy {
+    match replace_closest_edit_distance(whole_lines, part, part_lines, replace_lines) {
+      Some(res) => return Some(res)
+      None => {}
+    }
+  }
+  None
+}
+
+// Find closest matching lines in `content` for `SearchReplaceNoExactMatch` reflection (`Did you mean...`).
+pub fn find_similar_lines(search_text: Str, content_text: Str, threshold: Float = 0.6) -> Str {
+  let s_lines = split_noends(search_text)
+  let c_lines = split_noends(content_text)
+  if s_lines.is_empty() || c_lines.is_empty() || s_lines.len() > c_lines.len() {
+    return ""
+  }
+  var best_ratio = 0.0
+  var best_i = -1
+  let lim = c_lines.len() - s_lines.len()
+  for i in 0..(lim + 1) {
+    let chunk = c_lines[i..(i + s_lines.len())]
+    let r = lines_similarity(s_lines, chunk)
+    if r > best_ratio {
+      best_ratio = r
+      best_i = i
+    }
+  }
+  if best_ratio < threshold || best_i < 0 {
+    return ""
+  }
+  let best_chunk = c_lines[best_i..(best_i + s_lines.len())]
+  if best_chunk[0] == s_lines[0] && best_chunk[best_chunk.len() - 1] == s_lines[s_lines.len() - 1] {
+    return best_chunk.join("\n")
+  }
+  let pad = 5
+  let s0 = if best_i > pad { best_i - pad } else { 0 }
+  var e0 = best_i + s_lines.len() + pad
+  if e0 > c_lines.len() { e0 = c_lines.len() }
+  c_lines[s0..e0].join("\n")
+}
+
+// Apply all parsed `SEARCH/REPLACE` blocks against `files_in` (`rel_path -> content`), supporting:
+//   - new file creation (`SEARCH` empty),
+//   - cross-file fallback across `chat_fnames` (Aider #2258),
+//   - partial success + official `SearchReplaceNoExactMatch` reflection message for failed blocks!
+// Returns `(updated_files, edited_rel_paths, reflection_error_if_any)`.
+pub fn apply_diff_blocks(
+  files_in: Map[Str, Str],
+  chat_fnames: List[Str],
+  blocks: List[DiffBlock],
+  fence: (Str, Str),
+  allow_fuzzy: Bool = true,
+) -> (Map[Str, Str], List[Str], Str) {
+  var files = files_in
+  var edited: List[Str] = []
+  var passed = 0
+  var failed: List[DiffBlock] = []
+
+  for blk in blocks {
+    var target_path = blk.path
+    let exists = files.contains(target_path)
+    let cur_content = files.get(target_path) ?? ""
+    var replaced = do_diff_replace(target_path, exists, cur_content, blk.original, blk.updated, fence, allow_fuzzy)
+
+    if replaced.is_none() && blk.original.trim() != "" {
+      for cf in chat_fnames {
+        if cf == target_path { continue }
+        if files.contains(cf) {
+          let cf_c = files.get(cf) ?? ""
+          match do_diff_replace(cf, true, cf_c, blk.original, blk.updated, fence, allow_fuzzy) {
+            Some(nc) => {
+              target_path = cf
+              replaced = Some(nc)
+              break
+            }
+            None => {}
+          }
+        }
+      }
+    }
+
+    match replaced {
+      Some(new_c) => {
+        files.put(target_path, new_c)
+        if !edited.contains(target_path) { edited.push(target_path) }
+        passed += 1
+      }
+      None => {
+        failed.push(DiffBlock{path: target_path, original: blk.original, updated: blk.updated})
+      }
+    }
+  }
+
+  if failed.is_empty() {
+    return (files, edited, "")
+  }
+
+  let bword = if failed.len() == 1 { "block" } else { "blocks" }
+  var sb = StrBuilder.new()
+  sb.write("# ${failed.len()} SEARCH/REPLACE ${bword} failed to match!\n")
+  for fb in failed {
+    let cur_c = files.get(fb.path) ?? ""
+    let orig_nl = if fb.original != "" && !fb.original.ends_with("\n") { "${fb.original}\n" } else { fb.original }
+    let upd_nl = if fb.updated != "" && !fb.updated.ends_with("\n") { "${fb.updated}\n" } else { fb.updated }
+    sb.write("\n## SearchReplaceNoExactMatch: This SEARCH block failed to exactly match lines in ${fb.path}\n<<<<<<< SEARCH\n${orig_nl}=======\n${upd_nl}>>>>>>> REPLACE\n\n")
+    let dym = find_similar_lines(fb.original, cur_c)
+    if dym != "" {
+      sb.write("Did you mean to match some of these actual lines from ${fb.path}?\n\n${fence.0}\n${dym}\n${fence.1}\n\n")
+    }
+    if fb.updated != "" && cur_c != "" && cur_c.contains(fb.updated) {
+      sb.write("Are you sure you need this SEARCH/REPLACE block?\nThe REPLACE lines are already in ${fb.path}!\n\n")
+    }
+  }
+  sb.write("The SEARCH section must exactly match an existing block of lines including all white space, comments, indentation, docstrings, etc\n")
+  if passed > 0 {
+    let pword = if passed == 1 { "block" } else { "blocks" }
+    sb.write("\n# The other ${passed} SEARCH/REPLACE ${pword} were applied successfully.\nDon't re-send them.\nJust reply with fixed versions of the ${bword} above that failed to match.\n")
+  }
+  (files, edited, sb.freeze())
+}
+
+fn strip_fname_punct(raw: Str) -> Str {
+  var f = raw.trim()
+  var changed = true
+  while changed && f.len() > 0 {
+    changed = false
+    for p in ["*", "`", "#", "\"", "'"] {
+      if f.starts_with(p) { f = f[1..f.len()]; changed = true }
+    }
+    for s in ["*", ":", "`", "\"", "'"] {
+      if f.ends_with(s) && f.len() > 0 { f = f[0..(f.len() - 1)]; changed = true }
+    }
+    if changed { f = f.trim() }
+  }
+  f
+}
+
+fn clean_whole_fname(raw: Str, chat_fnames: List[Str]) -> Str {
+  let f = strip_fname_punct(raw)
+  if f.len() > 250 || f == "" { return "" }
+  if chat_fnames.contains(f) { return f }
+  // Check both full cleaned line and trailing token (e.g. `First update **path/to/Foo.java**:`)
+  var cands: List[Str] = [f]
+  if f.contains(" ") {
+    let parts = f.split(" ")
+    let last_tok = strip_fname_punct(parts[parts.len() - 1])
+    if last_tok != "" { cands.push(last_tok) }
+  }
+  for c in cands {
+    if chat_fnames.contains(c) { return c }
+    let bn = strip_fname_punct(poly_basename(c))
+    for cf in chat_fnames {
+      if bn == cf || bn == poly_basename(cf) {
+        return cf
+      }
+    }
+  }
+  if f.contains(" ") || (!f.contains(".") && !f.contains("/")) {
+    return ""
+  }
+  f
+}
+
+// Parse `--edit-format whole` file listings from an assistant reply (`aider/coders/wholefile_coder.py:get_edits`).
+pub fn parse_whole_edits(content: Str, fence: (Str, Str), chat_fnames: List[Str]) -> List[WholeEdit] ! Str {
+  let clean = strip_reasoning_tags(content)
+  let lines = split_keepends(clean)
+  var raw_edits: List[WholeEdit] = []
+
+  var saw_fname = ""
+  var active_fname = ""
+  var active_source = ""
+  var new_lines: List[Str] = []
+
+  for (i, line) in lines.indexed() {
+    let is_fence = line.starts_with(fence.0) || line.starts_with(fence.1)
+    if is_fence {
+      if active_fname != "" {
+        raw_edits.push(WholeEdit{path: active_fname, source: active_source, content: new_lines.join("")})
+        saw_fname = ""
+        active_fname = ""
+        active_source = ""
+        new_lines = []
+        continue
+      }
+      var fname = ""
+      var fsrc = ""
+      var back = i - 1
+      var skipped_blank = 0
+      while back >= 0 && skipped_blank <= 2 {
+        if lines[back].trim() == "" {
+          skipped_blank += 1
+          back -= 1
+          continue
+        }
+        fname = clean_whole_fname(lines[back], chat_fnames)
+        if fname != "" { fsrc = "block" }
+        break
+      }
+      // Also check inline ` ```lang path/to/file.ext` header
+      if fname == "" {
+        let after_f = line.trim().trim_prefix(fence.0).trim()
+        if after_f.contains(" ") {
+          let toks = after_f.split(" ")
+          let cand = clean_whole_fname(toks[toks.len() - 1], chat_fnames)
+          if cand != "" { fname = cand; fsrc = "block" }
+        }
+      }
+      if fname == "" {
+        if saw_fname != "" {
+          fname = saw_fname
+          fsrc = "saw"
+        } else if chat_fnames.len() == 1 {
+          fname = chat_fnames[0]
+          fsrc = "chat"
+        } else {
+          return Err("No filename provided before ${fence.0} in file listing")
+        }
+      }
+      active_fname = fname
+      active_source = fsrc
+      new_lines = []
+    } else if active_fname != "" {
+      new_lines.push(line)
+    } else {
+      let line_cand = clean_whole_fname(line, chat_fnames)
+      if line_cand != "" && chat_fnames.contains(line_cand) {
+        saw_fname = line_cand
+      } else {
+        for word_raw in line.trim().split(" ") {
+          let w_cand = clean_whole_fname(word_raw, chat_fnames)
+          if w_cand != "" && chat_fnames.contains(w_cand) {
+            saw_fname = w_cand
+          }
+        }
+      }
+    }
+  }
+
+  if active_fname != "" && !new_lines.is_empty() {
+    raw_edits.push(WholeEdit{path: active_fname, source: active_source, content: new_lines.join("")})
+  }
+
+  // Deduplicate from highest-confidence filename source ("block" -> "saw" -> "chat"),
+  // iterating forward to keep the first full-file listing per file (matching `WholeFileCoder.get_edits`
+  // in `wholefile_coder.py:106` so trailing explanation snippets do not overwrite the file).
+  var seen: Map[Str, Bool] = {}
+  var refined: List[WholeEdit] = []
+  for src in ["block", "saw", "chat"] {
+    for ed in raw_edits {
+      if ed.source == src && !seen.contains(ed.path) {
+        seen.put(ed.path, true)
+        refined.push(ed)
+      }
+    }
+  }
+  Ok(refined)
+}

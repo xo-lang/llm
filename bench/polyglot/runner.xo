@@ -1,0 +1,1667 @@
+// Pipelined pure-Xo official Aider Polyglot 225 benchmark runner:
+//   - Overlaps CPU compilation/test execution with GPU concurrent multi-slot decode (`scope s` worker fibers)
+//   - Auto-clones `Aider-AI/polyglot-benchmark` & auto-bootstraps `js_deps` into `~/.cache/xollm/`
+//   - Precompiles C++ Catch2 (`tests-main.o` + `catch.hpp.pch`, `-O0`), warms persistent Gradle daemon
+//     with auto-detected `JAVA_HOME`, and shares `CARGO_TARGET_DIR` across Rust exercises.
+
+use std/http
+use std/json
+
+pub struct PolyConfig {
+  url: Str
+  model: Str
+  label: Str
+  edit_format: Str // "diff" | "whole"
+  try2_edit_format: Str = "" // "" | "diff" | "whole"
+  stage: Str = "full" // "full" | "architect-plans" | "try1-save" | "try2-resume"
+  state_dir: Str = ""
+  plans_dir: Str = ""
+  examples_as_sys_msg: Bool
+  concurrency: Int
+  effort: Str      // "default" | "low" | "high" | "max" | "none"
+  max_tokens: Int
+  tries: Int
+  best_of: Int = 1
+  suite: Str = ""
+  map_tokens: Int = 1024
+  languages: List[Str]
+  only: List[Str]
+  limit: Int
+  polyglot_dir: Str
+  cache_dir: Str
+  resume_path: Str
+  out_path: Str
+  report_path: Str
+}
+
+pub struct CppCache {
+  ready: Bool
+  pch_path: Str
+  main_obj: Str
+  has_brew_inc: Bool
+}
+
+pub struct ToolchainEnv {
+  java_home: Str
+  has_pytest: Bool
+  js_node_modules: Str
+  cargo_target_dir: Str
+  bin_shims_dir: Str
+  work_root: Str
+  cpp: CppCache
+}
+
+pub struct PolyResult {
+  lang: Str
+  exercise: Str
+  edit_format: Str
+  effort: Str
+  pass1: Bool
+  pass2: Bool
+  malformed: Int
+  toks_in: Int
+  toks_cached: Int
+  toks_out: Int
+  llm_sec: Float
+  test_sec: Float
+  total_sec: Float
+  finish_reason: Str
+  err: Str
+}
+
+struct ChatTurnResp {
+  content: Str
+  reasoning: Str
+  finish_reason: Str
+  prompt_tokens: Int
+  cached_tokens: Int
+  completion_tokens: Int
+}
+
+fn fs_exists(fs: Fs, path: Str) -> Bool uses fs.read {
+  fs.exists(path).ok() ?? false
+}
+
+fn j_str(v: json.Value, key: Str) -> Str {
+  match v.get(key) {
+    Some(json.Value.Str(s)) => s
+    _ => ""
+  }
+}
+
+fn j_int(v: json.Value, key: Str) -> Int {
+  match v.get(key) {
+    Some(json.Value.Int(x)) => x
+    Some(json.Value.Num(x)) => Int(x)
+    _ => 0
+  }
+}
+
+fn j_bool(v: json.Value, key: Str) -> Bool {
+  match v.get(key) {
+    Some(json.Value.Bool(b)) => b
+    _ => false
+  }
+}
+
+fn j_float(v: json.Value, key: Str) -> Float {
+  match v.get(key) {
+    Some(json.Value.Num(x)) => x
+    Some(json.Value.Int(x)) => Float(x)
+    _ => 0.0
+  }
+}
+
+fn round_ms(sec: Float) -> Float {
+  Float(Int(sec * 1000.0 + 0.5)) / 1000.0
+}
+
+pub fn encode_result_jsonl(r: PolyResult) -> Str {
+  "{\"lang\":${json.encode_str(r.lang)},\"exercise\":${json.encode_str(r.exercise)},\"edit_format\":${json.encode_str(r.edit_format)},\"effort\":${json.encode_str(r.effort)},\"pass1\":${r.pass1},\"pass2\":${r.pass2},\"malformed\":${r.malformed},\"toks_in\":${r.toks_in},\"toks_cached\":${r.toks_cached},\"toks_out\":${r.toks_out},\"llm_sec\":${round_ms(r.llm_sec)},\"test_sec\":${round_ms(r.test_sec)},\"total_sec\":${round_ms(r.total_sec)},\"finish_reason\":${json.encode_str(r.finish_reason)},\"err\":${json.encode_str(r.err)}}"
+}
+
+pub fn parse_result_jsonl(line: Str) -> Option[PolyResult] {
+  let t = line.trim()
+  if t == "" { return None }
+  let v = match json.parse_value(t) {
+    Ok(x) => x
+    Err(_) => return None
+  }
+  let lang = j_str(v, "lang")
+  let ex = j_str(v, "exercise")
+  if lang == "" || ex == "" { return None }
+  Some(PolyResult{
+    lang: lang,
+    exercise: ex,
+    edit_format: j_str(v, "edit_format"),
+    effort: j_str(v, "effort"),
+    pass1: j_bool(v, "pass1"),
+    pass2: j_bool(v, "pass2"),
+    malformed: j_int(v, "malformed"),
+    toks_in: j_int(v, "toks_in"),
+    toks_cached: j_int(v, "toks_cached"),
+    toks_out: j_int(v, "toks_out"),
+    llm_sec: j_float(v, "llm_sec"),
+    test_sec: j_float(v, "test_sec"),
+    total_sec: j_float(v, "total_sec"),
+    finish_reason: j_str(v, "finish_reason"),
+    err: j_str(v, "err"),
+  })
+}
+
+const TIMED_CMD_PERL: Str = "use POSIX qw(setpgid); my $t = shift @ARGV; my $pid = fork(); die $! unless defined $pid; if ($pid == 0) { setpgid(0, 0); exec @ARGV; exit 127; } $SIG{ALRM} = sub { kill -9, $pid; waitpid($pid, 0); exit 142; }; alarm $t; waitpid($pid, 0); my $st = $?; alarm 0; kill -9, $pid; exit(($st & 127) ? 128 + ($st & 127) : ($st >> 8));"
+
+pub fn run_timed_cmd(
+  proc: Proc,
+  timeout_sec: Int,
+  prog: Str,
+  args: List[Str],
+  cwd: Str,
+  extra_env: List[(Str, Str)] = [],
+) -> (Int, Str) uses proc {
+  var p_args: List[Str] = ["-e", TIMED_CMD_PERL, "${timeout_sec}", prog]
+  for a in args { p_args.push(a) }
+  var cmd = proc.cmd("/usr/bin/perl", p_args).dir(cwd).merge_stderr()
+  for (k, v) in extra_env {
+    cmd = cmd.set_env(k, v)
+  }
+  match cmd.output() {
+    Ok(o) => {
+      var out = o.stdout.to_str_lossy()
+      if o.code == 142 || o.code == -14 {
+        out = "${out}\nTIMEOUT after ${timeout_sec}s"
+      }
+      (o.code, out.trim())
+    }
+    Err(e) => (127, "command failed to start (${prog}): ${e}")
+  }
+}
+
+fn detect_java_home(os: Os) -> Str {
+  let env_jh = os.env.get("JAVA_HOME") ?? ""
+  if env_jh != "" && fs_exists(os.fs, "${env_jh}/bin/java") {
+    return env_jh
+  }
+  let candidates = [
+    "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home",
+    "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home",
+    "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home",
+    "/usr/local/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home",
+    "/usr/local/opt/openjdk/libexec/openjdk.jdk/Contents/Home",
+  ]
+  for c in candidates {
+    if fs_exists(os.fs, "${c}/bin/java") {
+      return c
+    }
+  }
+  ""
+}
+
+fn detect_has_pytest(os: Os) -> Bool {
+  match os.proc.cmd("pytest", ["--version"]).merge_stderr().output() {
+    Ok(o) => o.code == 0
+    Err(_) => false
+  }
+}
+
+// Auto-clone `https://github.com/Aider-AI/polyglot-benchmark` if not already cached.
+fn ensure_polyglot_repo(os: Os, polyglot_dir: Str) -> () ! Str {
+  if fs_exists(os.fs, "${polyglot_dir}/python/exercises/practice") {
+    return Ok(())
+  }
+  os.stdio.println("polyglot: cloning Aider-AI/polyglot-benchmark -> ${polyglot_dir} ...")
+  let parent = parent_dir_of(polyglot_dir)
+  if parent != "" {
+    os.fs.create_dir_all(parent).ignore_err("mkdir parent")
+  }
+  let out = os.proc.cmd("git", ["clone", "--depth", "1", "https://github.com/Aider-AI/polyglot-benchmark", polyglot_dir]).merge_stderr().output() ?? e => return Err("git clone polyglot-benchmark: ${e}")
+  if out.code != 0 {
+    return Err("git clone polyglot-benchmark failed (exit ${out.code}): ${out.stdout.to_str_lossy()}")
+  }
+  Ok(())
+}
+
+// Auto-bootstrap `js_deps/node_modules` (`jest` + `@babel/preset-env`) if missing.
+fn ensure_js_deps(os: Os, cache_dir: Str) -> Str ! Str {
+  let js_dir = "${cache_dir}/js_deps"
+  let nm = "${js_dir}/node_modules"
+  if fs_exists(os.fs, "${nm}/.bin/jest") {
+    return Ok(nm)
+  }
+  os.stdio.println("polyglot: bootstrapping JavaScript jest+babel dependencies in ${js_dir} ...")
+  os.fs.create_dir_all(js_dir).ignore_err("mkdir js_deps")
+  let pkg_json = "{\n  \"name\": \"xollm-polyglot-js-deps\",\n  \"private\": true,\n  \"devDependencies\": {\n    \"@babel/core\": \"^7.24.0\",\n    \"@babel/preset-env\": \"^7.24.0\",\n    \"@jest/globals\": \"^29.7.0\",\n    \"babel-jest\": \"^29.7.0\",\n    \"core-js\": \"^3.36.0\",\n    \"jest\": \"^29.7.0\"\n  }\n}\n"
+  os.fs.write("${js_dir}/package.json", pkg_json.bytes()) ?? e => return Err("write package.json: ${e}")
+  let out = os.proc.cmd("npm", ["install", "--no-audit", "--no-fund"]).dir(js_dir).merge_stderr().output() ?? e => return Err("npm install js_deps: ${e}")
+  if out.code != 0 || !fs_exists(os.fs, "${nm}/.bin/jest") {
+    return Err("npm install js_deps failed (exit ${out.code}): ${out.stdout.to_str_lossy()}")
+  }
+  Ok(nm)
+}
+
+fn prewarm_cpp_catch2(os: Os, polyglot_dir: Str, cache_dir: Str) -> CppCache {
+  let cpp_dir = "${cache_dir}/cpp_cache"
+  os.fs.create_dir_all(cpp_dir).ignore_err("mkdir cpp_cache")
+  let pch = "${cpp_dir}/catch.hpp.pch"
+  let obj = "${cpp_dir}/tests-main.o"
+  let has_brew = fs_exists(os.fs, "/opt/homebrew/include")
+  let ref_ex = "${polyglot_dir}/cpp/exercises/practice/all-your-base"
+  let catch_h = "${ref_ex}/test/catch.hpp"
+  let tmain_cpp = "${ref_ex}/test/tests-main.cpp"
+  if !fs_exists(os.fs, catch_h) || !fs_exists(os.fs, tmain_cpp) {
+    return CppCache{ready: false, pch_path: "", main_obj: "", has_brew_inc: has_brew}
+  }
+  if !fs_exists(os.fs, obj) {
+    let (rc1, err1) = run_timed_cmd(os.proc, 60, "clang++", ["-std=c++17", "-O0", "-c", tmain_cpp, "-I${ref_ex}/test", "-o", obj], cpp_dir)
+    if rc1 != 0 {
+      os.stdio.eprintln("polyglot: warning: C++ tests-main.o precompile failed: ${err1}")
+      return CppCache{ready: false, pch_path: "", main_obj: "", has_brew_inc: has_brew}
+    }
+  }
+  if !fs_exists(os.fs, pch) {
+    let t0 = os.clock.now()
+    let (rc2, err2) = run_timed_cmd(os.proc, 60, "clang++", ["-std=c++17", "-O0", "-DEXERCISM_RUN_ALL_TESTS", "-x", "c++-header", catch_h, "-o", pch], cpp_dir)
+    if rc2 != 0 {
+      os.stdio.eprintln("polyglot: warning: C++ catch.hpp.pch precompile failed: ${err2}")
+      return CppCache{ready: true, pch_path: "", main_obj: obj, has_brew_inc: has_brew}
+    }
+    os.stdio.println("polyglot: precompiled C++ Catch2 PCH + tests-main.o in ${os.clock.since(t0).millis()}ms")
+  }
+  CppCache{ready: true, pch_path: pch, main_obj: obj, has_brew_inc: has_brew}
+}
+
+fn ensure_bin_shims(os: Os, cache_dir: Str) -> Str {
+  let shims_dir = "${cache_dir}/bin_shims"
+  os.fs.create_dir_all(shims_dir).ignore_err("mkdir bin_shims")
+  let script = "#!/bin/sh\nexit 0\n"
+  let names = ["say", "espeak", "open", "xdg-open"]
+  var paths: List[Str] = ["+x"]
+  for name in names {
+    let p = "${shims_dir}/${name}"
+    os.fs.write(p, script.bytes()).ignore_err("write bin shim")
+    paths.push(p)
+  }
+  os.proc.cmd("chmod", paths).output().ignore_err("chmod bin shims")
+  shims_dir
+}
+
+pub fn build_test_runner_env(
+  base_path: Str,
+  bin_shims_dir: Str,
+  java_home: Str = "",
+  extra: List[(Str, Str)] = [],
+) -> List[(Str, Str)] {
+  var path_parts: List[Str] = []
+  if bin_shims_dir != "" { path_parts.push(bin_shims_dir) }
+  if java_home != "" { path_parts.push("${java_home}/bin") }
+  if base_path != "" { path_parts.push(base_path) }
+  var env: List[(Str, Str)] = [("PATH", path_parts.join(":"))]
+  if java_home != "" { env.push(("JAVA_HOME", java_home)) }
+  for kv in extra { env.push(kv) }
+  env
+}
+
+pub fn find_gradle_wrapper_dir(fs: Fs, polyglot_dir: Str) -> Str uses fs.read {
+  let sample_java = "${polyglot_dir}/java/exercises/practice/affine-cipher"
+  if fs_exists(fs, "${sample_java}/gradlew") { return sample_java }
+  let java_root = "${polyglot_dir}/java/exercises/practice"
+  match fs.read_dir(java_root) {
+    Ok(entries) => {
+      for e in entries {
+        let cand = "${java_root}/${e.name}"
+        if fs_exists(fs, "${cand}/gradlew") { return cand }
+      }
+      ""
+    }
+    Err(_) => ""
+  }
+}
+
+fn prewarm_gradle_daemon(os: Os, polyglot_dir: Str, java_home: Str) {
+  let sample_java = find_gradle_wrapper_dir(os.fs, polyglot_dir)
+  if sample_java == "" { return }
+  var env: List[(Str, Str)] = []
+  if java_home != "" {
+    let base_path = os.env.get("PATH") ?? "/usr/bin:/bin"
+    env.push(("JAVA_HOME", java_home))
+    env.push(("PATH", "${java_home}/bin:${base_path}"))
+  }
+  let t0 = os.clock.now()
+  let (rc, out) = run_timed_cmd(os.proc, 180, "./gradlew", ["--version"], sample_java, env)
+  if rc == 0 {
+    os.stdio.println("polyglot: warmed persistent Gradle toolchain in ${os.clock.since(t0).millis()}ms")
+  } else {
+    os.stdio.eprintln("polyglot: warning: Gradle warmup exited ${rc}: ${out}")
+  }
+}
+
+fn stop_gradle_daemon(os: Os, polyglot_dir: Str, java_home: Str) {
+  let sample_java = find_gradle_wrapper_dir(os.fs, polyglot_dir)
+  var stopped = false
+  if sample_java != "" {
+    var env: List[(Str, Str)] = []
+    if java_home != "" {
+      let base_path = os.env.get("PATH") ?? "/usr/bin:/bin"
+      env.push(("JAVA_HOME", java_home))
+      env.push(("PATH", "${java_home}/bin:${base_path}"))
+    }
+    let (rc, _out) = run_timed_cmd(os.proc, 30, "./gradlew", ["--stop"], sample_java, env)
+    if rc == 0 {
+      stopped = true
+      os.stdio.println("polyglot: stopped persistent Gradle daemon")
+    }
+  }
+  if !stopped {
+    os.proc.cmd("pkill", ["-f", "org.gradle.launcher.daemon.bootstrap.GradleDaemon"]).output().ignore_err("pkill GradleDaemon")
+  }
+}
+
+fn prepare_toolchains(os: Os, cfg: PolyConfig, active_langs: List[Str]) -> ToolchainEnv ! Str {
+  ensure_polyglot_repo(os, cfg.polyglot_dir)?
+  let need_js = active_langs.contains("javascript")
+  let js_nm = if need_js { ensure_js_deps(os, cfg.cache_dir)? } else { "${cfg.cache_dir}/js_deps/node_modules" }
+  let jh = detect_java_home(os)
+  let has_py = detect_has_pytest(os)
+  let cargo_t = "${cfg.cache_dir}/cargo_target"
+  os.fs.create_dir_all(cargo_t).ignore_err("mkdir cargo_target")
+  let bin_shims = ensure_bin_shims(os, cfg.cache_dir)
+  let work_root = "${cfg.cache_dir}/work_polyglot_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(work_root).ignore_err("mkdir work_root")
+
+  let cpp_c = if active_langs.contains("cpp") {
+    prewarm_cpp_catch2(os, cfg.polyglot_dir, cfg.cache_dir)
+  } else {
+    CppCache{ready: false, pch_path: "", main_obj: "", has_brew_inc: false}
+  }
+  if active_langs.contains("java") {
+    prewarm_gradle_daemon(os, cfg.polyglot_dir, jh)
+  }
+  Ok(ToolchainEnv{
+    java_home: jh,
+    has_pytest: has_py,
+    js_node_modules: js_nm,
+    cargo_target_dir: cargo_t,
+    bin_shims_dir: bin_shims,
+    work_root: work_root,
+    cpp: cpp_c,
+  })
+}
+
+pub fn parent_dir_of(path: Str) -> Str {
+  let norm = path.trim_suffix("/")
+  let parts = norm.split("/")
+  if parts.len() <= 1 { return "" }
+  parts[0..(parts.len() - 1)].join("/")
+}
+
+fn is_js_ident_byte(c: Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36
+}
+
+fn replace_js_ident_call(src: Str, from_id: Str, to_id: Str) -> Str {
+  if !src.contains(from_id) { return src }
+  let bs = src.bytes()
+  var sb = StrBuilder.new()
+  var pos = 0
+  while pos < bs.len() {
+    match src[pos..bs.len()].find(from_id) {
+      Some(rel) => {
+        let idx = pos + rel
+        sb.write(src[pos..idx])
+        let prev_ident = idx > 0 && is_js_ident_byte(Int(bs[idx - 1]))
+        let after_i = idx + from_id.len()
+        var ws = after_i
+        while ws < bs.len() && (Int(bs[ws]) == 32 || Int(bs[ws]) == 9) { ws += 1 }
+        let is_call = ws < bs.len() && Int(bs[ws]) == 40 // '('
+        if !prev_ident && is_call {
+          sb.write(to_id)
+        } else {
+          sb.write(from_id)
+        }
+        pos = after_i
+      }
+      None => {
+        sb.write(src[pos..bs.len()])
+        break
+      }
+    }
+  }
+  sb.freeze()
+}
+
+pub fn unskip_js_spec(src: Str) -> Str {
+  let s1 = replace_js_ident_call(src, "xtest", "test")
+  replace_js_ident_call(s1, "xdescribe", "describe")
+}
+
+pub fn unskip_java_test(src: Str) -> Str {
+  if !src.contains("@Disabled") { return src }
+  var out: List[Str] = []
+  for line in src.split("\n") {
+    let tr = line.trim_start()
+    if tr.starts_with("@Disabled") {
+      out.push("// ${tr}")
+    } else {
+      out.push(line)
+    }
+  }
+  out.join("\n")
+}
+
+fn list_files_recursive(fs: Fs, root_dir: Str, rel_prefix: Str = "") -> List[Str] uses fs.read {
+  let cur_dir = if rel_prefix == "" { root_dir } else { "${root_dir}/${rel_prefix}" }
+  let entries = match fs.read_dir(cur_dir) {
+    Ok(es) => es
+    Err(_) => return []
+  }
+  var out: List[Str] = []
+  for en in entries {
+    let rel = if rel_prefix == "" { en.name } else { "${rel_prefix}/${en.name}" }
+    let full = "${root_dir}/${rel}"
+    match fs.read_dir(full) {
+      Ok(_) => {
+        for sub in list_files_recursive(fs, root_dir, rel) {
+          out.push(sub)
+        }
+      }
+      Err(_) => out.push(rel)
+    }
+  }
+  out.sort()
+}
+
+// Run official Exercism Polyglot unit test suite for `lang` inside `work_ex`.
+fn run_exercise_tests(
+  os: Os,
+  tc: ToolchainEnv,
+  lang: Str,
+  orig_ex: Str,
+  work_ex: Str,
+  test_rel_files: List[Str],
+) -> (Bool, Str) {
+  // Always restore pristine official test files before running unit tests (official `benchmark.py` invariant)
+  for tf in test_rel_files {
+    let src_p = "${orig_ex}/${tf}"
+    let dst_p = "${work_ex}/${tf}"
+    if fs_exists(os.fs, src_p) {
+      let pd = parent_dir_of(dst_p)
+      if pd != "" { os.fs.create_dir_all(pd).ignore_err("mkdir test parent") }
+      match os.fs.read(src_p) {
+        Ok(bs) => { os.fs.write(dst_p, bs).ignore_err("restore test file") }
+        Err(_) => {}
+      }
+    }
+  }
+
+  let base_path = os.env.get("PATH") ?? "/usr/bin:/bin"
+  let base_env = build_test_runner_env(base_path, tc.bin_shims_dir)
+
+  if lang == "python" {
+    if tc.has_pytest {
+      let (rc, out) = run_timed_cmd(os.proc, 45, "pytest", ["-q"], work_ex, base_env)
+      return (rc == 0, out)
+    }
+    let (rc, out) = run_timed_cmd(os.proc, 45, "python3", ["-m", "unittest", "discover", "-s", ".", "-p", "*_test.py"], work_ex, base_env)
+    return (rc == 0, out)
+  }
+
+  if lang == "go" {
+    let (rc, out) = run_timed_cmd(os.proc, 45, "go", ["test", "./..."], work_ex, base_env)
+    return (rc == 0, out)
+  }
+
+  if lang == "rust" {
+    let rust_env = build_test_runner_env(base_path, tc.bin_shims_dir, "", [("CARGO_TARGET_DIR", tc.cargo_target_dir)])
+    let (rc, out) = run_timed_cmd(
+      os.proc,
+      90,
+      "cargo",
+      ["test", "--", "--include-ignored"],
+      work_ex,
+      rust_env,
+    )
+    if rc == 142 || rc == -14 {
+      let ex_name = work_ex.split("/").last() ?? ""
+      let crate_prefix = ex_name.replace("-", "_")
+      if crate_prefix != "" {
+        os.proc.cmd("pkill", ["-9", "-f", "${tc.cargo_target_dir}/debug/deps/${crate_prefix}"]).output().ignore_err("pkill rust test bin")
+      }
+    }
+    return (rc == 0, out)
+  }
+
+  if lang == "javascript" {
+    let nm_link = "${work_ex}/node_modules"
+    if !fs_exists(os.fs, nm_link) {
+      os.proc.cmd("ln", ["-s", tc.js_node_modules, nm_link]).output().ignore_err("ln node_modules")
+    }
+    let babel_cfg = "module.exports = { presets: [['@babel/preset-env', { targets: { node: 'current' } }]] };\n"
+    os.fs.write("${work_ex}/babel.config.js", babel_cfg.bytes()).ignore_err("write babel.config.js")
+    for rel in list_files_recursive(os.fs, work_ex) {
+      if rel.starts_with("node_modules/") { continue }
+      if rel.ends_with(".spec.js") {
+        let p = "${work_ex}/${rel}"
+        match os.fs.read_text(p) {
+          Ok(txt) => { os.fs.write(p, unskip_js_spec(txt).bytes()).ignore_err("unskip spec.js") }
+          Err(_) => {}
+        }
+      }
+    }
+    let (rc, out) = run_timed_cmd(os.proc, 45, "${nm_link}/.bin/jest", ["--no-cache"], work_ex, base_env)
+    return (rc == 0, out)
+  }
+
+  if lang == "java" {
+    for rel in list_files_recursive(os.fs, "${work_ex}/src/test") {
+      if rel.ends_with(".java") {
+        let p = "${work_ex}/src/test/${rel}"
+        match os.fs.read_text(p) {
+          Ok(txt) => { os.fs.write(p, unskip_java_test(txt).bytes()).ignore_err("unskip java test") }
+          Err(_) => {}
+        }
+      }
+    }
+    let env = build_test_runner_env(base_path, tc.bin_shims_dir, tc.java_home)
+    // Persistent Gradle daemon (no `--no-daemon`) eliminates 94 cold JVM startups across Polyglot!
+    let (rc, out) = run_timed_cmd(os.proc, 120, "./gradlew", ["test", "--console=plain"], work_ex, env)
+    return (rc == 0, out)
+  }
+
+  if lang == "cpp" {
+    var srcs: List[Str] = []
+    for rel in list_files_recursive(os.fs, work_ex) {
+      if rel.ends_with(".cpp") && rel != "test/tests-main.cpp" && !rel.starts_with("build/") {
+        srcs.push(rel)
+      }
+    }
+    let bin_path = "${work_ex}/cpp_test_bin"
+    var compiled = false
+    var comp_err = ""
+
+    // Fast path (~0.15s): C++17 -O0 with precompiled Catch2 PCH + precompiled tests-main.o
+    if tc.cpp.ready && tc.cpp.pch_path != "" && tc.cpp.main_obj != "" {
+      var args17: List[Str] = ["-std=c++17", "-O0", "-pthread", "-DEXERCISM_RUN_ALL_TESTS", "-include-pch", tc.cpp.pch_path, "-I.", "-Itest"]
+      if tc.cpp.has_brew_inc { args17.push("-I/opt/homebrew/include") }
+      for s in srcs { args17.push(s) }
+      args17.push(tc.cpp.main_obj)
+      args17.push("-o")
+      args17.push(bin_path)
+      let (rc17, out17) = run_timed_cmd(os.proc, 45, "clang++", args17, work_ex)
+      if rc17 == 0 {
+        compiled = true
+      } else {
+        comp_err = out17
+      }
+    }
+
+    // Fallback: C++20 -O0 (handles C++20 ranges/concepts/contains if used by solution)
+    if !compiled {
+      var args20: List[Str] = ["-std=c++20", "-O0", "-pthread", "-DEXERCISM_RUN_ALL_TESTS", "-I.", "-Itest"]
+      if tc.cpp.has_brew_inc { args20.push("-I/opt/homebrew/include") }
+      for s in srcs { args20.push(s) }
+      if tc.cpp.ready && tc.cpp.main_obj != "" {
+        args20.push(tc.cpp.main_obj)
+      } else if fs_exists(os.fs, "${work_ex}/test/tests-main.cpp") {
+        args20.push("test/tests-main.cpp")
+      }
+      args20.push("-o")
+      args20.push(bin_path)
+      let (rc20, out20) = run_timed_cmd(os.proc, 60, "clang++", args20, work_ex)
+      if rc20 != 0 {
+        return (false, if out20 != "" { out20 } else { comp_err })
+      }
+    }
+
+    let (rc_run, out_run) = run_timed_cmd(
+      os.proc,
+      45,
+      "/bin/sh",
+      ["-c", "ulimit -v 4194304 2>/dev/null || true; exec \"$1\"", "_", bin_path],
+      work_ex,
+      base_env,
+    )
+    if rc_run == 142 || rc_run == -14 {
+      os.proc.cmd("pkill", ["-9", "-f", bin_path]).output().ignore_err("pkill cpp test bin")
+    }
+    return (rc_run == 0, out_run)
+  }
+
+  (false, "unsupported language: ${lang}")
+}
+
+fn call_openai_chat(
+  os: Os,
+  client: http.Client,
+  cfg: PolyConfig,
+  msgs: List[PolyMsg],
+  temp: Float = 0.0,
+  top_p: Float = 1.0,
+  seed: Int = 0,
+  relay_plan: Str = "",
+  stop_after_think: Bool = false,
+) -> ChatTurnResp ! Str {
+  var msg_parts: List[Str] = List.with_capacity(msgs.len())
+  for m in msgs {
+    msg_parts.push("{\"role\":${json.encode_str(m.role)},\"content\":${json.encode_str(m.content)}}")
+  }
+  var sb = StrBuilder.new()
+  let no_plug = (os.env.get("XO_POLY_NO_PLUGINS") ?? "") == "1"
+  sb.write("{\"model\":${json.encode_str(cfg.model)},\"messages\":[${msg_parts.join(",")}],\"temperature\":${temp},\"max_tokens\":${cfg.max_tokens},\"stream\":false")
+  if no_plug {
+    sb.write(",\"no_plugins\":true")
+  }
+  if temp > 0.0 {
+    sb.write(",\"top_p\":${top_p},\"seed\":${seed}")
+  }
+  let ef = cfg.effort.trim().to_lower()
+  if ef == "low" || ef == "medium" || ef == "high" || ef == "max" || ef == "none" || ef == "off" {
+    let api_ef = if ef == "off" { "none" } else { ef }
+    sb.write(",\"reasoning_effort\":${json.encode_str(api_ef)}")
+  }
+  if relay_plan.trim() != "" {
+    sb.write(",\"xo_relay_plan\":${json.encode_str(relay_plan)}")
+  }
+  if stop_after_think {
+    sb.write(",\"xo_stop_after_think\":true")
+  }
+  sb.write("}")
+  let body = sb.freeze()
+  let endpoint = "${cfg.url.trim_suffix("/")}/v1/chat/completions"
+
+  var last_err = ""
+  for attempt in 0..3 {
+    if attempt > 0 {
+      os.clock.sleep(1s)
+    }
+    let req = http.new_request("POST", endpoint, headers: {"Content-Type": "application/json", "Authorization": "Bearer xollm"}, body: body.bytes())
+    match client.send(req) {
+      Ok(resp) => {
+        let raw_txt = resp.body.to_str_lossy()
+        if resp.status != 200 {
+          last_err = "HTTP ${resp.status}: ${raw_txt}"
+          if resp.status >= 500 { continue }
+          return Err(last_err)
+        }
+        let root = json.parse_value(raw_txt) ?? e => return Err("JSON parse error: ${e}")
+        var content = ""
+        var reasoning = ""
+        var finish = ""
+        match root.get("choices") {
+          Some(json.Value.List(chs)) => {
+            if !chs.is_empty() {
+              let c0 = chs[0]
+              finish = j_str(c0, "finish_reason")
+              match c0.get("message") {
+                Some(m0) => {
+                  content = j_str(m0, "content")
+                  reasoning = j_str(m0, "reasoning_content")
+                }
+                None => {}
+              }
+            }
+          }
+          _ => return Err("response missing choices array")
+        }
+        var p_toks = 0
+        var c_toks = 0
+        var cached = 0
+        match root.get("usage") {
+          Some(u) => {
+            p_toks = j_int(u, "prompt_tokens")
+            c_toks = j_int(u, "completion_tokens")
+            match u.get("prompt_tokens_details") {
+              Some(d) => cached = j_int(d, "cached_tokens")
+              None => {}
+            }
+          }
+          None => {}
+        }
+        return Ok(ChatTurnResp{
+          content: content,
+          reasoning: reasoning,
+          finish_reason: finish,
+          prompt_tokens: p_toks,
+          cached_tokens: cached,
+          completion_tokens: c_toks,
+        })
+      }
+      Err(e) => {
+        last_err = "${e}"
+      }
+    }
+  }
+  Err("POST ${endpoint} failed: ${last_err}")
+}
+
+fn load_poly_files(fs: Fs, work_ex: Str, rel_paths: List[Str]) -> List[PolyFile] uses fs.read {
+  var out: List[PolyFile] = []
+  for rp in rel_paths {
+    let txt = fs.read_text("${work_ex}/${rp}") ?? _ => ""
+    out.push(PolyFile{rel_path: rp, content: txt})
+  }
+  out
+}
+
+fn write_updated_file(fs: Fs, work_ex: Str, rel_path: Str, content: Str) -> () ! Str uses fs.write {
+  let clean_rel = rel_path.trim().trim_prefix("./").trim_prefix("/")
+  if clean_rel == "" || clean_rel.contains("..") {
+    return Err("refusing unsafe relative path: ${rel_path}")
+  }
+  let full = "${work_ex}/${clean_rel}"
+  let pd = parent_dir_of(full)
+  if pd != "" {
+    fs.create_dir_all(pd).ignore_err("mkdir file parent")
+  }
+  fs.write(full, content.bytes()) ?? e => return Err("write ${clean_rel}: ${e}")
+  Ok(())
+}
+
+struct BestOfCand {
+  idx: Int
+  cand_dir: Str
+  passed: Bool
+  any_edited: Bool
+  reply_content: Str
+  test_out: Str
+  edited_paths: List[Str]
+  toks_in: Int
+  toks_cached: Int
+  toks_out: Int
+  llm_us: Int
+  test_us: Int
+  finish_reason: Str
+}
+
+fn run_best_of_attempt(
+  os: Os,
+  client: http.Client,
+  tc: ToolchainEnv,
+  cfg: PolyConfig,
+  lang: Str,
+  orig_ex: Str,
+  work_ex: Str,
+  test_files: List[Str],
+  chat_fnames: List[Str],
+  done_msgs: List[PolyMsg],
+  user_prompt: Str,
+  attempt: Int,
+  repo_map: Str = "",
+) -> (List[BestOfCand], Int) {
+  let n_cand = cfg.best_of
+  let cur_files = load_poly_files(os.fs, work_ex, chat_fnames)
+  let base_cur = [PolyMsg{role: "user", content: user_prompt}]
+  let (msgs, fence) = build_aider_messages(cfg.edit_format, done_msgs, cur_files, base_cur, cfg.examples_as_sys_msg, repo_map)
+
+  let init_cands: List[BestOfCand] = []
+  let cands_mu = Mutex.new(init_cands)
+  scope s {
+    for ci in 0..n_cand {
+      let c_idx = ci
+      let _ = s.spawn(fn() {
+        let cdir = "${work_ex}_bo${attempt}_c${c_idx}"
+        os.proc.cmd("rm", ["-rf", cdir]).output().ignore_err("clean cand")
+        os.proc.cmd("cp", ["-R", work_ex, cdir]).output().ignore_err("copy cand")
+        let temp = if c_idx == 0 { 0.0 } else { 0.6 }
+        let top_p = if c_idx == 0 { 1.0 } else { 0.95 }
+        let seed = 1000 * (attempt + 1) + c_idx * 97 + 13
+        let tl0 = os.clock.now()
+        var turn = ChatTurnResp{content: "", reasoning: "", finish_reason: "http_error", prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0}
+        var ok_http = true
+        var http_err = ""
+        match call_openai_chat(os, client, cfg, msgs, temp, top_p, seed) {
+          Ok(r) => turn = r
+          Err(e) => { ok_http = false; http_err = e }
+        }
+        let lus = os.clock.since(tl0).micros()
+        var any_ed = false
+        var ed_paths: List[Str] = []
+        if ok_http {
+          if cfg.edit_format == "whole" {
+            match parse_whole_edits(turn.content, fence, chat_fnames) {
+              Ok(wedits) => {
+                for we in wedits {
+                  match write_updated_file(os.fs, cdir, we.path, we.content) {
+                    Ok(_) => { any_ed = true; ed_paths.push(we.path) }
+                    Err(_) => {}
+                  }
+                }
+              }
+              Err(_) => {}
+            }
+          } else {
+            match parse_diff_blocks(turn.content, fence, chat_fnames) {
+              Ok(blocks) => {
+                if !blocks.is_empty() {
+                  var fmap: Map[Str, Str] = {}
+                  for pf in cur_files { fmap.put(pf.rel_path, pf.content) }
+                  let (updated_map, epaths, _) = apply_diff_blocks(fmap, chat_fnames, blocks, fence, true)
+                  for ep in epaths {
+                    let nc = updated_map.get(ep) ?? ""
+                    match write_updated_file(os.fs, cdir, ep, nc) {
+                      Ok(_) => { any_ed = true; ed_paths.push(ep) }
+                      Err(_) => {}
+                    }
+                  }
+                }
+              }
+              Err(_) => {}
+            }
+          }
+        }
+        let tt0 = os.clock.now()
+        let (passed, tout) = if ok_http && any_ed {
+          run_exercise_tests(os, tc, lang, orig_ex, cdir, test_files)
+        } else {
+          (false, if !ok_http { http_err } else { "no valid edits applied" })
+        }
+        let tus = os.clock.since(tt0).micros()
+        cands_mu.with(fn(var list) {
+          list.push(BestOfCand{
+            idx: c_idx, cand_dir: cdir, passed: passed, any_edited: any_ed,
+            reply_content: turn.content, test_out: tout, edited_paths: ed_paths,
+            toks_in: turn.prompt_tokens, toks_cached: turn.cached_tokens, toks_out: turn.completion_tokens,
+            llm_us: lus, test_us: tus, finish_reason: turn.finish_reason,
+          })
+        })
+      })
+    }
+  }
+  let cands = cands_mu.with(fn(list) { list })
+  // Pick winner: any passing candidate (lowest idx), else edited candidate with shortest non-empty error
+  var best_i = 0
+  for (i, c) in cands.indexed() {
+    let b = cands[best_i]
+    if c.passed && !b.passed {
+      best_i = i
+    } else if c.passed == b.passed {
+      if c.any_edited && !b.any_edited {
+        best_i = i
+      } else if c.any_edited == b.any_edited && c.test_out.len() < b.test_out.len() {
+        best_i = i
+      }
+    }
+  }
+  (cands, best_i)
+}
+
+fn j_str_list(v: json.Value, key: Str) -> List[Str] {
+  var out: List[Str] = []
+  match v.get(key) {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Str(s) => out.push(s)
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+fn j_msg_list(v: json.Value, key: Str) -> List[PolyMsg] {
+  var out: List[PolyMsg] = []
+  match v.get(key) {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        out.push(PolyMsg{role: j_str(it, "role"), content: j_str(it, "content")})
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+fn encode_wave_state(
+  passed_try1: Bool,
+  chat_fnames: List[Str],
+  done_msgs: List[PolyMsg],
+  test_out: Str,
+  malformed: Int,
+  toks_in: Int,
+  toks_cached: Int,
+  toks_out: Int,
+  llm_us: Int,
+  test_us: Int,
+  last_finish: Str,
+) -> Str {
+  var fn_parts: List[Str] = []
+  for f in chat_fnames { fn_parts.push(json.encode_str(f)) }
+  var dm_parts: List[Str] = []
+  for m in done_msgs {
+    dm_parts.push("{\"role\":${json.encode_str(m.role)},\"content\":${json.encode_str(m.content)}}")
+  }
+  "{\"passed_try1\":${passed_try1},\"chat_fnames\":[${fn_parts.join(",")}],\"done_msgs\":[${dm_parts.join(",")}],\"test_out\":${json.encode_str(test_out)},\"malformed\":${malformed},\"toks_in\":${toks_in},\"toks_cached\":${toks_cached},\"toks_out\":${toks_out},\"llm_us\":${llm_us},\"test_us\":${test_us},\"last_finish\":${json.encode_str(last_finish)}}"
+}
+
+// Run one complete Aider Polyglot exercise (supporting `full`, `architect-plans`, `try1-save`, `try2-resume`,
+// and `--try2-edit-format`).
+fn run_one_exercise(
+  os: Os,
+  client: http.Client,
+  tc: ToolchainEnv,
+  cfg: PolyConfig,
+  worker_id: Int,
+  lang: Str,
+  exercise: Str,
+) -> PolyResult {
+  let t_all = os.clock.now()
+  let orig_ex = "${cfg.polyglot_dir}/${lang}/exercises/practice/${exercise}"
+  let work_ex = "${tc.work_root}/w${worker_id}_${lang}_${exercise}"
+  let ex_key = "${lang}__${exercise}"
+
+  // Wave Stage 3 (`try2-resume`): restore Try-1 state; short-circuit passed_try1 == true with zero LLM call!
+  let is_try2_resume = cfg.stage == "try2-resume"
+  var resumed_state = json.Value.Null
+  if is_try2_resume {
+    if cfg.state_dir == "" {
+      return PolyResult{
+        lang: lang, exercise: exercise, edit_format: cfg.edit_format, effort: cfg.effort,
+        pass1: false, pass2: false, malformed: 0, toks_in: 0, toks_cached: 0, toks_out: 0,
+        llm_sec: 0.0, test_sec: 0.0, total_sec: 0.0, finish_reason: "error",
+        err: "--stage try2-resume requires --state-dir DIR",
+      }
+    }
+    let st_path = "${cfg.state_dir}/${ex_key}/state.json"
+    let st_txt = os.fs.read_text(st_path) ?? e => {
+      return PolyResult{
+        lang: lang, exercise: exercise, edit_format: cfg.edit_format, effort: cfg.effort,
+        pass1: false, pass2: false, malformed: 0, toks_in: 0, toks_cached: 0, toks_out: 0,
+        llm_sec: 0.0, test_sec: 0.0, total_sec: 0.0, finish_reason: "error",
+        err: "missing Try-1 state ${st_path}: ${e}",
+      }
+    }
+    resumed_state = json.parse_value(st_txt) ?? e => {
+      return PolyResult{
+        lang: lang, exercise: exercise, edit_format: cfg.edit_format, effort: cfg.effort,
+        pass1: false, pass2: false, malformed: 0, toks_in: 0, toks_cached: 0, toks_out: 0,
+        llm_sec: 0.0, test_sec: 0.0, total_sec: 0.0, finish_reason: "error",
+        err: "invalid Try-1 state ${st_path}: ${e}",
+      }
+    }
+    if j_bool(resumed_state, "passed_try1") {
+      let lu = j_int(resumed_state, "llm_us")
+      let tu = j_int(resumed_state, "test_us")
+      return PolyResult{
+        lang: lang,
+        exercise: exercise,
+        edit_format: cfg.edit_format,
+        effort: cfg.effort,
+        pass1: true,
+        pass2: true,
+        malformed: j_int(resumed_state, "malformed"),
+        toks_in: j_int(resumed_state, "toks_in"),
+        toks_cached: j_int(resumed_state, "toks_cached"),
+        toks_out: j_int(resumed_state, "toks_out"),
+        llm_sec: Float(lu) / 1000000.0,
+        test_sec: Float(tu) / 1000000.0,
+        total_sec: Float(lu + tu) / 1000000.0,
+        finish_reason: j_str(resumed_state, "last_finish"),
+        err: "",
+      }
+    }
+  }
+
+  let src_sandbox = if is_try2_resume { "${cfg.state_dir}/${ex_key}/sandbox" } else { orig_ex }
+  os.proc.cmd("rm", ["-rf", work_ex]).output().ignore_err("clean stale sandbox")
+  let cp_res = os.proc.cmd("cp", ["-R", src_sandbox, work_ex]).merge_stderr().output()
+  match cp_res {
+    Ok(o) => {
+      if o.code != 0 {
+        return PolyResult{
+          lang: lang, exercise: exercise, edit_format: cfg.edit_format, effort: cfg.effort,
+          pass1: false, pass2: false, malformed: 0, toks_in: 0, toks_cached: 0, toks_out: 0,
+          llm_sec: 0.0, test_sec: 0.0, total_sec: 0.0, finish_reason: "error",
+          err: "cp sandbox failed: ${o.stdout.to_str_lossy()}",
+        }
+      }
+    }
+    Err(e) => {
+      return PolyResult{
+        lang: lang, exercise: exercise, edit_format: cfg.edit_format, effort: cfg.effort,
+        pass1: false, pass2: false, malformed: 0, toks_in: 0, toks_cached: 0, toks_out: 0,
+        llm_sec: 0.0, test_sec: 0.0, total_sec: 0.0, finish_reason: "error",
+        err: "cp sandbox error: ${e}",
+      }
+    }
+  }
+
+  let cfg_raw = os.fs.read_text("${orig_ex}/.meta/config.json") ?? _ => ""
+  let all_orig_files = list_files_recursive(os.fs, orig_ex)
+  let (sol_init, test_files) = match polyglot_select_files(cfg_raw, all_orig_files) {
+    Ok(pair) => pair
+    Err(e) => {
+      os.proc.cmd("rm", ["-rf", work_ex]).output().ignore_err("cleanup sandbox on config err")
+      return PolyResult{
+        lang: lang, exercise: exercise, edit_format: cfg.edit_format, effort: cfg.effort,
+        pass1: false, pass2: false, malformed: 0, toks_in: 0, toks_cached: 0, toks_out: 0,
+        llm_sec: 0.0, test_sec: 0.0, total_sec: 0.0, finish_reason: "error", err: e,
+      }
+    }
+  }
+
+  let intro_md = os.fs.read_text("${orig_ex}/.docs/introduction.md") ?? _ => ""
+  let instr_md = os.fs.read_text("${orig_ex}/.docs/instructions.md") ?? _ => ""
+  let append_md = os.fs.read_text("${orig_ex}/.docs/instructions.append.md") ?? _ => ""
+
+  // Remove `.meta` and `.approaches` from sandbox so reference solutions can never leak!
+  os.proc.cmd("rm", ["-rf", "${work_ex}/.meta", "${work_ex}/.approaches"]).output().ignore_err("strip .meta/.approaches")
+
+  var chat_fnames = sol_init
+  let repo_map = build_repo_map(os.fs, work_ex, chat_fnames, cfg.map_tokens)
+  var cur_files = load_poly_files(os.fs, work_ex, chat_fnames)
+  var user_prompt = build_exercise_instructions(intro_md, instr_md, append_md, cur_files)
+  var done_msgs: List[PolyMsg] = []
+
+  // Wave Stage 1 (`architect-plans`): call Deep Architect with xo_stop_after_think=true and save .plan.txt + .meta.json
+  if cfg.stage == "architect-plans" {
+    if cfg.plans_dir == "" {
+      os.proc.cmd("rm", ["-rf", work_ex]).output().ignore_err("cleanup sandbox")
+      return PolyResult{
+        lang: lang, exercise: exercise, edit_format: cfg.edit_format, effort: cfg.effort,
+        pass1: false, pass2: false, malformed: 0, toks_in: 0, toks_cached: 0, toks_out: 0,
+        llm_sec: 0.0, test_sec: 0.0, total_sec: 0.0, finish_reason: "error",
+        err: "--stage architect-plans requires --plans-dir DIR",
+      }
+    }
+    os.fs.create_dir_all(cfg.plans_dir).ignore_err("mkdir plans_dir")
+    let (msgs, _fence) = build_aider_messages(cfg.edit_format, [], cur_files, [PolyMsg{role: "user", content: user_prompt}], cfg.examples_as_sys_msg, repo_map)
+    let tl0 = os.clock.now()
+    let turn = match call_openai_chat(os, client, cfg, msgs, 0.0, 1.0, 0, "", true) {
+      Ok(r) => r
+      Err(e) => {
+        let lus = os.clock.since(tl0).micros()
+        os.proc.cmd("rm", ["-rf", work_ex]).output().ignore_err("cleanup sandbox")
+        return PolyResult{
+          lang: lang, exercise: exercise, edit_format: cfg.edit_format, effort: cfg.effort,
+          pass1: false, pass2: false, malformed: 0, toks_in: 0, toks_cached: 0, toks_out: 0,
+          llm_sec: Float(lus) / 1000000.0, test_sec: 0.0, total_sec: Float(os.clock.since(t_all).micros()) / 1000000.0,
+          finish_reason: "http_error", err: e,
+        }
+      }
+    }
+    let lus = os.clock.since(tl0).micros()
+    let plan_txt = if turn.reasoning.trim() != "" { turn.reasoning.trim() } else { turn.content.trim() }
+    os.fs.write("${cfg.plans_dir}/${ex_key}.plan.txt", plan_txt.bytes()).ignore_err("write plan.txt")
+    let meta = "{\"toks_in\":${turn.prompt_tokens},\"toks_cached\":${turn.cached_tokens},\"toks_out\":${turn.completion_tokens},\"llm_us\":${lus}}"
+    os.fs.write("${cfg.plans_dir}/${ex_key}.meta.json", meta.bytes()).ignore_err("write meta.json")
+    os.proc.cmd("rm", ["-rf", work_ex]).output().ignore_err("cleanup sandbox")
+    return PolyResult{
+      lang: lang, exercise: exercise, edit_format: cfg.edit_format, effort: cfg.effort,
+      pass1: false, pass2: false, malformed: 0,
+      toks_in: turn.prompt_tokens, toks_cached: turn.cached_tokens, toks_out: turn.completion_tokens,
+      llm_sec: Float(lus) / 1000000.0, test_sec: 0.0, total_sec: Float(os.clock.since(t_all).micros()) / 1000000.0,
+      finish_reason: turn.finish_reason, err: "",
+    }
+  }
+
+  var pass1 = false
+  var pass2 = false
+  var malformed = 0
+  var toks_in = 0
+  var toks_cached = 0
+  var toks_out = 0
+  var llm_us = 0
+  var test_us = 0
+  var last_finish = ""
+  var last_err = ""
+
+  // Load optional pre-generated Architect plan for Try-1 relay (works in both `try1-save` and `full`!)
+  var loaded_plan = ""
+  if !is_try2_resume && cfg.plans_dir != "" {
+    let pp = "${cfg.plans_dir}/${ex_key}.plan.txt"
+    if fs_exists(os.fs, pp) {
+      loaded_plan = (os.fs.read_text(pp) ?? _ => "").trim()
+    }
+    let mp = "${cfg.plans_dir}/${ex_key}.meta.json"
+    if fs_exists(os.fs, mp) {
+      match json.parse_value(os.fs.read_text(mp) ?? _ => "") {
+        Ok(mv) => {
+          toks_in += j_int(mv, "toks_in")
+          toks_cached += j_int(mv, "toks_cached")
+          toks_out += j_int(mv, "toks_out")
+          llm_us += j_int(mv, "llm_us")
+        }
+        Err(_) => {}
+      }
+    }
+  }
+
+  var start_attempt = 0
+  var end_attempt = if cfg.tries < 1 { 1 } else { cfg.tries }
+  if cfg.stage == "try1-save" {
+    end_attempt = 1
+  } else if is_try2_resume {
+    let saved_fnames = j_str_list(resumed_state, "chat_fnames")
+    if !saved_fnames.is_empty() { chat_fnames = saved_fnames }
+    done_msgs = j_msg_list(resumed_state, "done_msgs")
+    malformed = j_int(resumed_state, "malformed")
+    toks_in = j_int(resumed_state, "toks_in")
+    toks_cached = j_int(resumed_state, "toks_cached")
+    toks_out = j_int(resumed_state, "toks_out")
+    llm_us = j_int(resumed_state, "llm_us")
+    test_us = j_int(resumed_state, "test_us")
+    last_finish = j_str(resumed_state, "last_finish")
+    let saved_test_out = j_str(resumed_state, "test_out")
+    cur_files = load_poly_files(os.fs, work_ex, chat_fnames)
+    user_prompt = build_test_failure_prompt(saved_test_out, cur_files)
+    start_attempt = 1
+    end_attempt = 2
+  }
+
+  let max_reflections = 3
+  var cur_msgs: List[PolyMsg] = []
+
+  for attempt in start_attempt..end_attempt {
+    let eff_fmt = if attempt >= 1 && cfg.try2_edit_format != "" { cfg.try2_edit_format } else { cfg.edit_format }
+    if cfg.best_of > 1 {
+      let (cands, best_i) = run_best_of_attempt(os, client, tc, cfg, lang, orig_ex, work_ex, test_files, chat_fnames, done_msgs, user_prompt, attempt, repo_map)
+      var max_lus = 0
+      var max_tus = 0
+      for c in cands {
+        toks_in += c.toks_in
+        toks_cached += c.toks_cached
+        toks_out += c.toks_out
+        if c.llm_us > max_lus { max_lus = c.llm_us }
+        if c.test_us > max_tus { max_tus = c.test_us }
+      }
+      llm_us += max_lus
+      test_us += max_tus
+      let win = cands[best_i]
+      last_finish = win.finish_reason
+      // Copy winning candidate workspace back into work_ex and clean up all candidate sandboxes
+      os.proc.cmd("rm", ["-rf", work_ex]).output().ignore_err("rm work_ex")
+      os.proc.cmd("cp", ["-R", win.cand_dir, work_ex]).output().ignore_err("cp win cand")
+      for c in cands {
+        os.proc.cmd("rm", ["-rf", c.cand_dir]).output().ignore_err("rm cand")
+      }
+      for ep in win.edited_paths {
+        if !chat_fnames.contains(ep) { chat_fnames.push(ep) }
+      }
+      if attempt == 0 && win.passed { pass1 = true }
+      if win.passed {
+        pass2 = true
+        last_err = ""
+        break
+      }
+      last_err = utf8_prefix(win.test_out, 800)
+      done_msgs = move_back_done_messages(done_msgs, [PolyMsg{role: "user", content: user_prompt}, PolyMsg{role: "assistant", content: win.reply_content}], true)
+      cur_files = load_poly_files(os.fs, work_ex, chat_fnames)
+      user_prompt = build_test_failure_prompt(win.test_out, cur_files)
+      continue
+    }
+
+    cur_msgs.push(PolyMsg{role: "user", content: user_prompt})
+    var any_edited = false
+
+    for refl in 0..(max_reflections + 1) {
+      cur_files = load_poly_files(os.fs, work_ex, chat_fnames)
+      let (msgs, fence) = build_aider_messages(eff_fmt, done_msgs, cur_files, cur_msgs, cfg.examples_as_sys_msg, repo_map)
+      let use_plan = if attempt == 0 && refl == 0 { loaded_plan } else { "" }
+
+      let tl0 = os.clock.now()
+      let turn = match call_openai_chat(os, client, cfg, msgs, 0.0, 1.0, 0, use_plan, false) {
+        Ok(r) => r
+        Err(e) => {
+          llm_us += os.clock.since(tl0).micros()
+          last_err = e
+          last_finish = "http_error"
+          break
+        }
+      }
+      llm_us += os.clock.since(tl0).micros()
+      toks_in += turn.prompt_tokens
+      toks_cached += turn.cached_tokens
+      toks_out += turn.completion_tokens
+      last_finish = turn.finish_reason
+
+      cur_msgs.push(PolyMsg{role: "assistant", content: turn.content})
+
+      var refl_err = ""
+      if eff_fmt == "whole" {
+        match parse_whole_edits(turn.content, fence, chat_fnames) {
+          Ok(wedits) => {
+            for we in wedits {
+              match write_updated_file(os.fs, work_ex, we.path, we.content) {
+                Ok(_) => {
+                  any_edited = true
+                  if !chat_fnames.contains(we.path) {
+                    chat_fnames.push(we.path)
+                  }
+                }
+                Err(we_err) => refl_err = we_err
+              }
+            }
+          }
+          Err(pe) => refl_err = pe
+        }
+      } else {
+        match parse_diff_blocks(turn.content, fence, chat_fnames) {
+          Ok(blocks) => {
+            if !blocks.is_empty() {
+              var fmap: Map[Str, Str] = {}
+              for pf in cur_files { fmap.put(pf.rel_path, pf.content) }
+              let (updated_map, edited_paths, apply_err) = apply_diff_blocks(fmap, chat_fnames, blocks, fence, true)
+              for ep in edited_paths {
+                let nc = updated_map.get(ep) ?? ""
+                match write_updated_file(os.fs, work_ex, ep, nc) {
+                  Ok(_) => {
+                    any_edited = true
+                    if !chat_fnames.contains(ep) {
+                      chat_fnames.push(ep)
+                    }
+                  }
+                  Err(we_err) => refl_err = we_err
+                }
+              }
+              if apply_err != "" {
+                refl_err = apply_err
+              }
+            }
+          }
+          Err(pe) => refl_err = pe
+        }
+      }
+
+      if any_edited {
+        done_msgs = move_back_done_messages(done_msgs, cur_msgs, true)
+        cur_msgs = []
+      }
+      if refl_err == "" {
+        break
+      }
+      if (os.env.get("XO_POLY_DEBUG") ?? "") == "1" {
+        let snip = utf8_prefix(turn.content, 600)
+        let rsnip = utf8_prefix(refl_err, 400)
+        os.stdio.eprintln("[DEBUG ${lang}/${exercise} try=${attempt} refl=${refl} fin=${turn.finish_reason}] refl_err=${rsnip}\n--- content ---\n${snip}\n---------------")
+      }
+      malformed += 1
+      last_err = refl_err
+      if refl < max_reflections && turn.finish_reason != "length" {
+        cur_msgs.push(PolyMsg{role: "user", content: refl_err})
+      } else {
+        break
+      }
+    }
+
+    let tt0 = os.clock.now()
+    let (passed, test_out) = run_exercise_tests(os, tc, lang, orig_ex, work_ex, test_files)
+    test_us += os.clock.since(tt0).micros()
+
+    if attempt == 0 && cfg.state_dir != "" && (cfg.stage == "try1-save" || cfg.stage == "full") {
+      let st_dir = "${cfg.state_dir}/${ex_key}"
+      os.fs.create_dir_all(st_dir).ignore_err("mkdir state ex dir")
+      if !passed {
+        let sb_dst = "${st_dir}/sandbox"
+        os.proc.cmd("rm", ["-rf", sb_dst]).output().ignore_err("rm old saved sandbox")
+        os.proc.cmd("cp", ["-R", work_ex, sb_dst]).output().ignore_err("save try1 sandbox")
+      }
+      let st_json = encode_wave_state(passed, chat_fnames, done_msgs, test_out, malformed, toks_in, toks_cached, toks_out, llm_us, test_us, last_finish)
+      os.fs.write("${st_dir}/state.json", st_json.bytes()).ignore_err("write state.json")
+    }
+
+    if attempt == 0 && passed { pass1 = true }
+    if passed {
+      pass2 = true
+      last_err = ""
+      break
+    }
+    last_err = utf8_prefix(test_out, 800)
+    cur_files = load_poly_files(os.fs, work_ex, chat_fnames)
+    user_prompt = build_test_failure_prompt(test_out, cur_files)
+  }
+
+  os.proc.cmd("rm", ["-rf", work_ex]).output().ignore_err("cleanup sandbox")
+  let tot_us = os.clock.since(t_all).micros()
+
+  PolyResult{
+    lang: lang,
+    exercise: exercise,
+    edit_format: cfg.edit_format,
+    effort: cfg.effort,
+    pass1: pass1,
+    pass2: pass2,
+    malformed: malformed,
+    toks_in: toks_in,
+    toks_cached: toks_cached,
+    toks_out: toks_out,
+    llm_sec: Float(llm_us) / 1000000.0,
+    test_sec: Float(test_us) / 1000000.0,
+    total_sec: Float(tot_us) / 1000000.0,
+    finish_reason: last_finish,
+    err: if pass2 { "" } else { last_err },
+  }
+}
+
+fn discover_exercises(os: Os, cfg: PolyConfig) -> List[(Str, Str)] ! Str {
+  var out: List[(Str, Str)] = []
+  var only_set: Map[Str, Bool] = {}
+  if cfg.only.is_empty() && cfg.suite != "" {
+    let suite_ids = resolve_suite_only(cfg.suite)?
+    for item in suite_ids {
+      only_set.put(item, true)
+    }
+  } else {
+    for item in cfg.only {
+      let t = item.trim()
+      if t != "" { only_set.put(t, true) }
+    }
+  }
+  let filter_only = !only_set.is_empty()
+
+  for lang in cfg.languages {
+    let pdir = "${cfg.polyglot_dir}/${lang}/exercises/practice"
+    let entries = os.fs.read_dir(pdir) ?? e => return Err("read_dir ${pdir}: ${e}")
+    var names: List[Str] = []
+    for en in entries {
+      if fs_exists(os.fs, "${pdir}/${en.name}/.meta/config.json") {
+        names.push(en.name)
+      }
+    }
+    names = names.sort()
+    for ex in names {
+      let id = "${lang}/${ex}"
+      if filter_only && !only_set.contains(id) && !only_set.contains(ex) {
+        continue
+      }
+      out.push((lang, ex))
+      if cfg.limit > 0 && out.len() >= cfg.limit {
+        return Ok(out)
+      }
+    }
+  }
+  Ok(out)
+}
+
+fn fmt_pct(num: Int, den: Int) -> Str {
+  if den <= 0 { return "0.0%" }
+  let tenths = (num * 1000 + den / 2) / den
+  "${tenths / 10}.${tenths % 10}%"
+}
+
+fn fmt_1dp(v: Float) -> Str {
+  let tenths = Int(v * 10.0 + 0.5)
+  "${tenths / 10}.${tenths % 10}"
+}
+
+pub fn render_markdown_report(cfg: PolyConfig, results: List[PolyResult], wall_sec: Float) -> Str {
+  let n = results.len()
+  var p1 = 0
+  var p2 = 0
+  var well_formed = 0
+  var tot_in = 0
+  var tot_cached = 0
+  var tot_out = 0
+  var sum_llm = 0.0
+  var sum_test = 0.0
+  for r in results {
+    if r.pass1 { p1 += 1 }
+    if r.pass2 { p2 += 1 }
+    if r.malformed == 0 { well_formed += 1 }
+    tot_in += r.toks_in
+    tot_cached += r.toks_cached
+    tot_out += r.toks_out
+    sum_llm += r.llm_sec
+    sum_test += r.test_sec
+  }
+  let wall_eff_tps = if wall_sec > 0.0 { Float(tot_out) / wall_sec } else { 0.0 }
+  let per_req_tps = if sum_llm > 0.0 { Float(tot_out) / sum_llm } else { 0.0 }
+  let title_label = if cfg.label != "" { cfg.label } else { "Xo-Atlas (${cfg.model})" }
+
+  var sb = StrBuilder.new()
+  sb.write("# Xo Official Aider Polyglot Benchmark Report\n\n")
+  sb.write("- **Model**: ${title_label}\n")
+  sb.write("- **Harness**: Pure-`Xo` Official Aider `0.86.2` Runner (`examples_as_sys_msg=${cfg.examples_as_sys_msg}`, `reminder=\"user\"`, `use_git=false`, `--tries ${cfg.tries}`)\n")
+  sb.write("- **Edit Format**: `${cfg.edit_format}` | **Concurrency**: `${cfg.concurrency}` | **Effort**: `${cfg.effort}` | **Max Tokens**: `${cfg.max_tokens}` | **Map Tokens**: `${cfg.map_tokens}`")
+  if cfg.suite != "" {
+    sb.write(" | **Suite**: `${cfg.suite}`")
+  }
+  sb.write("\n")
+  sb.write("- **Wall Time**: `${fmt_1dp(wall_sec)}s` (`${fmt_1dp(wall_sec / 60.0)}m`) | **Effective Throughput**: `${fmt_1dp(wall_eff_tps)} tok/s` (per-stream `${fmt_1dp(per_req_tps)} tok/s`)\n")
+  sb.write("- **Tokens**: prompt `${tot_in}` (cached `${tot_cached}`), completion `${tot_out}` | **CPU Test Time (summed)**: `${fmt_1dp(sum_test)}s`\n\n")
+
+  sb.write("## Summary\n\n")
+  sb.write("| Model | Edit Format | Concurrency | Pass@1 | Pass@2 | Well-Formed | Output Tokens | Wall Time | Effective tok/s |\n")
+  sb.write("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n")
+  sb.write("| **${title_label}** | `${cfg.edit_format}` | `${cfg.concurrency}` | ${p1}/${n} (${fmt_pct(p1, n)}) | **${p2}/${n} (${fmt_pct(p2, n)})** | ${fmt_pct(well_formed, n)} | ${tot_out} | ${fmt_1dp(wall_sec)}s | ${fmt_1dp(wall_eff_tps)} |\n\n")
+
+  sb.write("## Per-Language Breakdown\n\n")
+  sb.write("| Language | Cases | Pass@1 | Pass@2 | Output Tokens | Avg Test Time |\n")
+  sb.write("| :--- | :---: | :---: | :---: | :---: | :---: |\n")
+  for lang in ["cpp", "go", "java", "javascript", "python", "rust"] {
+    var ln = 0
+    var lp1 = 0
+    var lp2 = 0
+    var lout = 0
+    var ltest = 0.0
+    for r in results {
+      if r.lang == lang {
+        ln += 1
+        if r.pass1 { lp1 += 1 }
+        if r.pass2 { lp2 += 1 }
+        lout += r.toks_out
+        ltest += r.test_sec
+      }
+    }
+    if ln > 0 {
+      sb.write("| `${lang}` | ${ln} | ${lp1}/${ln} (${fmt_pct(lp1, ln)}) | **${lp2}/${ln} (${fmt_pct(lp2, ln)})** | ${lout} | ${fmt_1dp(ltest / Float(ln))}s |\n")
+    }
+  }
+
+  if cfg.suite == "mini18" {
+    sb.write("\n## Mini-18 Stratified Bucket Breakdown\n\n")
+    sb.write("| Bucket | Historical Profile | Cases | Pass@1 | Pass@2 |\n")
+    sb.write("| :--- | :--- | :---: | :---: | :---: |\n")
+    let buckets = [
+      ("A", "Xo-Atlas (1A/1B) PASS, Qwen 3.8 FAIL"),
+      ("B", "Xo-Atlas (1A&1B) FAIL, Qwen 3.8 PASS"),
+      ("C", "Both Xo-Atlas & Qwen 3.8 FAIL"),
+    ]
+    for (bcode, bdesc) in buckets {
+      var bn = 0
+      var bp1 = 0
+      var bp2 = 0
+      for r in results {
+        if mini18_bucket_of(r.lang, r.exercise) == bcode {
+          bn += 1
+          if r.pass1 { bp1 += 1 }
+          if r.pass2 { bp2 += 1 }
+        }
+      }
+      if bn > 0 {
+        sb.write("| **Bucket ${bcode}** | ${bdesc} | ${bn} | ${bp1}/${bn} (${fmt_pct(bp1, bn)}) | **${bp2}/${bn} (${fmt_pct(bp2, bn)})** |\n")
+      }
+    }
+  }
+  sb.freeze()
+}
+
+struct SharedBenchState {
+  next_idx: Int
+  done_map: Map[Str, PolyResult]
+  ordered_ids: List[Str]
+}
+
+fn run_polyglot_benchmark(os: Os, cfg: PolyConfig) -> () ! Str {
+  let exercises = discover_exercises(os, cfg)?
+  if exercises.is_empty() {
+    return Err("no exercises matched (languages=${cfg.languages.join(",")}, only=${cfg.only.join(",")})")
+  }
+  var active_langs: List[Str] = []
+  var ordered_ids: List[Str] = []
+  for (l, ex) in exercises {
+    if !active_langs.contains(l) { active_langs.push(l) }
+    ordered_ids.push("${l}/${ex}")
+  }
+
+  let tc = prepare_toolchains(os, cfg, active_langs)?
+
+  // Load `--resume` JSONL if present
+  var done_map: Map[Str, PolyResult] = {}
+  if cfg.resume_path != "" && fs_exists(os.fs, cfg.resume_path) {
+    let raw_j = os.fs.read_text(cfg.resume_path) ?? e => return Err("read ${cfg.resume_path}: ${e}")
+    for line in raw_j.split("\n") {
+      match parse_result_jsonl(line) {
+        Some(r) => done_map.put("${r.lang}/${r.exercise}", r)
+        None => {}
+      }
+    }
+  }
+
+  let out_jsonl = if cfg.out_path != "" { cfg.out_path } else { cfg.resume_path }
+  if out_jsonl != "" {
+    let pd = parent_dir_of(out_jsonl)
+    if pd != "" { os.fs.create_dir_all(pd).ignore_err("mkdir out_jsonl parent") }
+  }
+
+  var raw_pending: List[(Str, Str)] = []
+  for (l, ex) in exercises {
+    if !done_map.contains("${l}/${ex}") {
+      raw_pending.push((l, ex))
+    }
+  }
+  // Interleave pending exercises round-robin across `active_langs` so language toolchains
+  // (Gradle/Cargo/Go) and Pantheon peer escalations spread evenly instead of bunching up.
+  var by_lang: Map[Str, List[(Str, Str)]] = {}
+  for (l, ex) in raw_pending {
+    var cur = by_lang.get(l) ?? []
+    cur.push((l, ex))
+    by_lang.put(l, cur)
+  }
+  var pending: List[(Str, Str)] = []
+  var round = 0
+  while pending.len() < raw_pending.len() {
+    var added = false
+    for l in active_langs {
+      let bucket = by_lang.get(l) ?? []
+      if round < bucket.len() {
+        pending.push(bucket[round])
+        added = true
+      }
+    }
+    if !added { break }
+    round += 1
+  }
+
+  let total_n = exercises.len()
+  let cached_n = total_n - pending.len()
+  os.stdio.println("polyglot: Xo Aider Polyglot Runner | format=${cfg.edit_format} | concurrency=${cfg.concurrency} | effort=${cfg.effort} | max_tokens=${cfg.max_tokens}")
+  os.stdio.println("polyglot: ${total_n} total exercises (${cached_n} resumed, ${pending.len()} to run) against ${cfg.url}")
+
+  let t_wall = os.clock.now()
+  let state = Mutex.new(SharedBenchState{
+    next_idx: 0,
+    done_map: done_map,
+    ordered_ids: ordered_ids,
+  })
+  let io_lock = Mutex.new(0)
+
+  if !pending.is_empty() {
+    let workers = if cfg.concurrency < 1 { 1 } else if cfg.concurrency > pending.len() { pending.len() } else { cfg.concurrency }
+    // Pre-warm the shared Aider system+examples prompt once (`max_tokens=1`, matching `Coder.warm_cache`)
+    // so all N concurrent worker fibers immediately `fork()` the ~1.8K-token system+examples prefix in <1ms on GPU!
+    if workers > 1 && pending.len() > 1 {
+      let fence0 = ("```", "```")
+      var warm_msgs = build_aider_prefix_messages(cfg.edit_format, fence0, cfg.examples_as_sys_msg)
+      warm_msgs.push(PolyMsg{role: "user", content: "I have *added these files to the chat* so you can go ahead and edit them."})
+      let mut_cfg = PolyConfig{
+        url: cfg.url, model: cfg.model, label: cfg.label, edit_format: cfg.edit_format,
+        examples_as_sys_msg: cfg.examples_as_sys_msg,
+        concurrency: 1, effort: cfg.effort, max_tokens: 1, tries: 1,
+        languages: cfg.languages, only: cfg.only, limit: 1,
+        polyglot_dir: cfg.polyglot_dir, cache_dir: cfg.cache_dir,
+        resume_path: "", out_path: "", report_path: "",
+      }
+      let wclient = http.client(os.net, timeout: 120s)
+      let tw0 = os.clock.now()
+      match call_openai_chat(os, wclient, mut_cfg, warm_msgs) {
+        Ok(wr) => os.stdio.println("polyglot: pre-warmed shared ${wr.prompt_tokens}-token system prefix on server in ${os.clock.since(tw0).millis()}ms")
+        Err(_) => {}
+      }
+    }
+    scope s {
+      for wid in 0..workers {
+        let w = wid
+        let _ = s.spawn(fn() {
+          let client = http.client(os.net, timeout: 7200s)
+          while true {
+            let job_opt: Option[(Int, Str, Str)] = state.with(fn(var st) {
+              if st.next_idx >= pending.len() {
+                None
+              } else {
+                let idx = st.next_idx
+                st.next_idx += 1
+                let (l, ex) = pending[idx]
+                Some((idx, l, ex))
+              }
+            })
+            let (_jidx, lang, ex) = match job_opt {
+              Some(t) => t
+              None => break
+            }
+            let res = run_one_exercise(os, client, tc, cfg, w, lang, ex)
+            let (done_cnt, p1_cum, p2_cum) = state.with(fn(var st) {
+              st.done_map.put("${lang}/${ex}", res)
+              var c1 = 0
+              var c2 = 0
+              var cn = 0
+              for id in st.ordered_ids {
+                match st.done_map.get(id) {
+                  Some(r) => {
+                    cn += 1
+                    if r.pass1 { c1 += 1 }
+                    if r.pass2 { c2 += 1 }
+                  }
+                  None => {}
+                }
+              }
+              (cn, c1, c2)
+            })
+            io_lock.with(fn(var _k) {
+              if out_jsonl != "" {
+                match os.fs.open_append(out_jsonl) {
+                  Ok(f) => {
+                    f.write((encode_result_jsonl(res) + "\n").bytes()).ignore_err("append jsonl line")
+                    f.close().ignore_err("close jsonl")
+                  }
+                  Err(e) => os.stdio.eprintln("polyglot: append ${out_jsonl} failed: ${e}")
+                }
+              }
+              let status_tag = if res.pass1 { "PASS@1" } else if res.pass2 { "PASS@2" } else { "FAIL  " }
+              let tps = if res.llm_sec > 0.0 { Float(res.toks_out) / res.llm_sec } else { 0.0 }
+              os.stdio.println("[${done_cnt}/${total_n}] [w${w}] ${status_tag} ${lang}/${ex} | out=${res.toks_out} tok (${fmt_1dp(tps)} tok/s, llm=${fmt_1dp(res.llm_sec)}s, test=${fmt_1dp(res.test_sec)}s) | cum P@1=${p1_cum}/${done_cnt} (${fmt_pct(p1_cum, done_cnt)}) P@2=${p2_cum}/${done_cnt} (${fmt_pct(p2_cum, done_cnt)})")
+            })
+          }
+        })
+      }
+    }
+  }
+
+  os.proc.cmd("rm", ["-rf", tc.work_root]).output().ignore_err("cleanup work_root")
+  if active_langs.contains("java") {
+    stop_gradle_daemon(os, cfg.polyglot_dir, tc.java_home)
+  }
+  let wall_sec = Float(os.clock.since(t_wall).micros()) / 1000000.0
+
+  let final_results: List[PolyResult] = state.with(fn(st) {
+    var rs: List[PolyResult] = []
+    for id in st.ordered_ids {
+      match st.done_map.get(id) {
+        Some(r) => rs.push(r)
+        None => {}
+      }
+    }
+    rs
+  })
+
+  let md = render_markdown_report(cfg, final_results, wall_sec)
+  os.stdio.println("\n" + md)
+  if cfg.report_path != "" {
+    let pd = parent_dir_of(cfg.report_path)
+    if pd != "" { os.fs.create_dir_all(pd).ignore_err("mkdir report parent") }
+    os.fs.write(cfg.report_path, md.bytes()) ?? e => return Err("write report ${cfg.report_path}: ${e}")
+    os.stdio.println("polyglot: wrote report to ${cfg.report_path}")
+  }
+  Ok(())
+}

@@ -7,7 +7,7 @@
 // format and its tool calls come back as tool_use blocks.
 use std/http
 use std/json
-use std/sse
+use github.com/xo-lang/x/sse
 
 // What the model has read for one conversation, as either backend
 // keeps it: MLX's key and value arrays a layer (handles) and how many
@@ -96,6 +96,23 @@ pub interface Engine {
   // hot-load a LoRA adapter directory (or unload when dir == ""); returns a
   // short status message or Err if unsupported/invalid.
   fn set_lora(self, fs: Fs, dir: Str) -> Str ! Str uses (ffi, fs.read)
+  // live hot-swap, stack, unmount, or reload named NVMe Engram cartridges
+  fn set_engram(self, fs: Fs, action_json: Str) -> Str ! Str uses (ffi, fs.read)
+  // select active Engram cartridge stack for the current turn ("" = server default,
+  // "none" = knockout, "p1+p2" = named mounted packs); returns canonical engram_key
+  fn select_engram(self, spec: Str) -> Str ! Str uses ffi
+  // JSON object describing mounted Engram cartridges and active default stack
+  fn engram_status(self) -> Str uses ffi
+  // Per-request Phase-Split MoE routing override for [THINK]...[/THINK] (top_k < 0 = server default, 0 = off).
+  fn set_think_routing(self, cache: Cache, top_k: Int, min_k: Int, top_p: Float) uses ffi
+  // Live hot-swap / toggle Reasoning Playbook Cartridge (`path == "__toggle__"` toggles enabled in-place).
+  fn set_playbook(self, fs: Fs, path: Str, enabled: Bool, threshold: Float, alpha: Float) -> Str ! Str uses (ffi, fs.read)
+  // Attach decoded multimodal images for the upcoming prefill (`images.is_empty()` clears active soft embeddings).
+  fn set_images(self, fs: Fs, cache: Cache, images: List[ChatImage], skip_prefix_imgs: Int) -> () ! Str uses (ffi, fs.read)
+  // Attach decoded multimodal audio clips for the upcoming prefill (`audios.is_empty()` clears active audio embeddings).
+  fn set_audios(self, fs: Fs, cache: Cache, audios: List[ChatAudio], skip_prefix_auds: Int) -> () ! Str uses (ffi, fs.read)
+  // Compute L2-normalized post-final-norm last-token embedding vector for `ids`.
+  fn embed(self, ids: List[Int]) -> List[Float] ! Str uses ffi
 }
 const DEFAULT_SYSTEM = "You are a helpful AI assistant named SmolLM, trained by Hugging Face"
 
@@ -200,6 +217,7 @@ struct Session {
   ids: List[Int]
   cache: Cache
   used: Int
+  engram_key: Str = "none"
 }
 
 // The conversations kept between requests, and what the cache saved.
@@ -234,6 +252,7 @@ struct StepReq {
   reply: Chan[StepReq]
   has_opts: Bool = false
   opts: SampleOpts = SampleOpts{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 0, step: 0}
+  engram_key: Str = ""
 }
 
 // Default multi_sample fallback for backends that do not expose per-slot batched logits.
@@ -309,6 +328,7 @@ struct Shared {
   // per-request JSON fields override these, and `no_plugins: true` disables all.
   default_thinking_budget: Int = 0
   default_repeat_breaker: Bool = false
+  no_auto_repeat_breaker: Bool = false
   default_xo_syntax_guard: Bool = false
   default_strict_tools: Bool = true
   // True when `drive()` background batcher is running (real server & batch tests).
@@ -318,10 +338,10 @@ struct Shared {
 // One token after cache, in a batch with whatever other generations
 // are waiting: the step is queued for the driver and the answer comes
 // back on a channel of its own.
-fn step_shared(sh: Shared, tok: Int, guess: List[Int], cache: Cache) -> (List[Int], Cache) {
+fn step_shared(sh: Shared, tok: Int, guess: List[Int], cache: Cache, engram_key: Str = "") -> (List[Int], Cache) {
   let reply: Chan[StepReq] = Chan.new(1)
   sh.q.with(fn(var s) {
-    s.pending.push(StepReq{tok: tok, guess: guess, outs: [], cache: cache, reply: reply})
+    s.pending.push(StepReq{tok: tok, guess: guess, outs: [], cache: cache, reply: reply, engram_key: engram_key})
   })
   let _sent = sh.work.try_send(1)
   match reply.recv() {
@@ -333,10 +353,10 @@ fn step_shared(sh: Shared, tok: Int, guess: List[Int], cache: Cache) -> (List[In
 // One token after cache with per-slot sampling/masking options, queued through
 // the continuous-batching driver so sampled and LLGuidance-masked requests
 // batch concurrently alongside greedy requests.
-fn step_shared_opts(sh: Shared, tok: Int, opts: SampleOpts, cache: Cache) -> (List[Int], Cache) {
+fn step_shared_opts(sh: Shared, tok: Int, opts: SampleOpts, cache: Cache, engram_key: Str = "") -> (List[Int], Cache) {
   let reply: Chan[StepReq] = Chan.new(1)
   sh.q.with(fn(var s) {
-    s.pending.push(StepReq{tok: tok, guess: [], outs: [], cache: cache, reply: reply, has_opts: true, opts: opts})
+    s.pending.push(StepReq{tok: tok, guess: [], outs: [], cache: cache, reply: reply, has_opts: true, opts: opts, engram_key: engram_key})
   })
   let _sent = sh.work.try_send(1)
   match reply.recv() {
@@ -392,14 +412,8 @@ fn clear_queue_waiting(sh: Shared) {
   })
 }
 
-fn run_driver_batch(m: Engine, sh: Shared, batch: List[StepReq]) uses ffi {
-  var any_opts = false
-  for b in batch {
-    if b.has_opts {
-      any_opts = true
-      break
-    }
-  }
+fn run_driver_subbatch(m: Engine, sh: Shared, batch: List[StepReq], any_opts: Bool) uses ffi {
+  let eg_key = batch[0].engram_key
   if any_opts {
     var firsts: List[Int] = []
     var caches: List[Cache] = []
@@ -413,9 +427,9 @@ fn run_driver_batch(m: Engine, sh: Shared, batch: List[StepReq]) uses ffi {
     }
     let (picks, next) = sh.gpu.with(fn(var n) {
       n = n + 1
+      m.select_engram(eg_key).ignore_err("pre-validated engram_key")
       m.multi_sample(firsts, caches, has_opts, opts)
     })
-    clear_queue_waiting(sh)
     for (i, b) in batch.indexed() {
       if picks.len() != batch.len() {
         b.reply.send(StepReq{tok: -1, guess: [], outs: [], cache: b.cache, reply: b.reply})
@@ -437,9 +451,9 @@ fn run_driver_batch(m: Engine, sh: Shared, batch: List[StepReq]) uses ffi {
   }
   let (outs, next) = sh.gpu.with(fn(var n) {
     n = n + 1
+    m.select_engram(eg_key).ignore_err("pre-validated engram_key")
     m.multi_ahead(toks, caches)
   })
-  clear_queue_waiting(sh)
   for (i, b) in batch.indexed() {
     if outs.is_empty() {
       b.reply.send(StepReq{tok: -1, guess: [], outs: [], cache: b.cache, reply: b.reply})
@@ -447,6 +461,45 @@ fn run_driver_batch(m: Engine, sh: Shared, batch: List[StepReq]) uses ffi {
       b.reply.send(StepReq{tok: b.tok, guess: [], outs: outs[i], cache: next[i], reply: b.reply})
     }
   }
+}
+
+fn run_driver_batch(m: Engine, sh: Shared, batch: List[StepReq]) uses ffi {
+  var any_opts = false
+  var mixed_eg = false
+  let eg0 = batch[0].engram_key
+  for b in batch {
+    if b.has_opts {
+      any_opts = true
+    }
+    if b.engram_key != eg0 {
+      mixed_eg = true
+    }
+  }
+  if !mixed_eg {
+    run_driver_subbatch(m, sh, batch, any_opts)
+    clear_queue_waiting(sh)
+    return
+  }
+  var seen_keys: List[Str] = []
+  for b in batch {
+    if !seen_keys.contains(b.engram_key) {
+      seen_keys.push(b.engram_key)
+    }
+  }
+  for k in seen_keys {
+    var sub: List[StepReq] = []
+    var sub_opts = false
+    for b in batch {
+      if b.engram_key == k {
+        if b.has_opts { sub_opts = true }
+        sub.push(b)
+      }
+    }
+    if !sub.is_empty() {
+      run_driver_subbatch(m, sh, sub, sub_opts)
+    }
+  }
+  clear_queue_waiting(sh)
 }
 
 fn drive(m: Engine, sh: Shared, clock: Clock) uses (ffi, clock) {
@@ -639,10 +692,13 @@ fn empty_cache() -> Cache {
 
 // The cache to start ids from, how many of ids it already holds, and
 // how it was found ("new", "extend", "cut", "fork").
-fn take_session(m: Engine, var store: Store, ids: List[Int]) -> (Cache, Int, Str) uses ffi {
+fn take_session(m: Engine, var store: Store, ids: List[Int], engram_key: Str = "none") -> (Cache, Int, Str) uses ffi {
   var best = -1
   var p = 0
   for (i, s) in store.sessions.indexed() {
+    if s.engram_key != engram_key {
+      continue
+    }
     let n = common_prefix(s.ids, ids)
     if n > p {
       best = i
@@ -741,13 +797,13 @@ fn victim(store: Store) -> Int {
   if short >= 0 { short } else { oldest }
 }
 
-fn put_session(m: Engine, var store: Store, ids: List[Int], cache: Cache) uses ffi {
+fn put_session(m: Engine, var store: Store, ids: List[Int], cache: Cache, engram_key: Str = "none") uses ffi {
   if store.max <= 0 {
     m.free(cache)
     return
   }
   store.tick = store.tick + 1
-  store.sessions.push(Session{ids: ids, cache: cache, used: store.tick})
+  store.sessions.push(Session{ids: ids, cache: cache, used: store.tick, engram_key: engram_key})
   while store.sessions.len() > store.max {
     let gone = victim(store)
     var rest: List[Session] = []
@@ -828,6 +884,17 @@ struct Pick {
   // Optional segment-by-segment pre-tokenized prompt IDs and cache_control token stop positions.
   pre_ids: List[Int] = []
   pre_stops: List[Int] = []
+  // Optional per-request Engram cartridge selection ("" = server default, "none" = knockout, "p1+p2" = named packs).
+  engram_spec: Str = ""
+  engram_err: Str = ""
+  // Per-request Phase-Split MoE routing overrides for [THINK]...[/THINK] (-1 = use server default, 0 = disable).
+  think_topk: Int = -1
+  think_mink: Int = -1
+  think_topp: Float = -1.0
+  // Optional decoded multimodal images attached to the request (Pixtral / Mistral 5 Vision).
+  pub images: List[ChatImage] = []
+  // Optional decoded multimodal audio clips attached to the request (Gemma 4 Audio).
+  pub audios: List[ChatAudio] = []
 }
 
 // How one token is drawn from the logits (Engine.sample_last): at the
@@ -914,6 +981,19 @@ fn pick_of(v: json.Value) -> Pick {
   let strict_tools = match v.get("strict_tools") {
     Some(json.Value.Bool(b)) => if b { 1 } else { -1 }
     _ => 0
+  }
+  let think_topk = match v.get("think_topk") {
+    Some(json.Value.Int(n)) => if n < 0 { 0 } else { n }
+    _ => -1
+  }
+  let think_mink = match v.get("think_mink") {
+    Some(json.Value.Int(n)) => if n < 0 { 0 } else { n }
+    _ => -1
+  }
+  let think_topp = match v.get("think_topp") {
+    Some(json.Value.Num(f)) => f
+    Some(json.Value.Int(n)) => Float(n)
+    _ => -1.0
   }
   var pick_tools: List[json.Value] = []
   match v.get("tools") {
@@ -1008,6 +1088,7 @@ fn pick_of(v: json.Value) -> Pick {
     }
     _ => {}
   }
+  let (eg_spec, eg_err) = parse_engram_json_field(v)
   Pick{
     temp: if temp < 0.0 { 0.0 } else if temp > 2.0 { 2.0 } else { temp },
     top_p: top_p,
@@ -1023,6 +1104,11 @@ fn pick_of(v: json.Value) -> Pick {
     grammar_in_thinking: grammar_in_thinking,
     tools: pick_tools,
     strict_tools: strict_tools,
+    engram_spec: eg_spec,
+    engram_err: eg_err,
+    think_topk: think_topk,
+    think_mink: think_mink,
+    think_topp: think_topp,
   }
 }
 
@@ -1106,9 +1192,10 @@ fn gpu_drop_oldest(m: Engine, sh: Shared) -> Bool uses ffi {
   })
 }
 
-fn gpu_read_tokens(m: Engine, sh: Shared, more: List[Int], cache: Cache) -> (Int, Cache) uses ffi {
+fn gpu_read_tokens(m: Engine, sh: Shared, more: List[Int], cache: Cache, engram_key: Str = "") -> (Int, Cache) uses ffi {
   sh.gpu.with(fn(var n) {
     n = n + 1
+    m.select_engram(engram_key).ignore_err("pre-validated engram_key")
     m.read(more, cache)
   })
 }
@@ -1128,9 +1215,11 @@ fn gpu_step_sampled(
   base_len: Int,
   do_sample: Bool,
   dopts: SampleOpts,
+  engram_key: Str = "",
 ) -> (Int, Cache) uses ffi {
   sh.gpu.with(fn(var n) {
     n = n + 1
+    m.select_engram(engram_key).ignore_err("pre-validated engram_key")
     let c0 = if base_len >= 0 { m.truncate(cache, base_len) } else { cache }
     let (t, c) = m.step(step_ids, c0)
     if do_sample && t >= 0 {
@@ -1196,6 +1285,7 @@ fn finish_kv_session(
   p: Int,
   prefill: Int,
   nout: Int,
+  engram_key: Str = "none",
 ) uses ffi {
   sh.gpu.with(fn(var n) {
     n = n + 1
@@ -1203,7 +1293,7 @@ fn finish_kv_session(
       if tok < 0 {
         m.free(cache)
       } else {
-        put_session(m, store, fed, cache)
+        put_session(m, store, fed, cache, engram_key)
       }
       store.requests = store.requests + 1
       store.prompt_tokens = store.prompt_tokens + nprompt
@@ -1212,6 +1302,35 @@ fn finish_kv_session(
       store.output_tokens = store.output_tokens + nout
     })
   })
+}
+
+fn collect_no_tool_ban_ids(tk: Tokenizer, model_id: Str, is_gemma: Bool) -> List[Int] {
+  var ids: List[Int] = []
+  let markers = if model_id.starts_with("mistral5") {
+    ["[TOOL_CALLS]"]
+  } else if model_id.starts_with("qwen3") || model_id.starts_with("qwen4") {
+    ["<tool_call>"]
+  } else if is_gemma {
+    ["<|tool_call>"]
+  } else if model_id.starts_with("muse") {
+    ["<atem:function_calls>"]
+  } else {
+    ["[TOOL_CALLS]", "<tool_call>", "<|tool_call>", "<atem:function_calls>"]
+  }
+  for mk in markers {
+    let sid = tk.special_id(mk)
+    if sid >= 0 {
+      if !ids.contains(sid) {
+        ids.push(sid)
+      }
+    } else {
+      let enc = tk.encode(mk)
+      if enc.len() == 1 && enc[0] >= 0 && !ids.contains(enc[0]) {
+        ids.push(enc[0])
+      }
+    }
+  }
+  ids
 }
 
 fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, prompt: Str, marks: List[Int], max_tokens: Int, pick: Pick, emit: fn(Str, Bool) -> Bool uses fx) -> Gen uses (fx, ffi, clock, fs.read, fs.write) {
@@ -1235,12 +1354,20 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   let stops = if !pick.pre_ids.is_empty() { pick.pre_stops } else { mark_positions(tk, prompt, marks, ids) }
   var kept_to = 0
   let t_tok = clock.since(tg0).micros()
+  if pick.engram_err != "" {
+    return Gen{text: "", prompt_tokens: ids.len(), cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "stop", prefill_us: 0, how: "refused", emitted: false, err: pick.engram_err}
+  }
   if m.room() > 0 && ids.len() + 1 > m.room() {
     // (it was read up to the limit, 41 s on Gemma 4 26B, and then
     // answered with nothing)
     return Gen{text: "", prompt_tokens: ids.len(), cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "length", prefill_us: 0, how: "refused", emitted: false, err: "the prompt is ${ids.len()} tokens and the model holds ${m.room()} positions"}
   }
-  let plugins = match build_sampler_chain(pick, sh, prompt, m, tk) {
+  let eff_max_tokens = if m.room() > 0 && ids.len() + max_tokens > m.room() {
+    m.room() - ids.len()
+  } else {
+    max_tokens
+  }
+  let plugins = match build_sampler_chain(pick, sh, prompt, m, tk, eff_max_tokens) {
     Ok(pc) => pc
     Err(e) => return Gen{text: "", prompt_tokens: ids.len(), cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "stop", prefill_us: 0, how: "refused", emitted: false, err: e}
   }
@@ -1283,12 +1410,70 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   }
   // every call into the model happens in the model's turn (taking a
   // conversation may fork or cut one)
+  let (eg_ok, req_engram_key, eg_sel_err) = sh.gpu.with(fn(var n) {
+    n = n + 1
+    match m.select_engram(pick.engram_spec) {
+      Ok(k) => (true, k, "")
+      Err(e) => (false, "", e)
+    }
+  })
+  if !eg_ok {
+    return Gen{text: "", prompt_tokens: ids.len(), cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "stop", prefill_us: 0, how: "refused", emitted: false, err: "engram: ${eg_sel_err}"}
+  }
+  let key_ids = session_cache_key_ids(ids, pick.images, pick.audios)
   var (cache, p, how) = sh.gpu.with(fn(var n) {
     n = n + 1
-    sh.gate.with(fn(var store) {
-      take_session(m, store, ids)
+    m.select_engram(req_engram_key).ignore_err("pre-validated engram_key")
+    let (c0, p0, h0) = sh.gate.with(fn(var store) {
+      take_session(m, store, key_ids, req_engram_key)
     })
+    m.set_think_routing(c0, pick.think_topk, pick.think_mink, pick.think_topp)
+    (c0, p0, h0)
   })
+  if !pick.images.is_empty() {
+    var skip_imgs = 0
+    for i in 0..p {
+      if i < ids.len() && is_any_vision_pad_token(ids[i]) {
+        skip_imgs = skip_imgs + 1
+      }
+    }
+    let vis_err = sh.gpu.with(fn(var n) {
+      n = n + 1
+      match m.set_images(sh.fs, cache, pick.images, skip_imgs) {
+        Ok(_) => ""
+        Err(e) => e
+      }
+    })
+    if vis_err != "" {
+      sh.gpu.with(fn(var n) {
+        n = n + 1
+        m.free(cache)
+      })
+      return Gen{text: "", prompt_tokens: ids.len(), cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "stop", prefill_us: 0, how: "refused", emitted: false, err: "vision: ${vis_err}"}
+    }
+  }
+  if !pick.audios.is_empty() {
+    var skip_auds = 0
+    for i in 0..p {
+      if i < ids.len() && ids[i] == GEMMA_AUDIO_TOKEN_ID {
+        skip_auds = skip_auds + 1
+      }
+    }
+    let aud_err = sh.gpu.with(fn(var n) {
+      n = n + 1
+      match m.set_audios(sh.fs, cache, pick.audios, skip_auds) {
+        Ok(_) => ""
+        Err(e) => e
+      }
+    })
+    if aud_err != "" {
+      sh.gpu.with(fn(var n) {
+        n = n + 1
+        m.free(cache)
+      })
+      return Gen{text: "", prompt_tokens: ids.len(), cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "stop", prefill_us: 0, how: "refused", emitted: false, err: "audio: ${aud_err}"}
+    }
+  }
   // a state stored at one of the request's marks, past what the kept
   // conversations hold (a new server process, or another system prompt
   // in between): the backend restores it and the prompt is read from
@@ -1317,6 +1502,11 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     }
   }
   let t_take = clock.since(tg0).micros() - t_tok
+  let no_tool_ban_ids = if pick.tools.is_empty() {
+    collect_no_tool_ban_ids(tk, m.id(), m.is_gemma())
+  } else {
+    []
+  }
   var fed: List[Int] = []
   var fresh: List[Int] = []
   for (i, id) in ids.indexed() {
@@ -1363,6 +1553,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
       let piece = fresh[at..end]
       let (ok, c2) = sh.gpu.with(fn(var n) {
         n = n + 1
+        m.select_engram(req_engram_key).ignore_err("pre-validated engram_key")
         let (ok1, c1) = m.feed(piece, cache)
         if ok1 && at_mark {
           m.mark(c1)
@@ -1394,10 +1585,26 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
       (tok, cache, in_turn) = sh.gpu.with(fn(var n) {
         n = n + 1
         let t1 = clock.now()
+        m.select_engram(req_engram_key).ignore_err("pre-validated engram_key")
         let (t, c) = m.read(last, cache)
         var t2 = t
         if (drawn || init_masked) && t >= 0 {
           let d = m.sample_last(opts_of_masked(pick, u0, 0, init_ban, init_allow, init_mask))
+          if d >= 0 {
+            t2 = d
+          }
+        }
+        if t2 >= 0 && !no_tool_ban_ids.is_empty() && no_tool_ban_ids.contains(t2) {
+          var eff_ban: List[Int] = []
+          for b in init_ban {
+            eff_ban.push(b)
+          }
+          for b in no_tool_ban_ids {
+            if !eff_ban.contains(b) {
+              eff_ban.push(b)
+            }
+          }
+          let d = m.sample_last(opts_of_masked(pick, u0, 0, eff_ban, init_allow, init_mask))
           if d >= 0 {
             t2 = d
           }
@@ -1425,6 +1632,12 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     p = 0
     how = "new, ${gave} kept given up for room"
     fresh = ids
+    if !pick.images.is_empty() {
+      sh.gpu.with(fn(var n) {
+        n = n + 1
+        m.set_images(sh.fs, cache, pick.images, 0).ignore_err("reset vision cursor on eviction retry")
+      })
+    }
   }
   let prefill = clock.since(t0).micros()
   if prefill > 4 * in_turn + 20000 {
@@ -1441,7 +1654,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     // still empty (after a write the model has nothing to add) is
     // answered "Done." below, which saves the agent's round too.
     let more = tk.encode("<|turn>model\n")
-    let (t2, c2) = gpu_read_tokens(m, sh, more, cache)
+    let (t2, c2) = gpu_read_tokens(m, sh, more, cache, req_engram_key)
     tok = t2
     cache = c2
     for id in more {
@@ -1470,11 +1683,11 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   var in_chan = false
   let is_q4 = m.id().starts_with("qwen4")
   let is_q3 = m.id().starts_with("qwen3")
-  let q4_tc_id = if is_q4 { tk.special_id("<tool_call>") } else { -1 }
-  let stream_markers = if m.id() == "qwen3-coder" || is_q4 {
-    ["<function=", "<tool_call>", "<|tool_call>", "<|channel>"]
-  } else if is_q3 {
-    ["<tool_call>", "<|tool_call>", "<|channel>"]
+  let is_q3_coder = m.id().starts_with("qwen3-coder")
+  let is_live_stream = is_q3 || is_q4 || m.id().starts_with("mistral5") || m.id().starts_with("muse") || m.id().starts_with("ink")
+  let q4_tc_id = if is_q4 && !is_live_stream { tk.special_id("<tool_call>") } else { -1 }
+  let stream_markers = if is_live_stream {
+    []
   } else if m.is_gemma() {
     ["<|tool_call>", "<|channel>"]
   } else {
@@ -1482,10 +1695,33 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   }
   var finish = if init_stop != "" { init_stop } else { "length" }
   var emitted = false
-  while init_stop == "" && tok >= 0 && out.len() < max_tokens {
+  while init_stop == "" && tok >= 0 && out.len() < eff_max_tokens {
     if m.is_eos(tok) {
       finish = "stop"
       break
+    }
+    if !no_tool_ban_ids.is_empty() && no_tool_ban_ids.contains(tok) && !fed.is_empty() {
+      ready = []
+      let base_len = fed.len() - 1
+      let prev_tok = fed[base_len]
+      let dopts = opts_of_masked(pick, u0, ns, no_tool_ban_ids, [], "".bytes())
+      ns = ns + 1
+      if sh.driver_active {
+        if cache.len > base_len {
+          cache = gpu_truncate_cache(m, sh, cache, base_len)
+        }
+        let (o1, c1) = step_shared_opts(sh, prev_tok, dopts, cache, req_engram_key)
+        tok = if o1.is_empty() { -1 } else { o1[0] }
+        cache = c1
+      } else {
+        let one = [prev_tok]
+        (tok, cache) = gpu_step_sampled(m, sh, one, cache, base_len, true, dopts, req_engram_key)
+      }
+      if tok >= 0 && no_tool_ban_ids.contains(tok) {
+        finish = "stop"
+        break
+      }
+      continue
     }
     out.push(tok)
     if out.len() >= 1024 && out.len() % 128 == 0 && has_token_loop(out) {
@@ -1550,7 +1786,10 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     match piece_opt {
       Some(piece) => {
         text_parts.push(piece)
-        if !tool_hit {
+        if is_live_stream {
+          go = emit(piece, !emitted)
+          emitted = true
+        } else if !tool_hit {
           stream_buf = stream_buf + piece
           var more = true
           while more && go && !tool_hit {
@@ -1592,7 +1831,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
                 None => {}
               }
             }
-            if m.id() == "qwen3-coder" || (is_q4 && q4_tc_id < 0) {
+            if m.id() == "qwen3-coder" || m.id() == "qwen3-coder-think" || (is_q4 && q4_tc_id < 0) {
               match stream_buf.find("<function=") {
                 Some(p2) => {
                   if p2 < limit {
@@ -1669,7 +1908,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
           var step_ids: List[Int] = [tok]
           var forced_go = true
           for fid in fids {
-            if out.len() >= max_tokens {
+            if out.len() >= eff_max_tokens {
               break
             }
             out.push(fid)
@@ -1723,13 +1962,21 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
             match fpiece_opt {
               Some(fs) => {
                 text_parts.push(fs)
-                if !tool_hit && !in_chan {
+                if is_live_stream {
+                  forced_go = emit(fs, !emitted)
+                  emitted = true
+                } else if !tool_hit && !in_chan {
                   stream_buf = stream_buf + fs
-                  if stream_buf.find("<|tool_call>").is_none() && (q4_tc_id >= 0 || stream_buf.find("<tool_call>").is_none()) && !stream_buf.contains("<|channel>") {
-                    if emitted || stream_buf.trim() != "" {
-                      forced_go = emit(stream_buf, !emitted)
-                      emitted = true
-                      stream_buf = ""
+                  if stream_buf.find("<|tool_call>").is_none() && (q4_tc_id >= 0 || stream_buf.find("<tool_call>").is_none()) && stream_buf.find("<function=").is_none() && !stream_buf.contains("<|channel>") {
+                    let fhold = if !stream_markers.is_empty() { mark_tail(stream_buf, stream_markers) } else { 0 }
+                    let fsafe = stream_buf.len() - fhold
+                    if fsafe > 0 {
+                      let fpend = stream_buf[0..fsafe]
+                      if emitted || fpend.trim() != "" {
+                        forced_go = emit(fpend, !emitted)
+                        emitted = true
+                        stream_buf = stream_buf[fsafe..stream_buf.len()]
+                      }
                     }
                   }
                 }
@@ -1745,7 +1992,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
             break
           }
           plugin_notes.push("${pname}:force(${step_ids.len() - 1})")
-          if out.len() >= max_tokens {
+          if out.len() >= eff_max_tokens {
             finish = "length"
             break
           }
@@ -1777,7 +2024,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
           for j in 1..step_ids.len() {
             fed.push(step_ids[j])
           }
-          (tok, cache) = gpu_step_sampled(m, sh, step_ids, cache, base_len, drawn || fmasked, dopts)
+          (tok, cache) = gpu_step_sampled(m, sh, step_ids, cache, base_len, drawn || fmasked, dopts, req_engram_key)
           continue
         }
         SamplerAction.Ban(bids) => {
@@ -1804,12 +2051,12 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
         if cache.len > base_len {
           cache = gpu_truncate_cache(m, sh, cache, base_len)
         }
-        let (o1, c1) = step_shared_opts(sh, tok, dopts, cache)
+        let (o1, c1) = step_shared_opts(sh, tok, dopts, cache, req_engram_key)
         tok = if o1.is_empty() { -1 } else { o1[0] }
         cache = c1
       } else {
         let one = [tok]
-        (tok, cache) = gpu_step_sampled(m, sh, one, cache, base_len, true, dopts)
+        (tok, cache) = gpu_step_sampled(m, sh, one, cache, base_len, true, dopts, req_engram_key)
       }
       continue
     }
@@ -1835,14 +2082,14 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
       let dopts = opts_of(pick, u0, ns)
       ns = ns + 1
       if sh.driver_active {
-        let (o1, c1) = step_shared_opts(sh, tok, dopts, cache)
+        let (o1, c1) = step_shared_opts(sh, tok, dopts, cache, req_engram_key)
         tok = if o1.is_empty() { -1 } else { o1[0] }
         cache = c1
       } else {
         let one = [tok]
         // (step, not read: no prompt's state is kept at a reply's token; an engine with a step in flight takes the
         // token it was fed)
-        (tok, cache) = gpu_step_sampled(m, sh, one, cache, -1, true, dopts)
+        (tok, cache) = gpu_step_sampled(m, sh, one, cache, -1, true, dopts, req_engram_key)
       }
       continue
     }
@@ -1868,7 +2115,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
         let base = cache.len
         // (through the driver, with whatever other conversations are
         // stepping: their guesses and these share one batch)
-        let (outs, c2) = step_shared(sh, tok, g, cache)
+        let (outs, c2) = step_shared(sh, tok, g, cache, req_engram_key)
         if outs.is_empty() {
           tok = -1
           cache = c2
@@ -1910,7 +2157,7 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     }
     if !did {
       let none: List[Int] = []
-      let (o1, c1) = step_shared(sh, tok, none, cache)
+      let (o1, c1) = step_shared(sh, tok, none, cache, req_engram_key)
       tok = if o1.is_empty() { -1 } else { o1[0] }
       cache = c1
     }
@@ -1967,7 +2214,20 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
     // request's), and written with no lock held.
     how = how + save_kv_snapshot(m, sh, clock, ids, cache)
   }
-  finish_kv_session(m, sh, cache, tok, fed, nprompt, p, prefill, nout)
+  let fed_key = if pick.images.is_empty() && pick.audios.is_empty() { fed } else { session_cache_key_ids(fed, pick.images, pick.audios) }
+  if !pick.images.is_empty() {
+    sh.gpu.with(fn(var n) {
+      n = n + 1
+      m.set_images(sh.fs, cache, [], 0).ignore_err("clear vision embs")
+    })
+  }
+  if !pick.audios.is_empty() {
+    sh.gpu.with(fn(var n) {
+      n = n + 1
+      m.set_audios(sh.fs, cache, [], 0).ignore_err("clear audio embs")
+    })
+  }
+  finish_kv_session(m, sh, cache, tok, fed_key, nprompt, p, prefill, nout, req_engram_key)
   if sh.times {
     // XO_CHAT_TIMES: where a request's time went, microseconds
     how = "${how}; tokenizing ${t_tok}, taking the conversation ${t_take}, prompt and reply to ${t_gen}, all ${clock.since(tg0).micros()}"
@@ -1975,7 +2235,12 @@ fn generate[fx: Effects](m: Engine, tk: Tokenizer, sh: Shared, clock: Clock, pro
   if text.contains("<|channel>") {
     text = strip_thinking(text)
   }
-  let parsed = if is_q4 && !out.is_empty() { Some(qwen4_view_ids(tk, out)) } else { None }
+  let ended_in_think = prompt.ends_with("<think>") || prompt.ends_with("<think>\n")
+  let parsed = if (is_q4 || is_q3_coder) && !out.is_empty() {
+    Some(qwen4_view_ids(tk, out, qc_tool_param_types(pick.tools), ended_in_think))
+  } else {
+    None
+  }
   Gen{text: text, prompt_tokens: ids.len(), cached_tokens: p, kept_tokens: if kept_to > p { kept_to - p } else { 0 }, tokens: out.len(), finish: finish, prefill_us: prefill, how: how, emitted: emitted, err: err, ids: out, parsed: parsed}
 }
 
@@ -1989,7 +2254,7 @@ fn api_error(status: Int, msg: Str) -> http.Response {
 // (Claude Code asks for tens of thousands).
 // The most tokens of a reply unless XO_CHAT_MAX_REPLY says (a request's
 // max_tokens over it is cut to it: Claude Code asks for 32,000).
-const MAX_REPLY = 8192
+const MAX_REPLY = 32768
 
 fn str_field(v: json.Value, key: Str) -> Str {
   match v.get(key) {
@@ -2048,6 +2313,8 @@ struct Ask {
   // has one (Inkling's: a name of its template's table or a number, see
   // ink_effort); "" for the format's default
   effort: Str = ""
+  // "conductor": per-request Xo-Conductor mode override ("auto"|"relay"|"verify"|"cascade"|"fast"|"deep"|"off")
+  conductor: Str = ""
 }
 
 // Whether a block (or a tool) carries a cache_control mark.
@@ -2120,12 +2387,16 @@ fn parse_ask(body: Bytes, cap: Int) -> Ask ! Str {
           Some(json.Value.List(bs)) => blocks = bs
           _ => {}
         }
+        var has_img_block = false
         for b in blocks {
           let kind = str_field(b, "type")
-          if kind is "image" | "document" {
-            // (said, not dropped: a reply about a picture the model
+          if kind == "document" {
+            // (said, not dropped: a reply about a document the model
             // never saw would be made up)
             return Err("messages.${mi}: a content block of type ${kind} is not supported by this server")
+          }
+          if is_image_block(b) || is_audio_block(b) {
+            has_img_block = true
           }
         }
         let text = text_blocks(it.get("content"), "\n")
@@ -2163,8 +2434,19 @@ fn parse_ask(body: Bytes, cap: Int) -> Ask ! Str {
               results = results + 1
             }
           }
-          if results == 0 || text.trim() != "" {
-            msgs.push(jobj([("role", jtext(role)), ("content", jtext(text))]))
+          if results == 0 || text.trim() != "" || has_img_block {
+            if has_img_block {
+              var kept_bs: List[json.Value] = []
+              for b in blocks {
+                let kind = str_field(b, "type")
+                if kind == "text" || is_image_block(b) || is_audio_block(b) {
+                  kept_bs.push(b)
+                }
+              }
+              msgs.push(jobj([("role", jtext(role)), ("content", json.Value.List(items: kept_bs))]))
+            } else {
+              msgs.push(jobj([("role", jtext(role)), ("content", jtext(text))]))
+            }
           }
         }
         // (a mark on any block of a message: the prompt up to the end of
@@ -2221,10 +2503,17 @@ fn parse_ask(body: Bytes, cap: Int) -> Ask ! Str {
   if tools.is_empty() {
     pick.tools = []
   }
+  if msgs_have_images(msgs) {
+    pick.images = extract_msg_images(msgs)?
+  }
+  if msgs_have_audios(msgs) {
+    pick.audios = extract_msg_audios(msgs)?
+  }
+  let p_mode = str_field(v, "pantheon")
   Ok(Ask{model: str_field(v, "model"), msgs: msgs, tools: tools, max_tokens: if max_tokens > cap { cap } else { max_tokens }, stream: stream, pick: pick, marks: marks, stops: stops, want_ids: match v.get("xo_ids") {
     Some(json.Value.Bool(b)) => b
     _ => false
-  }, effort: str_field(v, "xo_effort")})
+  }, effort: str_field(v, "xo_effort"), conductor: if p_mode != "" { p_mode } else { str_field(v, "conductor") }})
 }
 
 fn anthropic_error(status: Int, msg: Str) -> http.Response {
@@ -2248,7 +2537,7 @@ fn report(os: Os, g: Gen) {
 
 // The Anthropic endpoints over a backend, added to r: POST /v1/messages
 // and /v1/messages/count_tokens. reply_cap: the most tokens of a reply.
-fn messages_routes(env: Env, clock: Clock, stdio: Stdio, var r: http.Router, be: Backend, reply_cap: Int) uses (clock, env, ffi, fs.read, fs.write, net.dial, stdio) {
+fn messages_routes(env: Env, clock: Clock, stdio: Stdio, var r: http.Router, be: Backend, reply_cap: Int, cond: Conductor? = None) uses (clock, env, ffi, fs.read, fs.write, net.dial, stdio) {
   r.handle("POST /v1/messages/count_tokens", fn(req) {
     let ask = match parse_ask(req.body, reply_cap) {
       Ok(a) => a
@@ -2269,6 +2558,64 @@ fn messages_routes(env: Env, clock: Clock, stdio: Stdio, var r: http.Router, be:
       stdio.eprintln("PROMPT<<${ask_prompt(be, ask)}>>PROMPT")
     }
     let id = "${clock.now().unix_millis()}"
+    match cond {
+      Some(c) => if c.has_deep() {
+        if ask.stream {
+          return http.stream(200, fn(w) -> () ! IoErr {
+            w.set_header("Content-Type", "text/event-stream")
+            w.set_header("Cache-Control", "no-cache")
+            let model = json.encode_str(ask.model)
+            if !sse.send(w, ev("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_${id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${model},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}")).is_ok() {
+              return Ok(())
+            }
+            let bs = Mutex.new(block_stream(id))
+            let cres = c.execute(
+              ask.msgs,
+              ask.tools,
+              ask.max_tokens,
+              ask.effort,
+              ask.pick,
+              ask.model,
+              ask.conductor,
+              true,
+              fn(th) {
+                let evs = bs.with(fn(var s) { var o: List[Str] = []; s.say("thinking", th, o); s.thinking = s.thinking + th.len(); o })
+                for e in evs { if !sse.send(w, e).is_ok() { return false } }
+                true
+              },
+              fn(ct) {
+                let evs = bs.with(fn(var s) { var o: List[Str] = []; s.say("text", ct, o); s.text = s.text + ct.len(); o })
+                for e in evs { if !sse.send(w, e).is_ok() { return false } }
+                true
+              },
+            )
+            let g = cres.gen
+            let (v, hit) = view_cut(cres.view, ask.stops, true)
+            report_to(stdio, g)
+            let tail_evs = bs.with(fn(var s) {
+              s.thinking = v.thinking.len()
+              s.text = v.text.len()
+              s.finish(v)
+            })
+            for e in tail_evs { sse.send(w, e).ignore_err("sse tail") }
+            if sse.send(w, ev("message_delta", "{\"type\":\"message_delta\",\"delta\":{${stop_members(g, v, hit)}},\"usage\":${gen_usage(g)}}")).is_ok() {
+              sse.send(w, ev("message_stop", "{\"type\":\"message_stop\"}")).ignore_err("sse stop")
+            }
+            Ok(())
+          })
+        }
+        let cres = c.execute(ask.msgs, ask.tools, ask.max_tokens, ask.effort, ask.pick, ask.model, ask.conductor, false, fn(_th) { true }, fn(_ct) { true })
+        let g = cres.gen
+        let (v, hit) = view_cut(cres.view, ask.stops, true)
+        report_to(stdio, g)
+        if g.err != "" {
+          return anthropic_error(500, g.err)
+        }
+        let body = "{\"id\":\"msg_${id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${json.encode_str(ask.model)},\"content\":${view_json(id, v)},${stop_members(g, v, hit)},\"usage\":${gen_usage(g)}}"
+        return http.text(200, body).with_header("Content-Type", "application/json")
+      }
+      None => {}
+    }
     stdio.eprintln("messages: model ${ask.model}, ${ask.msgs.len()} messages, ${ask.tools.len()} tools, ${ask.marks.len()} marks, ${req.body.len()} body bytes, stream ${ask.stream}, max_tokens ${ask.max_tokens}")
     if env.get("XO_CHAT_SIZES").is_some() {
       // (sizes only: what a harness sends, by part)
@@ -2287,7 +2634,7 @@ fn messages_routes(env: Env, clock: Clock, stdio: Stdio, var r: http.Router, be:
     let (g, body) = answer(be, ask, id)
     report_to(stdio, g)
     if g.err != "" {
-      let code = if g.err.starts_with("llguidance:") { 400 } else { 500 }
+      let code = if g.err.starts_with("llguidance:") || g.err.starts_with("engram:") { 400 } else { 500 }
       return anthropic_error(code, g.err)
     }
     http.text(200, body).with_header("Content-Type", "application/json")
@@ -2302,6 +2649,64 @@ fn register_health_routes(var r: http.Router) {
   r.handle("GET /v1/health", ok_health)
 }
 
+fn register_engram_routes(stdio: Stdio, fs: Fs, var r: http.Router, m: Engine, sh: Shared) uses (ffi, fs.read, stdio) {
+  r.handle("GET /v1/engram", fn(_req) {
+    let body = sh.gpu.with(fn(var n) {
+      n = n + 1
+      m.engram_status()
+    })
+    http.text(200, body).with_header("Content-Type", "application/json")
+  })
+  r.handle("POST /v1/engram", fn(req) {
+    let body_str = req.body.to_str_lossy()
+    let raw_v = match json.parse_value(body_str) {
+      Ok(v) => v
+      Err(e) => return api_error(400, "invalid JSON: ${e}")
+    }
+    let flush_kv = match raw_v.get("flush_kv") {
+      Some(json.Value.Bool(b)) => b
+      _ => true
+    }
+    let (status, info, st_json) = sh.gpu.with(fn(var n) {
+      n = n + 1
+      let busy = sh.q.with_read(fn(s) {
+        s.in_flight > 0 || s.active > 0 || !s.pending.is_empty()
+      })
+      if busy {
+        return (409, "cannot modify Engram cartridges while requests are active", "")
+      }
+      match m.set_engram(fs, body_str) {
+        Ok(msg) => {
+          let new_key = m.select_engram("") ?? _ => "none"
+          sh.gate.with(fn(var store) {
+            if flush_kv {
+              for sess in store.sessions {
+                m.free(sess.cache)
+              }
+              store.sessions = []
+            } else {
+              for si in 0..store.sessions.len() {
+                var sess = store.sessions[si]
+                sess.engram_key = new_key
+                store.sessions[si] = sess
+              }
+            }
+          })
+          (200, msg, m.engram_status())
+        }
+        Err(e) => (400, e, "")
+      }
+    })
+    if status == 200 {
+      stdio.eprintln("engram: ${info} (flush_kv=${flush_kv})")
+      let tail = if st_json.starts_with("{") && st_json.len() > 2 { ",${st_json[1..st_json.len()]}" } else { "}" }
+      http.text(200, "{\"status\":\"ok\",\"detail\":${json.encode_str(info)},\"flush_kv\":${flush_kv}${tail}").with_header("Content-Type", "application/json")
+    } else {
+      api_error(status, info)
+    }
+  })
+}
+
 // The messages endpoints alone over any backend, on addr until the
 // process ends (the proxy example: llama.cpp's server behind them).
 pub fn serve_backend(os: Os, be: Backend, addr: Str) -> () ! Str uses (clock, env, ffi, fs.read, fs.write, net.dial, net.listen, stdio) {
@@ -2312,6 +2717,9 @@ pub fn serve_backend(os: Os, be: Backend, addr: Str) -> () ! Str uses (clock, en
   register_health_routes(r)
   messages_routes(os.env, os.clock, os.stdio, r, be, reply_cap)
   responses_routes(os.clock, os.stdio, r, be, reply_cap, resp_store)
+  r.handle("POST /v1/embeddings", fn(req) {
+    handle_embeddings_req(req.body.to_str_lossy(), be, be.tokenizer(), be.id())
+  })
   r.handle("GET /v1/models", fn(_req) {
     http.json(200, ModelList{object: "list", data: [ModelInfo{id: be.id(), object: "model", owned_by: "xo"}]})
   })
@@ -2333,7 +2741,27 @@ pub fn serve_backend(os: Os, be: Backend, addr: Str) -> () ! Str uses (clock, en
 // directory where long new prompts' keys and values are saved and from
 // which they are loaded at start ("" for neither).
 pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: Int, piece: Int, kvdir: Str) -> () ! Str uses clock, env, ffi, fs.read, fs.write, net.dial, net.listen, stdio {
+  serve_with_conductor(os, m, tk, from, None, None, "", ConductorConfig{}, addr, sessions, piece, kvdir)
+}
+
+pub fn serve_with_conductor(
+  os: Os,
+  m: Engine,
+  tk: Tokenizer,
+  from: Str,
+  deep_m: Engine?,
+  deep_tk: Tokenizer?,
+  deep_from: Str,
+  cond_cfg: ConductorConfig,
+  addr: Str,
+  sessions: Int,
+  piece: Int,
+  kvdir: Str,
+) -> () ! Str uses clock, env, ffi, fs.read, fs.write, net.dial, net.listen, stdio {
   let mid = m.id()
+  // Shared process-wide GPU command mutex so co-resident Fast & Deep Metal engines
+  // NEVER interleave xg_begin()..xg_commit() concurrently!
+  let shared_gpu = Mutex.new(0)
   // One generation at a time, and the last one's cache for the next.
   let gate = Mutex.new(Store{sessions: [], max: sessions, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0})
   if kvdir != "" {
@@ -2342,53 +2770,183 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
       let (ids, cache) = m.load(os.fs, "${kvdir}/kv${i}.bin")
       if !ids.is_empty() {
         os.stdio.println("loaded ${ids.len()} positions from ${kvdir}/kv${i}.bin")
+        let init_eg = m.select_engram("") ?? _ => "none"
         gate.with(fn(var store) {
-          store.sessions.push(Session{ids: ids, cache: cache, used: 0})
+          store.sessions.push(Session{ids: ids, cache: cache, used: 0, engram_key: init_eg})
           store.saves = store.saves + 1
         })
       }
     }
   }
   let tb_env = Int.parse(os.env.get("XO_THINKING_BUDGET") ?? "") ?? 0
-  let rb_env = (os.env.get("XO_REPEAT_BREAKER") ?? "") == "1"
+  let rb_raw = os.env.get("XO_REPEAT_BREAKER") ?? ""
+  let rb_env = rb_raw == "1"
+  let no_auto_rb = rb_raw == "0"
   let sg_env = (os.env.get("XO_SYNTAX_GUARD") ?? "") == "1"
   let st_env = (os.env.get("XO_LLG_TOOLS") ?? "1") != "0"
   let ic_env = Int.parse(os.env.get("XO_CHAT_PREFILL_CHUNK") ?? "0") ?? 0
   let ic = if ic_env > 0 { ic_env } else { 512 }
-  let sh = Shared{guess: os.env.get("XO_CHAT_NO_GUESS").is_none(), times: os.env.get("XO_CHAT_TIMES").is_some(), piece: if piece > 0 { piece } else { 256 }, interleave_chunk: ic, fs: os.fs, kvdir: kvdir, gate: gate, q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}), work: Chan.new(4096), gpu: Mutex.new(0), default_thinking_budget: if tb_env > 0 { tb_env } else { 0 }, default_repeat_breaker: rb_env, default_xo_syntax_guard: sg_env, default_strict_tools: st_env, driver_active: true}
+  let sh = Shared{guess: os.env.get("XO_CHAT_NO_GUESS").is_none(), times: os.env.get("XO_CHAT_TIMES").is_some(), piece: if piece > 0 { piece } else { 256 }, interleave_chunk: ic, fs: os.fs, kvdir: kvdir, gate: gate, q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}), work: Chan.new(4096), gpu: shared_gpu, default_thinking_budget: tb_env, default_repeat_breaker: rb_env, no_auto_repeat_breaker: no_auto_rb, default_xo_syntax_guard: sg_env, default_strict_tools: st_env, driver_active: true}
   let cap0 = Int.parse(os.env.get("XO_CHAT_MAX_REPLY") ?? "") ?? MAX_REPLY
   let reply_cap = if cap0 < 1 { MAX_REPLY } else { cap0 }
   let be = EngineBackend{m: m, tk: tk, sh: sh, clock: os.clock}
+
+  // Optional co-resident Deep engine (sharing `shared_gpu`!) or peer Deep URL
+  var deep_sh_opt: Shared? = None
+  var deep_be_opt: Backend? = None
+  match (deep_m, deep_tk) {
+    (Some(dm), Some(dtk)) => {
+      let dgate = Mutex.new(Store{sessions: [], max: 1, tick: 0, requests: 0, prompt_tokens: 0, cached_tokens: 0, prefill_us: 0, output_tokens: 0, saves: 0})
+      let dsh = Shared{guess: os.env.get("XO_CHAT_NO_GUESS").is_none(), times: os.env.get("XO_CHAT_TIMES").is_some(), piece: if piece > 0 { piece } else { 256 }, interleave_chunk: ic, fs: os.fs, kvdir: "", gate: dgate, q: Mutex.new(Queue{pending: [], active: 0, batches: 0, steps: 0, waiting: 0}), work: Chan.new(4096), gpu: shared_gpu, default_thinking_budget: tb_env, default_repeat_breaker: rb_env, no_auto_repeat_breaker: no_auto_rb, default_xo_syntax_guard: sg_env, default_strict_tools: st_env, driver_active: true}
+      deep_sh_opt = Some(dsh)
+      deep_be_opt = Some(EngineBackend{m: dm, tk: dtk, sh: dsh, clock: os.clock})
+    }
+    _ => {}
+  }
+  let peer_opt = if deep_be_opt.is_none() && cond_cfg.deep_url != "" {
+    Some(peer_openai_backend(os.net, cond_cfg.deep_url, cond_cfg.deep_model_name))
+  } else {
+    None
+  }
+  let cond = new_conductor(be, deep_be_opt, peer_opt, Some(m), cond_cfg)
+
   var r = http.router()
   register_health_routes(r)
   r.handle("GET /v1/models", fn(_req) {
-    http.json(200, ModelList{object: "list", data: [ModelInfo{id: mid, object: "model", owned_by: "xo"}]})
+    var models = [ModelInfo{id: mid, object: "model", owned_by: "xo"}]
+    if cond.has_deep() {
+      for alias in ["xo-pantheon", "xo-pantheon-relay", "xo-pantheon-verify", "xo-pantheon-cascade", "xo-pantheon-fast", "xo-pantheon-deep", "xo-auto", "xo-relay", "xo-verify", "xo-cascade", "xo-fast", "xo-deep"] {
+        models.push(ModelInfo{id: alias, object: "model", owned_by: "xo"})
+      }
+    }
+    http.json(200, ModelList{object: "list", data: models})
+  })
+  r.handle("GET /v1/pantheon", fn(_req) {
+    http.text(200, cond.stats_json_obj()).with_header("Content-Type", "application/json")
+  })
+  r.handle("GET /v1/conductor", fn(_req) {
+    http.text(200, cond.stats_json_obj()).with_header("Content-Type", "application/json")
   })
   r.handle("POST /v1/chat/completions", fn(req) {
-    let inp = match parse_openai_chat_req(req.body.to_str_lossy()) {
+    let inp = match parse_openai_chat_req(req.body.to_str_lossy(), reply_cap) {
       Ok(b) => b
       Err(e) => return api_error(400, e)
     }
     let created = os.clock.now().unix()
     let max_tok = if inp.max_tokens > reply_cap { reply_cap } else { inp.max_tokens }
-    var prompt = format_prompt_effort(be.format(), inp.messages, inp.tools, inp.effort)
-    if be.format() == "ink" && inp.effort == "none" {
+    let use_cond = cond.has_deep() && inp.conductor.trim().to_lower() != "off" && inp.relay_plan.trim() == "" && !inp.stop_after_think
+    if use_cond {
+      if inp.stream {
+        return http.stream(200, fn(w) -> () ! IoErr {
+          w.set_header("Content-Type", "text/event-stream")
+          w.set_header("Cache-Control", "no-cache")
+          let cid = "chatcmpl-${created}"
+          let cres = cond.execute(
+            inp.messages,
+            inp.tools,
+            max_tok,
+            inp.effort,
+            inp.pick,
+            inp.model,
+            inp.conductor,
+            true,
+            fn(th) { sse.send(w, sse.encode(openai_stream_chunk(cid, created, mid, "reasoning_content", th))).is_ok() },
+            fn(ct) { sse.send(w, sse.encode(openai_stream_chunk(cid, created, mid, "content", ct))).is_ok() },
+          )
+          let g = cres.gen
+          report(os, g)
+          if g.err != "" {
+            let err_ev = "{\"error\":{\"message\":${json.encode_str(g.err)},\"type\":\"server_error\"}}"
+            sse.send(w, sse.encode(err_ev))?
+            return sse.send(w, sse.encode("[DONE]"))
+          }
+          let (tc_chunks, fin) = encode_openai_stream_tail(cid, created, mid, be.format(), g, inp.effort, inp.tools)
+          for tc_json in tc_chunks {
+            sse.send(w, sse.encode(tc_json))?
+          }
+          if fin == "tool_calls" {
+            let last_tc = "{\"id\":${json.encode_str(cid)},\"object\":\"chat.completion.chunk\",\"created\":${created},\"model\":${json.encode_str(mid)},\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}"
+            sse.send(w, sse.encode(last_tc))?
+          } else {
+            let last = Chunk{id: cid, object: "chat.completion.chunk", created: created, model: mid, choices: [ChunkChoice{index: 0, delta: Delta{content: ""}, finish_reason: Some(fin)}]}
+            sse.send(w, sse.encode(json.encode_str(last)))?
+          }
+          sse.send(w, sse.encode("[DONE]"))
+        })
+      }
+      let cres = cond.execute(inp.messages, inp.tools, max_tok, inp.effort, inp.pick, inp.model, inp.conductor, false, fn(_th) { true }, fn(_ct) { true })
+      let g = cres.gen
+      report(os, g)
+      if g.err != "" {
+        let code = if g.err.starts_with("llguidance:") || g.err.starts_with("engram:") { 400 } else { 500 }
+        return api_error(code, g.err)
+      }
+      let resp_json = encode_openai_chat_resp("chatcmpl-${created}", created, mid, be.format(), g, inp.effort, inp.tools)
+      return http.text(200, resp_json).with_header("Content-Type", "application/json")
+    }
+    let fmt = be.format()
+    let use_relay = inp.relay_plan.trim() != ""
+    let eff_used = if use_relay {
+      "off"
+    } else if inp.stop_after_think && (inp.effort == "" || inp.effort == "default" || inp.effort == "off" || inp.effort == "none") {
+      "high"
+    } else {
+      inp.effort
+    }
+    var prompt = if use_relay {
+      conductor_inject_relay_plan(fmt, inp.messages, inp.tools, inp.relay_plan)
+    } else {
+      format_prompt_effort(fmt, inp.messages, inp.tools, eff_used)
+    }
+    if fmt == "ink" && eff_used == "none" {
       prompt = prompt + "<|message_model|><|content_text|>"
     }
     var pick = inp.pick
-    if be.format() == "qwen4" {
-      pick.pre_ids = qwen4_prompt_tokens(tk, inp.messages, inp.tools, inp.effort)
-    } else if be.format() == "mistral5" {
-      pick.pre_ids = mistral5_prompt_tokens(tk, inp.messages, inp.tools, inp.effort)
+    if !pick.images.is_empty() {
+      pick.images = align_chat_images(fmt, pick.images)
+    }
+    if use_relay {
+      pick.pre_ids = be.pre_encode_relay(inp.messages, inp.tools, inp.relay_plan)
+    } else if fmt == "gemma" && (!pick.images.is_empty() || !pick.audios.is_empty()) {
+      pick.pre_ids = gemma_prompt_tokens_with_marks(tk, inp.messages, inp.tools, []).0
+    } else if fmt == "muse" {
+      pick.pre_ids = muse_prompt_tokens_with_marks(tk, inp.messages, inp.tools, eff_used, []).0
+    } else if fmt == "qwen4" {
+      pick.pre_ids = qwen4_prompt_tokens(tk, inp.messages, inp.tools, eff_used)
+    } else if fmt is "qwen3-coder" | "qwen3-coder-think" {
+      pick.pre_ids = qwen3_coder_prompt_tokens(tk, inp.messages, inp.tools, qwen3_think_enabled(fmt, eff_used), eff_used)
+    } else if fmt is "qwen3" | "qwen3-think" {
+      pick.pre_ids = qwen3_prompt_tokens(tk, inp.messages, inp.tools, qwen3_think_enabled(fmt, eff_used))
+    } else if fmt == "mistral5" {
+      pick.pre_ids = mistral5_prompt_tokens(tk, inp.messages, inp.tools, eff_used)
     }
     if inp.stream {
       return http.stream(200, fn(w) -> () ! IoErr {
         w.set_header("Content-Type", "text/event-stream")
         w.set_header("Cache-Control", "no-cache")
         let cid = "chatcmpl-${created}"
+        let live_fmt = format_live(fmt)
+        let oai_st = Mutex.new(OpenAIStreamState{raw: "", sent_thinking: 0, sent_text: 0})
+        let stop_raw = Mutex.new("")
         let g = generate(m, tk, sh, os.clock, prompt, [], max_tok, pick, fn(piece, _first) {
+          let hit_close = if inp.stop_after_think {
+            stop_raw.with(fn(var s) {
+              s = s + piece
+              s.contains("</think>") || s.contains("[/THINK]")
+            })
+          } else {
+            false
+          }
+          if live_fmt {
+            let chunks = oai_st.with(fn(var st) { st.push(cid, created, mid, fmt, eff_used, piece, inp.tools) })
+            for ch in chunks {
+              if !sse.send(w, sse.encode(ch)).is_ok() { return false }
+            }
+            return !hit_close
+          }
           let c = Chunk{id: cid, object: "chat.completion.chunk", created: created, model: mid, choices: [ChunkChoice{index: 0, delta: Delta{content: piece}, finish_reason: None}]}
-          sse.send(w, sse.encode(json.encode_str(c))).is_ok()
+          let ok = sse.send(w, sse.encode(json.encode_str(c))).is_ok()
+          ok && !hit_close
         })
         report(os, g)
         if g.err != "" {
@@ -2396,7 +2954,13 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
           sse.send(w, sse.encode(err_ev))?
           return sse.send(w, sse.encode("[DONE]"))
         }
-        let (tc_chunks, fin) = encode_openai_stream_tail(cid, created, mid, be.format(), g)
+        if live_fmt {
+          let rem_chunks = oai_st.with(fn(var st) { st.flush(cid, created, mid, fmt, eff_used, g, inp.tools) })
+          for ch in rem_chunks {
+            sse.send(w, sse.encode(ch))?
+          }
+        }
+        let (tc_chunks, fin) = encode_openai_stream_tail(cid, created, mid, fmt, g, eff_used, inp.tools)
         for tc_json in tc_chunks {
           sse.send(w, sse.encode(tc_json))?
         }
@@ -2410,18 +2974,29 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
         sse.send(w, sse.encode("[DONE]"))
       })
     }
-    let g = generate(m, tk, sh, os.clock, prompt, [], max_tok, pick, fn(_piece, _first) { true })
+    let stop_raw = Mutex.new("")
+    let g = generate(m, tk, sh, os.clock, prompt, [], max_tok, pick, fn(piece, _first) {
+      if !inp.stop_after_think {
+        return true
+      }
+      let hit_close = stop_raw.with(fn(var s) {
+        s = s + piece
+        s.contains("</think>") || s.contains("[/THINK]")
+      })
+      !hit_close
+    })
     report(os, g)
     if g.err != "" {
-      let code = if g.err.starts_with("llguidance:") { 400 } else { 500 }
+      let code = if g.err.starts_with("llguidance:") || g.err.starts_with("engram:") { 400 } else { 500 }
       return api_error(code, g.err)
     }
-    let resp_json = encode_openai_chat_resp("chatcmpl-${created}", created, mid, be.format(), g)
+    let resp_json = encode_openai_chat_resp("chatcmpl-${created}", created, mid, fmt, g, eff_used, inp.tools)
     http.text(200, resp_json).with_header("Content-Type", "application/json")
   })
-  messages_routes(os.env, os.clock, os.stdio, r, be, reply_cap)
+  messages_routes(os.env, os.clock, os.stdio, r, be, reply_cap, Some(cond))
   let resp_store = new_response_store(256)
-  responses_routes(os.clock, os.stdio, r, be, reply_cap, resp_store)
+  responses_routes(os.clock, os.stdio, r, be, reply_cap, resp_store, Some(cond))
+  register_engram_routes(os.stdio, os.fs, r, m, sh)
   r.handle("POST /v1/lora", fn(req) {
     let raw_v = match json.parse_value(req.body.to_str_lossy()) {
       Ok(v) => v
@@ -2453,12 +3028,50 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
       api_error(status, info)
     }
   })
+  r.handle("POST /v1/embeddings", fn(req) {
+    handle_embeddings_req(req.body.to_str_lossy(), be, Some(tk), mid)
+  })
+  r.handle("POST /v1/playbook", fn(req) {
+    let raw_v = match json.parse_value(req.body.to_str_lossy()) {
+      Ok(v) => v
+      Err(e) => return api_error(400, "invalid JSON: ${e}")
+    }
+    let has_path = raw_v.get("path").is_some()
+    let path = if has_path { str_field(raw_v, "path") } else { "__toggle__" }
+    let enabled = match raw_v.get("enabled") {
+      Some(json.Value.Bool(b)) => b
+      _ => true
+    }
+    let threshold = match raw_v.get("threshold") {
+      Some(json.Value.Num(f)) => f
+      Some(json.Value.Int(n)) => Float(n)
+      _ => -1.0
+    }
+    let alpha = match raw_v.get("alpha") {
+      Some(json.Value.Num(f)) => f
+      Some(json.Value.Int(n)) => Float(n)
+      _ => -1.0
+    }
+    let (status, info) = sh.gpu.with(fn(var n) {
+      n = n + 1
+      match m.set_playbook(os.fs, path, enabled, threshold, alpha) {
+        Ok(msg) => (200, msg)
+        Err(e) => (400, e)
+      }
+    })
+    if status == 200 {
+      os.stdio.eprintln("playbook: ${info}")
+      http.text(200, "{\"status\":\"ok\",\"detail\":${json.encode_str(info)}}").with_header("Content-Type", "application/json")
+    } else {
+      api_error(status, info)
+    }
+  })
   r.handle("GET /stats", fn(_req) {
     let bq = sh.q.with_read(fn(s) {
       "\"batches\":${s.batches},\"batched_steps\":${s.steps},\"prefill_chunks\":${s.prefill_chunks},\"prefill_yields\":${s.prefill_yields}"
     })
     let line = gate.with_read(fn(st) {
-      "{\"policy_sessions\":${st.max},\"sessions\":${st.sessions.len()},\"requests\":${st.requests},\"prompt_tokens\":${st.prompt_tokens},\"cached_tokens\":${st.cached_tokens},\"run_tokens\":${st.prompt_tokens - st.cached_tokens},\"prefill_us\":${st.prefill_us},\"output_tokens\":${st.output_tokens},${bq},${m.stats()}}"
+      "{\"policy_sessions\":${st.max},\"sessions\":${st.sessions.len()},\"requests\":${st.requests},\"prompt_tokens\":${st.prompt_tokens},\"cached_tokens\":${st.cached_tokens},\"run_tokens\":${st.prompt_tokens - st.cached_tokens},\"prefill_us\":${st.prefill_us},\"output_tokens\":${st.output_tokens},${bq},${cond.stats_json_members()},${m.stats()}}"
     })
     http.text(200, line).with_header("Content-Type", "application/json")
   })
@@ -2467,9 +3080,17 @@ pub fn serve(os: Os, m: Engine, tk: Tokenizer, from: Str, addr: Str, sessions: I
     anthropic_error(404, "no route ${req.method} ${req.path}")
   })
   let l = os.net.listen(addr) ?? e => return Err("${e}")
+  if cond.has_deep() {
+    let deep_desc = if deep_from != "" { "co-resident ${deep_from}" } else { "peer ${cond_cfg.deep_url}" }
+    os.stdio.println("xo-pantheon: mode=${cond.cfg.mode} fast=${mid} deep=${deep_desc} relay_think_tokens=${cond.cfg.relay_think_tokens}")
+  }
   os.stdio.println("serving ${mid} from ${from} on http://${l.addr()}/v1")
   scope s {
     s.spawn_background(fn() { drive(m, sh, os.clock) })
+    match (deep_m, deep_sh_opt) {
+      (Some(dm), Some(dsh)) => s.spawn_background(fn() { drive(dm, dsh, os.clock) })
+      _ => {}
+    }
     http.server(l, r).serve() ?? e => return Err("${e}")
   }
   Ok(())

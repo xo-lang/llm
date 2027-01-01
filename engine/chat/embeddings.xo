@@ -1,0 +1,149 @@
+// OpenAI-compatible `POST /v1/embeddings` endpoint across all Metal & Vulkan backends:
+//   - Supports `"input"` as `Str`, `List[Str]`, `List[Int]`, or `List[List[Int]]`
+//   - Supports `"encoding_format": "float" | "base64"` (IEEE-754 little-endian f32 bytes)
+//   - Supports Matryoshka `"dimensions": N` prefix truncation + L2 re-normalization.
+
+use std/base64
+use std/http
+use std/json
+
+/// Slice optional Matryoshka prefix `dims` (`> 0 && < v.len()`) and L2-normalize.
+pub fn l2_normalize_vec(v: List[Float], dims: Int = 0) -> List[Float] {
+  let n = if dims > 0 && dims < v.len() { dims } else { v.len() }
+  if n == 0 { return [] }
+  var sum2 = 0.0
+  for i in 0..n {
+    let x = v[i]
+    sum2 = sum2 + x * x
+  }
+  let inv = if sum2 > 1e-24 { 1.0 / sum2.sqrt() } else { 0.0 }
+  var out: List[Float] = List.with_capacity(n)
+  for i in 0..n {
+    out.push(v[i] * inv)
+  }
+  out
+}
+
+/// Encode a float vector as IEEE-754 little-endian `f32` bytes -> standard base64 string.
+pub fn encode_f32_le_base64(v: List[Float]) -> Str {
+  var bb = BytesBuilder.with_capacity(v.len() * 4)
+  for x in v {
+    let bits = Int(Float32(x).to_bits())
+    bb.write_le(bits, 4)
+  }
+  base64.encode(bb.freeze())
+}
+
+fn embed_encode_text(tk_opt: Tokenizer?, s: Str) -> List[Int] {
+  match tk_opt {
+    Some(tk) => {
+      let ids = tk.encode(s)
+      if ids.is_empty() { [1] } else { ids }
+    }
+    None => {
+      let bs = s.bytes()
+      if bs.is_empty() { return [1] }
+      var ids: List[Int] = List.with_capacity(bs.len())
+      for b in bs { ids.push(Int(b)) }
+      ids
+    }
+  }
+}
+
+/// Parse OpenAI `POST /v1/embeddings` request body into `(token_id_batches, encoding_format, dimensions)`.
+pub fn parse_embeddings_req(raw_body: Str, tk_opt: Tokenizer?) -> (List[List[Int]], Str, Int) ! Str {
+  let v = json.parse_value(raw_body) ?? e => return Err("invalid JSON: ${e}")
+  let inp = v.get("input") ?? return Err("missing required field `input`")
+  let fmt0 = str_field(v, "encoding_format").trim().to_lower()
+  let fmt = if fmt0 == "" { "float" } else { fmt0 }
+  if fmt != "float" && fmt != "base64" {
+    return Err("unsupported encoding_format '${fmt}' (expected 'float' or 'base64')")
+  }
+  let dims = match v.get("dimensions") {
+    Some(json.Value.Int(n)) => if n < 0 { return Err("dimensions must be positive") } else { n }
+    Some(json.Value.Num(x)) => if Int(x) < 0 { return Err("dimensions must be positive") } else { Int(x) }
+    _ => 0
+  }
+
+  var batches: List[List[Int]] = []
+  match inp {
+    json.Value.Str(s) => {
+      batches.push(embed_encode_text(tk_opt, s))
+    }
+    json.Value.List(items) => {
+      if items.is_empty() {
+        return Err("input array must not be empty")
+      }
+      match items[0] {
+        json.Value.Str(_) => {
+          for it in items {
+            match it {
+              json.Value.Str(s) => batches.push(embed_encode_text(tk_opt, s))
+              _ => return Err("mixed types in input array")
+            }
+          }
+        }
+        json.Value.Int(_) | json.Value.Num(_) => {
+          var ids: List[Int] = []
+          for it in items {
+            match it {
+              json.Value.Int(n) => ids.push(n)
+              json.Value.Num(x) => ids.push(Int(x))
+              _ => return Err("mixed types in token-id input array")
+            }
+          }
+          batches.push(ids)
+        }
+        json.Value.List(_) => {
+          for it in items {
+            match it {
+              json.Value.List(sub) => {
+                var ids: List[Int] = []
+                for x in sub {
+                  match x {
+                    json.Value.Int(n) => ids.push(n)
+                    json.Value.Num(f) => ids.push(Int(f))
+                    _ => return Err("expected integer token IDs in nested input array")
+                  }
+                }
+                if ids.is_empty() { return Err("nested token-id input array must not be empty") }
+                batches.push(ids)
+              }
+              _ => return Err("mixed types in nested input array")
+            }
+          }
+        }
+        _ => return Err("unsupported input array element type")
+      }
+    }
+    _ => return Err("input must be a string, array of strings, or token-id array")
+  }
+  Ok((batches, fmt, dims))
+}
+
+pub fn handle_embeddings_req(raw_body: Str, be: Backend, tk_opt: Tokenizer?, mid: Str) -> http.Response uses (ffi, sync) {
+  let (batches, fmt, dims) = match parse_embeddings_req(raw_body, tk_opt) {
+    Ok(t) => t
+    Err(e) => return api_error(400, e)
+  }
+  var total_toks = 0
+  var data_items: List[Str] = []
+  for (i, ids) in batches.indexed() {
+    total_toks = total_toks + ids.len()
+    let raw_vec = match be.embed(ids) {
+      Ok(v) => v
+      Err(e) => return api_error(500, "embed: ${e}")
+    }
+    let vec = l2_normalize_vec(raw_vec, dims)
+    let emb_json = if fmt == "base64" {
+      json.encode_str(encode_f32_le_base64(vec))
+    } else {
+      var parts: List[Str] = List.with_capacity(vec.len())
+      for x in vec { parts.push("${x}") }
+      "[" + parts.join(",") + "]"
+    }
+    data_items.push("{\"object\":\"embedding\",\"index\":${i},\"embedding\":${emb_json}}")
+  }
+  let resp = "{\"object\":\"list\",\"data\":[${data_items.join(",")}],\"model\":${json.encode_str(mid)},\"usage\":{\"prompt_tokens\":${total_toks},\"total_tokens\":${total_toks}}}"
+  http.text(200, resp).with_header("Content-Type", "application/json")
+}

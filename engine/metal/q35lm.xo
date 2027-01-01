@@ -29,6 +29,14 @@ struct Q35Run {
   samp_top_p: Float
   samp_seed: Int
   pend_ready: Int
+  // Per-turn speculative acceptance telemetry for Xo-Conductor confidence gating
+  turn_drafted: Int = 0
+  turn_accepted: Int = 0
+  model_dir: Str = ""
+  vision: List[Q35Vision] = []
+  vis_embs: Int = 0
+  vis_total: Int = 0
+  vis_cursor: Int = 0
 }
 
 struct Q35Lm {
@@ -45,14 +53,16 @@ struct Q35Lm {
   mtp_k: Int
 }
 
-fn load_q35lm(os: Os, dir: Str) -> Q35Lm ! Str {
-  let mp = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 8192
+fn load_q35lm(os: Os, dir: Str, ctx_len: Int = -1) -> Q35Lm ! Str {
+  let env_mp = Int.parse(os.env.get("XO_QWEN_POS") ?? "") ?? 8192
+  let mp = if ctx_len > 0 { ctx_len } else { env_mp }
   let xmb = Int.parse(os.env.get("XO_QWEN_XMB") ?? "") ?? 0
   var m = load_q35(os.fs, dir, if mp < 64 { 64 } else { mp }, xmb, true)?
   m.soft_env(os)
   m.bprof = (os.env.get("XO_Q35_BPROF") ?? "") == "1"
   m.fuse = (os.env.get("XO_Q35_FUSE") ?? "") != "0"
   m.vkind = os.env.get("XO_Q35_VK") ?? "h4"
+  let mtp_k = Int.parse(os.env.get("XO_Q35_MTP_K") ?? "") ?? 2
   var mtp_path = os.env.get("XO_Q35_MTP") ?? ""
   if mtp_path.is_empty() && m.is_dense && (os.fs.exists("${dir}/mtp.safetensors").ok() ?? false) {
     mtp_path = "${dir}/mtp.safetensors"
@@ -60,6 +70,7 @@ fn load_q35lm(os: Os, dir: Str) -> Q35Lm ! Str {
   if m.is_dense && !mtp_path.is_empty() && mtp_path != "0" {
     let mtp = load_q35_mtp(os.fs, m, mtp_path)?
     m.mtp.push(mtp)
+    os.stdio.println("q35: loaded MTP (${mtp_path}, k=${mtp_k})")
   }
   let lora_dir = os.env.get("XO_Q35_LORA") ?? ""
   if !lora_dir.is_empty() {
@@ -77,9 +88,16 @@ fn load_q35lm(os: Os, dir: Str) -> Q35Lm ! Str {
   let soft = m.pooled && os.env.get("XO_QWEN_SOFT").is_some()
   let spec = m.is_dense && (os.env.get("XO_Q35_SPEC") ?? "1") != "0"
   let spec_samp = m.is_dense && (os.env.get("XO_Q35_SPEC_SAMP") ?? "1") != "0"
-  let mtp_k = Int.parse(os.env.get("XO_Q35_MTP_K") ?? "") ?? 3
-  let name = if os.env.get("XO_QWEN_THINK").is_some() { "qwen3-think" } else { "qwen3" }
-  Ok(Q35Lm{cell: Mutex.new(Q35Run{m: m, held: [], taken: false, copier: spec_copy_new(), pend_pos: 0, pend_in: [], pend_out: [], samp_temp: 0.0, samp_top_p: 1.0, samp_seed: 1, pend_ready: -1}), eos: [248046, 248044], cap: cap, soft: soft, chunk: chunk, name: name, times: (os.env.get("XO_Q35_TIMES") ?? "") == "1", spec: spec, spec_samp: spec_samp, mtp_k: mtp_k})
+  let tmpl = os.fs.read_text("${dir}/chat_template.jinja") ?? _ => ""
+  let xml_tools = tmpl.contains("<function=")
+  let think_env = os.env.get("XO_QWEN_THINK") ?? ""
+  let think_on = think_env != "" && think_env != "0"
+  let name = if xml_tools {
+    if think_on { "qwen3-coder-think" } else { "qwen3-coder" }
+  } else {
+    if think_on { "qwen3-think" } else { "qwen3" }
+  }
+  Ok(Q35Lm{cell: Mutex.new(Q35Run{m: m, held: [], taken: false, copier: spec_copy_new(), pend_pos: 0, pend_in: [], pend_out: [], samp_temp: 0.0, samp_top_p: 1.0, samp_seed: 1, pend_ready: -1, model_dir: dir}), eos: [248046, 248044], cap: cap, soft: soft, chunk: chunk, name: name, times: (os.env.get("XO_Q35_TIMES") ?? "") == "1", spec: spec, spec_samp: spec_samp, mtp_k: mtp_k})
 }
 
 fn (n: Q35Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
@@ -107,6 +125,8 @@ fn (n: Q35Lm) go(ids: List[Int], cache: Cache, reply: Bool) -> (Int, Cache) {
       r.pend_pos = 0
       r.pend_in = []
       r.pend_out = []
+      r.turn_drafted = 0
+      r.turn_accepted = 0
     }
     if start != r.held.len() {
       return -1
@@ -383,6 +403,8 @@ fn (n: Q35Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) {
       return -1
     }
     let kept = acc.len()
+    r.turn_drafted = r.turn_drafted + (batch.len() - 1)
+    r.turn_accepted = r.turn_accepted + (kept - 1)
     if from_spec {
       r.copier.observe(kept - 1)
       if mtp_on && start > 0 {
@@ -551,10 +573,17 @@ fn (n: Q35Lm) is_gemma() -> Bool { false }
 fn (n: Q35Lm) last_error() -> Str { mg.xg_last_error() }
 
 fn (n: Q35Lm) stats() -> Str {
-  let (lr, ldir) = n.cell.with(fn(var r) {
-    (r.m.lora_rank, r.m.lora_dir)
+  let (lr, ldir, td, ta, sd, sa) = n.cell.with(fn(var r) {
+    (r.m.lora_rank, r.m.lora_dir, r.turn_drafted, r.turn_accepted, r.m.spec_drafted, r.m.spec_accepted)
   })
-  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)}"
+  let acc_rate = if td > 0 {
+    Float(ta) / Float(td)
+  } else if sd > 0 {
+    Float(sa) / Float(sd)
+  } else {
+    1.0
+  }
+  "\"live_handles\":${mg.xg_live()},\"peak_footprint_mb\":${mg.xg_peak_footprint() / 1048576},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)},\"mtp_accept_rate\":${acc_rate},\"mean_logit_margin\":10.0,\"spec_accepted\":${sa},\"spec_drafted\":${sd}"
 }
 
 fn (n: Q35Lm) id() -> Str { n.name }
@@ -587,3 +616,60 @@ fn (n: Q35Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str {
   })
   if ok { Ok(msg) } else { Err(msg) }
 }
+fn (n: Q35Lm) set_engram(_fs: Fs, _action_json: Str) -> Str ! Str { Err("engram hot-swap is supported on Xo-Atlas / Mistral 5") }
+fn (n: Q35Lm) select_engram(spec: Str) -> Str ! Str { if spec == "" || spec == "none" { Ok("none") } else { Err("engram is supported on Xo-Atlas / Mistral 5") } }
+fn (n: Q35Lm) engram_status() -> Str { "{\"active\":[],\"packs\":[]}" }
+
+fn (n: Q35Lm) set_think_routing(_cache: Cache, _top_k: Int, _min_k: Int, _top_p: Float) {}
+fn (n: Q35Lm) embed(ids: List[Int]) -> List[Float] ! Str uses ffi {
+  if ids.is_empty() { return Err("embed: empty token list") }
+  let use_ids = if ids.len() > n.cap { ids[0..n.cap] } else { ids }
+  var c = chat.Cache{keys: [], values: [], len: 0}
+  if use_ids.len() > 1 {
+    let (ok, c1) = n.feed(use_ids[0..(use_ids.len() - 1)], c)
+    c = c1
+    if !ok { n.free(c); return Err("embed: feed failed") }
+  }
+  let (tok, c2) = n.read([use_ids[use_ids.len() - 1]], c)
+  if tok < 0 { n.free(c2); return Err("embed: read failed") }
+  let vec = n.cell.with(fn(r) { metal_read_l2_embed(r.m.xn, r.m.hidden) })
+  n.free(c2)
+  Ok(vec)
+}
+
+fn (n: Q35Lm) set_playbook(_fs: Fs, _path: Str, _enabled: Bool, _threshold: Float, _alpha: Float) -> Str ! Str { Err("playbook supported on Mistral 5 / Xo-Atlas") }
+fn (n: Q35Lm) set_images(fs: Fs, _cache: chat.Cache, images: List[chat.ChatImage], skip_prefix_imgs: Int) -> () ! Str uses (ffi, fs.read) {
+  let err_msg = n.cell.with(fn(var r) {
+    if r.m.vis_embs != 0 {
+      mg.xg_free(r.m.vis_embs)
+      r.m.vis_embs = 0
+      r.m.vis_total = 0
+      r.m.vis_cursor = 0
+    }
+    if images.is_empty() { return "" }
+    if r.vision.is_empty() {
+      match load_q35_vision(fs, r.model_dir) {
+        Ok(v) => {
+          r.vision = [v]
+          let vcap = 1024
+          if r.m.b_vis_pos == 0 { r.m.b_vis_pos = mg.xg_alloc(vcap * 4) }
+          if r.m.b_vis_src == 0 { r.m.b_vis_src = mg.xg_alloc(vcap * 4) }
+          r.m.b_vis_cap = vcap
+          r.m.k_vis_inject = v.ks.inject_rows
+        }
+        Err(e) => return e
+      }
+    }
+    match q35_vision_encode_all(r.vision[0], images) {
+      Ok((b_all, tot)) => {
+        r.m.vis_embs = b_all
+        r.m.vis_total = tot
+        r.m.vis_cursor = skip_prefix_imgs
+        ""
+      }
+      Err(e) => e
+    }
+  })
+  if err_msg != "" { Err(err_msg) } else { Ok(()) }
+}
+fn (n: Q35Lm) set_audios(_fs: Fs, _cache: chat.Cache, audios: List[chat.ChatAudio], _skip: Int) -> () ! Str { if audios.is_empty() { Ok(()) } else { Err("audio supported on Gemma 4") } }

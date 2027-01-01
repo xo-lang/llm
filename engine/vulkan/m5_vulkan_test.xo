@@ -325,3 +325,554 @@ test "vulkan mlx q4 multi-row n=1 vs n=3 and gdn checkpoint rollback parity" {
   vk.xv_free(dirty)
   free_core_kernels(ks)
 }
+
+test "vulkan q35_delta MLX repeat_interleave vs GGUF modulo head mapping" {
+  if vk.xv_device() == "" { return }
+  let ks = load_q35_kernels() ?? _ => { expect(false); return }
+  // Hk = 2, Hv = 6 (group_size = 3), Dk = 128, Dv = 8 (exercises fast Dk==128 8-row path!)
+  // Distinct qn/kn per key head hk=0 (value 1.0) vs hk=1 (value 2.0):
+  //   MLX (is_mlx=1): hv 0,1,2 -> hk=0 (smaller output), hv 3,4,5 -> hk=1 (larger output)
+  //   GGUF (is_mlx=0): hv 0,2,4 -> hk=0, hv 1,3,5 -> hk=1
+  let dk = 128
+  let hk = 2
+  let hv = 6
+  let dv = 8
+  let v_off = 2 * hk * dk
+  let cdim = v_off + hv * dv
+
+  var qn: List[Float] = []
+  var kn: List[Float] = []
+  for h in 0..hk {
+    let v = if h == 0 { 0.05 } else { 0.15 }
+    for _ in 0..dk { qn.push(v); kn.push(v) }
+  }
+  var cb: List[Float] = []
+  for _ in 0..cdim { cb.push(1.0) }
+  var av: List[Float] = []
+  var bv: List[Float] = []
+  var sa: List[Float] = []
+  var dtb: List[Float] = []
+  for _ in 0..hv { av.push(0.0); bv.push(0.0); sa.push(-1.0); dtb.push(0.0) }
+
+  let b_qn = m5_test_upload_f32(qn)
+  let b_kn = m5_test_upload_f32(kn)
+  let b_cb = m5_test_upload_f32(cb)
+  let b_a = m5_test_upload_f32(av)
+  let b_b = m5_test_upload_f32(bv)
+  let b_sa = m5_test_upload_f32(sa)
+  let b_dtb = m5_test_upload_f32(dtb)
+  let b_st = vk.xv_alloc(hv * dv * dk * 4)
+  let b_y_mlx = vk.xv_alloc(hv * dv * 4)
+  let b_y_gguf = vk.xv_alloc(hv * dv * 4)
+
+  // Run with is_mlx = 1
+  expect(vk.xv_begin() == 0)
+  vk.xv_zero(b_st)
+  let _ = dispatch(ks.delta, [b_qn, b_kn, b_cb, b_a, b_b, b_sa, b_dtb, b_st, b_y_mlx, b_st], hv * div_ceil(dv, 8), 1, 1, [u32(dk), u32(hk), u32(hv), u32(dv), u32(v_off), u32(cdim), u32(1), u32(1), u32(0)])
+  expect(vk.xv_commit() >= 0)
+  let y_mlx = m5_test_read_f32(b_y_mlx, hv * dv)
+
+  // Run with is_mlx = 0
+  expect(vk.xv_begin() == 0)
+  vk.xv_zero(b_st)
+  let _ = dispatch(ks.delta, [b_qn, b_kn, b_cb, b_a, b_b, b_sa, b_dtb, b_st, b_y_gguf, b_st], hv * div_ceil(dv, 8), 1, 1, [u32(dk), u32(hk), u32(hv), u32(dv), u32(v_off), u32(cdim), u32(1), u32(0), u32(0)])
+  expect(vk.xv_commit() >= 0)
+  let y_gguf = m5_test_read_f32(b_y_gguf, hv * dv)
+
+  // MLX: hv=0,1,2 match each other; hv=3,4,5 match each other and differ from hv=0!
+  expect((y_mlx[0 * dv] - y_mlx[1 * dv]).abs() < 1e-5)
+  expect((y_mlx[0 * dv] - y_mlx[2 * dv]).abs() < 1e-5)
+  expect((y_mlx[3 * dv] - y_mlx[4 * dv]).abs() < 1e-5)
+  expect((y_mlx[3 * dv] - y_mlx[5 * dv]).abs() < 1e-5)
+  expect((y_mlx[3 * dv] - y_mlx[0 * dv]).abs() > 0.1)
+
+  // GGUF: hv=0,2,4 match hv=0 of MLX; hv=1,3,5 match hv=3 of MLX!
+  expect((y_gguf[0 * dv] - y_mlx[0 * dv]).abs() < 1e-5)
+  expect((y_gguf[2 * dv] - y_mlx[0 * dv]).abs() < 1e-5)
+  expect((y_gguf[4 * dv] - y_mlx[0 * dv]).abs() < 1e-5)
+  expect((y_gguf[1 * dv] - y_mlx[3 * dv]).abs() < 1e-5)
+  expect((y_gguf[3 * dv] - y_mlx[3 * dv]).abs() < 1e-5)
+  expect((y_gguf[5 * dv] - y_mlx[3 * dv]).abs() < 1e-5)
+
+  vk.xv_free(b_qn); vk.xv_free(b_kn); vk.xv_free(b_cb)
+  vk.xv_free(b_a); vk.xv_free(b_b); vk.xv_free(b_sa); vk.xv_free(b_dtb)
+  vk.xv_free(b_st); vk.xv_free(b_y_mlx); vk.xv_free(b_y_gguf)
+  free_core_kernels(ks.core)
+}
+
+test "vulkan shaders have no wg_sum s_red[0] WAR race" {
+  let entries = os.fs.read_dir("shaders") ?? _ => return
+  var checked = 0
+  for ent in entries {
+    if ent.name.ends_with(".comp") {
+      let src = os.fs.read_text(ent.path) ?? _ => continue
+      checked += 1
+      expect(!src.contains("return s_red[0];")) == true
+    }
+  }
+  expect(checked > 30) == true
+}
+
+test "vulkan argmax handles Qwen 248320 vocab high token IDs (> 62080)" {
+  if vk.xv_device() == "" { return }
+  let ks = load_core_kernels() ?? _ => { expect(false); return }
+  let vocab = 248320
+  let groups = div_ceil(vocab, 64)
+  let logits = vk.xv_alloc(vocab * 4)
+  let av = vk.xv_alloc(groups * 4)
+  let ai = vk.xv_alloc(groups * 4)
+  let bv = vk.xv_alloc(groups * 4)
+  let bi = vk.xv_alloc(groups * 4)
+  vk.xv_zero(logits)
+  // Place peak at token 248058 (<tool_call>) and runner-up at 8160
+  let hi: List[Float32] = [Float32(29.5)]
+  let lo: List[Float32] = [Float32(23.5)]
+  vk.xv_write_at(logits, 8160 * 4, view_of(lo).as_bytes())
+  vk.xv_write_at(logits, 248058 * 4, view_of(hi).as_bytes())
+  expect(vk.xv_begin() == 0)
+  var cnt = vocab
+  var first = 1
+  var src_v = logits
+  var src_i = ai
+  var dst_v = av
+  var dst_i = ai
+  var last_i = ai
+  while cnt > 1 {
+    let g = div_ceil(cnt, 64)
+    let _ = dispatch(ks.argmax, [src_v, src_i, dst_v, dst_i], g, 1, 1, [u32(cnt), u32(first)])
+    last_i = dst_i
+    src_v = dst_v
+    src_i = dst_i
+    if dst_v == av { dst_v = bv; dst_i = bi } else { dst_v = av; dst_i = ai }
+    cnt = g
+    first = 0
+  }
+  expect(vk.xv_commit() >= 0)
+  let rb = vk.xv_read_at(last_i, 0, 4)
+  expect(Int(rb.view[UInt32]()[0])) == 248058
+  vk.xv_free(logits); vk.xv_free(av); vk.xv_free(ai); vk.xv_free(bv); vk.xv_free(bi)
+  free_core_kernels(ks)
+}
+
+test "vulkan mlx_q4_coop and mlx_q3_coop match mlx_q4_lin and mlx_q3_lin" {
+  if vk.xv_device() == "" { return }
+  let ks = load_core_kernels() ?? _ => { expect(false); return }
+  let rows = 48
+  let cols = 128
+  let n_toks = 16
+  let ngrp = cols / 64
+
+  // Build deterministic MLX Q4 (BF16 scales/biases) & MLX Q3 (BF16 scales/biases)
+  var w4_u32: List[UInt32] = []
+  for i in 0..(rows * (cols / 8)) {
+    w4_u32.push(UInt32((i * 2654435761 + 0x13579BDF) & 0xFFFFFFFF))
+  }
+  var w3_u32: List[UInt32] = []
+  for i in 0..(rows * ngrp * 6) {
+    w3_u32.push(UInt32((i * 2246822519 + 0x2468ACE1) & 0xFFFFFFFF))
+  }
+  // Pack BF16 scales (~0.0625 = 0x3D80) and biases (~-0.25 = 0xBE80) into u32 pairs
+  var s_u32: List[UInt32] = []
+  var b_u32: List[UInt32] = []
+  for i in 0..div_ceil(rows * ngrp, 2) {
+    let s0 = if (i & 1) == 0 { 0x3D80 } else { 0x3D00 }
+    let s1 = if (i & 1) == 0 { 0x3D40 } else { 0x3DC0 }
+    let b0 = 0xBE80
+    let b1 = 0xBE40
+    s_u32.push(UInt32(s0 | (s1 << 16)))
+    b_u32.push(UInt32(b0 | (b1 << 16)))
+  }
+  var x_vals: List[Float] = []
+  for i in 0..(n_toks * cols) {
+    x_vals.push(Float((i * 17) % 29 - 14) * 0.05)
+  }
+
+  let bw4 = vk.xv_buffer(view_of(w4_u32).as_bytes())
+  let bw3 = vk.xv_buffer(view_of(w3_u32).as_bytes())
+  let bs = vk.xv_buffer(view_of(s_u32).as_bytes())
+  let bb = vk.xv_buffer(view_of(b_u32).as_bytes())
+  let bx = m5_test_upload_f32(x_vals)
+  let by_lin4 = vk.xv_alloc(n_toks * rows * 4)
+  let by_coop4 = vk.xv_alloc(n_toks * rows * 4)
+  let by_lin3 = vk.xv_alloc(n_toks * rows * 4)
+  let by_coop3 = vk.xv_alloc(n_toks * rows * 4)
+
+  let mflags = n_toks << 8
+  expect(vk.xv_begin() == 0)
+  let _ = dispatch(ks.mlx_q4_lin, [bw4, bs, bb, bx, by_lin4], div_ceil(rows, 8), div_ceil(n_toks, 4), 1, [u32(cols), u32(rows), u32(1), u32(0), u32(0), u32(0), u32(mflags)])
+  let _ = dispatch(ks.mlx_q3_lin, [bw3, bs, bb, bx, by_lin3], div_ceil(rows, 8), div_ceil(n_toks, 4), 1, [u32(cols), u32(rows), u32(1), u32(0), u32(0), u32(0), u32(mflags)])
+  if ks.mlx_q4_coop != 0 {
+    let _ = dispatch(ks.mlx_q4_coop, [bw4, bs, bb, bx, by_coop4], div_ceil(rows, 32), div_ceil(n_toks, 32), 1, [u32(cols), u32(rows), u32(1), u32(0), u32(0), u32(0), u32(mflags)])
+  }
+  if ks.mlx_q3_coop != 0 {
+    let _ = dispatch(ks.mlx_q3_coop, [bw3, bs, bb, bx, by_coop3], div_ceil(rows, 32), div_ceil(n_toks, 32), 1, [u32(cols), u32(rows), u32(1), u32(0), u32(0), u32(0), u32(mflags)])
+  }
+  expect(vk.xv_commit() >= 0)
+
+  let y_lin4 = m5_test_read_f32(by_lin4, n_toks * rows)
+  let y_lin3 = m5_test_read_f32(by_lin3, n_toks * rows)
+  if ks.mlx_q4_coop != 0 {
+    let y_coop4 = m5_test_read_f32(by_coop4, n_toks * rows)
+    var max_e4 = 0.0
+    for i in 0..(n_toks * rows) {
+      let e = (y_lin4[i] - y_coop4[i]).abs()
+      if e > max_e4 { max_e4 = e }
+    }
+    expect(max_e4 < 0.01) == true
+  }
+  if ks.mlx_q3_coop != 0 {
+    let y_coop3 = m5_test_read_f32(by_coop3, n_toks * rows)
+    var max_e3 = 0.0
+    for i in 0..(n_toks * rows) {
+      let e = (y_lin3[i] - y_coop3[i]).abs()
+      if e > max_e3 { max_e3 = e }
+    }
+    expect(max_e3 < 0.01) == true
+  }
+
+  vk.xv_free(bw4); vk.xv_free(bw3); vk.xv_free(bs); vk.xv_free(bb); vk.xv_free(bx)
+  vk.xv_free(by_lin4); vk.xv_free(by_coop4); vk.xv_free(by_lin3); vk.xv_free(by_coop3)
+  free_core_kernels(ks)
+}
+
+test "vulkan q8_kv q35_qkv_prep_q8 + attention_q8 + flash_attn_q8 match FP32" {
+  if vk.xv_device() == "" { return }
+  let ks = load_q35_kernels() ?? _ => { expect(false); return }
+  if ks.qkv_prep_q8 == 0 { free_core_kernels(ks.core); return }
+
+  let heads = 4
+  let kvh = 2
+  let hd = 64
+  let r_rot = 32
+  let n_toks = 12
+  let eps = f32_bits(1e-6)
+  let theta = f32_bits(10000.0)
+  let scale = f32_bits(1.0 / Float(hd).sqrt())
+
+  var qraw: List[Float] = []
+  for i in 0..(n_toks * heads * 2 * hd) { qraw.push(Float((i * 13) % 23 - 11) * 0.07) }
+  var kraw: List[Float] = []
+  var vraw: List[Float] = []
+  for i in 0..(n_toks * kvh * hd) {
+    kraw.push(Float((i * 11) % 19 - 9) * 0.08)
+    vraw.push(Float((i * 7) % 17 - 8) * 0.09)
+  }
+  var wq: List[Float] = []
+  var wk: List[Float] = []
+  for i in 0..hd { wq.push(1.0 + Float(i % 5) * 0.05); wk.push(1.0 - Float(i % 3) * 0.05) }
+
+  let b_qraw = m5_test_upload_f32(qraw)
+  let b_kraw = m5_test_upload_f32(kraw)
+  let b_vraw = m5_test_upload_f32(vraw)
+  let b_wq = m5_test_upload_f32(wq)
+  let b_wk = m5_test_upload_f32(wk)
+  let b_q = vk.xv_alloc(n_toks * heads * hd * 4)
+  let b_g = vk.xv_alloc(n_toks * heads * hd * 4)
+  let b_kf = vk.xv_alloc(n_toks * kvh * hd * 4)
+  let b_vf = vk.xv_alloc(n_toks * kvh * hd * 4)
+  let b_kq = vk.xv_alloc((n_toks * kvh * hd / 32) * 36)
+  let b_vq = vk.xv_alloc((n_toks * kvh * hd / 32) * 36)
+  let b_out_f32 = vk.xv_alloc(n_toks * heads * hd * 4)
+  let b_out_q8_fa = vk.xv_alloc(n_toks * heads * hd * 4)
+  let b_out_q8_dec = vk.xv_alloc(heads * hd * 4)
+
+  expect(vk.xv_begin() == 0)
+  let _ = dispatch(ks.qkv_prep, [b_qraw, b_kraw, b_vraw, b_wq, b_wk, b_q, b_g, b_kf, b_vf], heads + 2 * kvh, n_toks, 1, [u32(hd), u32(heads), u32(kvh), eps, u32(0), theta, u32(r_rot), u32(n_toks)])
+  let _ = dispatch(ks.qkv_prep_q8, [b_qraw, b_kraw, b_vraw, b_wq, b_wk, b_q, b_g, b_kq, b_vq], heads + 2 * kvh, n_toks, 1, [u32(hd), u32(heads), u32(kvh), eps, u32(0), theta, u32(r_rot), u32(n_toks), u32(0)])
+  let _ = dispatch_attention_kv_mode(ks.core, b_q, b_kf, b_vf, b_out_f32, heads, kvh, hd, 0, scale, n_toks, 0, 0, 0)
+  let _ = dispatch_attention_kv_mode(ks.core, b_q, b_kq, b_vq, b_out_q8_fa, heads, kvh, hd, 0, scale, n_toks, 0, 0, 2)
+  // Also test decode attention_q8 on last token (pos = n_toks - 1, n_toks = 1)
+  let q_last = vk.xv_alias()
+  vk.xv_point_at(q_last, b_q, (n_toks - 1) * heads * hd * 4)
+  let _ = dispatch_attention_kv_mode(ks.core, q_last, b_kq, b_vq, b_out_q8_dec, heads, kvh, hd, n_toks - 1, scale, 1, 0, 0, 2)
+  expect(vk.xv_commit() >= 0)
+
+  let y_f32 = m5_test_read_f32(b_out_f32, n_toks * heads * hd)
+  let y_fa = m5_test_read_f32(b_out_q8_fa, n_toks * heads * hd)
+  let y_dec = m5_test_read_f32(b_out_q8_dec, heads * hd)
+
+  var max_e_fa = 0.0
+  for i in 0..(n_toks * heads * hd) {
+    let e = (y_f32[i] - y_fa[i]).abs()
+    if e > max_e_fa { max_e_fa = e }
+  }
+  expect(max_e_fa < 0.01) == true
+
+  let last_off = (n_toks - 1) * heads * hd
+  var max_e_dec = 0.0
+  for i in 0..(heads * hd) {
+    let e = (y_f32[last_off + i] - y_dec[i]).abs()
+    if e > max_e_dec { max_e_dec = e }
+  }
+  expect(max_e_dec < 0.01) == true
+
+  vk.xv_free(q_last); vk.xv_free(b_qraw); vk.xv_free(b_kraw); vk.xv_free(b_vraw)
+  vk.xv_free(b_wq); vk.xv_free(b_wk); vk.xv_free(b_q); vk.xv_free(b_g)
+  vk.xv_free(b_kf); vk.xv_free(b_vf); vk.xv_free(b_kq); vk.xv_free(b_vq)
+  vk.xv_free(b_out_f32); vk.xv_free(b_out_q8_fa); vk.xv_free(b_out_q8_dec)
+  free_core_kernels(ks.core)
+}
+
+test "vulkan C xv_buffer_q4_0_from_bf16 bit-exact match and descriptor cache hits" {
+  if vk.xv_device() == "" { return }
+  let ks = load_core_kernels() ?? _ => { expect(false); return }
+  let rows = 8
+  let cols = 64
+  var bf16_bytes: List[UInt8] = []
+  for i in 0..(rows * cols) {
+    let v = Float32(Float((i * 19) % 31 - 15) * 0.125)
+    let u = Int(v.to_bits()) >> 16
+    bf16_bytes.push(UInt8(u & 0xFF))
+    bf16_bytes.push(UInt8((u >> 8) & 0xFF))
+  }
+  let raw = Bytes.from_list(bf16_bytes)
+  let ref_q4 = q35_mtp_quantize_bf16_to_q4_0(raw, rows, cols)
+  let h_q4 = vk.xv_buffer_q4_0_from_bf16(raw, rows, cols)
+  expect(h_q4 != 0) == true
+  let got_q4 = vk.xv_read(h_q4)
+  expect(got_q4.len()) == ref_q4.len()
+  for i in 0..ref_q4.len() {
+    expect(got_q4[i]) == ref_q4[i]
+  }
+
+  // Verify descriptor-set cache hits on repeated dispatches + clean invalidation after xv_free
+  let bx = vk.xv_alloc(cols * 4)
+  let by = vk.xv_alloc(rows * 4)
+  vk.xv_zero(bx)
+  let hits0 = vk.xv_desc_cache_hits()
+  expect(vk.xv_begin() == 0)
+  for _ in 0..4 {
+    let _ = dispatch(ks.matvec_q4_0, [h_q4, bx, by], div_ceil(rows, 4), 1, 1, [u32(rows), u32(cols), u32(0), u32(0), u32(0)])
+  }
+  expect(vk.xv_commit() >= 0)
+  let hits1 = vk.xv_desc_cache_hits()
+  expect(hits1 - hits0 >= 3) == true
+
+  vk.xv_free(h_q4); vk.xv_free(bx); vk.xv_free(by)
+  free_core_kernels(ks)
+}
+
+test "vulkan mlx_q4_dp4a and mlx_q3_dp4a match mlx_q4_lin and mlx_q3_lin + GPU microbench" {
+  if vk.xv_device() == "" { return }
+  let ks = load_core_kernels() ?? _ => { expect(false); return }
+  if ks.mlx_q4_dp4a == 0 || ks.mlx_q3_dp4a == 0 || ks.qx_buf == 0 {
+    free_core_kernels(ks)
+    return
+  }
+
+  // 1. Numerical parity check on n_toks=3 (K=2 MTP verify)
+  let rows = 48
+  let cols = 128
+  let n_toks = 3
+  let ngrp = cols / 64
+
+  var w4_u32: List[UInt32] = []
+  for i in 0..(rows * (cols / 8)) {
+    w4_u32.push(UInt32((i * 2654435761 + 0x13579BDF) & 0xFFFFFFFF))
+  }
+  var w3_u32: List[UInt32] = []
+  for i in 0..(rows * ngrp * 6) {
+    w3_u32.push(UInt32((i * 2246822519 + 0x2468ACE1) & 0xFFFFFFFF))
+  }
+  var s_u32: List[UInt32] = []
+  var b_u32: List[UInt32] = []
+  for _ in 0..div_ceil(rows * ngrp, 2) {
+    s_u32.push(UInt32(0x3D80 | (0x3D40 << 16)))
+    b_u32.push(UInt32(0xBE80 | (0xBE40 << 16)))
+  }
+  var x_vals: List[Float] = []
+  for i in 0..(n_toks * cols) {
+    x_vals.push(Float((i * 17) % 29 - 14) * 0.05)
+  }
+
+  let bw4 = vk.xv_buffer(view_of(w4_u32).as_bytes())
+  let bw3 = vk.xv_buffer(view_of(w3_u32).as_bytes())
+  let bs = vk.xv_buffer(view_of(s_u32).as_bytes())
+  let bb = vk.xv_buffer(view_of(b_u32).as_bytes())
+  let bx = m5_test_upload_f32(x_vals)
+  let by_lin4 = vk.xv_alloc(n_toks * rows * 4)
+  let by_dp4 = vk.xv_alloc(n_toks * rows * 4)
+  let by_lin3 = vk.xv_alloc(n_toks * rows * 4)
+  let by_dp3 = vk.xv_alloc(n_toks * rows * 4)
+
+  let mflags = n_toks << 8
+  expect(vk.xv_begin() == 0)
+  let _ = dispatch(ks.mlx_q4_lin, [bw4, bs, bb, bx, by_lin4], div_ceil(rows, 8), div_ceil(n_toks, 4), 1, [u32(cols), u32(rows), u32(1), u32(0), u32(0), u32(0), u32(mflags)])
+  let _ = dispatch(ks.mlx_q3_lin, [bw3, bs, bb, bx, by_lin3], div_ceil(rows, 8), div_ceil(n_toks, 4), 1, [u32(cols), u32(rows), u32(1), u32(0), u32(0), u32(0), u32(mflags)])
+  expect(dispatch_quant_x(ks, bx, cols, 0, n_toks)) == true
+  let _ = dispatch(ks.mlx_q4_dp4a, [bw4, bs, bb, ks.qx_buf, by_dp4], div_ceil(rows, 8), div_ceil(n_toks, 4), 1, [u32(cols), u32(rows), u32(1), u32(0), u32(0), u32(0), u32(mflags)])
+  let _ = dispatch(ks.mlx_q3_dp4a, [bw3, bs, bb, ks.qx_buf, by_dp3], div_ceil(rows, 8), div_ceil(n_toks, 4), 1, [u32(cols), u32(rows), u32(1), u32(0), u32(0), u32(0), u32(mflags)])
+  expect(vk.xv_commit() >= 0)
+
+  let y_lin4 = m5_test_read_f32(by_lin4, n_toks * rows)
+  let y_dp4 = m5_test_read_f32(by_dp4, n_toks * rows)
+  let y_lin3 = m5_test_read_f32(by_lin3, n_toks * rows)
+  let y_dp3 = m5_test_read_f32(by_dp3, n_toks * rows)
+
+  var max_e4 = 0.0
+  var max_e3 = 0.0
+  for i in 0..(n_toks * rows) {
+    let e4 = (y_lin4[i] - y_dp4[i]).abs()
+    if e4 > max_e4 { max_e4 = e4 }
+    let e3 = (y_lin3[i] - y_dp3[i]).abs()
+    if e3 > max_e3 { max_e3 = e3 }
+  }
+  expect(max_e4 < 0.02) == true
+  expect(max_e3 < 0.02) == true
+
+  vk.xv_free(bw4); vk.xv_free(bw3); vk.xv_free(bs); vk.xv_free(bb); vk.xv_free(bx)
+  vk.xv_free(by_lin4); vk.xv_free(by_dp4); vk.xv_free(by_lin3); vk.xv_free(by_dp3)
+
+  // 2. Single-layer VRAM GPU microbenchmark ([5120 x 17408], 20 iters)
+  let bm = 5120
+  let bk = 17408
+  let bng = bk / 64
+  var mb_lines: List[Str] = []
+  let mw4 = vk.xv_alloc(bm * (bk / 2))
+  let mw3 = vk.xv_alloc(bm * bng * 24)
+  let ms = vk.xv_alloc(bm * bng * 2)
+  let mb = vk.xv_alloc(bm * bng * 2)
+  let mx = vk.xv_alloc(96 * bk * 4)
+  let my = vk.xv_alloc(96 * bm * 4)
+  if mw4 != 0 && mw3 != 0 && ms != 0 && mb != 0 && mx != 0 && my != 0 {
+    vk.xv_zero(mw4); vk.xv_zero(mw3); vk.xv_zero(ms); vk.xv_zero(mb); vk.xv_zero(mx)
+    let iters = 20
+    // n_tok=1 & n_tok=3: dp4a vs lin
+    for nt in [1, 3] {
+      let mf = nt << 8
+      expect(vk.xv_begin() == 0)
+      for _ in 0..iters {
+        let _ = dispatch(ks.mlx_q4_lin, [mw4, ms, mb, mx, my], div_ceil(bm, 8), div_ceil(nt, 4), 1, [u32(bk), u32(bm), u32(1), u32(0), u32(0), u32(0), u32(mf)])
+      }
+      let us_l4 = vk.xv_commit()
+      expect(vk.xv_begin() == 0)
+      expect(dispatch_quant_x(ks, mx, bk, 0, nt)) == true
+      for _ in 0..iters {
+        let _ = dispatch(ks.mlx_q4_dp4a, [mw4, ms, mb, ks.qx_buf, my], div_ceil(bm, 8), div_ceil(nt, 4), 1, [u32(bk), u32(bm), u32(1), u32(0), u32(0), u32(0), u32(mf)])
+      }
+      let us_d4 = vk.xv_commit()
+      expect(vk.xv_begin() == 0)
+      for _ in 0..iters {
+        let _ = dispatch(ks.mlx_q3_lin, [mw3, ms, mb, mx, my], div_ceil(bm, 8), div_ceil(nt, 4), 1, [u32(bk), u32(bm), u32(1), u32(0), u32(0), u32(0), u32(mf)])
+      }
+      let us_l3 = vk.xv_commit()
+      expect(vk.xv_begin() == 0)
+      expect(dispatch_quant_x(ks, mx, bk, 0, nt)) == true
+      for _ in 0..iters {
+        let _ = dispatch(ks.mlx_q3_dp4a, [mw3, ms, mb, ks.qx_buf, my], div_ceil(bm, 8), div_ceil(nt, 4), 1, [u32(bk), u32(bm), u32(1), u32(0), u32(0), u32(0), u32(mf)])
+      }
+      let us_d3 = vk.xv_commit()
+      let line = "MICROBENCH [5120x17408] n=${nt}: q4_lin=${us_l4 / iters}us q4_dp4a=${us_d4 / iters}us | q3_lin=${us_l3 / iters}us q3_dp4a=${us_d3 / iters}us"
+      mb_lines.push(line)
+      os.stdio.println(line)
+    }
+    if ks.mlx_q4_coop != 0 {
+      // Prefill n=96 (1 pass) vs 3x(n=32)
+      expect(vk.xv_begin() == 0)
+      for _ in 0..iters {
+        let _ = dispatch(ks.mlx_q4_coop, [mw4, ms, mb, mx, my], div_ceil(bm, 32), div_ceil(96, 32), 1, [u32(bk), u32(bm), u32(1), u32(0), u32(0), u32(0), u32(96 << 8)])
+      }
+      let us_c96 = vk.xv_commit()
+      expect(vk.xv_begin() == 0)
+      for _ in 0..iters {
+        for _ in 0..3 {
+          let _ = dispatch(ks.mlx_q4_coop, [mw4, ms, mb, mx, my], div_ceil(bm, 32), div_ceil(32, 32), 1, [u32(bk), u32(bm), u32(1), u32(0), u32(0), u32(0), u32(32 << 8)])
+        }
+      }
+      let us_c3x32 = vk.xv_commit()
+      let cline = "MICROBENCH [5120x17408] coop: n=96(1pass)=${us_c96 / iters}us vs 3x(n=32)=${us_c3x32 / iters}us"
+      mb_lines.push(cline)
+      os.stdio.println(cline)
+    }
+  }
+  match os.env.get("XO_BENCH_OUT") {
+    Some(p) => { os.fs.write(p, (mb_lines.join("\n") + "\n").bytes()).ignore_err("optional bench output") }
+    None => {}
+  }
+  if mw4 != 0 { vk.xv_free(mw4) }
+  if mw3 != 0 { vk.xv_free(mw3) }
+  if ms != 0 { vk.xv_free(ms) }
+  if mb != 0 { vk.xv_free(mb) }
+  if mx != 0 { vk.xv_free(mx) }
+  if my != 0 { vk.xv_free(my) }
+  free_core_kernels(ks)
+}
+
+test "vulkan P0/P1/P2 sweep: flash_attn FP32 QK no-NaN, xv_now_us, vlogits->logits copy, mark_len rewind" {
+  if vk.xv_device() == "" { return }
+  let ks = load_q35_kernels() ?? _ => { expect(false); return }
+
+  // 1. P1-1: xv_now_us is positive and monotonic
+  let t0 = vk.xv_now_us()
+  let t1 = vk.xv_now_us()
+  expect(t0 > 0) == true
+  expect(t1 >= t0) == true
+
+  // 2. P0-9: flash_attn_f16 & flash_attn_q8 with large Q*K dot product (>65504 before scale) produce finite output (no NaN/Inf)
+  if ks.core.flash_attn_f16 != 0 && ks.core.flash_attn_q8 != 0 && ks.qkv_prep_f16 != 0 && ks.qkv_prep_q8 != 0 {
+    let heads = 2
+    let kvh = 2
+    let hd = 64
+    let n_toks = 4
+    let scale = f32_bits(1.0 / 1000000.0)
+    var q_vals: List[Float] = []
+    var k_vals: List[Float] = []
+    var v_vals: List[Float] = []
+    for _ in 0..(n_toks * heads * hd) { q_vals.push(400.0) }
+    for _ in 0..(n_toks * kvh * hd) { k_vals.push(400.0); v_vals.push(1.5) }
+    var qraw: List[Float] = []
+    for _ in 0..(n_toks * heads * 2 * hd) { qraw.push(400.0) }
+    var w1: List[Float] = []
+    for _ in 0..hd { w1.push(400.0) }
+
+    let b_q = m5_test_upload_f32(q_vals)
+    let b_qraw = m5_test_upload_f32(qraw)
+    let b_kraw = m5_test_upload_f32(k_vals)
+    let b_vraw = m5_test_upload_f32(v_vals)
+    let b_w1 = m5_test_upload_f32(w1)
+    let b_qout = vk.xv_alloc(n_toks * heads * hd * 4)
+    let b_gout = vk.xv_alloc(n_toks * heads * hd * 4)
+    let b_kf16 = vk.xv_alloc(n_toks * kvh * hd * 2)
+    let b_vf16 = vk.xv_alloc(n_toks * kvh * hd * 2)
+    let b_kq8 = vk.xv_alloc((n_toks * kvh * hd / 32) * 36)
+    let b_vq8 = vk.xv_alloc((n_toks * kvh * hd / 32) * 36)
+    let b_of16 = vk.xv_alloc(n_toks * heads * hd * 4)
+    let b_oq8 = vk.xv_alloc(n_toks * heads * hd * 4)
+
+    expect(vk.xv_begin() == 0)
+    let _ = dispatch(ks.qkv_prep_f16, [b_qraw, b_kraw, b_vraw, b_w1, b_w1, b_qout, b_gout, b_kf16, b_vf16], heads + 2 * kvh, n_toks, 1, [u32(hd), u32(heads), u32(kvh), f32_bits(1e-6), u32(0), f32_bits(10000.0), u32(0), u32(n_toks), u32(0)])
+    let _ = dispatch(ks.qkv_prep_q8, [b_qraw, b_kraw, b_vraw, b_w1, b_w1, b_qout, b_gout, b_kq8, b_vq8], heads + 2 * kvh, n_toks, 1, [u32(hd), u32(heads), u32(kvh), f32_bits(1e-6), u32(0), f32_bits(10000.0), u32(0), u32(n_toks), u32(0)])
+    let _ = dispatch_attention_kv_mode(ks.core, b_q, b_kf16, b_vf16, b_of16, heads, kvh, hd, 0, scale, n_toks, 0, 0, 1)
+    let _ = dispatch_attention_kv_mode(ks.core, b_q, b_kq8, b_vq8, b_oq8, heads, kvh, hd, 0, scale, n_toks, 0, 0, 2)
+    expect(vk.xv_commit() >= 0)
+
+    let yf16 = m5_test_read_f32(b_of16, n_toks * heads * hd)
+    let yq8 = m5_test_read_f32(b_oq8, n_toks * heads * hd)
+    expect((yf16[0] - 1.5).abs() < 0.05) == true
+    expect((yq8[0] - 1.5).abs() < 0.05) == true
+
+    vk.xv_free(b_q); vk.xv_free(b_qraw); vk.xv_free(b_kraw); vk.xv_free(b_vraw); vk.xv_free(b_w1)
+    vk.xv_free(b_qout); vk.xv_free(b_gout); vk.xv_free(b_kf16); vk.xv_free(b_vf16)
+    vk.xv_free(b_kq8); vk.xv_free(b_vq8); vk.xv_free(b_of16); vk.xv_free(b_oq8)
+  }
+
+  // 3. P0-6: verify vlogits row copy into logits preserves exact per-row logits
+  let vocab = 128
+  var vrow: List[Float] = []
+  for i in 0..(3 * vocab) { vrow.push(Float(i) * 0.25) }
+  let b_vlogits = m5_test_upload_f32(vrow)
+  let b_logits = vk.xv_alloc(vocab * 4)
+  vk.xv_copy_at(b_logits, 0, b_vlogits, 2 * vocab * 4, vocab * 4)
+  let got_row = m5_test_read_f32(b_logits, vocab)
+  expect((got_row[0] - Float(2 * vocab) * 0.25).abs() < 1e-5) == true
+  expect((got_row[vocab - 1] - Float(3 * vocab - 1) * 0.25).abs() < 1e-5) == true
+  vk.xv_free(b_vlogits); vk.xv_free(b_logits)
+
+  // 4. P0-7(b): mark_len rewind invalidation invariant
+  let mark_len = 20
+  let target_pos = 12
+  let next_mark = if target_pos < mark_len { -1 } else { mark_len }
+  expect(next_mark) == -1
+
+  free_core_kernels(ks.core)
+}

@@ -130,8 +130,8 @@ fn inv_const_f32(n: Int, v: Float) -> Int {
 
 // Build a deterministic 2-layer hybrid M5 GPU model:
 //   Layer 0: GDP linear attention + dense Q4 FFN (fused crelu2 epilogue)
-//   Layer 1: DSA attention + MXFP4 MoE (interleaved, 4 experts, top_k=2, min_k=1, top_p=0.85)
-fn m5_make_synthetic_2l() -> M5 ! Str uses ffi {
+//   Layer 1: DSA attention + MXFP4 MoE (interleaved, 4 experts, max_top_k=alloc_top_k)
+fn m5_make_synthetic_2l(alloc_top_k: Int = 2) -> M5 ! Str uses ffi {
   let d = 128
   let inter = 128
   let vocab = 256
@@ -153,7 +153,7 @@ fn m5_make_synthetic_2l() -> M5 ! Str uses ffi {
   let dsa_q = n_heads * head_dim
   let dsa_kv = n_kv * head_dim
   let n_exp = 4
-  let top_k = 2
+  let top_k = alloc_top_k
   let moe_inter = 64
   let moe_latent = 64
 
@@ -276,9 +276,11 @@ fn m5_make_synthetic_2l() -> M5 ! Str uses ffi {
     k_lin8: mk_kernel(src_m5, "m5_lin8_f16")?,
     k_lin8_b: mk_kernel(src_m5, "m5_lin8_f16_b")?,
     k_lin8_b2: mk_kernel(src_m5, "m5_lin8_f16_b2")?,
+    k_lin8_mv: mk_kernel(src_m5, "m5_lin8_f16_mv")?,
     k_lin4_b2: mk_kernel(src_m5, "m5_lin4_f16_b2")?,
     k_qkvg_b: mk_kernel(src_m5, "m5_qkvg_f16_b")?,
     k_qkvg_b2: mk_kernel(src_m5, "m5_qkvg_f16_b2")?,
+    k_qkvg_mv: mk_kernel(src_m5, "m5_qkvg_f16_mv")?,
     k_qkvg_q4_b2: mk_kernel(src_m5, "m5_qkvg_q4_b2")?,
     k_deq8h: mk_kernel(src_m5, "m5_deq8_f16_h")?,
     k_deq4h: mk_kernel(src_m5, "m5_deq4_f16_h")?,
@@ -291,13 +293,25 @@ fn m5_make_synthetic_2l() -> M5 ! Str uses ffi {
     k_gdp_conv_snap: mk_kernel(src_m5, "m5_gdp_conv_silu_snap")?,
     k_gdp_conv3: mk_kernel(src_m5, "m5_gdp_conv3")?,
     k_gdp_conv3_snap: mk_kernel(src_m5, "m5_gdp_conv3_snap")?,
+    k_gdp_conv3_multi: mk_kernel(src_m5, "m5_gdp_conv3_multi")?,
     k_gdp_ssm: mk_kernel(src_m5, "m5_gdp_ssm")?,
     k_gdp_ssm_snap: mk_kernel(src_m5, "m5_gdp_ssm_snap")?,
+    k_gdp_ssm_multi: mk_kernel(src_m5, "m5_gdp_ssm_multi")?,
     k_gnorm: mk_kernel(src_m5, "m5_gnorm_silu")?,
     k_kv_write: mk_kernel(src_m5, "m5_dsa_kv_write")?,
+    k_kv_write_multi: mk_kernel(src_m5, "m5_dsa_kv_write_multi")?,
     k_dsa_att: mk_kernel(src_m5, "m5_dsa_attend")?,
     k_dsa_split: mk_kernel(src_m5, "m5_dsa_attend_split")?,
     k_dsa_comb: mk_kernel(src_m5, "m5_dsa_combine")?,
+    k_dsa_att_multi: mk_kernel(src_m5, "m5_dsa_attend_multi")?,
+    k_dsa_comb_multi: mk_kernel(src_m5, "m5_dsa_combine_multi")?,
+    k_ln_bf16: mk_kernel(src_m5, "m5_layernorm_bf16")?,
+    k_dsa_idx_kw: mk_kernel(src_m5, "m5_dsa_idx_k_write")?,
+    k_dsa_idx_kw_multi: mk_kernel(src_m5, "m5_dsa_idx_k_write_multi")?,
+    k_dsa_idx_score: mk_kernel(src_m5, "m5_dsa_idx_score")?,
+    k_dsa_idx_topk: mk_kernel(src_m5, "m5_dsa_idx_topk")?,
+    k_dsa_att_sp: mk_kernel(src_m5, "m5_dsa_attend_sparse")?,
+    k_dsa_split_sp: mk_kernel(src_m5, "m5_dsa_attend_sparse_split")?,
     k_crelu2: mk_kernel(src_m5, "m5_clamped_relu2")?,
     k_router: mk_kernel(src_m5, "m5_router_topk")?,
     k_moe_w1: mk_kernel(src_m5, "m5_moe_mxfp4_w1")?,
@@ -574,4 +588,380 @@ test "m5_invariant_pinned_turn_mark_survives_rolling_gen_mark" {
   mg.xg_free(r.m.layers[0].k_st)
   mg.xg_free(r.m.layers[0].v_st)
   mg.xg_free(r.m.layers[0].ssm)
+}
+
+fn test_m5_wrap_lm(m: M5, def_think_topk: Int = 0, def_think_mink: Int = 0, def_think_topp: Float = 1.0) -> M5Lm ! Str uses ffi {
+  let saved = m5_alloc_state_copy(m)?
+  let turn_saved = m5_alloc_state_copy(m)?
+  Ok(M5Lm{
+    cell: Mutex.new(M5Run{
+      m: m, active_slot: -1, next_slot_id: 1, slots: {}, snap_bytes: 0,
+      held: [], in_think: false,
+      think_topk: def_think_topk, think_mink: def_think_mink, think_topp: def_think_topp,
+      mark: -1, saved: saved,
+      turn_mark: -1, turn_saved: turn_saved,
+      pend_pos: -1, pend_in: [], pend_out: [],
+      pend_snap: 0, pend_feed_toks: [], pend_feed_pos: 0,
+    }),
+    eos: [2],
+    cap: m.max_pos,
+    name: "mistral5-nano",
+    mtp_k: 0,
+    suffix_max: 8,
+    use_qos: false,
+    default_think_topk: def_think_topk,
+    default_think_mink: def_think_mink,
+    default_think_topp: def_think_topp,
+  })
+}
+
+test "m5_invariant_phase_split_disabled_bit_identical" {
+  // When think_topk == 0 (disabled), M5Lm MUST be 100% bit-identical to baseline DTop-p
+  // even across [THINK] (34) and [/THINK] (35) tokens.
+  var m_base = match m5_make_synthetic_2l(4) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+  m_base.set_code_routing(2, 1, 0.55)
+  var m_ps0 = match m5_make_synthetic_2l(4) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+  m_ps0.set_code_routing(2, 1, 0.55)
+  let lm = match test_m5_wrap_lm(m_ps0, 0, 0, 1.0) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+
+  let prompt = [10, 20, 4]
+  let dec = [34, 40, 41, 35, 50, 51]
+  let t0_base = m_base.prefill(prompt, 0)
+  var c = chat.Cache{keys: [], values: [], len: 0}
+  let (t0_lm, c1) = lm.read(prompt, c)
+  c = c1
+  expect(t0_lm) == t0_base
+
+  var pos = prompt.len()
+  for id in dec {
+    let tb = m_base.step(id, pos)
+    let (tl, c_next) = lm.step([id], c)
+    c = c_next
+    expect(tl) == tb
+    pos += 1
+  }
+  let lg_base = mg.xg_read_at(m_base.b_logits, 0, m_base.vocab * 4)
+  let lg_lm = lm.cell.with(fn(r) {
+    expect(!r.m.think_gear_active)
+    expect(r.m.top_k) == 2
+    expect(r.m.min_k) == 1
+    mg.xg_read_at(r.m.b_logits, 0, r.m.vocab * 4)
+  })
+  expect(lg_lm) == lg_base
+  lm.free(c)
+}
+
+test "m5_invariant_phase_split_think_and_code_gears" {
+  // Verify Phase-Split MoE Routing:
+  //   - Prompt prefill runs in Code Gear (top_k=2, min_k=1, top_p=0.55)
+  //   - Tokens inside [THINK] (34) ... before [/THINK] (35) match static top-4 (top_p=1.0) BIT-FOR-BIT!
+  //   - Token [/THINK] (35) and all subsequent visible code tokens switch cleanly to Code Gear
+  //     (top_k=2, min_k=1, top_p=0.55) without corrupting GDP/DSA state!
+  var m_oracle = match m5_make_synthetic_2l(4) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+  m_oracle.set_code_routing(2, 1, 0.55)
+
+  var m_ps = match m5_make_synthetic_2l(4) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+  m_ps.set_code_routing(2, 1, 0.55)
+  m_ps.configure_phase_split(4, 4, 1.0)
+  let lm = match test_m5_wrap_lm(m_ps, 4, 4, 1.0) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+
+  let prompt = [10, 20, 4]
+  let t0_or = m_oracle.prefill(prompt, 0)
+  var c = chat.Cache{keys: [], values: [], len: 0}
+  let (t0_lm, c1) = lm.read(prompt, c)
+  c = c1
+  expect(t0_lm) == t0_or
+
+  // Switch oracle manually to static top-4 (top_p=1.0) for [THINK] tokens
+  m_oracle.top_k = 4
+  m_oracle.min_k = 4
+  m_oracle.router_top_p = 1.0
+  m_oracle.clear_tmpls()
+
+  var pos = prompt.len()
+  for id in [34, 40, 41] {
+    let tor = m_oracle.step(id, pos)
+    let (tlm, cn) = lm.step([id], c)
+    c = cn
+    expect(tlm) == tor
+    let lg_or = mg.xg_read_at(m_oracle.b_logits, 0, m_oracle.vocab * 4)
+    let lg_lm = lm.cell.with(fn(r) {
+      expect(r.in_think)
+      expect(r.m.think_gear_active)
+      expect(r.m.top_k) == 4
+      expect(r.m.min_k) == 4
+      mg.xg_read_at(r.m.b_logits, 0, r.m.vocab * 4)
+    })
+    expect(lg_lm) == lg_or
+    pos += 1
+  }
+
+  // Switch oracle manually back to Code Gear DTop-p (top_k=2, min_k=1, top_p=0.55) for [/THINK] + code
+  m_oracle.top_k = 2
+  m_oracle.min_k = 1
+  m_oracle.router_top_p = 0.55
+  m_oracle.clear_tmpls()
+
+  for id in [35, 50, 51] {
+    let tor = m_oracle.step(id, pos)
+    let (tlm, cn) = lm.step([id], c)
+    c = cn
+    expect(tlm) == tor
+    let lg_or = mg.xg_read_at(m_oracle.b_logits, 0, m_oracle.vocab * 4)
+    let lg_lm = lm.cell.with(fn(r) {
+      expect(!r.in_think)
+      expect(!r.m.think_gear_active)
+      expect(r.m.top_k) == 2
+      expect(r.m.min_k) == 1
+      mg.xg_read_at(r.m.b_logits, 0, r.m.vocab * 4)
+    })
+    expect(lg_lm) == lg_or
+    pos += 1
+  }
+
+  // Verify per-request override `set_think_routing(c, 0, -1, -1.0)` cleanly disables Think Gear on re-entry
+  lm.set_think_routing(c, 0, -1, -1.0)
+  let (_td, c_off) = lm.step([34], c)
+  c = c_off
+  lm.cell.with(fn(r) {
+    expect(r.in_think)
+    expect(!r.m.think_gear_active)
+    expect(r.m.top_k) == 2
+  })
+  lm.free(c)
+}
+
+test "m5_invariant_phase_split_speculative_rollback" {
+  // Verify speculative verify (`ahead`) preserves exact causal `in_think` state on rollback:
+  // If a speculative draft proposes [/THINK] (35) while inside [THINK] and is REJECTED,
+  // `in_think` MUST stay true and GDP/DSA state MUST match the single-token Think Gear oracle.
+  var m_ps = match m5_make_synthetic_2l(4) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+  m_ps.set_code_routing(2, 1, 0.55)
+  m_ps.configure_phase_split(4, 4, 1.0)
+  let lm = match test_m5_wrap_lm(m_ps, 4, 4, 1.0) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+
+  var c = chat.Cache{keys: [], values: [], len: 0}
+  let (_t0, c1) = lm.read([10, 20, 4], c)
+  let (t_th, c2) = lm.step([34], c1)
+  expect(t_th >= 0)
+
+  // Craft a 3-token speculative batch `[t_th, bad_close, 99]` where `bad_close` is 35 ([/THINK])
+  // unless the model's greedy pick happened to be 35 (in which case use a different guaranteed mismatch).
+  let bad_guess = if t_th == 35 { 36 } else { 35 }
+  let (acc, c3) = lm.ahead([t_th, bad_guess, 99], c2)
+  expect(acc.len() >= 1)
+  if acc.len() == 1 {
+    // Rejected `bad_guess` (35): must STILL be in Think Gear!
+    lm.cell.with(fn(r) {
+      expect(r.in_think)
+      expect(r.m.think_gear_active)
+      expect(r.m.top_k) == 4
+    })
+  }
+  // Now feed actual [/THINK] (35) via 3-token verify batch: anchor is 35 -> must immediately drop to Code Gear!
+  let (acc2, c4) = lm.ahead([35, 77, 88], c3)
+  expect(acc2.len() >= 1)
+  lm.cell.with(fn(r) {
+    expect(!r.in_think)
+    expect(!r.m.think_gear_active)
+    expect(r.m.top_k) == 2
+  })
+  lm.free(c4)
+}
+
+test "m5_multi_slot_batched_decode_0ulp_parity_b2_b4_mixed_lengths_and_lru_overflow" {
+  // Build synthetic 2-layer hybrid model WITH native DSA sparse indexer enabled (idx_topk=8)
+  // so concurrent slots simultaneously span < idx_topk (dense) and > idx_topk (sparse radix top-K)!
+  var m = m5_make_synthetic_2l() ?? e => { expect(e) == ""; return }
+  let d = m.hidden
+  let idx_nh = 2
+  let idx_hd = 128
+  m.idx_topk = 8
+  m.idx_n_heads = idx_nh
+  m.idx_head_dim = idx_hd
+  m.any_has_indexer = true
+  m.b_idx_qn = mg.xg_alloc(m.b_cap * d * 4)
+  m.b_idx_q = mg.xg_alloc(m.b_cap * idx_nh * idx_hd * 4)
+  m.b_idx_k = mg.xg_alloc(m.b_cap * idx_hd * 4)
+  m.b_idx_w = mg.xg_alloc(m.b_cap * idx_nh * 4)
+  m.b_idx_scores = mg.xg_alloc(m.idx_q_batch * m.max_pos * 2)
+  m.b_idx_sel = mg.xg_alloc(m.b_cap * m.idx_topk * 4)
+
+  var ly1 = m.layers[1]
+  ly1.has_indexer = true
+  ly1.idx_q_norm_w = inv_const_bf16(d, 1.0)
+  ly1.idx_q_norm_b = inv_const_bf16(d, 0.0)
+  ly1.idx_wq_b = inv_det_q8(idx_nh * idx_hd, d, 501)
+  ly1.idx_wk = inv_det_q4(idx_hd, d, 502)
+  ly1.idx_k_norm_w = inv_const_bf16(idx_hd, 1.0)
+  ly1.idx_k_norm_b = inv_const_bf16(idx_hd, 0.0)
+  ly1.idx_weights_proj = inv_det_bf16(idx_nh * d, 0.1, 503)
+  ly1.ik16 = mg.xg_alloc(m.max_pos * idx_hd * 2)
+  mg.xg_zero(ly1.ik16)
+  m.layers[1] = ly1
+
+  // Enable 4 GPU-resident slots (and later create a 5th conversation to test LRU host overflow!)
+  expect(m.enable_gpu_slots(4)) == 4
+
+  // 4 prompts with shared 3-token prefix [5, 9, 13] and DIFFERENT lengths:
+  //   stream 0: len 4  (starts < idx_topk=8, crosses > 8 during decode!)
+  //   stream 1: len 7  (crosses idx_topk=8 on step 2!)
+  //   stream 2: len 11 (already > idx_topk=8 in sparse DSA regime!)
+  //   stream 3: len 15 (deep in sparse DSA regime!)
+  let prompts = [
+    [5, 9, 13, 21],
+    [5, 9, 13, 34, 55, 89, 144],
+    [5, 9, 13, 7, 14, 28, 56, 112, 224, 45, 90],
+    [5, 9, 13, 3, 6, 12, 24, 48, 96, 192, 130, 65, 33, 17, 201],
+  ]
+  let steps = 10
+
+  let saved = m5_alloc_state_copy(m) ?? _ => m5_empty_state_copy()
+  let turn_saved = m5_alloc_state_copy(m) ?? _ => m5_empty_state_copy()
+  let lm = M5Lm{
+    cell: Mutex.new(M5Run{
+      m: m, active_slot: -1, next_slot_id: 1, slots: {}, snap_bytes: 0,
+      held: [], mark: -1, saved: saved,
+      turn_mark: -1, turn_saved: turn_saved,
+      pend_pos: -1, pend_in: [], pend_out: [],
+      pend_snap: 0, pend_feed_toks: [], pend_feed_pos: 0,
+      gpu_owners: [-1, -1, -1, -1],
+    }),
+    eos: [2], cap: m.max_pos, name: "m5-synth-multi", mtp_k: 0,
+  }
+
+  let ec = Cache{keys: [], values: [], len: 0}
+
+  // 1. Single-stream batch=1 oracle (tokens AND full FP32 logit vectors on step 3!)
+  var oracle: List[List[Int]] = []
+  var oracle_lg3: List[List[Float]] = []
+  for b in 0..4 {
+    let p = prompts[b]
+    let (_ok, c0) = lm.feed(p[0..(p.len() - 1)], ec)
+    var cur_t = p[p.len() - 1]
+    var cur_c = c0
+    var seq: List[Int] = []
+    var lg3: List[Float] = []
+    for s in 0..steps {
+      let (tn, cn) = lm.step([cur_t], cur_c)
+      expect(tn >= 0)
+      seq.push(tn)
+      if s == 3 {
+        let lv = lm.cell.with(fn(r) { mg.xg_read_at(r.m.b_logits, 0, r.m.vocab * 4) }).view[Float32]()
+        for vi in 0..256 { lg3.push(Float(lv[vi])) }
+      }
+      cur_t = tn
+      cur_c = cn
+    }
+    lm.free(cur_c)
+    oracle.push(seq)
+    oracle_lg3.push(lg3)
+  }
+
+  // 2. Batch=2 concurrent decode parity
+  var b2_c: List[Cache] = []
+  var b2_t: List[Int] = []
+  for b in [0, 2] {
+    let p = prompts[b]
+    let (_ok, c0) = lm.feed(p[0..(p.len() - 1)], ec)
+    b2_c.push(c0)
+    b2_t.push(p[p.len() - 1])
+  }
+  for s in 0..steps {
+    let (pn, cn) = lm.multi(b2_t, b2_c)
+    expect(pn.len() == 2)
+    expect(pn[0]) == oracle[0][s]
+    expect(pn[1]) == oracle[2][s]
+    b2_t = pn
+    b2_c = cn
+  }
+  for c in b2_c { lm.free(c) }
+
+  // 3. Batch=4 concurrent decode with shared-prefix fork() (5 total slots > 4 GPU slots -> exercises LRU host eviction!)
+  let (_ok_base, base_c) = lm.feed([5, 9, 13], ec)
+  var b4_c: List[Cache] = []
+  var b4_t: List[Int] = []
+  for b in 0..4 {
+    let p = prompts[b]
+    let fk = lm.fork(base_c, 3)
+    expect(fk.keys.len() == 1)
+    let tail_end = p.len() - 1
+    var cr = fk
+    if tail_end > 3 {
+      let (_ok_f, cf) = lm.feed(p[3..tail_end], fk)
+      cr = cf
+    }
+    b4_c.push(cr)
+    b4_t.push(p[tail_end])
+  }
+  for s in 0..steps {
+    var ma_in: List[List[Int]] = []
+    for t in b4_t { ma_in.push([t]) }
+    let (outs, cn) = lm.multi_ahead(ma_in, b4_c)
+    expect(outs.len() == 4)
+    var pn: List[Int] = []
+    for b in 0..4 {
+      expect("${s}:${b}:${outs[b][0]}") == "${s}:${b}:${oracle[b][s]}"
+      pn.push(outs[b][0])
+    }
+    if s == 3 {
+      // Verify FP32 logit vector parity (< 1e-3 across 256-dim vocab at magnitude ~245, i.e. < 4e-6 rel)
+      for b in 0..4 {
+        let lv = lm.cell.with(fn(r) { mg.xg_read_at(r.m.b_vlogits, b * r.m.vocab * 4, r.m.vocab * 4) }).view[Float32]()
+        var max_diff = 0.0
+        for vi in 0..256 {
+          let df = (Float(lv[vi]) - oracle_lg3[b][vi]).abs()
+          if df > max_diff { max_diff = df }
+        }
+        expect(max_diff < 0.001) == true
+      }
+    }
+    b4_t = pn
+    b4_c = cn
+  }
+
+  // 4. Verify multi_sample with per-slot banned token masks
+  let ban_opts = [
+    chat.SampleOpts{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1, step: 0, banned: [b4_t[0]]},
+    chat.SampleOpts{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 2, step: 0, banned: []},
+  ]
+  let (spicks, scaches) = lm.multi_sample([b4_t[0], b4_t[1]], [b4_c[0], b4_c[1]], [true, false], ban_opts)
+  expect(spicks.len() == 2)
+  expect(spicks[0] >= 0 && spicks[0] != b4_t[0])
+  expect(spicks[1] >= 0)
+  for c in scaches { lm.free(c) }
+  lm.free(b4_c[2])
+  lm.free(b4_c[3])
+
+  // Base slot (evicted to host during 4-way decode!) must still fork cleanly after eviction + reload!
+  let fk_after = lm.fork(base_c, 3)
+  expect(fk_after.len) == 3
+  let (t_after, c_after) = lm.step([prompts[0][3]], fk_after)
+  expect(t_after) == oracle[0][0]
+  lm.free(c_after)
+  lm.free(base_c)
 }

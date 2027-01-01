@@ -1,0 +1,135 @@
+// Unit tests for Capability Wave 1:
+//   1. `POST /v1/embeddings` (float, base64 f32 LE, Matryoshka `dimensions` + L2 norm, batch inputs)
+//   2. `chat/audio.xo` (RIFF/WAV PCM decode, 16 kHz resample, 128-bin log-mel spectrogram,
+//      HTTP `input_audio`/`audio` parsing, FNV-1a audio KV-cache isolation)
+//   3. Multi-frame video (`{"type":"video","frames":[...]}`) + Q35/Muse token emission.
+
+use std/base64
+use std/json
+
+fn make_test_wav_16bit(sample_rate: Int, n_samples: Int, freq_hz: Float) -> Bytes {
+  let data_bytes = n_samples * 2
+  var bb = BytesBuilder.with_capacity(44 + data_bytes)
+  bb.write("RIFF".bytes())
+  bb.write_le(36 + data_bytes, 4)
+  bb.write("WAVE".bytes())
+  bb.write("fmt ".bytes())
+  bb.write_le(16, 4)          // PCM chunk size
+  bb.write_le(1, 2)           // audio_format = 1 (PCM)
+  bb.write_le(1, 2)           // channels = 1 (mono)
+  bb.write_le(sample_rate, 4)
+  bb.write_le(sample_rate * 2, 4)
+  bb.write_le(2, 2)           // block align
+  bb.write_le(16, 2)          // bits per sample
+  bb.write("data".bytes())
+  bb.write_le(data_bytes, 4)
+  let pi2 = 6.283185307179586
+  for i in 0..n_samples {
+    let s = (pi2 * freq_hz * Float(i) / Float(sample_rate)).sin()
+    let iv = Int(s * 24000.0)
+    bb.write_le(iv & 0xFFFF, 2)
+  }
+  bb.freeze()
+}
+
+test "embeddings: POST /v1/embeddings float, base64, Matryoshka dimensions, and batch inputs" {
+  let be = fake_backend("mistral5", ["ok"])
+
+  // 1. Batch string input with Matryoshka `dimensions: 4` -> unit L2 norm!
+  let body1 = "{\"model\":\"xo-atlas\",\"input\":[\"hello world\",\"goodbye world\"],\"dimensions\":4}"
+  let resp1 = handle_embeddings_req(body1, be, None, "xo-atlas")
+  expect(resp1.status) == 200
+  let j1 = json.parse_value(resp1.body.to_str_lossy()) ?? e => { expect("${e}") == ""; return }
+  expect(str_field(j1, "object")) == "list"
+  expect(str_field(j1, "model")) == "xo-atlas"
+  match j1.get("data") {
+    Some(json.Value.List(items)) => {
+      expect(items.len()) == 2
+      match items[0].get("embedding") {
+        Some(json.Value.List(vec)) => {
+          expect(vec.len()) == 4
+          var n2 = 0.0
+          for x in vec {
+            match x {
+              json.Value.Num(f) => n2 = n2 + f * f
+              json.Value.Int(k) => n2 = n2 + Float(k * k)
+              _ => {}
+            }
+          }
+          expect((n2 - 1.0).abs() < 1e-4) == true
+        }
+        _ => expect("missing float embedding") == ""
+      }
+    }
+    _ => expect("missing data array") == ""
+  }
+
+  // 2. Base64 IEEE-754 little-endian f32 output (4 floats -> 16 bytes)
+  let body2 = "{\"model\":\"xo-atlas\",\"input\":\"test\",\"encoding_format\":\"base64\",\"dimensions\":4}"
+  let resp2 = handle_embeddings_req(body2, be, None, "xo-atlas")
+  expect(resp2.status) == 200
+  let j2 = json.parse_value(resp2.body.to_str_lossy()) ?? e => { expect("${e}") == ""; return }
+  match j2.get("data") {
+    Some(json.Value.List(items)) => {
+      let b64 = str_field(items[0], "embedding")
+      let raw = base64.decode(b64) ?? _ => b""
+      expect(raw.len()) == 16
+    }
+    _ => expect("missing base64 data") == ""
+  }
+
+  // 3. Token-id array input
+  let body3 = "{\"model\":\"xo-atlas\",\"input\":[1,2,3,4]}"
+  let resp3 = handle_embeddings_req(body3, be, None, "xo-atlas")
+  expect(resp3.status) == 200
+}
+
+test "audio: WAV PCM decode, 16 kHz resample, 128-bin log-mel, HTTP parsing, and KV isolation" {
+  let wav1 = make_test_wav_16bit(8000, 800, 440.0)   // 100ms @ 8 kHz -> 1600 samples @ 16 kHz
+  let wav2 = make_test_wav_16bit(8000, 800, 880.0)   // different tone, same duration
+  let b64_1 = base64.encode(wav1)
+  let b64_2 = base64.encode(wav2)
+
+  let aud1 = decode_chat_audio_b64(b64_1) ?? e => { expect(e) == ""; return }
+  let aud2 = decode_chat_audio_b64(b64_2) ?? e => { expect(e) == ""; return }
+  expect(aud1.pcm16k.len()) == 1600
+  expect(aud1.n_frames) == 9 // 1 + (1600 - 320) / 160
+  expect(aud1.mel.len()) == aud1.n_frames * 128
+  expect(aud1.n_tokens) == 3 // ceil(9 / 4)
+  expect(aud1.hash != aud2.hash) == true
+
+  // OpenAI POST /v1/chat/completions `input_audio` parsing
+  let oai_aud = "{\"model\":\"gemma4\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Transcribe\"},{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"${b64_1}\",\"format\":\"wav\"}}]}]}"
+  let inp = parse_openai_chat_req(oai_aud, 512) ?? e => { expect(e) == ""; return }
+  expect(inp.pick.audios.len()) == 1
+  expect(inp.pick.audios[0].n_tokens) == 3
+
+  // Audio KV-cache isolation: two different tones with identical token IDs diverge at first audio token!
+  let raw_ids = [2, 105, 2364, 107, 256000, 258881, 258881, 258881, 258883]
+  let k1 = session_cache_key_ids(raw_ids, [], [aud1])
+  let k2 = session_cache_key_ids(raw_ids, [], [aud2])
+  expect(common_prefix(k1, k2)) == 5
+  expect(k1[5] != k2[5]) == true
+}
+
+test "video: multi-frame video block parsing and Q35/Muse token emission" {
+  let vid_body = "{\"model\":\"qwen38\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Describe motion\"},{\"type\":\"video\",\"frames\":[\"${TEST_RED_PNG_B64}\",\"${TEST_BLUE_PNG_B64}\",\"${TEST_RED_PNG_B64}\",\"${TEST_BLUE_PNG_B64}\"]}]}]}"
+  let inp = parse_openai_chat_req(vid_body, 512) ?? e => { expect(e) == ""; return }
+  expect(inp.pick.images.len()) == 1
+  expect(inp.pick.images[0].is_video) == true
+  expect(inp.pick.images[0].frames.len()) == 4
+
+  // Muse video token emission: 28x28 (mh=1, mw=1), 4 frames -> t_grid=2 -> 2 video tokens (200091)
+  var mids: List[Int] = []
+  muse_push_vision_tokens(mids, inp.pick.images[0])
+  expect(mids) == [200082, 200091, 200091, 200083]
+
+  // Per-format alignment: 1x1 PNG -> 32x32 for qwen*, 48x48 for gemma, 28x28 for mistral5/muse
+  let red = decode_chat_image_b64(TEST_RED_PNG_B64) ?? e => { expect(e) == ""; return }
+  let q_aligned = align_chat_images("qwen3-coder", [red])
+  expect((q_aligned[0].w, q_aligned[0].h)) == (32, 32)
+  let g_aligned = align_chat_images("gemma", [red])
+  expect((g_aligned[0].w, g_aligned[0].h)) == (48, 48)
+  let m_aligned = align_chat_images("mistral5", [red])
+  expect((m_aligned[0].w, m_aligned[0].h)) == (28, 28)
+}

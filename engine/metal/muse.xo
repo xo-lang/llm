@@ -17,6 +17,7 @@ use c "xometal.h" link "libxometal.dylib" as mg
 use std/json
 use std/mmap
 use github.com/xo-lang/x/safetensors
+use github.com/xo-lang/llm/engine/chat
 
 const K_MUSE: Str = embed("kernels/muse.metal")
 const MUSE_RING_PAD: Int = 64
@@ -133,6 +134,13 @@ struct Muse {
   b_tree_pos: Int
   b_tree_mask: Int
   b_win_nodes: Int
+  // Vision soft-embedding injection (lazy-allocated by MuseLm.set_images)
+  vis_embs: Int = 0
+  vis_total: Int = 0
+  vis_cursor: Int = 0
+  b_vis_pos: Int = 0
+  b_vis_src: Int = 0
+  k_vis_inject: Int = 0
   // Optional DFlash-2 drafter
   dflash2: List[MuseDFlash2] = []
   // Command-graph template replay (keyed on pos0 split & verify batch size)
@@ -557,7 +565,7 @@ fn (m: Muse) lin8(q: MuseQ8, x: Int, out: Int, in_dim: Int, out_dim: Int, n_tok:
 // If `want_logits == 2`: compute final logits for ALL `n_tok` tokens (<= 16) into `m.b_vlogits` + argmax into `m.arg_vpicks`.
 // If `is_tree` is true (n_tok <= 12): uses `m.b_tree_pos` for RoPE depths and `m.b_tree_mask` for ancestor-masked attention.
 // Returns list of (step_idx, param_word_idx) pairs for `pos0` template binding when recording.
-fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_taps: Bool, is_tree: Bool = false, want_binds: Bool = false) -> List[(Int, Int)] {
+fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_taps: Bool, is_tree: Bool = false, want_binds: Bool = false, vis_ids: List[Int] = []) -> List[(Int, Int)] {
   var binds: List[(Int, Int)] = []
   let h = m.hidden
   let q_dim = m.n_heads * m.head_dim
@@ -570,8 +578,11 @@ fn (m: Muse) encode_forward(n_tok: Int, pos0: Int, want_logits: Int, capture_tap
   let df2_taps_buf = if has_df2 { m.dflash2[0].taps } else { 0 }
   let df2_ntaps = if has_df2 { m.dflash2[0].target_layers.len() } else { 0 }
 
-  // 1. Weightless-normed 8-bit affine embedding
+  // 1. Weightless-normed 8-bit affine embedding + optional MuseVision soft-token injection
   let _e = kadd(m.k_emb, [m.embed.w, m.embed.s, m.embed.b, m.b_ids, m.b_x], 128, n_tok, 128, [u(h), u(n_tok), eps_b, u(1)])
+  if !want_binds && !vis_ids.is_empty() && m.vis_embs != 0 && m.vis_cursor < m.vis_total && m.k_vis_inject != 0 && m.b_vis_pos != 0 && m.b_vis_src != 0 {
+    let _ = q35_vision_inject_chunk(m.k_vis_inject, m.vis_embs, m.vis_total, m.vis_cursor, vis_ids, chat.MUSE_IMG_TOKEN_ID, chat.MUSE_VID_TOKEN_ID, m.b_x, m.b_vis_pos, m.b_vis_src, h, m.b_cap)
+  }
 
   // 2. Dense layers
   if n_tok > 1 {
@@ -755,7 +766,14 @@ fn (var m: Muse) forward_tokens(ids: List[Int], pos0: Int, want_next: Bool) -> I
     let need_df2 = has_df2 && (pos0 + at + take > df2_win_start)
     muse_write_ids(m.b_ids, chunk)
     mg.xg_begin()
-    let _ = m.encode_forward(take, pos0 + at, 0, need_df2)
+    let _ = m.encode_forward(take, pos0 + at, 0, need_df2, false, false, chunk)
+    if m.vis_embs != 0 && m.vis_cursor < m.vis_total {
+      for id in chunk {
+        if (id == chat.MUSE_IMG_TOKEN_ID || id == chat.MUSE_VID_TOKEN_ID) && m.vis_cursor < m.vis_total {
+          m.vis_cursor += 1
+        }
+      }
+    }
     if need_df2 {
       m.dflash2[0].encode_ingest(m, take, pos0 + at)
     }
@@ -775,8 +793,9 @@ fn (var m: Muse) forward_tokens(ids: List[Int], pos0: Int, want_next: Bool) -> I
   // Final single token (T = 1) with logits + argmax (with xg_tmpl_replay for both plain & DFlash-2)
   let last_tok = ids[n - 1]
   let p_last = pos0 + n - 1
+  let last_is_vis = m.vis_embs != 0 && m.vis_cursor < m.vis_total && (last_tok == chat.MUSE_IMG_TOKEN_ID || last_tok == chat.MUSE_VID_TOKEN_ID)
   muse_write_ids(m.b_ids, [last_tok])
-  if m.use_tmpl {
+  if m.use_tmpl && !last_is_vis {
     let is_split = p_last + 1 > 256
     var tmpl = if is_split { m.tmpl_s1_split } else { m.tmpl_s1_short }
     if tmpl == 0 {
@@ -806,7 +825,8 @@ fn (var m: Muse) forward_tokens(ids: List[Int], pos0: Int, want_next: Bool) -> I
     }
   }
   mg.xg_begin()
-  let _ = m.encode_forward(1, p_last, 1, has_df2)
+  let _ = m.encode_forward(1, p_last, 1, has_df2, false, false, [last_tok])
+  if last_is_vis { m.vis_cursor += 1 }
   if has_df2 {
     m.dflash2[0].encode_ingest(m, 1, p_last)
   }

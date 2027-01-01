@@ -177,7 +177,7 @@ fn fmt_declaration(tool: json.Value) -> Str {
   sb.freeze().trim()
 }
 
-// Text without the model's thinking channel (<|channel>...<channel|>).
+// Text without the model's thinking channel (<|channel>...<channel|>, [THINK]...[/THINK], <think>...</think>).
 fn strip_thinking(text: Str) -> Str {
   var sb = StrBuilder.new()
   for part in text.split("<channel|>") {
@@ -186,10 +186,31 @@ fn strip_thinking(text: Str) -> Str {
       None => sb.write(part)
     }
   }
-  sb.freeze().trim()
+  var s = sb.freeze()
+  if s.contains("[THINK]") {
+    var sb2 = StrBuilder.new()
+    for part in s.split("[/THINK]") {
+      match part.find("[THINK]") {
+        Some(at) => sb2.write(part[0..at])
+        None => sb2.write(part)
+      }
+    }
+    s = sb2.freeze()
+  }
+  if s.contains("<think>") {
+    var sb3 = StrBuilder.new()
+    for part in s.split("</think>") {
+      match part.find("<think>") {
+        Some(at) => sb3.write(part[0..at])
+        None => sb3.write(part)
+      }
+    }
+    s = sb3.freeze()
+  }
+  s.trim()
 }
 
-fn content_of(m: json.Value, model: Bool) -> Str {
+fn content_of(m: json.Value, model: Bool, img_sentinel: Bool = false) -> Str {
   match m.get("content") {
     Some(json.Value.Str(s)) => if model { strip_thinking(s) } else { s.trim() }
     Some(json.Value.List(items)) => {
@@ -198,6 +219,10 @@ fn content_of(m: json.Value, model: Bool) -> Str {
         if jstr(it.get("type")) == "text" {
           let s = jstr(it.get("text"))
           sb.write(if model { strip_thinking(s) } else { s.trim() })
+        } else if img_sentinel && !model && is_image_block(it) {
+          sb.write("<<<XO_GEMMA_IMG>>>")
+        } else if img_sentinel && !model && is_audio_block(it) {
+          sb.write("<<<XO_GEMMA_AUD>>>")
         }
       }
       sb.freeze()
@@ -216,6 +241,10 @@ fn role_of(m: json.Value) -> Str {
 
 // The prompt, ending where the model is to write.
 pub fn gemma_prompt(all: List[json.Value], tools: List[json.Value], thinking: Bool) -> Str {
+  gemma_prompt_ex(all, tools, thinking, false)
+}
+
+fn gemma_prompt_ex(all: List[json.Value], tools: List[json.Value], thinking: Bool, img_sentinel: Bool) -> Str {
   var sb = StrBuilder.new()
   sb.write("<bos>")
   var prev = ""
@@ -326,7 +355,7 @@ pub fn gemma_prompt(all: List[json.Value], tools: List[json.Value], thinking: Bo
         k = k + 1
       }
     }
-    let content = content_of(m, role == "model")
+    let content = content_of(m, role == "model", img_sentinel)
     sb.write(content)
     let has_content = content.trim() != ""
     if prev == "tool_call" && !replied {
@@ -339,6 +368,45 @@ pub fn gemma_prompt(all: List[json.Value], tools: List[json.Value], thinking: Bo
     sb.write("<|turn>model\n")
   }
   sb.freeze()
+}
+
+/// Tokenize a multimodal Gemma 4 prompt: returns `([], [])` when `all` has no images (letting
+/// the standard text path run unchanged), or replaces each image block sentinel with
+/// `[255999 (<|image>), 258880 * ntok, 258882 (<image|>)]` matching `gemma_vision.xo`.
+pub fn gemma_prompt_tokens_with_marks(tk: Tokenizer, all: List[json.Value], tools: List[json.Value], _marks: List[Int]) -> (List[Int], List[Int]) {
+  let has_img = msgs_have_images(all)
+  let has_aud = msgs_have_audios(all)
+  if !has_img && !has_aud {
+    return ([], [])
+  }
+  let imgs = if has_img { extract_msg_images(all) ?? _ => [] } else { [] }
+  let auds = if has_aud { extract_msg_audios(all) ?? _ => [] } else { [] }
+  let prompt = gemma_prompt_ex(all, tools, false, true)
+  let img_parts = prompt.split("<<<XO_GEMMA_IMG>>>")
+  var ids: List[Int] = []
+  var aud_i = 0
+  for (i, part) in img_parts.indexed() {
+    let aud_parts = part.split("<<<XO_GEMMA_AUD>>>")
+    for (ai, apart) in aud_parts.indexed() {
+      if apart != "" {
+        for id in tk.encode(apart) { ids.push(id) }
+      }
+      if ai + 1 < aud_parts.len() && aud_i < auds.len() {
+        ids.push(GEMMA_AUDIO_START_ID)
+        for _ in 0..auds[aud_i].n_tokens { ids.push(GEMMA_AUDIO_TOKEN_ID) }
+        ids.push(GEMMA_AUDIO_END_ID)
+        aud_i = aud_i + 1
+      }
+    }
+    if i < imgs.len() {
+      let (tw, th) = gemma_image_target_dims(imgs[i].w, imgs[i].h)
+      let ntok = (tw / GEMMA_IMG_ALIGN) * (th / GEMMA_IMG_ALIGN)
+      ids.push(GEMMA_IMG_START_ID)
+      for _ in 0..ntok { ids.push(GEMMA_IMG_TOKEN_ID) }
+      ids.push(GEMMA_IMG_END_ID)
+    }
+  }
+  (ids, [])
 }
 
 // ---- what the model wrote ----

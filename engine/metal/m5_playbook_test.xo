@@ -1,0 +1,155 @@
+// Unit tests for Semantic Reasoning Playbook Cartridge (`m5_playbook.xo`):
+//   - Playbook OFF and below-threshold match are 100% bit-identical to baseline
+//   - Save/load safetensors round-trip + matching key steers [THINK] token 0 deterministically
+//   - Live hot-toggle via `set_playbook("__toggle__", ...)` runs in <1ms and cleanly restores baseline
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use github.com/xo-lang/llm/engine/chat
+
+test "m5_playbook_off_and_below_threshold_bit_identical" {
+  var m_base = match m5_make_synthetic_2l(4) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+  var m_pb = match m5_make_synthetic_2l(4) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+
+  let d = m_pb.hidden
+  var k_orth: List[Float] = List.with_capacity(d)
+  var v_steer: List[Float] = List.with_capacity(d)
+  for c in 0..d {
+    k_orth.push(if c == 0 { 1.0 } else { 0.0 })
+    v_steer.push(if c % 2 == 0 { 1.0 } else { -1.0 })
+  }
+  var pb = match m5_playbook_new_in_memory(k_orth, v_steer, d, m_pb.b_cap, 0, 0.999999, 1.0) {
+    Ok(p) => p
+    Err(e) => { expect(e) == ""; return }
+  }
+  // 1. Test Playbook OFF (enabled=false)
+  pb.enabled = false
+  m_pb.playbook = [pb]
+
+  let prompt = [10, 20, 4]
+  let t0_b = m_base.prefill(prompt, 0)
+  let t0_p = m_pb.prefill(prompt, 0)
+  expect(t0_p) == t0_b
+
+  let t1_b = m_base.step(M5_TOK_THINK_START, prompt.len())
+  let t1_p = m_pb.step(M5_TOK_THINK_START, prompt.len())
+  expect(t1_p) == t1_b
+  let lg_b = mg.xg_read_at(m_base.b_logits, 0, m_base.vocab * 4)
+  let lg_p = mg.xg_read_at(m_pb.b_logits, 0, m_pb.vocab * 4)
+  expect(lg_p) == lg_b
+
+  // 2. Test Playbook ON but sim < threshold (0.999999) -> still 100% bit-identical!
+  m_base.reset()
+  m_pb.reset()
+  var pb2 = m_pb.playbook[0]
+  pb2.enabled = true
+  m_pb.playbook[0] = pb2
+  let _ = m_base.prefill(prompt, 0)
+  let _ = m_pb.prefill(prompt, 0)
+  expect(!m_pb.playbook[0].armed)
+  let t2_b = m_base.step(M5_TOK_THINK_START, prompt.len())
+  let t2_p = m_pb.step(M5_TOK_THINK_START, prompt.len())
+  expect(t2_p) == t2_b
+  let lg_b2 = mg.xg_read_at(m_base.b_logits, 0, m_base.vocab * 4)
+  let lg_p2 = mg.xg_read_at(m_pb.b_logits, 0, m_pb.vocab * 4)
+  expect(lg_p2) == lg_b2
+
+  m5_pb_free(m_pb.playbook[0])
+}
+
+test "m5_playbook_save_load_steer_and_live_toggle" {
+  var m_base = match m5_make_synthetic_2l(4) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+  var m_pb = match m5_make_synthetic_2l(4) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+
+  let prompt = [10, 20, 4]
+  // Extract exact Layer-0 pooled prompt key from frozen model
+  let q = match m5_pb_extract_pooled(m_pb, prompt, 0, 0) {
+    Ok(v) => v
+    Err(e) => { expect(e) == ""; return }
+  }
+  let d = m_pb.hidden
+  var steer: List[Float] = List.with_capacity(d)
+  for c in 0..d {
+    steer.push(if c % 3 == 0 { 1.0 } else { -0.5 })
+  }
+
+  let tmp_path = "/tmp/xo_m5_playbook_unit_test.safetensors"
+  let n_saved = match m5_playbook_save(os.fs, tmp_path, q, steer, d, 0, 0.70, 1.5) {
+    Ok(n) => n
+    Err(e) => { expect(e) == ""; return }
+  }
+  expect(n_saved) == 1
+
+  let lm = match test_m5_wrap_lm(m_pb, 0, 0, 1.0) {
+    Ok(x) => x
+    Err(e) => { expect(e) == ""; return }
+  }
+  // Load via M5Lm.set_playbook (same path as POST /v1/playbook)
+  let load_msg = match lm.set_playbook(os.fs, tmp_path, true, -1.0, -1.0) {
+    Ok(s) => s
+    Err(e) => { expect(e) == ""; return }
+  }
+  expect(load_msg.contains("entries=1"))
+
+  // Baseline logits at [THINK] token 0
+  let _ = m_base.prefill(prompt, 0)
+  let _ = m_base.step(M5_TOK_THINK_START, prompt.len())
+  let lg_base = mg.xg_read_at(m_base.b_logits, 0, m_base.vocab * 4)
+
+  // Playbook ON: matching prompt arms playbook and steers [THINK] token 0 deterministically
+  let ec = chat.Cache{keys: [], values: [], len: 0}
+  let (_, c1) = lm.read(prompt, ec)
+  lm.cell.with(fn(r) {
+    expect(r.m.playbook[0].armed)
+    expect(r.m.playbook[0].last_sim > 0.99)
+    expect(r.m.playbook[0].hits) == 1
+  })
+  let (_, c2) = lm.step([M5_TOK_THINK_START], c1)
+  let lg_steered_1 = lm.cell.with(fn(r) {
+    // Disarmed after firing once at [THINK] token 0
+    expect(!r.m.playbook[0].armed)
+    mg.xg_read_at(r.m.b_logits, 0, r.m.vocab * 4)
+  })
+  expect(lg_steered_1 != lg_base)
+  lm.free(c2)
+
+  // Repeat with Playbook ON: must produce bit-identical steered logits
+  let (_, c3) = lm.read(prompt, ec)
+  let (_, c4) = lm.step([M5_TOK_THINK_START], c3)
+  let lg_steered_2 = lm.cell.with(fn(r) {
+    mg.xg_read_at(r.m.b_logits, 0, r.m.vocab * 4)
+  })
+  expect(lg_steered_2) == lg_steered_1
+  lm.free(c4)
+
+  // Live toggle OFF via `set_playbook("__toggle__", false, ...)`: must be < 1ms and restore exact baseline!
+  let t0 = os.clock.now()
+  let tog_msg = match lm.set_playbook(os.fs, "__toggle__", false, -1.0, -1.0) {
+    Ok(s) => s
+    Err(e) => { expect(e) == ""; return }
+  }
+  let dt_us = os.clock.since(t0).micros()
+  expect(tog_msg.contains("enabled=false"))
+  expect(dt_us < 1000)
+
+  let (_, c5) = lm.read(prompt, ec)
+  let (_, c6) = lm.step([M5_TOK_THINK_START], c5)
+  let lg_off = lm.cell.with(fn(r) {
+    mg.xg_read_at(r.m.b_logits, 0, r.m.vocab * 4)
+  })
+  expect(lg_off) == lg_base
+  lm.free(c6)
+  let _ = lm.set_playbook(os.fs, "", false, -1.0, -1.0).ignore_err("unload playbook")
+  let _ = os.fs.remove(tmp_path).ignore_err("cleanup temp playbook")
+}

@@ -1,0 +1,421 @@
+// Unit & dual-engine integration tests for Xo-Conductor (`engine/chat/conductor.xo`):
+//   - Virtual model aliases and per-request mode resolution
+//   - Auto-domain Engram pack mounting (`.xo`, `.rs`, `.go`, etc.)
+//   - `auto` routing (tool scout -> Fast, compiler/test error -> Deep, low MTP confidence -> Deep)
+//   - `relay` mid-turn `<think>` Deep Architect -> Fast MoE Coder (non-streaming & SSE) + Stage-2 fallback
+//   - `verify` malformed diff escalation vs clean pass-through
+//   - Telemetry JSON (`/v1/conductor` & `/stats` members)
+use std/json
+
+struct CondMockBackend {
+  kind: Str
+  pieces: List[Str]
+  second_pieces: List[Str] = []
+  finish: Str = "stop"
+  toks_override: Int = -1
+  calls: Mutex[List[Str]]
+  engrams_seen: Mutex[List[Str]]
+}
+
+fn cond_mock(kind: Str, pieces: List[Str], finish: Str = "stop", toks: Int = -1, second_pieces: List[Str] = []) -> CondMockBackend {
+  CondMockBackend{
+    kind: kind,
+    pieces: pieces,
+    second_pieces: second_pieces,
+    finish: finish,
+    toks_override: toks,
+    calls: Mutex.new([]),
+    engrams_seen: Mutex.new([]),
+  }
+}
+
+fn (b: CondMockBackend) id() -> Str { "mock-${b.kind}" }
+fn (b: CondMockBackend) format() -> Str { b.kind }
+fn (b: CondMockBackend) count(prompt: Str) -> Int { prompt.len() }
+fn (b: CondMockBackend) pre_encode(_ask: Ask) -> (List[Int], List[Int]) { ([], []) }
+fn (b: CondMockBackend) pre_encode_relay(_msgs: List[json.Value], _tools: List[json.Value], _plan: Str, _close_think: Bool = true) -> List[Int] { [] }
+fn (b: CondMockBackend) embed(_ids: List[Int]) -> List[Float] ! Str { Ok([1.0, 0.0, 0.0, 0.0]) }
+fn (b: CondMockBackend) tokenizer() -> Tokenizer? { None }
+fn (b: CondMockBackend) generate(prompt: Str, _marks: List[Int], _max_tokens: Int, pick: Pick, emit: fn(Str) -> Bool uses sync) -> Gen uses (ffi, clock, fs.read, fs.write, net.dial, sync) {
+  let call_idx = b.calls.with(fn(var xs) {
+    let idx = xs.len()
+    xs.push(prompt)
+    idx
+  })
+  b.engrams_seen.with(fn(var xs) { xs.push(pick.engram_spec) })
+  let use_pieces = if call_idx > 0 && !b.second_pieces.is_empty() { b.second_pieces } else { b.pieces }
+  var sb = StrBuilder.new()
+  var n = 0
+  for pc in use_pieces {
+    sb.write(pc)
+    n = n + 1
+    if !emit(pc) {
+      break
+    }
+  }
+  let tok_cnt = if b.toks_override >= 0 { b.toks_override } else { n }
+  Gen{text: sb.freeze(), prompt_tokens: prompt.len(), cached_tokens: 0, kept_tokens: 0, tokens: tok_cnt, finish: b.finish, prefill_us: 0, how: "mock-${b.kind}", emitted: n > 0, err: ""}
+}
+
+// Lightweight mock Engine exposing custom `stats()` (MTP confidence) and `engram_status()`.
+struct CondMockEngine {
+  stats_json: Str
+  engram_json: Str
+}
+
+fn (e: CondMockEngine) read(_ids: List[Int], cache: Cache) -> (Int, Cache) { (0, cache) }
+fn (e: CondMockEngine) step(_ids: List[Int], cache: Cache) -> (Int, Cache) { (0, cache) }
+fn (e: CondMockEngine) feed(_ids: List[Int], cache: Cache) -> (Bool, Cache) { (true, cache) }
+fn (e: CondMockEngine) snapshot(_ids: List[Int], _cache: Cache, _part: Int) -> Bytes { "".bytes() }
+fn (e: CondMockEngine) key() -> Int { 0 }
+fn (e: CondMockEngine) load(_fs: Fs, _path: Str) -> (List[Int], Cache) { ([], Cache{keys: [], values: [], len: 0}) }
+fn (e: CondMockEngine) multi(_toks: List[Int], caches: List[Cache]) -> (List[Int], List[Cache]) { ([], caches) }
+fn (e: CondMockEngine) ahead(_toks: List[Int], cache: Cache) -> (List[Int], Cache) { ([], cache) }
+fn (e: CondMockEngine) multi_ahead(_toks: List[List[Int]], caches: List[Cache]) -> (List[List[Int]], List[Cache]) { ([], caches) }
+fn (e: CondMockEngine) multi_sample(_toks: List[Int], caches: List[Cache], _h: List[Bool], _o: List[SampleOpts]) -> (List[Int], List[Cache]) { ([], caches) }
+fn (e: CondMockEngine) sample_last(_opts: SampleOpts) -> Int { -1 }
+fn (e: CondMockEngine) truncate(cache: Cache, n: Int) -> Cache { Cache{keys: cache.keys, values: [], len: n} }
+fn (e: CondMockEngine) fork(cache: Cache, _n: Int) -> Cache { cache }
+fn (e: CondMockEngine) free(_cache: Cache) {}
+fn (e: CondMockEngine) mark(_cache: Cache) {}
+fn (e: CondMockEngine) resume(_ids: List[Int], _marks: List[Int], _cache: Cache) -> (Cache, Int) { (Cache{keys: [], values: [], len: 0}, -1) }
+fn (e: CondMockEngine) is_eos(_tok: Int) -> Bool { false }
+fn (e: CondMockEngine) is_gemma() -> Bool { false }
+fn (e: CondMockEngine) last_error() -> Str { "" }
+fn (e: CondMockEngine) stats() -> Str { e.stats_json }
+fn (e: CondMockEngine) id() -> Str { "mistral5-nano" }
+fn (e: CondMockEngine) room() -> Int { 16384 }
+fn (e: CondMockEngine) set_lora(_fs: Fs, _dir: Str) -> Str ! Str { Err("unsupported") }
+fn (e: CondMockEngine) set_engram(_fs: Fs, _action: Str) -> Str ! Str { Err("unsupported") }
+fn (e: CondMockEngine) select_engram(_spec: Str) -> Str ! Str { Ok("base") }
+fn (e: CondMockEngine) engram_status() -> Str { e.engram_json }
+fn (e: CondMockEngine) set_think_routing(_cache: Cache, _tk: Int, _mk: Int, _tp: Float) {}
+fn (e: CondMockEngine) set_playbook(_fs: Fs, _path: Str, _en: Bool, _th: Float, _al: Float) -> Str ! Str { Err("unsupported") }
+fn (e: CondMockEngine) set_images(_fs: Fs, _cache: Cache, _images: List[ChatImage], _skip: Int) -> () ! Str { Ok(()) }
+fn (e: CondMockEngine) set_audios(_fs: Fs, _cache: Cache, _audios: List[ChatAudio], _skip: Int) -> () ! Str { Ok(()) }
+fn (e: CondMockEngine) embed(_ids: List[Int]) -> List[Float] ! Str { Ok([1.0, 0.0, 0.0, 0.0]) }
+
+test "conductor_resolve_mode handles virtual models, overrides, and no-deep fallback" {
+  expect(conductor_resolve_mode("auto", "", "xo-pantheon", true)) == "auto"
+  expect(conductor_resolve_mode("auto", "", "xo-pantheon-relay", true)) == "relay"
+  expect(conductor_resolve_mode("auto", "", "xo-pantheon-verify", true)) == "verify"
+  expect(conductor_resolve_mode("auto", "", "xo-pantheon-deep", true)) == "deep"
+  expect(conductor_resolve_mode("auto", "", "xo-relay", true)) == "relay"
+  expect(conductor_resolve_mode("auto", "", "xo-verify", true)) == "verify"
+  expect(conductor_resolve_mode("auto", "", "xo-deep", true)) == "deep"
+  expect(conductor_resolve_mode("auto", "fast", "xo-deep", true)) == "fast"
+  expect(conductor_resolve_mode("auto", "", "xo-relay", false)) == "fast"
+}
+
+test "conductor auto mode routes scout turns to Fast with auto-Engram and error turns to Deep" {
+  let fast = cond_mock("mistral5", ["[THINK]ok[/THINK]Here is the Xo helper."])
+  let deep = cond_mock("qwen3-coder-think", ["Diagnosing error</think>\nFixed the Rust borrow bug."])
+  let fe = CondMockEngine{
+    stats_json: "\"mtp_accept_rate\":0.78,\"mean_logit_margin\":8.5",
+    engram_json: "{\"active\":[\"base\"],\"packs\":[{\"name\":\"base\"},{\"name\":\"xo\"},{\"name\":\"rust\"}]}",
+  }
+  let cond = new_conductor(fast, Some(deep), None, Some(fe), ConductorConfig{mode: "auto"})
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
+
+  // Turn 1: clean Xo coding question -> Fast engine + auto-Engram "base+xo"
+  let msgs_scout = [jobj([("role", jtext("user")), ("content", jtext("Implement helper in parser.xo"))])]
+  let r1 = cond.execute(msgs_scout, [], 1024, "", pick, "xo-auto", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r1.route) == "auto-fast"
+  expect(r1.view.text) == "Here is the Xo helper."
+  expect(fast.engrams_seen.with_read(fn(xs) { xs[0] })) == "base+xo"
+  expect(deep.calls.with_read(fn(xs) { xs.len() })) == 0
+
+  // Turn 2: compiler error signal -> Deep Surgeon escalation
+  let msgs_err = [
+    jobj([("role", jtext("user")), ("content", jtext("Fix main.rs"))]),
+    jobj([("role", jtext("tool")), ("content", jtext("error[E0382]: borrow of moved value"))]),
+  ]
+  let r2 = cond.execute(msgs_err, [], 1024, "", pick, "xo-auto", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r2.route) == "auto-deep"
+  expect(r2.view.text) == "Fixed the Rust borrow bug."
+  expect(deep.calls.with_read(fn(xs) { xs.len() })) == 1
+
+  // Verify telemetry JSON
+  let tv = json.parse_value(cond.stats_json_obj()) ?? _ => jobj([])
+  expect(llama_int(tv, "fast_turns")) == 1
+  expect(llama_int(tv, "deep_turns")) == 1
+  expect(llama_int(tv, "escalations")) == 1
+  expect(llama_int(tv, "engram_auto_switches")) == 2
+}
+
+test "conductor auto mode escalates on low MTP acceptance confidence" {
+  let fast = cond_mock("mistral5", ["Uncertain draft answer."], "stop", 96)
+  let deep = cond_mock("qwen3-coder-think", ["Checked</think>\nVerified deep answer."], "stop", 20)
+  let fe = CondMockEngine{
+    stats_json: "\"mtp_accept_rate\":0.22,\"mean_logit_margin\":1.5",
+    engram_json: "{\"active\":[],\"packs\":[]}",
+  }
+  let cond = new_conductor(fast, Some(deep), None, Some(fe), ConductorConfig{mode: "auto", min_mtp_accept: 0.35})
+  let msgs = [jobj([("role", jtext("user")), ("content", jtext("Solve tricky DP problem"))])]
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
+  let r = cond.execute(msgs, [], 1024, "", pick, "xo-auto", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r.route) == "auto-escalated"
+  expect(r.view.text) == "Verified deep answer."
+}
+
+test "conductor relay mode streams Deep <think> then Fast code on one stream and falls back on Stage-2 failure" {
+  // 1. Happy-path SSE relay: Deep streams thinking plan & stops at </think>, Fast streams code
+  let deep = cond_mock("qwen3-coder-think", ["Step 1: use binary search.", "</think>\n", "IGNORED_DEEP_CODE"])
+  let fast = cond_mock("mistral5", ["fn search() -> Int { 42 }"])
+  let cond = new_conductor(fast, Some(deep), None, None, ConductorConfig{mode: "relay", relay_think_tokens: 256})
+  let msgs = [jobj([("role", jtext("user")), ("content", jtext("Write binary search"))])]
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
+  let th_sb = Mutex.new("")
+  let ct_sb = Mutex.new("")
+  let r = cond.execute(
+    msgs,
+    [],
+    1024,
+    "",
+    pick,
+    "xo-relay",
+    "",
+    true,
+    fn(th) { th_sb.with(fn(var s) { s = s + th }); true },
+    fn(ct) { ct_sb.with(fn(var s) { s = s + ct }); true },
+  )
+  expect(r.route) == "relay"
+  expect(th_sb.with_read(fn(s) { s })) == "Step 1: use binary search."
+  expect(ct_sb.with_read(fn(s) { s })) == "fn search() -> Int { 42 }"
+  expect(r.view.thinking) == "Step 1: use binary search."
+  expect(r.view.text) == "fn search() -> Int { 42 }"
+  // Fast prompt received ONE clean [THINK] block (no double `[THINK][/THINK][THINK]`!)
+  expect(fast.calls.with_read(fn(xs) { xs[0].contains("[THINK]\nStep 1: use binary search.\n[/THINK]\n") })) == true
+  expect(fast.calls.with_read(fn(xs) { xs[0].contains("[THINK][/THINK][THINK]") })) == false
+
+  // 1b. Open-Think Co-Reasoning Handoff: when Deep hits `relay_think_tokens` mid-derivation,
+  // Fast receives an OPEN `[THINK]\n...` prefix, finishes the thought up to `[/THINK]`, and emits code!
+  let deep_mid = cond_mock("qwen3-coder-think", ["Halfway through deriving 10th frame..."], "stop", 256)
+  let fast_cont = cond_mock("mistral5", ["now finish frame 10 bonus.[/THINK]\nint score() { return 300; }"])
+  let cond_open = new_conductor(fast_cont, Some(deep_mid), None, None, ConductorConfig{mode: "relay", relay_think_tokens: 256})
+  let ro = cond_open.execute(msgs, [], 1024, "", pick, "xo-relay", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(ro.route) == "relay"
+  expect(fast_cont.calls.with_read(fn(xs) { xs[0].ends_with("[THINK]\nHalfway through deriving 10th frame...\n") })) == true
+  expect(ro.view.thinking) == "Halfway through deriving 10th frame...\nnow finish frame 10 bonus."
+  expect(ro.view.text) == "int score() { return 300; }"
+
+  // 2. Stage-2 safety fallback: Fast hits length cutoff with empty output -> Deep resumes cleanly from cached </think>!
+  let deep2 = cond_mock("qwen3-coder-think", ["Plan A", "</think>\n"], "stop", -1, ["Deep fallback code."])
+  let fast_bad = cond_mock("mistral5", [""], "length", 0)
+  let cond2 = new_conductor(fast_bad, Some(deep2), None, None, ConductorConfig{mode: "relay"})
+  let r2 = cond2.execute(msgs, [], 1024, "", pick, "xo-relay", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r2.route) == "relay-fallback"
+  expect(r2.view.thinking) == "Plan A"
+  expect(r2.view.text) == "Deep fallback code."
+  expect(deep2.calls.with_read(fn(xs) { xs.len() })) == 2
+  expect(deep2.calls.with_read(fn(xs) { xs[1].contains("<think>\nPlan A\n</think>\n\n") })) == true
+}
+
+test "conductor verify mode escalates malformed SEARCH/REPLACE diff to Deep and passes clean diff" {
+  let bad_diff = "app.go\n```go\n<<<<<<< SEARCH\nfoo()\n=======\nbar()\n```"
+  let good_diff = "app.go\n```go\n<<<<<<< SEARCH\nfoo()\n=======\nbar()\n>>>>>>> REPLACE\n```"
+  let fast_bad = cond_mock("mistral5", [bad_diff])
+  let deep_fix = cond_mock("qwen3-coder-think", ["Fixing missing marker</think>\n" + good_diff])
+  let cond1 = new_conductor(fast_bad, Some(deep_fix), None, None, ConductorConfig{mode: "verify"})
+  let msgs = [jobj([("role", jtext("user")), ("content", jtext("Edit app.go"))])]
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
+  let r1 = cond1.execute(msgs, [], 1024, "", pick, "xo-verify", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r1.route) == "verify-escalated"
+  expect(r1.view.text.contains(">>>>>>> REPLACE")) == true
+
+  let fast_good = cond_mock("mistral5", [good_diff])
+  let deep_unused = cond_mock("qwen3-coder-think", ["unused"])
+  let cond2 = new_conductor(fast_good, Some(deep_unused), None, None, ConductorConfig{mode: "verify"})
+  let r2 = cond2.execute(msgs, [], 1024, "", pick, "xo-verify", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r2.route) == "verify-fast"
+  expect(deep_unused.calls.with_read(fn(xs) { xs.len() })) == 0
+}
+
+test "conductor relay Try-2 error surgeon, deep thinking default, wants_search_replace, error signals, and 1024 default" {
+  // Default relay_think_tokens is 1024
+  let def_cfg = ConductorConfig{}
+  expect(def_cfg.relay_think_tokens) == 1024
+
+  // Relay Stage 1 forces <think> even on "qwen3-coder" with empty effort ""
+  let deep_q3c = cond_mock("qwen3-coder", ["Deep plan</think>\n"])
+  let fast_m5 = cond_mock("mistral5", ["clean code"])
+  let cond_r = new_conductor(fast_m5, Some(deep_q3c), None, None, ConductorConfig{mode: "relay"})
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
+  let clean_msgs = [jobj([("role", jtext("user")), ("content", jtext("Write a clean parser"))])]
+  let rr = cond_r.execute(clean_msgs, [], 1024, "", pick, "xo-relay", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(rr.route) == "relay"
+  // Deep prompt opened <think>\n (NOT closed <think>\n\n</think>\n\n!)
+  expect(deep_q3c.calls.with_read(fn(xs) { xs[0].ends_with("<|im_start|>assistant\n<think>\n") })) == true
+
+  // Relay Try-2 error signal -> escalates straight to Deep Surgeon!
+  let deep_surg = cond_mock("qwen3-coder", ["Fixing Catch2 failure</think>\nSurgical fix."])
+  let fast_unused = cond_mock("mistral5", ["should not run"])
+  let cond_s = new_conductor(fast_unused, Some(deep_surg), None, None, ConductorConfig{mode: "relay"})
+  let err_msgs = [
+    jobj([("role", jtext("user")), ("content", jtext("Implement matrix.cpp"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("draft"))]),
+    jobj([("role", jtext("user")), ("content", jtext("with expansion:\n  REQUIRE( a == b )\nSee the testing errors above."))]),
+  ]
+  let rs = cond_s.execute(err_msgs, [], 1024, "", pick, "xo-relay", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(rs.route) == "relay-deep-surgeon"
+  expect(rs.view.text) == "Surgical fix."
+  expect(fast_unused.calls.with_read(fn(xs) { xs.len() })) == 0
+
+  // wants_search_replace quality guard: missing SEARCH/REPLACE block triggers escalation
+  let sr_msgs = [jobj([("role", jtext("user")), ("content", jtext("Reply with <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks."))])]
+  expect(conductor_wants_search_replace(sr_msgs)) == true
+  let g_no_sr = Gen{text: "Here is the explanation without any edit block.", prompt_tokens: 10, cached_tokens: 0, kept_tokens: 0, tokens: 10, finish: "stop", prefill_us: 0, how: "", emitted: true, err: ""}
+  let v_no_sr = InkReply{text: g_no_sr.text, thinking: "", calls: []}
+  expect(conductor_quality_suspect(g_no_sr, v_no_sr, (1.0, 10.0), 0.35, true)) == true
+  expect(conductor_quality_suspect(g_no_sr, v_no_sr, (1.0, 10.0), 0.35, false)) == false
+  let g_probe = Gen{text: "O", prompt_tokens: 437, cached_tokens: 0, kept_tokens: 0, tokens: 1, finish: "length", prefill_us: 0, how: "", emitted: true, err: ""}
+  let v_probe = InkReply{text: "O", thinking: "", calls: []}
+  expect(conductor_quality_suspect(g_probe, v_probe, (1.0, 10.0), 0.35, false, 1)) == false
+  expect(conductor_quality_suspect(g_probe, v_probe, (1.0, 10.0), 0.35, false, 4096)) == true
+
+  // Catch2 / Gradle / Jest / Aider error signals detect cleanly without Turn-1 false positives
+  expect(conductor_has_error_signal([jobj([("role", jtext("user")), ("content", jtext("Handle IllegalArgumentException in Java"))])])) == false
+  expect(conductor_has_error_signal([jobj([("role", jtext("user")), ("content", jtext("BUILD FAILED in 2s"))])])) == true
+  expect(conductor_has_error_signal([jobj([("role", jtext("user")), ("content", jtext("expect(received).toEqual(expected)"))])])) == true
+  expect(conductor_has_error_signal([jobj([("role", jtext("user")), ("content", jtext("The SEARCH block failed to match"))])])) == true
+
+  // Per-turn delta MTP counts extraction
+  let fe_counts = CondMockEngine{stats_json: "\"mtp_accepted\":12,\"mtp_proposed\":40,\"mtp_accept_rate\":0.30", engram_json: "{}"}
+  let (acc_c, prop_c) = engine_mtp_counts(fe_counts)
+  expect(acc_c) == 12
+  expect(prop_c) == 40
+}
+
+test "parse_openai_chat_req parses xo_relay_plan, xo_stop_after_think, and populates pick.tools" {
+  let body = "{\"model\":\"xo-atlas\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"Read\",\"parameters\":{}}}],\"xo_relay_plan\":\"Step 1: read file\",\"xo_stop_after_think\":true}"
+  let inp = parse_openai_chat_req(body, 4096) ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(inp.relay_plan) == "Step 1: read file"
+  expect(inp.stop_after_think) == true
+  expect(inp.tools.len()) == 1
+  expect(inp.pick.tools.len()) == 1
+}
+
+test "Xo-Pulse early spiral escalation in Conductor" {
+  let fe_pulse = CondMockEngine{
+    stats_json: "\"mtp_accepted\":10,\"mtp_proposed\":20,\"mtp_accept_rate\":0.50,\"pulse_triggered\":true,\"pulse_signal\":0.185,\"pulse_step\":112,\"pulse_fires\":1",
+    engram_json: "{}",
+  }
+  let (trig, sig, step) = engine_pulse_triggered(fe_pulse)
+  expect(trig) == true
+  expect(sig > 0.18) == true
+  expect(step) == 112
+
+  // When Fast's engine reports pulse_triggered=true, Conductor escalates early to Deep and increments pulse_escalations!
+  let fast_pulse = cond_mock("mistral5", ["Wait let me check again..."])
+  let deep_save = cond_mock("qwen3-coder", ["Deep clean derivation</think>\nFixed solution."])
+  let cond = new_conductor(fast_pulse, Some(deep_save), None, Some(fe_pulse), ConductorConfig{mode: "auto"})
+  let msgs = [jobj([("role", jtext("user")), ("content", jtext("Solve hard geometry problem"))])]
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
+  let res = cond.execute(msgs, [], 1024, "", pick, "xo-auto", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(res.route) == "auto-pulse-escalated"
+  expect(res.view.text) == "Fixed solution."
+  expect(deep_save.calls.with_read(fn(xs) { xs.len() })) == 1
+  let st = cond.stats_json_obj()
+  expect(st.contains("\"pulse_escalations\":1")) == true
+}
+
+test "conductor_has_multi_edit_files detects multi-file header+source edits and ignores single-file or RepoMap" {
+  let single_msgs = [
+    jobj([("role", jtext("user")), ("content", jtext("Here are summaries of other files in the repo (do not edit these files):\nfoo_test.py\n```\ndef test_foo(): pass\n```\nbar_test.py\n```\ndef test_bar(): pass\n```"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("Ok, I won't try and edit those files without asking first."))]),
+    jobj([("role", jtext("user")), ("content", jtext("I have *added these files to the chat* so you can go ahead and edit them.\n\nzebra_puzzle.py\n```\ndef drinks_water():\n    pass\n```\n") )]),
+    jobj([("role", jtext("assistant")), ("content", jtext("Ok, any changes I propose will be to those files."))]),
+    jobj([("role", jtext("user")), ("content", jtext("Solve the Zebra Puzzle.\n\nExample:\n```text\nWater\n```"))]),
+  ]
+  expect(conductor_has_multi_edit_files(single_msgs)) == false
+
+  let multi_msgs = [
+    jobj([("role", jtext("user")), ("content", jtext("I have *added these files to the chat* so you can go ahead and edit them.\n\nall_your_base.h\n```\n#pragma once\nnamespace all_your_base {}\n```\n\nall_your_base.cpp\n```\n#include \"all_your_base.h\"\n```\n"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("Ok, any changes I propose will be to those files."))]),
+    jobj([("role", jtext("user")), ("content", jtext("Implement base conversion."))]),
+  ]
+  expect(conductor_has_multi_edit_files(multi_msgs)) == true
+}
+
+test "Xo-Pantheon manifest parser, pantheon request field, and pantheon_mode telemetry" {
+  let raw_pm = "{\"fast_model\":\"../xo-atlas-95b\",\"deep_model\":\"../qwen3.8-27b\",\"engram\":\"../engram-mx2\",\"engram_packs\":{\"xo\":\"../engram-xo\"},\"pulse\":\"./xo-atlas-pulse.safetensors\",\"mode\":\"auto\",\"ctx\":32768}"
+  let pm = parse_pantheon_manifest(raw_pm, "/models/xo-pantheon") ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(pm.fast_model) == "/models/xo-pantheon/../xo-atlas-95b"
+  expect(pm.deep_model) == "/models/xo-pantheon/../qwen3.8-27b"
+  expect(pm.engram_dir) == "/models/xo-pantheon/../engram-mx2"
+  expect(pm.engram_packs.len()) == 1
+  expect(pm.engram_packs[0].0) == "xo"
+  expect(pm.pulse_path) == "/models/xo-pantheon/xo-atlas-pulse.safetensors"
+  expect(pm.mode) == "auto"
+  expect(pm.ctx) == 32768
+
+  let req_body = "{\"model\":\"xo-pantheon\",\"pantheon\":\"relay\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+  let inp = parse_openai_chat_req(req_body, 1024) ?? e => {
+    expect(e) == ""
+    return
+  }
+  expect(inp.model) == "xo-pantheon"
+  expect(inp.conductor) == "relay"
+
+  let st = ConductorStats{conductor_mode: "auto", fast_turns: 3}.json_obj()
+  expect(st.contains("\"pantheon_mode\":\"auto\"")) == true
+}
+
+test "Xo-Pantheon v2 router: fast_scout_max_tokens=0 default, whole-file C++ Try-2 stays on Fast, Go Try-2 & Try-3+ escalate to Deep" {
+  let def_cfg = ConductorConfig{}
+  expect(def_cfg.fast_scout_max_tokens) == 0
+
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
+
+  // 1. Whole-file C++ Try-2 (1 real assistant attempt + test failure, no SEARCH/REPLACE) -> stays on Fast (Xo-Atlas v2)!
+  let cpp_try2 = [
+    jobj([("role", jtext("user")), ("content", jtext("I have *added these files to the chat*:\n\nbank_account.h\n```\n#pragma once\n```\nbank_account.cpp\n```\n#include \"bank_account.h\"\n```"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("Ok, any changes I propose will be to those files."))]),
+    jobj([("role", jtext("user")), ("content", jtext("Implement bank_account.cpp"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("bank_account.cpp\n```cpp\nint bal() { return 0; }\n```"))]),
+    jobj([("role", jtext("user")), ("content", jtext("FAIL: REQUIRE( account.balance() == 100 )\nSee the testing errors above."))]),
+  ]
+  expect(conductor_real_attempts(cpp_try2)) == 1
+  let fast_cpp = cond_mock("mistral5", ["bank_account.cpp\n```cpp\nint bal() { return 100; }\n```"])
+  let deep_cpp = cond_mock("qwen3-coder", ["unused"])
+  let cond_cpp = new_conductor(fast_cpp, Some(deep_cpp), None, None, ConductorConfig{mode: "auto"})
+  expect(cond_cpp.cfg.fast_scout_max_tokens) == 0
+  let r_cpp = cond_cpp.execute(cpp_try2, [], 4096, "", pick, "xo-pantheon", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r_cpp.route) == "auto-fast"
+  expect(deep_cpp.calls.with_read(fn(xs) { xs.len() })) == 0
+
+  // 2. Go Try-2 error -> escalates straight to Deep (Qwen 3.8)!
+  let go_try2 = [
+    jobj([("role", jtext("user")), ("content", jtext("Implement alphametics.go"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("alphametics.go\n```go\npackage alphametics\n```"))]),
+    jobj([("role", jtext("user")), ("content", jtext("--- FAIL: TestSolve\nSee the testing errors above."))]),
+  ]
+  let fast_go = cond_mock("mistral5", ["unused"])
+  let deep_go = cond_mock("qwen3-coder", ["Fixing Go</think>\nFixed Go."])
+  let cond_go = new_conductor(fast_go, Some(deep_go), None, None, ConductorConfig{mode: "auto"})
+  let r_go = cond_go.execute(go_try2, [], 4096, "", pick, "xo-pantheon", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r_go.route) == "auto-deep"
+  expect(fast_go.calls.with_read(fn(xs) { xs.len() })) == 0
+
+  // 3. Whole-file C++ Try-3+ (2 real assistant attempts + test failure) -> escalates straight to Deep!
+  let cpp_try3 = [
+    jobj([("role", jtext("user")), ("content", jtext("Implement bank_account.cpp"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("Attempt 1"))]),
+    jobj([("role", jtext("user")), ("content", jtext("FAIL: test 1"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("Attempt 2"))]),
+    jobj([("role", jtext("user")), ("content", jtext("FAIL: test 2"))]),
+  ]
+  expect(conductor_real_attempts(cpp_try3)) == 2
+  let fast_t3 = cond_mock("mistral5", ["unused"])
+  let deep_t3 = cond_mock("qwen3-coder", ["Deep fix</think>\nFixed Try 3."])
+  let cond_t3 = new_conductor(fast_t3, Some(deep_t3), None, None, ConductorConfig{mode: "auto"})
+  let r_t3 = cond_t3.execute(cpp_try3, [], 4096, "", pick, "xo-pantheon", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r_t3.route) == "auto-deep"
+  expect(fast_t3.calls.with_read(fn(xs) { xs.len() })) == 0
+}

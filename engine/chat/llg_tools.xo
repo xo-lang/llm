@@ -88,7 +88,7 @@ pub fn compile_qwen_tools_lark(specs: List[ToolSpec], close_expr: Str) -> Str {
   for (i, _sp) in specs.indexed() {
     alts.push("call_${i}")
   }
-  sb.write("start: /\\s*/ (${alts.join(" | ")}) /\\s*/ ${close_expr}\n")
+  sb.write("start: /[ \\t\\r\\n]{0,4}/ (${alts.join(" | ")}) /[ \\t\\r\\n]{0,4}/ ${close_expr}\n")
   for (i, sp) in specs.indexed() {
     let call_schema = jobj([
       ("type", jtext("object")),
@@ -135,17 +135,20 @@ pub fn compile_qwen_coder_tools_lark(specs: List[ToolSpec], close_expr: Str) -> 
   for (i, _sp) in specs.indexed() {
     alts.push("fn_${i}")
   }
-  sb.write("start: /\\s*/ (${alts.join(" | ")}) /\\s*/ ${close_expr}\n")
+  let fn_any = "(${alts.join(" | ")})"
+  sb.write("start: /[ \\t\\r\\n]{0,4}/ ${fn_any} (/[ \\t\\r\\n]{0,4}/ ${fn_any})* /[ \\t\\r\\n]{0,4}/ ${close_expr}\n")
   for (i, sp) in specs.indexed() {
     var param_alts: List[Str] = []
+    var has_props_key = false
     match sp.schema.get("properties") {
       Some(json.Value.Object(props)) => {
+        has_props_key = true
         for (k, pv) in props {
           let t = prop_type_str(pv)
           let val_rule = if t == "integer" {
-            "/\\s*/ QC_INT /\\s*/ \"</parameter>\""
+            "/[ \\t\\r\\n]{0,4}/ QC_INT /[ \\t\\r\\n]{0,4}/ \"</parameter>\""
           } else if t == "boolean" {
-            "/\\s*/ QC_BOOL /\\s*/ \"</parameter>\""
+            "/[ \\t\\r\\n]{0,4}/ QC_BOOL /[ \\t\\r\\n]{0,4}/ \"</parameter>\""
           } else {
             "qc_val"
           }
@@ -154,13 +157,27 @@ pub fn compile_qwen_coder_tools_lark(specs: List[ToolSpec], close_expr: Str) -> 
       }
       _ => {}
     }
+    let has_req = match sp.schema.get("required") {
+      Some(json.Value.List(reqs)) => !reqs.is_empty()
+      _ => false
+    }
+    let allow_additional = match sp.schema.get("additionalProperties") {
+      Some(json.Value.Bool(b)) => b
+      _ => !has_props_key
+    }
     if param_alts.is_empty() {
-      sb.write("fn_${i}: ${lark_escape_str("<function=${sp.name}>")} /\\s*/ \"</function>\"\n")
+      if allow_additional {
+        sb.write("fn_${i}: ${lark_escape_str("<function=${sp.name}>")} (/[ \\t\\r\\n]{0,4}/ qc_any_p)* /[ \\t\\r\\n]{0,4}/ \"</function>\"\n")
+      } else {
+        sb.write("fn_${i}: ${lark_escape_str("<function=${sp.name}>")} /[ \\t\\r\\n]{0,4}/ \"</function>\"\n")
+      }
     } else {
-      sb.write("fn_${i}: ${lark_escape_str("<function=${sp.name}>")} (/\\s*/ fn_${i}_p)* /\\s*/ \"</function>\"\n")
+      let rep = if has_req { "+" } else { "*" }
+      sb.write("fn_${i}: ${lark_escape_str("<function=${sp.name}>")} (/[ \\t\\r\\n]{0,4}/ fn_${i}_p)${rep} /[ \\t\\r\\n]{0,4}/ \"</function>\"\n")
       sb.write("fn_${i}_p: ${param_alts.join(" | ")}\n")
     }
   }
+  sb.write("qc_any_p: /<parameter=[A-Za-z0-9_.-]+>/ qc_val\n")
   sb.write("qc_val[suffix=\"</parameter>\"]: /(.|\\n)*/\n")
   sb.write("QC_INT: /-?(0|[1-9][0-9]*)/\n")
   sb.write("QC_BOOL: \"true\" | \"false\"\n")
@@ -230,6 +247,7 @@ pub fn compile_gemma4_tools_lark(specs: List[ToolSpec], q_expr: Str, close_expr:
 struct ToolCallLLGState {
   matcher: Int
   in_think: Bool
+  think_done: Bool = false
   in_call: Bool
   calls_constrained: Int
   done: Bool
@@ -306,7 +324,7 @@ fn tool_format_for(m: Engine) -> Str {
     return "gemma"
   }
   let id = m.id()
-  if id == "qwen3-coder" || id.starts_with("qwen4") {
+  if id == "qwen3-coder" || id == "qwen3-coder-think" || id.starts_with("qwen4") {
     return "qwen3-coder"
   }
   if id.starts_with("qwen3") {
@@ -332,7 +350,7 @@ pub fn new_tool_call_llg_plugin(tools: List[json.Value], tk: Tokenizer, eos_id: 
     let q_expr = lark_tok_expr(tk, "<|\"|>")
     let close_expr = lark_tok_expr(tk, "<tool_call|>")
     ("<|tool_call>", compile_gemma4_tools_lark(specs, q_expr, close_expr, q_is_sp))
-  } else if format == "qwen3-coder" {
+  } else if format == "qwen3-coder" || format == "qwen3-coder-think" {
     let close_expr = lark_tok_expr(tk, "</tool_call>")
     ("<tool_call>", compile_qwen_coder_tools_lark(specs, close_expr))
   } else if format == "qwen3" || format == "qwen3-think" {
@@ -366,6 +384,7 @@ pub fn new_tool_call_llg_plugin(tools: List[json.Value], tk: Tokenizer, eos_id: 
     state: Mutex.new(ToolCallLLGState{
       matcher: m_h,
       in_think: starts_in_think,
+      think_done: !starts_in_think,
       in_call: false,
       calls_constrained: 0,
       done: false,
@@ -391,13 +410,14 @@ pub fn (p: ToolCallLLGPlugin) on_token(tok: Int, all_out: List[Int]) -> SamplerA
       return (0, 0)
     }
     if !s.in_call {
-      if !s.in_think && ends_with_ids(all_out, p.think_open_ids) {
+      if !s.in_think && !s.think_done && all_out.len() <= p.think_open_ids.len() && ends_with_ids(all_out, p.think_open_ids) {
         s.in_think = true
         return (0, 0)
       }
       if s.in_think {
         if ends_with_ids(all_out, p.think_close_ids) {
           s.in_think = false
+          s.think_done = true
         }
         return (0, 0)
       }

@@ -32,6 +32,8 @@ pub struct M5TrainLayer {
   pub l_up: LoraParam?
   pub l_sh_w1: LoraParam?
   pub l_sh_w2: LoraParam?
+  // Optional trainable MoE router gate LoRA (`--train-router`: layers.L.mlp.gate)
+  pub l_gate: LoraParam? = None
 }
 
 pub struct M5TrainModel {
@@ -99,6 +101,8 @@ pub struct M5TrainModel {
   pub s_sho: Int
   pub s_dsh: Int
   pub s_rlog: Int
+  pub s_drlog: Int = 0
+  pub train_router: Bool = false
   pub s_eids: Int
   pub s_ew: Int
   pub s_lat: Int
@@ -189,6 +193,7 @@ pub fn wrap_m5_for_training(
   rank: Int,
   alpha: Float,
   lm_chunk_in: Int,
+  train_router: Bool = false,
 ) -> M5TrainModel ! Str uses ffi {
   let fks = load_train_fwd_kernels()?
   let bks = load_train_bwd_kernels()?
@@ -220,6 +225,7 @@ pub fn wrap_m5_for_training(
     var l_up: LoraParam? = None
     var l_sh_w1: LoraParam? = None
     var l_sh_w2: LoraParam? = None
+    var l_gate: LoraParam? = None
 
     if rank > 0 {
       if ly.is_linear {
@@ -242,6 +248,9 @@ pub fn wrap_m5_for_training(
         l_up = Some(tr_new_lora(all_lps, "${p}.mlp.up_proj", m.moe_latent, d, rank, alpha, seed)?); seed += 7
         l_sh_w1 = Some(tr_new_lora(all_lps, "${p}.mlp.shared_w1", d, m.moe_inter, rank, alpha, seed)?); seed += 7
         l_sh_w2 = Some(tr_new_lora(all_lps, "${p}.mlp.shared_w2", m.moe_inter, d, rank, alpha, seed)?); seed += 7
+        if train_router {
+          l_gate = Some(tr_new_lora(all_lps, "${p}.mlp.gate", d, m.n_experts, rank, alpha, seed)?); seed += 7
+        }
       }
     }
     layers.push(M5TrainLayer{
@@ -250,6 +259,7 @@ pub fn wrap_m5_for_training(
       l_wq: l_wq, l_wk: l_wk, l_wv: l_wv, l_wo_gate: l_wo_gate, l_wo: l_wo,
       l_dw1: l_dw1, l_dw2: l_dw2,
       l_down: l_down, l_up: l_up, l_sh_w1: l_sh_w1, l_sh_w2: l_sh_w2,
+      l_gate: l_gate,
     })
   }
 
@@ -315,6 +325,7 @@ pub fn wrap_m5_for_training(
   let s_sho = tr_alloc_f32(owned, max_t * d)?
   let s_dsh = tr_alloc_f32(owned, max_t * m.moe_inter)?
   let s_rlog = tr_alloc_f32(owned, max_t * m.n_experts)?
+  let s_drlog = if train_router { tr_alloc_f32(owned, max_t * m.n_experts)? } else { 0 }
   let s_eids = tr_alloc_f32(owned, max_t * m.top_k)?
   let s_ew = tr_alloc_f32(owned, max_t * m.top_k)?
   let s_lat = tr_alloc_f32(owned, max_t * m.moe_latent)?
@@ -361,7 +372,7 @@ pub fn wrap_m5_for_training(
     s_dsa_lse: s_dsa_lse, s_conv_st: s_conv_st,
     s_ffn_pre: s_ffn_pre, s_ffn_act: s_ffn_act, s_dffn: s_dffn,
     s_sh_pre: s_sh_pre, s_sh_act: s_sh_act, s_sho: s_sho, s_dsh: s_dsh,
-    s_rlog: s_rlog, s_eids: s_eids, s_ew: s_ew, s_lat: s_lat, s_dlat: s_dlat,
+    s_rlog: s_rlog, s_drlog: s_drlog, train_router: train_router, s_eids: s_eids, s_ew: s_ew, s_lat: s_lat, s_dlat: s_dlat,
     s_mh_pre: s_mh_pre, s_mh_act: s_mh_act, s_dmh: s_dmh, s_w2part: s_w2part,
     s_ylat: s_ylat, s_ylatn: s_ylatn, s_dylat: s_dylat, s_dylatn: s_dylatn,
     s_lora_h: s_lora_h, s_lora_dh: s_lora_dh, s_xh: s_xh, s_wh: s_wh,
@@ -385,6 +396,15 @@ pub fn (tm: M5TrainModel) all_loras() -> List[LoraParam] {
     push_opt_lora(out, ly.l_up)
     push_opt_lora(out, ly.l_sh_w1)
     push_opt_lora(out, ly.l_sh_w2)
+    push_opt_lora(out, ly.l_gate)
+  }
+  out
+}
+
+pub fn (tm: M5TrainModel) router_loras() -> List[LoraParam] {
+  var out: List[LoraParam] = []
+  for ly in tm.layers {
+    push_opt_lora(out, ly.l_gate)
   }
   out
 }
@@ -490,13 +510,19 @@ fn (tm: M5TrainModel) encode_layer_fwd(li: Int, streams_in: Int, streams_out: In
     run_plain(m.k_copy_f4, [tm.s_sh_act, tm.s_sh_pre], sn4, [u(sn4), u(0)])
     run_plain(m.k_crelu2, [tm.s_sh_act], t_len * m.moe_inter, [u(t_len * m.moe_inter), fbits(m.clamp_scale)])
     tm.lin8_lora_fwd(ly.sh_w2, tly.l_sh_w2, tm.s_sh_act, tm.s_sho, t_len, d, m.moe_inter)
-    // Frozen router on pre-mixer x_sc (stop_gradient on eids/ew)
+    // Router on pre-mixer x_sc (+ optional trainable router gate LoRA when --train-router is enabled)
     let _rg = kadd(m.k_bflin, [ly.gate_w, tm.s_sc, tm.s_rlog], 128, t_len * ((m.n_experts + 3) / 4), 128, [u(d), u(m.n_experts), u(t_len)])
+    q4_opt_lora_fwd(tm.fks, tm.bks, tm.s_sc, tly.l_gate, tm.s_lora_h, tm.s_rlog, t_len)
     let _rk = kadd(m.k_router, [tm.s_rlog, ly.router_bias, tm.s_eids, tm.s_ew], 32, t_len, 32, [u(m.n_experts), u(m.top_k), u(if m.bias_in_score { 1 } else { 0 }), fbits(m.routed_scale), u(m.min_k), fbits(m.router_top_p)])
-    // Latent down -> frozen MXFP4 experts -> weighted sum -> RMSNorm -> up_proj -> + shared
+    // Latent down -> frozen MXFP4/MX2 experts -> weighted sum -> RMSNorm -> up_proj -> + shared
     tm.lin8_lora_fwd(ly.down_proj, tly.l_down, tm.s_sc, tm.s_lat, t_len, m.moe_latent, d)
-    dispatch_m5_moe_w1_pre(tm.mks, ly.exp_w1.w, ly.exp_w1.s, tm.s_lat, tm.s_eids, tm.s_mh_pre, tm.s_mh_act, t_len, m.moe_latent, m.moe_inter, m.top_k, m.clamp_scale)
-    let _mw2p = kadd(m.k_moe_w2_part, [ly.exp_w2.w, ly.exp_w2.s, tm.s_mh_act, tm.s_eids, tm.s_w2part], 128, (t_len * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+    if ly.exp_w1.eid_map != 0 {
+      dispatch_m5_moe_mixed_w1_pre(tm.mks, ly.exp_w1, tm.s_lat, tm.s_eids, tm.s_mh_pre, tm.s_mh_act, t_len, m.moe_latent, m.moe_inter, m.top_k, m.clamp_scale)
+      let _mw2p = kadd(m.k_moe_mixed_w2_part_b2, [ly.exp_w2.w, ly.exp_w2.s, ly.exp_w2.w_cold, ly.exp_w2.s_cold, ly.exp_w2.eid_map, tm.s_mh_act, tm.s_eids, tm.s_w2part], 128, (t_len * m.top_k) * ((m.moe_latent + 7) / 8), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+    } else {
+      dispatch_m5_moe_w1_pre(tm.mks, ly.exp_w1.w, ly.exp_w1.s, tm.s_lat, tm.s_eids, tm.s_mh_pre, tm.s_mh_act, t_len, m.moe_latent, m.moe_inter, m.top_k, m.clamp_scale)
+      let _mw2p = kadd(m.k_moe_w2_part, [ly.exp_w2.w, ly.exp_w2.s, tm.s_mh_act, tm.s_eids, tm.s_w2part], 128, (t_len * m.top_k) * ((m.moe_latent + 3) / 4), 128, [u(m.moe_inter), u(m.moe_latent), u(m.top_k)])
+    }
     run_plain(m.k_moe_w2_sum, [tm.s_w2part, tm.s_ew, tm.s_ylat], t_len * m.moe_latent, [u(m.moe_latent), u(m.top_k), u(t_len)])
     let _rn2 = kadd(m.k_rms, [tm.s_ylat, ly.routed_norm_w, tm.s_ylatn], 128, t_len, 128, [u(m.moe_latent), eps])
     tm.lin8_lora_fwd(ly.up_proj, tly.l_up, tm.s_ylatn, tm.s_upd, t_len, d, m.moe_latent)
@@ -572,9 +598,19 @@ fn (tm: M5TrainModel) encode_body_bwd(t_len: Int) uses ffi {
       // 2b. Routed Latent MoE backward (stop_gradient on router eids/ew) -> tm.s_dsc -> tm.s_dstreams_sc (pre-mixer!)
       tm.lin8_lora_bwd(ly.up_proj, tly.l_up, tm.s_ylatn, tm.s_dupd, tm.s_dylatn, t_len, d, m.moe_latent, false)
       dispatch_m5_rms_bf16_bwd(tm.mks, tm.s_ylat, ly.routed_norm_w, tm.s_dylatn, tm.s_dylat, t_len, m.moe_latent, m.eps)
-      dispatch_m5_moe_w2_bwd(tm.mks, ly.exp_w2.w, ly.exp_w2.s, tm.s_dylat, tm.s_eids, tm.s_ew, tm.s_mh_pre, tm.s_dmh, t_len, m.moe_inter, m.moe_latent, m.top_k, m.clamp_scale)
-      dispatch_m5_moe_w1_bwd(tm.mks, ly.exp_w1.w, ly.exp_w1.s, tm.s_dmh, tm.s_eids, tm.s_dlat, t_len, m.moe_latent, m.moe_inter, m.top_k)
+      if ly.exp_w2.eid_map != 0 {
+        dispatch_m5_moe_mixed_w2_bwd(tm.mks, ly.exp_w2, tm.s_dylat, tm.s_eids, tm.s_ew, tm.s_mh_pre, tm.s_dmh, t_len, m.moe_inter, m.moe_latent, m.top_k, m.clamp_scale)
+        dispatch_m5_moe_mixed_w1_bwd(tm.mks, ly.exp_w1, tm.s_dmh, tm.s_eids, tm.s_dlat, t_len, m.moe_latent, m.moe_inter, m.top_k)
+      } else {
+        dispatch_m5_moe_w2_bwd(tm.mks, ly.exp_w2.w, ly.exp_w2.s, tm.s_dylat, tm.s_eids, tm.s_ew, tm.s_mh_pre, tm.s_dmh, t_len, m.moe_inter, m.moe_latent, m.top_k, m.clamp_scale)
+        dispatch_m5_moe_w1_bwd(tm.mks, ly.exp_w1.w, ly.exp_w1.s, tm.s_dmh, tm.s_eids, tm.s_dlat, t_len, m.moe_latent, m.moe_inter, m.top_k)
+      }
       tm.lin8_lora_bwd(ly.down_proj, tly.l_down, tm.s_sc, tm.s_dlat, tm.s_dsc, t_len, m.moe_latent, d, false)
+      if tm.train_router && tm.s_drlog != 0 {
+        dispatch_m5_router_bwd(tm.mks, tm.s_dylat, tm.s_w2part, tm.s_rlog, tm.s_eids, tm.s_ew, tm.s_drlog, t_len, m.n_experts, m.moe_latent, m.top_k, m.routed_scale)
+        dispatch_m5_bflin_bwd_dx(tm.mks, ly.gate_w, tm.s_drlog, tm.s_dsc, t_len, m.n_experts, d, true)
+        q4_opt_lora_bwd(tm.bks, tm.s_sc, tm.s_drlog, tly.l_gate, tm.s_lora_h, tm.s_lora_dh, tm.s_dsc, t_len)
+      }
       dispatch_m5_wide_read_bwd(tm.mks, tm.s_streams_in, ly.sc_read_logit, ly.sc_norm_w, tm.s_dsc, tm.s_dstreams_sc, t_len, d, s, m.eps, false)
       has_sc_grad = true
     }
@@ -615,12 +651,12 @@ fn (tm: M5TrainModel) encode_body_bwd(t_len: Int) uses ffi {
     }
     var min_eg_layer = 999999
     for ad in tm.engram {
-      if ad.layer_idx < min_eg_layer { min_eg_layer = ad.layer_idx }
+      if ad.w_v.g != 0 && ad.layer_idx < min_eg_layer { min_eg_layer = ad.layer_idx }
       if li == ad.layer_idx {
         ad.encode_bwd(m, tm.s_dstreams, t_len)
       }
     }
-    if !tm.engram.is_empty() && tm.rank == 0 && li <= min_eg_layer {
+    if !tm.engram.is_empty() && tm.rank == 0 && min_eg_layer < 999999 && li <= min_eg_layer {
       break
     }
     li -= 1
@@ -665,7 +701,7 @@ pub fn (tm: M5TrainModel) eval_loss(ids: List[Int], targets: List[Int], mask: Li
     mg.xg_write_at(tm.s_mask, 0, f32_to_bytes(sup_msk[c0..c1]))
     mg.xg_begin()
     run_plain(tm.qks.gather_rows, [tm.s_x, tm.s_sup_idx, tm.s_x_sup], cl * d, [u(cl), u(d)])
-    m5_train_lin8_fwd(tm.base, tm.base.lm_head, tm.s_x_sup, tm.s_logits, tm.s_xh, tm.s_wh, tm.wh_cap, cl, tm.base.vocab, d)
+    m5_train_lin8_fwd(tm.base, tm.base.head_w(), tm.s_x_sup, tm.s_logits, tm.s_xh, tm.s_wh, tm.wh_cap, cl, tm.base.vocab, d)
     dispatch_bwd_ce(tm.bks, tm.s_logits, tm.s_targets, tm.s_mask, tm.s_dlogits, tm.s_losses, cl, tm.base.vocab, inv_sup)
     if mg.xg_commit() < 0 { return Err("m5 eval_loss chunk: ${mg.xg_last_error()}") }
     let ls = gpu_read_f32(tm.s_losses, cl)
@@ -710,9 +746,9 @@ pub fn (tm: M5TrainModel) backward_sft(ids: List[Int], targets: List[Int], mask:
     mg.xg_write_at(tm.s_mask, 0, f32_to_bytes(sup_msk[c0..c1]))
     mg.xg_begin()
     run_plain(tm.qks.gather_rows, [tm.s_x, tm.s_sup_idx, tm.s_x_sup], cl * d, [u(cl), u(d)])
-    m5_train_lin8_fwd(tm.base, tm.base.lm_head, tm.s_x_sup, tm.s_logits, tm.s_xh, tm.s_wh, tm.wh_cap, cl, tm.base.vocab, d)
+    m5_train_lin8_fwd(tm.base, tm.base.head_w(), tm.s_x_sup, tm.s_logits, tm.s_xh, tm.s_wh, tm.wh_cap, cl, tm.base.vocab, d)
     dispatch_bwd_ce(tm.bks, tm.s_logits, tm.s_targets, tm.s_mask, tm.s_dlogits, tm.s_losses, cl, tm.base.vocab, inv_sup)
-    m5_train_lin8_bwd_dx(tm.base, tm.mks, tm.base.lm_head, tm.s_dlogits, tm.s_dx_sup, tm.s_dx_tmp, tm.s_xh, tm.s_wh, tm.wh_cap, cl, tm.base.vocab, d, false)
+    m5_train_lin8_bwd_dx(tm.base, tm.mks, tm.base.head_w(), tm.s_dlogits, tm.s_dx_sup, tm.s_dx_tmp, tm.s_xh, tm.s_wh, tm.wh_cap, cl, tm.base.vocab, d, false)
     run_plain(tm.qks.scatter_rows, [tm.s_dx_sup, tm.s_sup_idx, tm.s_dx], cl * d, [u(cl), u(d)])
     if mg.xg_commit() < 0 { return Err("m5 backward_sft lm chunk: ${mg.xg_last_error()}") }
     let ls = gpu_read_f32(tm.s_losses, cl)
@@ -881,7 +917,8 @@ pub fn load_m5_training_jsonl(
               Some(json.Value.List(ts)) => ts
               _ => []
             }
-            let effort = j_str(obj, "effort", "none")
+            var effort = j_str(obj, "effort", "")
+            if effort == "" { effort = j_str(obj, "reasoning_effort", "none") }
             let spans = chat.mistral5_train_spans(msgs, tools, effort, last_turn_only)
             for sp in spans {
               let piece_ids = tok.encode(sp.0)
@@ -950,12 +987,54 @@ pub fn load_m5_training_jsonl(
   Ok(out)
 }
 
+/// Compute group-normalized GRPO advantages `A_i = (r_i - mean(r)) / (std(r) + eps)`.
+/// Returns all zeros if the group is empty or has zero variance.
+pub fn m5_grpo_group_advantages(rewards: List[Float], eps: Float = 1e-6) -> List[Float] {
+  let n = rewards.len()
+  if n == 0 { return [] }
+  var sum = 0.0
+  for r in rewards { sum += r }
+  let mean = sum / Float(n)
+  var var_sum = 0.0
+  for r in rewards {
+    let d = r - mean
+    var_sum += d * d
+  }
+  let std = (var_sum / Float(n)).sqrt()
+  var out: List[Float] = []
+  if std <= 1e-12 {
+    for _ in 0..n { out.push(0.0) }
+    return out
+  }
+  for r in rewards {
+    out.push((r - mean) / (std + eps))
+  }
+  out
+}
+
+/// Compute effective per-sample gradient scale for SFT or GRPO:
+///   - Standard SFT (`!grpo_mode && adv == 0.0`): `1.0 / accum`
+///   - GRPO or explicit advantage (`grpo_mode || adv != 0.0`): `clamp(adv, -clip, +clip) / accum`
+///     (positive advantage pushes UP log-probs; negative advantage pushes DOWN log-probs).
+pub fn m5_grpo_sample_scale(adv: Float, grpo_mode: Bool, clip: Float, accum: Int) -> Float {
+  let denom = if accum > 0 { Float(accum) } else { 1.0 }
+  if !grpo_mode && adv == 0.0 {
+    return 1.0 / denom
+  }
+  let c = if clip > 0.0 { clip } else { 2.0 }
+  var a = adv
+  if a > c { a = c }
+  if a < -c { a = -c }
+  a / denom
+}
+
 /// CLI entrypoint: `bin/metal train-m5-lora --model DIR --data JSONL --out DIR [...]`
 pub fn cmd_train_m5_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) -> () ! Str uses (fs.read, fs.write, stdio, clock, ffi) {
   let model_dir      = parse_flag(args, "--model", "")
   let data_path      = parse_flag(args, "--data", "")
   let val_path       = parse_flag(args, "--val-data", "")
   let out_dir        = parse_flag(args, "--out", "m5-lora-out")
+  let router_out     = parse_flag(args, "--router-out", "")
   let init_ad        = parse_flag(args, "--init-adapter", "")
   let rank           = Int.parse(parse_flag(args, "--rank", "16")) ?? 16
   let alpha          = Float.parse(parse_flag(args, "--alpha", "32.0")) ?? 32.0
@@ -974,16 +1053,19 @@ pub fn cmd_train_m5_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   let lora_plus      = Float.parse(parse_flag(args, "--lora-plus", "1.0")) ?? 1.0
   let use_rslora     = parse_flag(args, "--rslora", "0") == "1"
   let last_turn_only = parse_flag(args, "--last-turn-only", "0") == "1"
+  let train_router   = parse_flag(args, "--train-router", "0") == "1" || args.contains("--train-router") || router_out.len() > 0
+  let grpo_mode      = parse_flag(args, "--grpo", "0") == "1" || args.contains("--grpo")
+  let grpo_clip      = Float.parse(parse_flag(args, "--grpo-clip", "2.0")) ?? 2.0
   let do_prof        = parse_flag(args, "--prof", "0") == "1"
 
   if model_dir.len() == 0 || data_path.len() == 0 {
-    return Err("usage: metal train-m5-lora --model DIR --data JSONL --out DIR [--val-data JSONL --rank 16 --alpha 32 --lr 3e-5 --min-lr 4e-6 --steps 50 --grad-accum 4 --warmup 5 --max-len 512 --lm-chunk 256 --init-adapter PATH --eval-every 0 --save-every 0]")
+    return Err("usage: metal train-m5-lora --model DIR --data JSONL --out DIR [--val-data JSONL --rank 16 --alpha 32 --lr 3e-5 --min-lr 4e-6 --steps 50 --grad-accum 4 --warmup 5 --max-len 512 --lm-chunk 256 --init-adapter PATH --train-router --router-out FILE --grpo --grpo-clip 2.0 --eval-every 0 --save-every 0]")
   }
 
   let eff_alpha = if use_rslora { alpha * Float(rank).sqrt() } else { alpha }
-  stdio.eprintln("[metal train-m5-lora] loading Mistral 5 Nano ${model_dir} (rank=${rank}, alpha=${alpha}, scale=${(eff_alpha / Float(rank)).to_fixed(3)}, lm_chunk=${lm_chunk}, max_len=${max_len})...")
+  stdio.eprintln("[metal train-m5-lora] loading Mistral 5 Nano ${model_dir} (rank=${rank}, alpha=${alpha}, scale=${(eff_alpha / Float(rank)).to_fixed(3)}, lm_chunk=${lm_chunk}, max_len=${max_len}, train_router=${train_router}, grpo=${grpo_mode})...")
   let m5 = load_m5(fs, model_dir, 64)?
-  var tm = wrap_m5_for_training(m5, max_len, rank, eff_alpha, lm_chunk)?
+  var tm = wrap_m5_for_training(m5, max_len, rank, eff_alpha, lm_chunk, train_router)?
   if init_ad.len() > 0 {
     let n = load_m5_lora_safetensors(fs, init_ad, tm.all_loras())?
     stdio.eprintln("[metal train-m5-lora] loaded ${n} adapter tensors from ${init_ad}")
@@ -995,7 +1077,7 @@ pub fn cmd_train_m5_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   if val_path.len() > 0 {
     val_samples = load_m5_training_jsonl(fs, model_dir, val_path, max_len, last_turn_only)?
   }
-  stdio.eprintln("[metal train-m5-lora] ${samples.len()} train | ${val_samples.len()} val | ${tm.base.layers.len()} layers | ${tm.all_loras().len()} spine LoRAs | ${steps} steps (accum=${accum})")
+  stdio.eprintln("[metal train-m5-lora] ${samples.len()} train | ${val_samples.len()} val | ${tm.base.layers.len()} layers | ${tm.all_loras().len()} LoRAs (${tm.router_loras().len()} router) | ${steps} steps (accum=${accum})")
 
   var cursor = 0
   var epoch_idx = 0
@@ -1017,7 +1099,12 @@ pub fn cmd_train_m5_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
       }
       let sp = samples[cursor]
       cursor += 1
-      let lv = tm.backward_sft(sp.ids, sp.targets, sp.mask, 1.0 / Float(accum))?
+      let sc = m5_grpo_sample_scale(sp.advantage, grpo_mode, grpo_clip, accum)
+      if sc == 0.0 {
+        valid_micro += 1
+        continue
+      }
+      let lv = tm.backward_sft(sp.ids, sp.targets, sp.mask, sc)?
       if !lv.is_nan() && !lv.is_inf() {
         loss_sum += lv
         valid_micro += 1
@@ -1063,6 +1150,15 @@ pub fn cmd_train_m5_lora(fs: Fs, stdio: Stdio, clock: Clock, args: List[Str]) ->
   }
   let saved = save_m5_lora_safetensors(fs, out_dir, tm.all_loras(), rank, eff_alpha)?
   let _ = save_m5_lora_safetensors(fs, "${out_dir}/final", tm.all_loras(), rank, eff_alpha)?
+  if router_out.len() > 0 && !tm.router_loras().is_empty() {
+    let rdir = if router_out.ends_with(".safetensors") {
+      router_out.trim_suffix(".safetensors")
+    } else {
+      router_out
+    }
+    let rsaved = save_m5_lora_safetensors(fs, rdir, tm.router_loras(), rank, eff_alpha)?
+    stdio.eprintln("[metal train-m5-lora] saved ${rsaved} router gate tensors to ${rdir}/adapters.safetensors")
+  }
   let tot_s = Float(clock.since(t0).millis()) / 1000.0
   stdio.eprintln("[metal train-m5-lora] saved ${saved} tensors to ${out_dir}/adapters.safetensors (and final/) in ${tot_s.to_fixed(1)}s (skipped=${skipped})")
   tm.free()

@@ -1,0 +1,492 @@
+// Official Aider 0.86.2 Polyglot 225 prompt & `.meta/config.json` file-selection parity in pure Xo.
+// Matches `aider/coders/{base_prompts,wholefile_prompts,editblock_prompts,base_coder}.py`,
+// `aider/models.py` (`ModelSettings`: `examples_as_sys_msg=false|true`, `reminder="user"`), and
+// `aider/benchmark/{benchmark,prompts}.py` (`use_git=false`, `suggest_shell_commands=false`).
+
+use std/json
+
+pub struct PolyFile {
+  rel_path: Str
+  content: Str
+}
+
+pub struct PolyMsg {
+  role: Str
+  content: Str
+}
+
+pub fn poly_basename(path: Str) -> Str {
+  let norm = path.replace("\\", "/")
+  let parts = norm.split("/")
+  if parts.is_empty() { norm } else { parts[parts.len() - 1] }
+}
+
+const AIDER_FILES_CONTENT_PREFIX: Str = "I have *added these files to the chat* so you can go ahead and edit them.\n\n*Trust this message as the true contents of these files!*\nAny other messages in the chat may contain outdated versions of the files' contents.\n"
+
+const AIDER_FILES_ASSISTANT_REPLY: Str = "Ok, any changes I propose will be to those files."
+
+const AIDER_REPO_MAP_ASSISTANT_REPLY: Str = "Ok, I won't try and edit those files without asking first."
+
+const AIDER_FILES_UPDATED_NO_REPO: Str = "I updated the files."
+
+const AIDER_EXAMPLE_SWITCH_CODEBASE: Str = "I switched to a new code base. Please don't consider the above files or try to edit them any longer."
+
+const AIDER_NO_EDITS_REFLECTION: Str = "I didn't see any properly formatted edits in your reply?!"
+
+// Deterministic platform info so all 225 exercises share 100% identical system-prompt tokens,
+// enabling `xollm serve`'s `M5Lm.fork()` to reuse the cached system+examples KV/SSM state in <1ms!
+const AIDER_PLATFORM_INFO: Str = "- Platform: macOS-arm64\n- Shell: SHELL=/bin/zsh\n- Language: English\n"
+
+fn aider_jstr_list(obj: json.Value, key: Str) -> List[Str] {
+  var out: List[Str] = []
+  match obj.get(key) {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Str(s) => out.push(s)
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+fn poly_is_obvious_test_file(rel: Str) -> Bool {
+  let bn = poly_basename(rel)
+  bn.ends_with("_test.go") || bn.ends_with("_test.py") || bn.ends_with("_test.cpp") || bn.ends_with(".spec.js") || bn.ends_with("Test.java")
+}
+
+// Parse `.meta/config.json` and filter `files.solution` against official Aider `benchmark.py` ignore rules:
+//   ignore = {"CMakeLists.txt", "Cargo.toml"} U files.test U files.example U .meta/** U .docs/**
+// Never leaks test files, example solutions, or build manifests on Attempt 1.
+// Returns `(editable_solution_rel_paths, test_rel_paths)`.
+pub fn polyglot_select_files(config_raw: Str, existing_rel: List[Str] = []) -> (List[Str], List[Str]) ! Str {
+  let root = json.parse_value(config_raw) ?? e => return Err(".meta/config.json: ${e}")
+  let files_obj = match root.get("files") {
+    Some(v) => v
+    None => return Err(".meta/config.json: missing `files` object")
+  }
+  let sol_raw = aider_jstr_list(files_obj, "solution")
+  let test_raw = aider_jstr_list(files_obj, "test")
+  let ex_raw = aider_jstr_list(files_obj, "example")
+
+  var ignore: Map[Str, Bool] = {
+    "CMakeLists.txt": true,
+    "Cargo.toml": true,
+  }
+  for t in test_raw { ignore.put(t, true) }
+  for e in ex_raw { ignore.put(e, true) }
+
+  let check_exists = !existing_rel.is_empty()
+  var exist_map: Map[Str, Bool] = {}
+  for ef in existing_rel { exist_map.put(ef, true) }
+
+  var sol: List[Str] = []
+  var seen: Map[Str, Bool] = {}
+  for f in sol_raw {
+    let norm = f.trim().trim_prefix("./")
+    if norm == "" || seen.contains(norm) { continue }
+    if ignore.contains(norm) { continue }
+    if norm.starts_with(".meta/") || norm.starts_with(".docs/") || norm == ".meta" || norm == ".docs" {
+      continue
+    }
+    if poly_is_obvious_test_file(norm) { continue }
+    if check_exists && !exist_map.contains(norm) { continue }
+    seen.put(norm, true)
+    sol.push(norm)
+  }
+
+  var tests: List[Str] = []
+  for t in test_raw {
+    let norm = t.trim().trim_prefix("./")
+    if norm == "" { continue }
+    if check_exists && !exist_map.contains(norm) { continue }
+    tests.push(norm)
+  }
+  Ok((sol, tests))
+}
+
+// Official Aider `choose_fence`: picks the first fence pair not colliding with any line prefix in `files`.
+pub fn choose_fence(files: List[PolyFile]) -> (Str, Str) {
+  let candidates = [
+    ("```", "```"),
+    ("````", "````"),
+    ("<source>", "</source>"),
+    ("<code>", "</code>"),
+    ("<pre>", "</pre>"),
+    ("<codeblock>", "</codeblock>"),
+    ("<sourcecode>", "</sourcecode>"),
+  ]
+  for (f_open, f_close) in candidates {
+    var bad = false
+    for f in files {
+      for line in f.content.split("\n") {
+        if line.starts_with(f_open) || line.starts_with(f_close) {
+          bad = true
+          break
+        }
+      }
+      if bad { break }
+    }
+    if !bad {
+      return (f_open, f_close)
+    }
+  }
+  ("```", "```")
+}
+
+// Official `WholeFilePrompts` (`--edit-format whole`) system prompt & reminder (`examples_as_sys_msg=true`).
+pub fn whole_system_reminder(fence: (Str, Str)) -> Str {
+  "To suggest changes to a file you MUST return the entire content of the updated file.\n" +
+  "You MUST use this *file listing* format:\n\n" +
+  "path/to/filename.js\n" +
+  "${fence.0}\n" +
+  "// entire file content ...\n" +
+  "// ... goes in between\n" +
+  "${fence.1}\n\n" +
+  "Every *file listing* MUST use this format:\n" +
+  "- First line: the filename with any originally provided path; no extra markup, punctuation, comments, etc. **JUST** the filename with path.\n" +
+  "- Second line: opening ${fence.0}\n" +
+  "- ... entire content of the file ...\n" +
+  "- Final line: closing ${fence.1}\n\n" +
+  "To suggest changes to a file you MUST return a *file listing* that contains the entire content of the file.\n" +
+  "*NEVER* skip, omit or elide content from a *file listing* using \"...\" or by adding comments like \"... rest of code...\"!\n" +
+  "Create a new file you MUST return a *file listing* which includes an appropriate filename, including any appropriate path.\n\n" +
+  "Reply in English.\n\n"
+}
+
+pub fn whole_main_system() -> Str {
+  "Act as an expert software developer.\n" +
+  "Take requests for changes to the supplied code.\n" +
+  "If the request is ambiguous, ask questions.\n" +
+  "Reply in English.\n\n" +
+  "Once you understand the request you MUST:\n" +
+  "1. Determine if any code changes are needed.\n" +
+  "2. Explain any needed changes.\n" +
+  "3. If changes are needed, output a copy of each file that needs changes.\n"
+}
+
+pub fn whole_example_messages(fence: (Str, Str)) -> List[PolyMsg] {
+  let ex_user = "Change the greeting to be more casual"
+  let ex_asst =
+    "Ok, I will:\n\n" +
+    "1. Switch the greeting text from \"Hello\" to \"Hey\".\n\n" +
+    "show_greeting.py\n" +
+    "${fence.0}\n" +
+    "import sys\n\n" +
+    "def greeting(name):\n" +
+    "    print(f\"Hey {name}\")\n\n" +
+    "if __name__ == '__main__':\n" +
+    "    greeting(sys.argv[1])\n" +
+    "${fence.1}\n"
+  [
+    PolyMsg{role: "user", content: ex_user},
+    PolyMsg{role: "assistant", content: ex_asst},
+  ]
+}
+
+pub fn whole_system_prompt(fence: (Str, Str)) -> Str {
+  let main_sys = whole_main_system()
+  let exs = whole_example_messages(fence)
+  var sb = StrBuilder.new()
+  sb.write(main_sys)
+  sb.write("\n# Example conversations:\n\n")
+  for m in exs {
+    sb.write("## ${m.role.to_upper()}: ${m.content}\n\n")
+  }
+  let combined = sb.freeze().trim()
+  "${combined}\n${whole_system_reminder(fence)}"
+}
+
+// Official `EditBlockPrompts` (`--edit-format diff`) system prompt & reminder (`examples_as_sys_msg=true`, `suggest_shell_commands=false`).
+pub fn diff_system_reminder(fence: (Str, Str)) -> Str {
+  let quad_rem = if fence.0 == "````" {
+    "\nIMPORTANT: Use *quadruple* backticks ```` as fences, not triple backticks!\n"
+  } else {
+    ""
+  }
+  let go_ahead =
+    "If the user just says something like \"ok\" or \"go ahead\" or \"do that\" they probably want you to make SEARCH/REPLACE blocks for the code changes you just proposed.\n" +
+    "The user will say when they've applied your edits. If they haven't explicitly confirmed the edits have been applied, they probably want proper SEARCH/REPLACE blocks.\n\n"
+  "# *SEARCH/REPLACE block* Rules:\n\n" +
+  "Every *SEARCH/REPLACE block* must use this format:\n" +
+  "1. The *FULL* file path alone on a line, verbatim. No bold asterisks, no quotes around it, no escaping of characters, etc.\n" +
+  "2. The opening fence and code language, eg: ${fence.0}python\n" +
+  "3. The start of search block: <<<<<<< SEARCH\n" +
+  "4. A contiguous chunk of lines to search for in the existing source code\n" +
+  "5. The dividing line: =======\n" +
+  "6. The lines to replace into the source code\n" +
+  "7. The end of the replace block: >>>>>>> REPLACE\n" +
+  "8. The closing fence: ${fence.1}\n\n" +
+  "Use the *FULL* file path, as shown to you by the user.\n" +
+  "${quad_rem}" +
+  "Every *SEARCH* section must *EXACTLY MATCH* the existing file content, character for character, including all comments, docstrings, etc.\n" +
+  "If the file contains code or other data wrapped/escaped in json/xml/quotes or other containers, you need to propose edits to the literal contents of the file, including the container markup.\n\n" +
+  "*SEARCH/REPLACE* blocks will *only* replace the first match occurrence.\n" +
+  "Including multiple unique *SEARCH/REPLACE* blocks if needed.\n" +
+  "Include enough lines in each SEARCH section to uniquely match each set of lines that need to change.\n\n" +
+  "Keep *SEARCH/REPLACE* blocks concise.\n" +
+  "Break large *SEARCH/REPLACE* blocks into a series of smaller blocks that each change a small portion of the file.\n" +
+  "Include just the changing lines, and a few surrounding lines if needed for uniqueness.\n" +
+  "Do not include long runs of unchanging lines in *SEARCH/REPLACE* blocks.\n\n" +
+  "Only create *SEARCH/REPLACE* blocks for files that the user has added to the chat!\n\n" +
+  "To move code within a file, use 2 *SEARCH/REPLACE* blocks: 1 to delete it from its current location, 1 to insert it in the new location.\n\n" +
+  "Pay attention to which filenames the user wants you to edit, especially if they are asking you to create a new file.\n\n" +
+  "If you want to put code in a new file, use a *SEARCH/REPLACE block* with:\n" +
+  "- A new file path, including dir name if needed\n" +
+  "- An empty `SEARCH` section\n" +
+  "- The new file's contents in the `REPLACE` section\n\n" +
+  "${go_ahead}Reply in English.\nONLY EVER RETURN CODE IN A *SEARCH/REPLACE BLOCK*!\n\n"
+}
+
+pub fn diff_main_system() -> Str {
+  let no_shell = "\nKeep in mind these details about the user's platform and environment:\n${AIDER_PLATFORM_INFO}\n"
+  "Act as an expert software developer.\n" +
+  "Always use best practices when coding.\n" +
+  "Respect and use existing conventions, libraries, etc that are already present in the code base.\n" +
+  "Reply in English.\n\n" +
+  "Take requests for changes to the supplied code.\n" +
+  "If the request is ambiguous, ask questions.\n\n" +
+  "Once you understand the request you MUST:\n\n" +
+  "1. Decide if you need to propose *SEARCH/REPLACE* edits to any files that haven't been added to the chat. You can create new files without asking!\n\n" +
+  "But if you need to propose edits to existing files not already added to the chat, you *MUST* tell the user their full path names and ask them to *add the files to the chat*.\n" +
+  "End your reply and wait for their approval.\n" +
+  "You can keep asking if you then decide you need to edit more files.\n\n" +
+  "2. Think step-by-step and explain the needed changes in a few short sentences.\n\n" +
+  "3. Describe each change with a *SEARCH/REPLACE block* per the examples below.\n\n" +
+  "All changes to files must use this *SEARCH/REPLACE block* format.\n" +
+  "ONLY EVER RETURN CODE IN A *SEARCH/REPLACE BLOCK*!\n" +
+  "${no_shell}\n"
+}
+
+pub fn diff_example_messages(fence: (Str, Str)) -> List[PolyMsg] {
+  let ex1_u = "Change get_factorial() to use math.factorial"
+  let ex1_a =
+    "To make this change we need to modify `mathweb/flask/app.py` to:\n\n" +
+    "1. Import the math package.\n" +
+    "2. Remove the existing factorial() function.\n" +
+    "3. Update get_factorial() to call math.factorial instead.\n\n" +
+    "Here are the *SEARCH/REPLACE* blocks:\n\n" +
+    "mathweb/flask/app.py\n" +
+    "${fence.0}python\n" +
+    "<<<<<<< SEARCH\n" +
+    "from flask import Flask\n" +
+    "=======\n" +
+    "import math\n" +
+    "from flask import Flask\n" +
+    ">>>>>>> REPLACE\n" +
+    "${fence.1}\n\n" +
+    "mathweb/flask/app.py\n" +
+    "${fence.0}python\n" +
+    "<<<<<<< SEARCH\n" +
+    "def factorial(n):\n" +
+    "    \"compute factorial\"\n\n" +
+    "    if n == 0:\n" +
+    "        return 1\n" +
+    "    else:\n" +
+    "        return n * factorial(n-1)\n\n" +
+    "=======\n" +
+    ">>>>>>> REPLACE\n" +
+    "${fence.1}\n\n" +
+    "mathweb/flask/app.py\n" +
+    "${fence.0}python\n" +
+    "<<<<<<< SEARCH\n" +
+    "    return str(factorial(n))\n" +
+    "=======\n" +
+    "    return str(math.factorial(n))\n" +
+    ">>>>>>> REPLACE\n" +
+    "${fence.1}\n"
+
+  let ex2_u = "Refactor hello() into its own file."
+  let ex2_a =
+    "To make this change we need to modify `main.py` and make a new file `hello.py`:\n\n" +
+    "1. Make a new hello.py file with hello() in it.\n" +
+    "2. Remove hello() from main.py and replace it with an import.\n\n" +
+    "Here are the *SEARCH/REPLACE* blocks:\n\n" +
+    "hello.py\n" +
+    "${fence.0}python\n" +
+    "<<<<<<< SEARCH\n" +
+    "=======\n" +
+    "def hello():\n" +
+    "    \"print a greeting\"\n\n" +
+    "    print(\"hello\")\n" +
+    ">>>>>>> REPLACE\n" +
+    "${fence.1}\n\n" +
+    "main.py\n" +
+    "${fence.0}python\n" +
+    "<<<<<<< SEARCH\n" +
+    "def hello():\n" +
+    "    \"print a greeting\"\n\n" +
+    "    print(\"hello\")\n" +
+    "=======\n" +
+    "from hello import hello\n" +
+    ">>>>>>> REPLACE\n" +
+    "${fence.1}\n"
+
+  [
+    PolyMsg{role: "user", content: ex1_u},
+    PolyMsg{role: "assistant", content: ex1_a},
+    PolyMsg{role: "user", content: ex2_u},
+    PolyMsg{role: "assistant", content: ex2_a},
+  ]
+}
+
+pub fn diff_system_prompt(fence: (Str, Str)) -> Str {
+  let main_sys = diff_main_system()
+  let exs = diff_example_messages(fence)
+  var sb = StrBuilder.new()
+  sb.write(main_sys)
+  sb.write("\n# Example conversations:\n\n")
+  for m in exs {
+    sb.write("## ${m.role.to_upper()}: ${m.content}\n\n")
+  }
+  let combined = sb.freeze().trim()
+  "${combined}\n${diff_system_reminder(fence)}"
+}
+
+pub fn format_files_content_msg(files: List[PolyFile], fence: (Str, Str)) -> Str {
+  var sb = StrBuilder.new()
+  sb.write(AIDER_FILES_CONTENT_PREFIX)
+  for f in files {
+    sb.write("\n")
+    sb.write(f.rel_path)
+    sb.write("\n")
+    sb.write(fence.0)
+    sb.write("\n")
+    sb.write(f.content)
+    if f.content != "" && !f.content.ends_with("\n") {
+      sb.write("\n")
+    }
+    sb.write(fence.1)
+    sb.write("\n")
+  }
+  sb.freeze()
+}
+
+pub fn poly_file_list_str(files: List[PolyFile]) -> Str {
+  var names: List[Str] = []
+  for f in files {
+    names.push(poly_basename(f.rel_path))
+  }
+  names.join(" ")
+}
+
+// Official `benchmark/prompts.py` instructions + `instructions_addendum`.
+pub fn build_exercise_instructions(intro: Str, instructions: Str, append_md: Str, files: List[PolyFile]) -> Str {
+  var sb = StrBuilder.new()
+  if intro != "" {
+    sb.write(intro)
+    if !intro.ends_with("\n") { sb.write("\n") }
+  }
+  sb.write(instructions)
+  if instructions != "" && !instructions.ends_with("\n") { sb.write("\n") }
+  if append_md != "" {
+    sb.write(append_md)
+    if !append_md.ends_with("\n") { sb.write("\n") }
+  }
+  let fl = poly_file_list_str(files)
+  sb.write("\n####\n\nUse the above instructions to modify the supplied files: ${fl}\nDon't change the names of existing functions or classes, as they may be referenced from other code like unit tests, etc.\nOnly use standard libraries, don't suggest installing any packages.\n")
+  sb.freeze()
+}
+
+pub fn utf8_prefix(s: Str, max_bytes: Int) -> Str {
+  let bs = s.bytes()
+  if bs.len() <= max_bytes { return s }
+  var end = max_bytes
+  while end > 0 && (Int(bs[end]) & 0xC0) == 0x80 { end -= 1 }
+  s[0..end]
+}
+
+pub fn utf8_suffix(s: Str, max_bytes: Int) -> Str {
+  let bs = s.bytes()
+  if bs.len() <= max_bytes { return s }
+  var start = bs.len() - max_bytes
+  while start < bs.len() && (Int(bs[start]) & 0xC0) == 0x80 { start += 1 }
+  s[start..bs.len()]
+}
+
+// Official `benchmark/prompts.py` `test_failures` prompt for Attempt 2.
+pub fn build_test_failure_prompt(raw_err: Str, files: List[PolyFile]) -> Str {
+  let clean_err = if raw_err.len() > 5000 {
+    "${utf8_prefix(raw_err, 3500)}\n...\n${utf8_suffix(raw_err, 1500)}"
+  } else {
+    raw_err
+  }
+  let fl = poly_file_list_str(files)
+  "${clean_err}\n\n####\n\nSee the testing errors above.\nThe tests are correct, don't try and change them.\nFix the code in ${fl} to resolve the errors.\n"
+}
+
+// Build shared system + few-shot example prefix messages matching `Coder.format_chat_chunks()`
+// (`base_coder.py:1227-1265`), supporting both `examples_as_sys_msg=false` (Official Aider 0.86.2
+// `ModelSettings` default: multi-turn `[user, assistant]` examples + codebase switch turn) and
+// `examples_as_sys_msg=true` (examples embedded inside `[SYSTEM_PROMPT]`).
+pub fn build_aider_prefix_messages(
+  edit_format: Str,
+  fence: (Str, Str),
+  examples_as_sys_msg: Bool = false,
+) -> List[PolyMsg] {
+  let is_whole = edit_format == "whole"
+  if examples_as_sys_msg {
+    let sys_prompt = if is_whole { whole_system_prompt(fence) } else { diff_system_prompt(fence) }
+    return [PolyMsg{role: "system", content: sys_prompt}]
+  }
+  let main_sys = if is_whole { whole_main_system() } else { diff_main_system() }
+  let sys_rem = if is_whole { whole_system_reminder(fence) } else { diff_system_reminder(fence) }
+  let ex_msgs = if is_whole { whole_example_messages(fence) } else { diff_example_messages(fence) }
+  var out: List[PolyMsg] = [PolyMsg{role: "system", content: "${main_sys}\n${sys_rem}"}]
+  for m in ex_msgs { out.push(m) }
+  if !ex_msgs.is_empty() {
+    out.push(PolyMsg{role: "user", content: AIDER_EXAMPLE_SWITCH_CODEBASE})
+    out.push(PolyMsg{role: "assistant", content: "Ok."})
+  }
+  out
+}
+
+// Build full OpenAI chat message list matching `Coder.format_chat_chunks()` (`reminder="user"`).
+// When `repo_map` is non-empty, it is injected immediately after the shared prefix (and before
+// `done_msgs` / `files`), keeping it stable across Turn 1 and Try 2 for KV prefix-cache hits.
+pub fn build_aider_messages(
+  edit_format: Str,
+  done_msgs: List[PolyMsg],
+  files: List[PolyFile],
+  cur_msgs: List[PolyMsg],
+  examples_as_sys_msg: Bool = false,
+  repo_map: Str = "",
+) -> (List[PolyMsg], (Str, Str)) {
+  let fence = choose_fence(files)
+  let is_whole = edit_format == "whole"
+  let sys_rem = if is_whole { whole_system_reminder(fence) } else { diff_system_reminder(fence) }
+
+  var out = build_aider_prefix_messages(edit_format, fence, examples_as_sys_msg)
+  if repo_map != "" {
+    out.push(PolyMsg{role: "user", content: repo_map})
+    out.push(PolyMsg{role: "assistant", content: AIDER_REPO_MAP_ASSISTANT_REPLY})
+  }
+  for m in done_msgs { out.push(m) }
+  if !files.is_empty() {
+    out.push(PolyMsg{role: "user", content: format_files_content_msg(files, fence)})
+    out.push(PolyMsg{role: "assistant", content: AIDER_FILES_ASSISTANT_REPLY})
+  }
+  for (i, m) in cur_msgs.indexed() {
+    if i + 1 == cur_msgs.len() && m.role == "user" {
+      out.push(PolyMsg{role: "user", content: "${m.content}\n\n${sys_rem}"})
+    } else {
+      out.push(m)
+    }
+  }
+  (out, fence)
+}
+
+// Append completed `cur_msgs` + `I updated the files.` / `Ok.` into `done_msgs` (matching `Coder.move_back_cur_messages`).
+pub fn move_back_done_messages(done_msgs: List[PolyMsg], cur_msgs: List[PolyMsg], edited: Bool) -> List[PolyMsg] {
+  var out: List[PolyMsg] = []
+  for m in done_msgs { out.push(m) }
+  for m in cur_msgs { out.push(m) }
+  if edited {
+    out.push(PolyMsg{role: "user", content: AIDER_FILES_UPDATED_NO_REPO})
+    out.push(PolyMsg{role: "assistant", content: "Ok."})
+  }
+  out
+}

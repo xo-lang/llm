@@ -37,6 +37,10 @@ static void llg_dlclose(llg_lib_t h) {
 #else
 #include <dlfcn.h>
 #include <pthread.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 typedef void *llg_lib_t;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static void mu_lock(void) { pthread_mutex_lock(&g_mu); }
@@ -200,6 +204,48 @@ static int ensure_loaded_locked(void) {
   const char *env_path = getenv("XO_LLGUIDANCE_LIB");
   if (env_path && env_path[0]) {
     if (try_open_path(env_path)) return 1;
+  }
+  // Check for a sibling libllguidance next to the running executable (works from any cwd).
+  {
+    char exe_buf[4096];
+    size_t exe_len = 0;
+#ifdef _WIN32
+    DWORD n = GetModuleFileNameA(NULL, exe_buf, (DWORD)(sizeof(exe_buf) - 1));
+    if (n > 0 && n < sizeof(exe_buf) - 1) exe_len = (size_t)n;
+#elif defined(__APPLE__)
+    uint32_t sz = (uint32_t)sizeof(exe_buf);
+    if (_NSGetExecutablePath(exe_buf, &sz) == 0) exe_len = strlen(exe_buf);
+#else
+    ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n > 0) {
+      exe_buf[n] = '\0';
+      exe_len = (size_t)n;
+    }
+#endif
+    if (exe_len > 0) {
+      char *slash = strrchr(exe_buf, '/');
+#ifdef _WIN32
+      char *bslash = strrchr(exe_buf, '\\');
+      if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+      if (slash) {
+        size_t dir_len = (size_t)(slash - exe_buf);
+        char sib[4096];
+#ifdef _WIN32
+        const char *lib_name = "llguidance.dll";
+#elif defined(__APPLE__)
+        const char *lib_name = "libllguidance.dylib";
+#else
+        const char *lib_name = "libllguidance.so";
+#endif
+        if (dir_len + 1 + strlen(lib_name) + 1 < sizeof(sib)) {
+          memcpy(sib, exe_buf, dir_len);
+          sib[dir_len] = '/';
+          strcpy(sib + dir_len + 1, lib_name);
+          if (try_open_path(sib)) return 1;
+        }
+      }
+    }
   }
 #ifdef _WIN32
   const char *candidates[] = {"llguidance.dll", "libllguidance.dll", "bin\\llguidance.dll", NULL};

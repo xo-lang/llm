@@ -12,16 +12,31 @@ type Cache = chat.Cache
 type SampleOpts = chat.SampleOpts
 
 // Tracks the exact token history held inside Qwen 3.5's recurrent DeltaNet GPU state,
-// plus a saved checkpoint position (mark_len) and active dynamic LoRA adapter.
+// plus a saved checkpoint position (mark_len), optional MTP speculative drafter, and LoRA adapter.
 struct Q35State {
   held: List[Int]
   mark_len: Int
   lora: Q35Lora
+  mtp: List[VkQ35Mtp] = []
+  mtp_k: Int = 2
+  mtp_hrow: Int = 0
+  mtp_ready: Bool = false
+  pend_pos: Int = -1
+  pend_in: List[Int] = []
+  pend_out: List[Int] = []
+  spec_rounds: Int = 0
+  spec_drafted: Int = 0
+  spec_accepted: Int = 0
+  xml_tools: Bool = false
+  model_dir: Str = ""
+  vis: Mutex[VkVisState]
 }
 
 struct M5State {
   m: M5VkModel
+  engram_reg: VkEngramRegistry = VkEngramRegistry{model_dir: "", packs: [], default_active: [], cur_key: "none", scratch: VkEngramScratch{}, cached_m5_tok: [], cached_donor: []}
   held: List[Int]
+  model_dir: Str = ""
 }
 
 enum Lm {
@@ -38,7 +53,18 @@ fn parse_prefill_mode(s: Str) -> Int {
   0
 }
 
-fn load_lm_and_tok(os: Os, path: Str, slots: Int, vram_gb: Int = 0, engram_dir: Str = "", engram_adapter: Str = "", ctx_override: Int = 0) -> (Lm, chat.Tokenizer) ! Str {
+fn load_lm_and_tok(
+  os: Os,
+  path: Str,
+  slots: Int,
+  vram_gb: Int = 0,
+  engram_dir: Str = "",
+  engram_adapter: Str = "",
+  ctx_override: Int = 0,
+  engram_packs: List[(Str, Str)] = [],
+  engram_active: Str = "",
+  engram_active_set: Bool = false,
+) -> (Lm, chat.Tokenizer) ! Str {
   let eff_vram_gb = if vram_gb > 0 { vram_gb } else { Int.parse(os.env.get("XO_VK_VRAM_GB") ?? "0") ?? 0 }
   if eff_vram_gb > 0 {
     vk.xv_set_vram_budget(eff_vram_gb * 1024 * 1024 * 1024)
@@ -63,7 +89,7 @@ fn load_lm_and_tok(os: Os, path: Str, slots: Int, vram_gb: Int = 0, engram_dir: 
       if n_pairs > 0 {
         os.stdio.eprintln("vulkan qwen35: loaded dynamic LoRA from ${lora.dir} (rank=${lora.rank}, scale=${lora.scale}, ${n_pairs} pairs)")
       }
-      let st = Mutex.new(Q35State{held: [], mark_len: -1, lora: lora})
+      let st = Mutex.new(Q35State{held: [], mark_len: -1, lora: lora, model_dir: path, vis: Mutex.new(VkVisState{model_dir: path})})
       return Ok((Lm.Qwen35(m: m, st: st, think: think), tk))
     }
     if arch == "gemma4" {
@@ -90,11 +116,43 @@ fn load_lm_and_tok(os: Os, path: Str, slots: Int, vram_gb: Int = 0, engram_dir: 
         return Ok((Lm.Llama(m: load_llama(os.fs, path, slots)?), tk))
       }
       if s == "qwen3_5" {
-        var m = load_qwen35_mlx(os.fs, path, eff_ctx)?
+        let q35_ctx = if ctx_override > 0 {
+          ctx_override
+        } else if os.env.get("XO_VULKAN_CTX").is_some() {
+          eff_ctx
+        } else {
+          let bud_mb = if vk.xv_vram_budget() > 0 { vk.xv_vram_budget() / 1048576 } else { vk.xv_auto_vram_budget() / 1048576 }
+          if bud_mb >= 14500 { 32768 } else { 16384 }
+        }
+        let kv_ov = if (os.env.get("XO_VK_KV_F16") ?? "0") == "1" {
+          -1
+        } else if (os.env.get("XO_VK_KV_Q8") ?? "0") == "1" {
+          1
+        } else {
+          0
+        }
+        var m = load_qwen35_mlx(os.fs, path, q35_ctx, kv_ov)?
         m.ks.core.prefill_mode = pmode
-        let think = (os.env.get("XO_VULKAN_THINK") ?? "0") == "1"
-        let st = Mutex.new(Q35State{held: [], mark_len: -1, lora: empty_q35_lora()})
-        os.stdio.eprintln("vulkan qwen35-mlx: vram=${vk.xv_vram_used() / 1048576} MiB, host=${vk.xv_host_used() / 1048576} MiB")
+        let think = (os.env.get("XO_VULKAN_THINK") ?? "0") == "1" || os.env.get("XO_QWEN_THINK").is_some()
+        var mtp_list: List[VkQ35Mtp] = []
+        let mtp_k_raw = Int.parse(os.env.get("XO_Q35_MTP_K") ?? "2") ?? 2
+        let mtp_k = if mtp_k_raw > 2 { 2 } else if mtp_k_raw < 0 { 0 } else { mtp_k_raw }
+        let spec_on = (os.env.get("XO_Q35_SPEC") ?? "1") != "0" && mtp_k > 0
+        if spec_on {
+          let mp = os.env.get("XO_Q35_MTP") ?? "${path}/mtp.safetensors"
+          if os.fs.exists(mp).ok() ?? false {
+            match load_vk_q35_mtp(os.fs, m, mp) {
+              Ok(mtp) => mtp_list.push(mtp)
+              Err(e) => os.stdio.eprintln("vulkan qwen35-mlx: mtp load skipped (${e})")
+            }
+          }
+        }
+        let tmpl = os.fs.read_text("${path}/chat_template.jinja") ?? _ => ""
+        let xml_tools = tmpl.contains("<function=")
+        let st = Mutex.new(Q35State{held: [], mark_len: -1, lora: empty_q35_lora(), mtp: mtp_list, mtp_k: mtp_k, xml_tools: xml_tools, model_dir: path, vis: Mutex.new(VkVisState{model_dir: path})})
+        let sm = if !mtp_list.is_empty() { mtp_list[0].snap_mode } else { 0 }
+        let kv_tag = if m.q8_kv { "q8" } else if m.fp16_kv { "f16" } else { "f32" }
+        os.stdio.eprintln("vulkan qwen35-mlx: vram=${vk.xv_vram_used() / 1048576} MiB, host=${vk.xv_host_used() / 1048576} MiB, kv=${kv_tag}, mtp=${!mtp_list.is_empty()} (k=${mtp_k}, snap=${sm})")
         return Ok((Lm.Qwen35(m: m, st: st, think: think), tk))
       }
       if s == "mistral_large5" || s == "mistral5" || s == "mistral3" {
@@ -103,11 +161,26 @@ fn load_lm_and_tok(os: Os, path: Str, slots: Int, vram_gb: Int = 0, engram_dir: 
         let tk_ov = Int.parse(os.env.get("XO_M5_TOPK") ?? "0") ?? 0
         let mk_ov = Int.parse(os.env.get("XO_M5_MINK") ?? "0") ?? 0
         let tp_ov = Float.parse(os.env.get("XO_M5_TOPP") ?? "0.0") ?? 0.0
-        let m = load_m5_vk(os.fs, path, eff_ctx, eff_vram_gb, eg_dir, eg_ad, tk_ov, mk_ov, tp_ov)?
+        // Load backbone first, then mount Engram packs into VkEngramRegistry with shared scratch!
+        var m = load_m5_vk(os.fs, path, eff_ctx, eff_vram_gb, "", "", tk_ov, mk_ov, tp_ov)?
+        var engram_reg = new_vk_engram_registry(path)
+        if eg_dir != "" {
+          let (r2, _pk) = vk_engram_reg_mount(os.fs, engram_reg, m.hidden, m.b_cap, "base", eg_dir, eg_ad, !engram_active_set)?
+          engram_reg = r2
+        }
+        for (pname, pdir) in engram_packs {
+          let (r2, _pk) = vk_engram_reg_mount(os.fs, engram_reg, m.hidden, m.b_cap, pname, pdir, "", false)?
+          engram_reg = r2
+        }
+        if engram_active_set {
+          engram_reg = vk_engram_reg_set_default_active(engram_reg, chat.split_engram_names(engram_active))?
+        }
+        m.engram = vk_engram_reg_collect(engram_reg, engram_reg.default_active)
+        engram_reg.cur_key = if engram_reg.default_active.is_empty() { "none" } else { engram_reg.default_active.join("+") }
         let max_p = m.max_pos
         let voc = m.vocab
-        os.stdio.eprintln("vulkan mistral5: vram=${vk.xv_vram_used() / 1048576} MiB, host=${vk.xv_host_used() / 1048576} MiB, mtp=${!m.mtp.is_empty()}, engram=${m.engram.len()}")
-        let st = Mutex.new(M5State{m: m, held: []})
+        os.stdio.eprintln("vulkan mistral5: vram=${vk.xv_vram_used() / 1048576} MiB, host=${vk.xv_host_used() / 1048576} MiB, mtp=${!m.mtp.is_empty()}, engram=${m.engram.len()} (packs=${engram_reg.packs.len()})")
+        let st = Mutex.new(M5State{m: m, engram_reg: engram_reg, held: [], model_dir: path})
         return Ok((Lm.Mistral5(st: st, max_pos: max_p, vocab: voc), tk))
       }
       Err("model_type ${s}: unsupported safetensors architecture")
@@ -229,6 +302,7 @@ fn m5_sync_and_run(st: Mutex[M5State], ids: List[Int], target_pos: Int, want: Bo
     var cur_pos = s.held.len()
     if target_pos != cur_pos {
       m5_vk_reset(s.m)
+      s.m.vis_cursor = 0
       cur_pos = 0
       if target_pos > 0 && target_pos <= s.held.len() {
         replay = s.held[0..target_pos]
@@ -247,16 +321,77 @@ fn m5_sync_and_run(st: Mutex[M5State], ids: List[Int], target_pos: Int, want: Bo
   })
 }
 
+// Prefill Qwen 3.5/3.8 while keeping optional VkQ35Mtp KV cache + hidden state synchronized.
+fn q35_read_with_mtp(m: Q35Model, mtp: VkQ35Mtp, ids: List[Int], pos0: Int, want: Bool, vis_cell: List[Mutex[VkVisState]] = []) -> Int uses ffi {
+  let total = ids.len()
+  if total == 0 { return 0 }
+  var off = 0
+  var tok = 0
+  while off < total {
+    var end = off + Q35_CHUNK
+    if end > total { end = total }
+    let is_last = end == total
+    let (next, _) = q35_step_lora(m, empty_q35_lora(), ids[off..end], pos0 + off, false, vis_cell)
+    if next < 0 { return -1 }
+    let chunk_n = end - off
+    if chunk_n > 1 {
+      let _ = q35_vk_mtp_feed_true(m, mtp, ids[(off + 1)..end], m.x, pos0 + off)
+    }
+    if !is_last {
+      let _ = q35_vk_mtp_step(m, mtp, ids[end], m.x, chunk_n - 1, pos0 + end - 1, false)
+    } else {
+      if vk.xv_begin() < 0 { return -1 }
+      vk.xv_copy_at(mtp.hcopy, 0, m.x, (chunk_n - 1) * m.hidden * 4, m.hidden * 4)
+      if want {
+        let _rn = dispatch(m.ks.core.rmsnorm, [mtp.hcopy, m.out_norm, m.h], 1, 1, 1, [u32(m.hidden), f32_bits(m.eps), u32(1)])
+        let _rh = dispatch_linear(m.ks.core, m.head, m.h, m.logits, 1, 0, 0, false)
+        let li = q35_vk_argmax_row(m, m.logits, 0)
+        if vk.xv_commit() < 0 { return -1 }
+        let rb = vk.xv_read_at(li, 0, 4)
+        tok = if rb.len() >= 4 { Int(rb.view[UInt32]()[0]) } else { -1 }
+      } else {
+        if vk.xv_commit() < 0 { return -1 }
+        tok = 0
+      }
+    }
+    off = end
+  }
+  tok
+}
+
 // Reconciles Qwen 3.5's recurrent DeltaNet GPU state to match `target_pos` before
 // feeding `ids`, using the saved checkpoint when possible or replaying held tokens.
 fn q35_sync_and_run(m: Q35Model, st: Mutex[Q35State], ids: List[Int], target_pos: Int, want: Bool, save_mark: Bool) -> Int uses ffi {
-  let (held_now, mark_len, lora) = st.with(fn(var s) {
-    (s.held, s.mark_len, s.lora)
+  let (held_now, mark_len, lora, mtp_list, mtp_ready, mtp_hrow, pend_pos, pend_in, pend_out, vis_ref) = st.with(fn(var s) {
+    (s.held, s.mark_len, s.lora, s.mtp, s.mtp_ready, s.mtp_hrow, s.pend_pos, s.pend_in, s.pend_out, s.vis)
   })
+  let vis_cell = [vis_ref]
+  // Fast path: consume previously verified speculative token buffered by `ahead()`
+  if want && !save_mark && ids.len() == 1 && pend_pos >= 0 {
+    let idx = target_pos - pend_pos
+    if idx >= 0 && idx < pend_out.len() && pend_in[idx] == ids[0] {
+      let out_t = pend_out[idx]
+      // P0-6: copy verified row's logits into m.logits so sample_last() sees exact logits
+      if !mtp_list.is_empty() {
+        vk.xv_copy_at(m.logits, 0, mtp_list[0].vlogits, idx * m.vocab * 4, m.vocab * 4)
+      }
+      st.with(fn(var s) {
+        if idx + 1 >= s.pend_out.len() {
+          s.pend_pos = -1
+          s.pend_in = []
+          s.pend_out = []
+        }
+      })
+      return out_t
+    }
+  }
+  let use_mtp = !mtp_list.is_empty() && lora.rank == 0
   var replay: List[Int] = []
   var cur_pos = held_now.len()
   if target_pos != cur_pos {
-    if mark_len > 0 && mark_len <= target_pos && target_pos <= held_now.len() {
+    // P1-7: when use_mtp is active and target_pos == mark_len, avoid restoring without replaying
+    // at least 1 token so MTP's KV cache at mark_len-1 is never left stale from a prior branch.
+    if mark_len > 0 && mark_len <= target_pos && target_pos <= held_now.len() && (target_pos > mark_len || !use_mtp) {
       q35_restore_checkpoint(m)
       cur_pos = mark_len
       if target_pos > mark_len {
@@ -269,6 +404,17 @@ fn q35_sync_and_run(m: Q35Model, st: Mutex[Q35State], ids: List[Int], target_pos
         replay = held_now[0..target_pos]
       }
     }
+    // Recompute vis_cursor to match the exact number of vision pad tokens in held_now[0..cur_pos]
+    vis_ref.with(fn(var v) {
+      if v.vis_embs != 0 {
+        var prefix_vis = 0
+        let lim = if cur_pos < held_now.len() { cur_pos } else { held_now.len() }
+        for i in 0..lim {
+          if vk_q35_is_vis_pad(held_now[i]) { prefix_vis += 1 }
+        }
+        v.vis_cursor = if prefix_vis < v.vis_total { prefix_vis } else { v.vis_total }
+      }
+    })
   }
   var to_run: List[Int] = List.with_capacity(replay.len() + ids.len())
   for id in replay {
@@ -277,23 +423,52 @@ fn q35_sync_and_run(m: Q35Model, st: Mutex[Q35State], ids: List[Int], target_pos
   for id in ids {
     to_run.push(id)
   }
+  // If continuing seamlessly from previous token with MTP ready, feed the bridge token into MTP KV!
+  if use_mtp && mtp_ready && target_pos == held_now.len() && cur_pos > 0 && !to_run.is_empty() {
+    let _ = q35_vk_mtp_step(m, mtp_list[0], to_run[0], mtp_list[0].hcopy, mtp_hrow, cur_pos - 1, false)
+  }
   // Save checkpoint 8 tokens before the end of prefill so multi-turn prefix cuts
   // (e.g. stripping the trailing empty <think></think> turn suffix) restore in O(1)
   // and only replay a handful of tokens instead of the whole prompt.
-  var next_mark = mark_len
+  // P0-7(b): invalidate stale mark_len whenever rewinding before mark_len.
+  var next_mark = if target_pos < mark_len { -1 } else { mark_len }
   var tok = -1
   if save_mark && to_run.len() > 8 {
     let split = to_run.len() - 8
-    if q35_read_lora(m, lora, to_run[0..split], cur_pos, false) < 0 {
+    let rc0 = if use_mtp {
+      q35_read_with_mtp(m, mtp_list[0], to_run[0..split], cur_pos, false, vis_cell)
+    } else {
+      q35_read_lora(m, lora, to_run[0..split], cur_pos, false, vis_cell)
+    }
+    if rc0 < 0 {
       return -1
+    }
+    if use_mtp {
+      let _ = q35_vk_mtp_step(m, mtp_list[0], to_run[split], mtp_list[0].hcopy, 0, cur_pos + split - 1, false)
     }
     q35_save_checkpoint(m)
     next_mark = cur_pos + split
-    tok = q35_read_lora(m, lora, to_run[split..to_run.len()], cur_pos + split, want)
+    tok = if use_mtp {
+      q35_read_with_mtp(m, mtp_list[0], to_run[split..to_run.len()], cur_pos + split, want, vis_cell)
+    } else {
+      q35_read_lora(m, lora, to_run[split..to_run.len()], cur_pos + split, want, vis_cell)
+    }
   } else {
-    tok = q35_read_lora(m, lora, to_run, cur_pos, want)
+    tok = if use_mtp {
+      q35_read_with_mtp(m, mtp_list[0], to_run, cur_pos, want, vis_cell)
+    } else {
+      q35_read_lora(m, lora, to_run, cur_pos, want, vis_cell)
+    }
   }
   if tok < 0 {
+    st.with(fn(var s) {
+      s.held = []
+      s.mark_len = -1
+      s.mtp_ready = false
+      s.pend_pos = -1
+      s.pend_in = []
+      s.pend_out = []
+    })
     return -1
   }
   var next_held: List[Int] = if target_pos <= held_now.len() {
@@ -310,6 +485,11 @@ fn q35_sync_and_run(m: Q35Model, st: Mutex[Q35State], ids: List[Int], target_pos
   st.with(fn(var s) {
     s.held = next_held
     s.mark_len = next_mark
+    s.mtp_ready = use_mtp
+    s.mtp_hrow = 0
+    s.pend_pos = -1
+    s.pend_in = []
+    s.pend_out = []
   })
   tok
 }
@@ -431,6 +611,81 @@ fn (n: Lm) ahead(toks: List[Int], cache: Cache) -> (List[Int], Cache) uses ffi {
   if toks.is_empty() {
     return ([], cache)
   }
+  match n {
+    Lm.Qwen35(m, st, _) => {
+      let start = cache.len
+      let (out_opt, adv) = st.with(fn(var s) {
+        // 0. Fast path: consume previously verified speculative buffer (0 ms!)
+        if s.pend_pos >= 0 {
+          let idx = start - s.pend_pos
+          if idx >= 0 && idx < s.pend_out.len() && s.pend_in[idx] == toks[0] {
+            var res: List[Int] = [s.pend_out[idx]]
+            var j = 1
+            while j < toks.len() && idx + j < s.pend_out.len() && res[j - 1] == toks[j] && s.pend_in[idx + j] == toks[j] {
+              res.push(s.pend_out[idx + j])
+              j += 1
+            }
+            if idx + res.len() >= s.pend_out.len() {
+              s.pend_pos = -1
+              s.pend_in = []
+              s.pend_out = []
+            }
+            return (res, res.len())
+          }
+        }
+        // 1. Native MTP K=2..3 speculative decode when loaded, aligned, and no LoRA active
+        if !s.mtp.is_empty() && s.mtp_k > 0 && s.mtp_ready && s.lora.rank == 0 && start == s.held.len() && start > 0 && start + s.mtp_k + 1 < m.max_pos {
+          let mtp = s.mtp[0]
+          let drafts = q35_vk_mtp_draft_k(m, mtp, toks[0], mtp.hcopy, s.mtp_hrow, start - 1, s.mtp_k)
+          if drafts.len() == s.mtp_k {
+            let (acc, next_tok, kept, _vus) = q35_vk_mtp_verify_round(m, mtp, toks[0], drafts, start)
+            if next_tok >= 0 && kept >= 1 {
+              // Feed accepted draft tokens into MTP KV so next round's KV is exact
+              if kept > 1 {
+                let _ = q35_vk_mtp_feed_true(m, mtp, acc, mtp.hcopy, start)
+              }
+              var v_in: List[Int] = [toks[0]]
+              for d in drafts { v_in.push(d) }
+              var v_out: List[Int] = []
+              for a in acc { v_out.push(a) }
+              v_out.push(next_tok)
+              // P2: if an accepted draft token is EOS, trim buffered outputs right after EOS
+              // so Turn 2 prefix matching never overshoots past EOS.
+              var eff_kept = kept
+              for j in 0..acc.len() {
+                if m.eos_ids.contains(acc[j]) {
+                  eff_kept = j + 1
+                  break
+                }
+              }
+              for j in 0..eff_kept { s.held.push(v_in[j]) }
+              s.mtp_hrow = eff_kept - 1
+              s.mtp_ready = eff_kept == kept
+              s.spec_rounds += 1
+              s.spec_drafted += s.mtp_k
+              s.spec_accepted += acc.len()
+              if eff_kept > 1 {
+                s.pend_pos = start
+                s.pend_in = v_in[0..eff_kept]
+                s.pend_out = v_out[0..eff_kept]
+              } else {
+                s.pend_pos = -1
+                s.pend_in = []
+                s.pend_out = []
+              }
+              return ([v_out[0]], 1)
+            }
+          }
+        }
+        let empty: List[Int] = []
+        (empty, 0)
+      })
+      if adv > 0 {
+        return (out_opt, Cache{keys: [0], values: [], len: start + adv})
+      }
+    }
+    Lm.Llama(_) | Lm.Gemma4(_, _) | Lm.Mistral5(_, _, _) => {}
+  }
   let (t, c) = n.step([toks[0]], cache)
   if t < 0 {
     return ([], c)
@@ -445,11 +700,11 @@ fn (n: Lm) multi_ahead(toks: List[List[Int]], caches: List[Cache]) -> (List[List
     if ts.is_empty() {
       return ([], caches)
     }
-    let (o, c) = n.step([ts[0]], caches[i])
-    if o < 0 {
+    let (os, c) = n.ahead(ts, caches[i])
+    if os.is_empty() {
       return ([], caches)
     }
-    outs.push([o])
+    outs.push(os)
     next.push(c)
   }
   (outs, next)
@@ -710,7 +965,24 @@ fn (n: Lm) sample_last(opts: SampleOpts) -> Int uses ffi {
 }
 
 fn (n: Lm) truncate(cache: Cache, k: Int) -> Cache uses ffi {
-  Cache{keys: cache.keys, values: [], len: if k < cache.len { k } else { cache.len }}
+  let new_len = if k < cache.len { k } else { cache.len }
+  match n {
+    Lm.Qwen35(_, st, _) => {
+      let (held_now, vis_ref) = st.with(fn(s) { (s.held, s.vis) })
+      vis_ref.with(fn(var v) {
+        if v.vis_embs != 0 {
+          var prefix_vis = 0
+          let lim = if new_len < held_now.len() { new_len } else { held_now.len() }
+          for i in 0..lim {
+            if vk_q35_is_vis_pad(held_now[i]) { prefix_vis += 1 }
+          }
+          v.vis_cursor = if prefix_vis < v.vis_total { prefix_vis } else { v.vis_total }
+        }
+      })
+    }
+    Lm.Llama(_) | Lm.Gemma4(_, _) | Lm.Mistral5(_, _, _) => {}
+  }
+  Cache{keys: cache.keys, values: [], len: new_len}
 }
 
 fn (n: Lm) fork(cache: Cache, k: Int) -> Cache uses ffi {
@@ -786,24 +1058,185 @@ fn (n: Lm) adapted() -> Bool {
 fn (n: Lm) last_error() -> Str uses ffi { vk.xv_last_error() }
 
 fn (n: Lm) stats() -> Str uses ffi {
-  let (lr, ldir) = match n {
-    Lm.Llama(_) | Lm.Mistral5(_, _, _) => (0, "")
-    Lm.Qwen35(_, st, _) => st.with(fn(var s) { (s.lora.rank, s.lora.dir) })
-    Lm.Gemma4(_, lcell) => lcell.with(fn(var l) { (l.rank, l.dir) })
+  let (lr, ldir, sr, sd, sa) = match n {
+    Lm.Llama(_) | Lm.Mistral5(_, _, _) => (0, "", 0, 0, 0)
+    Lm.Qwen35(_, st, _) => st.with(fn(var s) { (s.lora.rank, s.lora.dir, s.spec_rounds, s.spec_drafted, s.spec_accepted) })
+    Lm.Gemma4(_, lcell) => lcell.with(fn(var l) { (l.rank, l.dir, 0, 0, 0) })
   }
-  "\"live_handles\":${vk.xv_live()},\"peak_bytes\":${vk.xv_peak_footprint()},\"vram_bytes\":${vk.xv_vram_used()},\"host_bytes\":${vk.xv_host_used()},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)}"
+  "\"live_handles\":${vk.xv_live()},\"peak_bytes\":${vk.xv_peak_footprint()},\"vram_bytes\":${vk.xv_vram_used()},\"host_bytes\":${vk.xv_host_used()},\"lora_rank\":${lr},\"lora_dir\":${json.encode_str(ldir)},\"spec_rounds\":${sr},\"spec_drafted\":${sd},\"spec_accepted\":${sa}"
 }
 
 fn (n: Lm) id() -> Str {
   match n {
     Lm.Llama(_) => "xo-vulkan"
-    Lm.Qwen35(_, _, think) => if think { "qwen3-think" } else { "qwen3-vulkan" }
+    Lm.Qwen35(_, st, think) => {
+      let xml = st.with(fn(s) { s.xml_tools })
+      if xml {
+        if think { "qwen3-coder-think" } else { "qwen3-coder" }
+      } else {
+        if think { "qwen3-think" } else { "qwen3" }
+      }
+    }
     Lm.Gemma4(_, _) => "gemma4-vulkan"
     Lm.Mistral5(_, _, _) => "xo-atlus-vulkan"
   }
 }
 
 fn (n: Lm) room() -> Int { n.max_pos() }
+
+fn (n: Lm) set_think_routing(_cache: Cache, _top_k: Int, _min_k: Int, _top_p: Float) {}
+fn vk_read_l2_embed(buf: Int, dim: Int) -> List[Float] uses ffi {
+  let raw = vk.xv_read_at(buf, 0, dim * 4).view[Float32]()
+  var out: List[Float] = List.with_capacity(dim)
+  for i in 0..dim { out.push(Float(raw[i])) }
+  chat.l2_normalize_vec(out)
+}
+
+fn (n: Lm) embed(ids: List[Int]) -> List[Float] ! Str uses ffi {
+  if ids.is_empty() { return Err("embed: empty token list") }
+  var c = chat.Cache{keys: [], values: [], len: 0}
+  if ids.len() > 1 {
+    let (ok, c1) = n.feed(ids[0..(ids.len() - 1)], c)
+    c = c1
+    if !ok { n.free(c); return Err("embed: feed failed") }
+  }
+  let (tok, c2) = n.read([ids[ids.len() - 1]], c)
+  if tok < 0 { n.free(c2); return Err("embed: read failed") }
+  let vec = match n {
+    Lm.Llama(m) => vk_read_l2_embed(m.x, m.cfg.hidden)
+    Lm.Qwen35(m, st, _th) => {
+      let v = vk_read_l2_embed(m.h, m.hidden)
+      // Reset recurrent state & held history so embed() never pollutes active chat sessions!
+      q35_reset_state(m)
+      st.with(fn(var s) {
+        s.held = []
+        s.mark_len = -1
+        s.mtp_ready = false
+        s.pend_pos = -1
+        s.pend_in = []
+        s.pend_out = []
+      })
+      v
+    }
+    Lm.Gemma4(m, _l) => vk_read_l2_embed(m.x, m.hidden)
+    Lm.Mistral5(st, _mp, _v) => st.with(fn(var s) {
+      let v = vk_read_l2_embed(s.m.b_hraw, s.m.hidden)
+      m5_vk_reset(s.m)
+      s.held = []
+      v
+    })
+  }
+  n.free(c2)
+  Ok(vec)
+}
+
+fn (n: Lm) set_playbook(_fs: Fs, _path: Str, _enabled: Bool, _threshold: Float, _alpha: Float) -> Str ! Str { Err("playbook supported on Mistral 5 / Xo-Atlas") }
+fn (n: Lm) set_images(fs: Fs, _cache: chat.Cache, images: List[chat.ChatImage], skip_prefix_imgs: Int) -> () ! Str uses (ffi, fs.read) {
+  match n {
+    Lm.Llama(_) => if images.is_empty() { Ok(()) } else { Err("vision supported on Xo-Atlas, Qwen 3.8, and Gemma 4 Vulkan") }
+    Lm.Mistral5(st, _mp, _v) => {
+      let err_msg = st.with(fn(var s) {
+        if s.m.vis_embs != 0 {
+          vk.xv_free(s.m.vis_embs)
+          s.m.vis_embs = 0
+          s.m.vis_total = 0
+          s.m.vis_cursor = 0
+        }
+        if images.is_empty() { return "" }
+        if s.m.k_vis_ops == 0 {
+          match load_vk_vis_ops_only() {
+            Ok(op) => s.m.k_vis_ops = op
+            Err(e) => return e
+          }
+        }
+        let (bp, bs, bc) = vk_vis_ensure_pos_bufs(s.m.b_vis_pos, s.m.b_vis_src, s.m.vis_pos_cap, s.m.b_cap)
+        s.m.b_vis_pos = bp
+        s.m.b_vis_src = bs
+        s.m.vis_pos_cap = bc
+        match vk_m5_encode_images(fs, s.model_dir, images) {
+          Ok((b_all, tot)) => {
+            s.m.vis_embs = b_all
+            s.m.vis_total = tot
+            s.m.vis_cursor = skip_prefix_imgs
+            ""
+          }
+          Err(e) => e
+        }
+      })
+      if err_msg != "" { Err(err_msg) } else { Ok(()) }
+    }
+    Lm.Qwen35(_m, st, _th) => {
+      let vis_ref = st.with(fn(s) { s.vis })
+      let err_msg = vis_ref.with(fn(var v) {
+        if v.vis_embs != 0 {
+          vk.xv_free(v.vis_embs)
+          v.vis_embs = 0
+          v.vis_total = 0
+          v.vis_cursor = 0
+        }
+        if images.is_empty() { return "" }
+        if v.model_dir.ends_with(".gguf") {
+          return "vk_q35_vision: GGUF checkpoint lacks model.visual.* safetensors shards"
+        }
+        if v.k_vis_ops == 0 {
+          match load_vk_vis_ops_only() {
+            Ok(op) => v.k_vis_ops = op
+            Err(e) => return e
+          }
+        }
+        let (bp, bs, bc) = vk_vis_ensure_pos_bufs(v.b_vis_pos, v.b_vis_src, v.vis_pos_cap, Q35_CHUNK)
+        v.b_vis_pos = bp
+        v.b_vis_src = bs
+        v.vis_pos_cap = bc
+        match vk_q35_encode_images(fs, v.model_dir, images) {
+          Ok((b_all, tot)) => {
+            v.vis_embs = b_all
+            v.vis_total = tot
+            v.vis_cursor = skip_prefix_imgs
+            ""
+          }
+          Err(e) => e
+        }
+      })
+      if err_msg != "" { Err(err_msg) } else { Ok(()) }
+    }
+    Lm.Gemma4(m, _l) => {
+      let err_msg = m.vis.with(fn(var v) {
+        if v.vis_embs != 0 {
+          vk.xv_free(v.vis_embs)
+          v.vis_embs = 0
+          v.vis_total = 0
+          v.vis_cursor = 0
+        }
+        if images.is_empty() { return "" }
+        if v.model_dir.ends_with(".gguf") {
+          return "vk_gemma4_vision: GGUF checkpoint lacks vision_tower.* safetensors shards"
+        }
+        if v.k_vis_ops == 0 {
+          match load_vk_vis_ops_only() {
+            Ok(op) => v.k_vis_ops = op
+            Err(e) => return e
+          }
+        }
+        let (bp, bs, bc) = vk_vis_ensure_pos_bufs(v.b_vis_pos, v.b_vis_src, v.vis_pos_cap, G4_CHUNK)
+        v.b_vis_pos = bp
+        v.b_vis_src = bs
+        v.vis_pos_cap = bc
+        match vk_gemma4_encode_images(fs, v.model_dir, images) {
+          Ok((b_all, tot)) => {
+            v.vis_embs = b_all
+            v.vis_total = tot
+            v.vis_cursor = skip_prefix_imgs
+            ""
+          }
+          Err(e) => e
+        }
+      })
+      if err_msg != "" { Err(err_msg) } else { Ok(()) }
+    }
+  }
+}
+fn (n: Lm) set_audios(_fs: Fs, _cache: chat.Cache, audios: List[chat.ChatAudio], _skip: Int) -> () ! Str { if audios.is_empty() { Ok(()) } else { Err("audio supported on Gemma 4 Metal") } }
 
 fn (n: Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str uses (ffi, fs.read) {
   match n {
@@ -837,5 +1270,57 @@ fn (n: Lm) set_lora(fs: Fs, dir: Str) -> Str ! Str uses (ffi, fs.read) {
       }
       Ok("loaded rank=${new_lora.rank} scale=${new_lora.scale} pairs=${loaded}")
     }
+  }
+}
+
+fn (n: Lm) set_engram(fs: Fs, action_json: Str) -> Str ! Str uses (ffi, fs.read) {
+  match n {
+    Lm.Llama(_) | Lm.Qwen35(_, _, _) | Lm.Gemma4(_, _) => Err("engram hot-swap is supported on Xo-Atlas / Mistral 5")
+    Lm.Mistral5(st, _, _) => {
+      let (ok, msg) = st.with(fn(var s) {
+        match vk_engram_reg_apply_json(fs, s.engram_reg, s.m.hidden, s.m.b_cap, action_json) {
+          Ok((reg2, detail)) => {
+            s.engram_reg = reg2
+            let key = if s.engram_reg.default_active.is_empty() { "none" } else { s.engram_reg.default_active.join("+") }
+            s.m.engram = vk_rebuild_engram_suffix(vk_engram_reg_collect(s.engram_reg, s.engram_reg.default_active), s.held)
+            s.engram_reg.cur_key = key
+            (true, detail)
+          }
+          Err(e) => (false, e)
+        }
+      })
+      if ok { Ok(msg) } else { Err(msg) }
+    }
+  }
+}
+
+fn (n: Lm) select_engram(spec: Str) -> Str ! Str uses ffi {
+  match n {
+    Lm.Llama(_) | Lm.Qwen35(_, _, _) | Lm.Gemma4(_, _) => {
+      if spec == "" || spec == "none" { Ok("none") } else { Err("engram is supported on Xo-Atlas / Mistral 5") }
+    }
+    Lm.Mistral5(st, _, _) => {
+      let (ok, res) = st.with(fn(var s) {
+        match vk_engram_reg_resolve_names(s.engram_reg, spec) {
+          Ok(names) => {
+            let key = if names.is_empty() { "none" } else { names.join("+") }
+            if s.engram_reg.cur_key != key {
+              s.m.engram = vk_rebuild_engram_suffix(vk_engram_reg_collect(s.engram_reg, names), s.held)
+              s.engram_reg.cur_key = key
+            }
+            (true, key)
+          }
+          Err(e) => (false, e)
+        }
+      })
+      if ok { Ok(res) } else { Err(res) }
+    }
+  }
+}
+
+fn (n: Lm) engram_status() -> Str uses ffi {
+  match n {
+    Lm.Llama(_) | Lm.Qwen35(_, _, _) | Lm.Gemma4(_, _) => "{\"active\":[],\"packs\":[]}"
+    Lm.Mistral5(st, _, _) => st.with(fn(s) { vk_engram_reg_status_json(s.engram_reg) })
   }
 }

@@ -1,0 +1,345 @@
+// Native Muse-Glimmer 1.5 30B Image + Multi-Frame Video Vision Tower (`MuseVision`) on Metal:
+//   809 pure BF16 tensors verified in `Muse-Glimmer-1.5-30B-MLX-8bit`:
+//     - `vision_tower.patch_embedder.patch_embedding.weight` [1536, 1176] (`3 * 2 * 14 * 14`)
+//     - `vision_tower.patch_embedder.position_embedding_table.weight` [1024, 1536] (`32x32` 2D interp)
+//     - `vision_tower.ln_pre.{weight,bias}` [1536]
+//     - 50 x `vision_tower.layers.{i}` (`window_attention` or `full_attention` per `vision_config.layer_types`):
+//         `norm1`, `attn.{q_proj,k_proj,v_proj,proj}` (+ bias), 2D RoPE, window/full bidir attn,
+//         `norm2`, `mlp.{fc1,fc2}` (+ bias, `gelu`)
+//     - `vision_tower.ln_post.{weight,bias}` [1536]
+//     - 2x2 spatial merge (`4 * 1536 = 6144`) -> `vision_adapter.fc1` [4096, 6144] -> `gelu`
+//       -> `vision_adapter.fc2` [4096, 4096] -> `vision_projection.weight` [6656, 4096]
+//
+// Lazy-loaded in `MuseLm.set_images` ONLY when images/videos are attached.
+
+use c "xometal.h" link "libxometal.dylib" as mg
+use std/json
+use github.com/xo-lang/x/safetensors
+use github.com/xo-lang/llm/engine/chat
+
+pub struct MuseVisLayer {
+  is_window: Bool
+  norm1_w: Int
+  norm1_b: Int
+  q_w: Int
+  q_b: Int
+  k_w: Int
+  k_b: Int
+  v_w: Int
+  v_b: Int
+  proj_w: Int
+  proj_b: Int
+  norm2_w: Int
+  norm2_b: Int
+  fc1_w: Int
+  fc1_b: Int
+  fc2_w: Int
+  fc2_b: Int
+}
+
+pub struct MuseVision {
+  ks: Q35VisKernels
+  hidden: Int
+  inter: Int
+  n_heads: Int
+  head_dim: Int
+  patch_size: Int
+  merge_size: Int
+  pos_side: Int
+  win_size: Int
+  adapt_hidden: Int
+  text_hidden: Int
+  rope_theta: Float
+  eps: Float
+  patch_w: Int
+  pos_embed: Int
+  ln_pre_w: Int
+  ln_pre_b: Int
+  layers: List[MuseVisLayer]
+  ln_post_w: Int
+  ln_post_b: Int
+  adapt_fc1: Int
+  adapt_fc2: Int
+  proj_w: Int
+  all_bufs: List[Int]
+}
+
+pub fn load_muse_vision(fs: Fs, dir: Str) -> MuseVision ! Str uses (fs.read, ffi) {
+  let cfg_raw = fs.read_text("${dir}/config.json") ?? e => return Err("muse_vision: read config.json: ${e}")
+  let cfg = json.parse_value(cfg_raw) ?? e => return Err("muse_vision: parse config.json: ${e}")
+  let vc = cfg.get("vision_config") ?? return Err("muse_vision: config.json missing vision_config")
+
+  let hidden = m5v_jint(vc, "hidden_size", 1536)
+  let inter = m5v_jint(vc, "intermediate_size", 8960)
+  let n_heads = m5v_jint(vc, "num_attention_heads", 16)
+  let head_dim = hidden / n_heads
+  let patch_size = m5v_jint(vc, "patch_size", 14)
+  let merge_size = m5v_jint(vc, "spatial_merge_size", 2)
+  let win_size = m5v_jint(vc, "window_size", 8)
+  let eps = m5v_jfloat(vc, "layer_norm_eps", 1e-5)
+
+  var layer_types: List[Str] = []
+  match vc.get("layer_types") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Str(s) => layer_types.push(s)
+          _ => layer_types.push("full_attention")
+        }
+      }
+    }
+    _ => {
+      let nl = m5v_jint(vc, "num_hidden_layers", 50)
+      for i in 0..nl {
+        layer_types.push(if (i + 1) % 4 == 0 { "full_attention" } else { "window_attention" })
+      }
+    }
+  }
+
+  let idx_raw = fs.read_text("${dir}/model.safetensors.index.json") ?? e => return Err("muse_vision: read index.json: ${e}")
+  let idx_j = json.parse_value(idx_raw) ?? e => return Err("muse_vision: parse index.json: ${e}")
+  let wm_obj = idx_j.get("weight_map") ?? return Err("muse_vision: index.json missing weight_map")
+
+  var wm: Map[Str, Str] = {}
+  var vis_shards: Set[Str] = #{}
+  match wm_obj {
+    json.Value.Object(pairs) => {
+      for (k, v) in pairs {
+        if k.starts_with("vision_") {
+          match v {
+            json.Value.Str(sh) => {
+              wm.put(k, sh)
+              vis_shards.add(sh)
+            }
+            _ => {}
+          }
+        }
+      }
+    }
+    _ => return Err("muse_vision: weight_map not object")
+  }
+  if wm.is_empty() {
+    return Err("muse_vision: checkpoint ${dir} has no vision_* weights")
+  }
+
+  var shards: Map[Str, (safetensors.File, Int)] = {}
+  for sh in vis_shards {
+    let sp = "${dir}/${sh}"
+    let sf = safetensors.load(fs, sp) ?? e => return Err("muse_vision: load ${sp}: ${e}")
+    let fh = fs.open(sp) ?? e => return Err("muse_vision: open ${sp}: ${e}")
+    let h8 = (fh.read_at(0, 8) ?? e => return Err("muse_vision: hdr ${sp}: ${e}")) ?? return Err("muse_vision: short hdr")
+    fh.close().ignore_err("close ${sp}")
+    shards.put(sh, (sf, 8 + le64(h8, 0)))
+  }
+
+  // Read exact adapter & projection output dimensions from safetensors shapes
+  var adapt_hidden = 4096
+  var text_hidden = 6656
+  var pos_side = 32
+  match wm.get("vision_adapter.fc1.weight") {
+    Some(sh) => {
+      let (sf, _) = shards.get(sh) ?? return Err("muse_vision: missing shard ${sh}")
+      match sf.get("vision_adapter.fc1.weight") {
+        Some(t) => if !t.shape.is_empty() { adapt_hidden = t.shape[0] }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  match wm.get("vision_projection.weight") {
+    Some(sh) => {
+      let (sf, _) = shards.get(sh) ?? return Err("muse_vision: missing shard ${sh}")
+      match sf.get("vision_projection.weight") {
+        Some(t) => if !t.shape.is_empty() { text_hidden = t.shape[0] }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  match wm.get("vision_tower.patch_embedder.position_embedding_table.weight") {
+    Some(sh) => {
+      let (sf, _) = shards.get(sh) ?? return Err("muse_vision: missing shard ${sh}")
+      match sf.get("vision_tower.patch_embedder.position_embedding_table.weight") {
+        Some(t) => if !t.shape.is_empty() { pos_side = Int(Float(t.shape[0]).sqrt() + 0.5) }
+        None => {}
+      }
+    }
+    None => {}
+  }
+
+  let ks = q35v_compile_kernels()?
+  var all_bufs: List[Int] = []
+  var loaded_ok = false
+  defer {
+    if !loaded_ok {
+      mg.xg_fread_close_all()
+      for b in all_bufs { if b != 0 { mg.xg_free(b) } }
+    }
+  }
+  let patch_w = q35v_load_bf16_req(fs, dir, wm, shards, "vision_tower.patch_embedder.patch_embedding.weight", all_bufs)?
+  let pos_embed = q35v_load_bf16_req(fs, dir, wm, shards, "vision_tower.patch_embedder.position_embedding_table.weight", all_bufs)?
+  let ln_pre_w = q35v_load_bf16_req(fs, dir, wm, shards, "vision_tower.ln_pre.weight", all_bufs)?
+  let ln_pre_b = q35v_load_bf16_req(fs, dir, wm, shards, "vision_tower.ln_pre.bias", all_bufs)?
+
+  var layers: List[MuseVisLayer] = []
+  for (li, lt) in layer_types.indexed() {
+    let lp = "vision_tower.layers.${li}"
+    layers.push(MuseVisLayer{
+      is_window: lt == "window_attention",
+      norm1_w: q35v_load_bf16_req(fs, dir, wm, shards, "${lp}.norm1.weight", all_bufs)?,
+      norm1_b: q35v_load_bf16_req(fs, dir, wm, shards, "${lp}.norm1.bias", all_bufs)?,
+      q_w: q35v_load_bf16_req(fs, dir, wm, shards, "${lp}.attn.q_proj.weight", all_bufs)?,
+      q_b: q35v_load_bf16_opt(fs, dir, wm, shards, "${lp}.attn.q_proj.bias", all_bufs)?,
+      k_w: q35v_load_bf16_req(fs, dir, wm, shards, "${lp}.attn.k_proj.weight", all_bufs)?,
+      k_b: q35v_load_bf16_opt(fs, dir, wm, shards, "${lp}.attn.k_proj.bias", all_bufs)?,
+      v_w: q35v_load_bf16_req(fs, dir, wm, shards, "${lp}.attn.v_proj.weight", all_bufs)?,
+      v_b: q35v_load_bf16_opt(fs, dir, wm, shards, "${lp}.attn.v_proj.bias", all_bufs)?,
+      proj_w: q35v_load_bf16_req(fs, dir, wm, shards, "${lp}.attn.proj.weight", all_bufs)?,
+      proj_b: q35v_load_bf16_opt(fs, dir, wm, shards, "${lp}.attn.proj.bias", all_bufs)?,
+      norm2_w: q35v_load_bf16_req(fs, dir, wm, shards, "${lp}.norm2.weight", all_bufs)?,
+      norm2_b: q35v_load_bf16_req(fs, dir, wm, shards, "${lp}.norm2.bias", all_bufs)?,
+      fc1_w: q35v_load_bf16_req(fs, dir, wm, shards, "${lp}.mlp.fc1.weight", all_bufs)?,
+      fc1_b: q35v_load_bf16_opt(fs, dir, wm, shards, "${lp}.mlp.fc1.bias", all_bufs)?,
+      fc2_w: q35v_load_bf16_req(fs, dir, wm, shards, "${lp}.mlp.fc2.weight", all_bufs)?,
+      fc2_b: q35v_load_bf16_opt(fs, dir, wm, shards, "${lp}.mlp.fc2.bias", all_bufs)?,
+    })
+  }
+  let ln_post_w = q35v_load_bf16_req(fs, dir, wm, shards, "vision_tower.ln_post.weight", all_bufs)?
+  let ln_post_b = q35v_load_bf16_req(fs, dir, wm, shards, "vision_tower.ln_post.bias", all_bufs)?
+  let adapt_fc1 = q35v_load_bf16_req(fs, dir, wm, shards, "vision_adapter.fc1.weight", all_bufs)?
+  let adapt_fc2 = q35v_load_bf16_req(fs, dir, wm, shards, "vision_adapter.fc2.weight", all_bufs)?
+  let proj_w = q35v_load_bf16_req(fs, dir, wm, shards, "vision_projection.weight", all_bufs)?
+
+  let rc = mg.xg_fread_run()
+  mg.xg_fread_close_all()
+  if rc < 0 {
+    return Err("muse_vision: GPU weight read failed (rc=${rc})")
+  }
+  loaded_ok = true
+
+  Ok(MuseVision{
+    ks: ks, hidden: hidden, inter: inter, n_heads: n_heads, head_dim: head_dim,
+    patch_size: patch_size, merge_size: merge_size, pos_side: pos_side, win_size: win_size,
+    adapt_hidden: adapt_hidden, text_hidden: text_hidden, rope_theta: 10000.0, eps: eps,
+    patch_w: patch_w, pos_embed: pos_embed, ln_pre_w: ln_pre_w, ln_pre_b: ln_pre_b,
+    layers: layers, ln_post_w: ln_post_w, ln_post_b: ln_post_b,
+    adapt_fc1: adapt_fc1, adapt_fc2: adapt_fc2, proj_w: proj_w, all_bufs: all_bufs,
+  })
+}
+
+pub fn free_muse_vision(v: MuseVision) uses ffi {
+  for b in v.all_bufs { if b != 0 { mg.xg_free(b) } }
+}
+
+pub fn muse_vision_encode_one(v: MuseVision, img: chat.ChatImage) -> (Int, Int) ! Str uses ffi {
+  let p = v.patch_size
+  let ms = v.merge_size
+  let align = p * ms
+  let (tw, th) = chat.m5_image_target_dims(img.w, img.h)
+  let raw_frames = if img.frames.is_empty() { [img.rgb] } else { img.frames }
+  let n_frames = raw_frames.len()
+  var fb = BytesBuilder.with_capacity(n_frames * tw * th * 3)
+  for fr in raw_frames {
+    fb.write(chat.resize_rgb_bilinear(fr, img.w, img.h, tw, th))
+  }
+  let packed_frames = fb.freeze()
+  if tw % align != 0 || th % align != 0 {
+    return Err("muse_vision: ${tw}x${th} not aligned to ${align}")
+  }
+  let ph = th / p
+  let pw = tw / p
+  let mh = ph / ms
+  let mw = pw / ms
+  let t_grid = (n_frames + 1) / 2
+  let n = t_grid * ph * pw
+  let n_soft = t_grid * mh * mw
+  let d = v.hidden
+  let ff = v.inter
+  let ad = v.adapt_hidden
+  let td = v.text_hidden
+  let eps_u = fbits(v.eps)
+  let theta_u = fbits(v.rope_theta)
+  let scale_u = fbits(1.0 / Float(v.head_dim).sqrt())
+
+  let b_fr = mg.xg_alloc(packed_frames.len())
+  let b_x = mg.xg_alloc(n * d * 4)
+  let b_xn = mg.xg_alloc(n * d * 4)
+  let b_q = mg.xg_alloc(n * d * 4)
+  let b_k = mg.xg_alloc(n * d * 4)
+  let b_v = mg.xg_alloc(n * d * 4)
+  let b_ao = mg.xg_alloc(n * d * 4)
+  let b_ff = mg.xg_alloc(n * ff * 4)
+  let b_mg = mg.xg_alloc(n_soft * 4 * d * 4)
+  let b_a1 = mg.xg_alloc(n_soft * ad * 4)
+  let b_a2 = mg.xg_alloc(n_soft * ad * 4)
+  let b_out = mg.xg_alloc(n_soft * td * 4)
+
+  let scratch = [b_fr, b_x, b_xn, b_q, b_k, b_v, b_ao, b_ff, b_mg, b_a1, b_a2]
+  var ok_alloc = b_out != 0
+  for sb in scratch { if sb == 0 { ok_alloc = false } }
+  if !ok_alloc {
+    for sb in scratch { if sb != 0 { mg.xg_free(sb) } }
+    if b_out != 0 { mg.xg_free(b_out) }
+    return Err("muse_vision: scratch allocation failed")
+  }
+  defer { for sb in scratch { mg.xg_free(sb) } }
+
+  mg.xg_write_at(b_fr, 0, packed_frames)
+  // Single command buffer for patch + pos + ln_pre + all 50 layers + ln_post + adapter + projection!
+  mg.xg_begin()
+  run_plain(v.ks.patch3d, [b_fr, v.patch_w, v.patch_w, b_xn], n * d, [u(n_frames), u(th), u(tw), u(p), u(d), u(ph), u(pw), u(0), u(1)])
+  run_plain(v.ks.pos2d, [b_xn, v.pos_embed], n * d, [u(t_grid), u(ph), u(pw), u(v.pos_side), u(d)])
+  let _pre = kadd(v.ks.layernorm, [b_xn, v.ln_pre_w, v.ln_pre_b, b_x], 128, n, 128, [u(n), u(d), eps_u])
+
+  for ly in v.layers {
+    let win = if ly.is_window { v.win_size } else { 0 }
+    let _n1 = kadd(v.ks.layernorm, [b_x, ly.norm1_w, ly.norm1_b, b_xn], 128, n, 128, [u(n), u(d), eps_u])
+    q35v_lin(v.ks, b_xn, ly.q_w, ly.q_b, b_q, n, d, d)
+    q35v_lin(v.ks, b_xn, ly.k_w, ly.k_b, b_k, n, d, d)
+    q35v_lin(v.ks, b_xn, ly.v_w, ly.v_b, b_v, n, d, d)
+    run_plain(v.ks.rope2d, [b_q, b_k], n * v.n_heads * (v.head_dim / 2), [u(t_grid), u(ph), u(pw), u(v.n_heads), u(v.head_dim), theta_u])
+    let _att = kadd(v.ks.bidir_attn, [b_q, b_k, b_v, b_ao], 32, n * v.n_heads, 32, [u(n), u(v.n_heads), u(v.head_dim), scale_u, u(ph), u(pw), u(win)])
+    q35v_lin(v.ks, b_ao, ly.proj_w, ly.proj_b, b_xn, n, d, d)
+    run_plain(v.ks.add_res, [b_x, b_xn], n * d, [u(n * d)])
+
+    let _n2 = kadd(v.ks.layernorm, [b_x, ly.norm2_w, ly.norm2_b, b_xn], 128, n, 128, [u(n), u(d), eps_u])
+    q35v_lin(v.ks, b_xn, ly.fc1_w, ly.fc1_b, b_ff, n, ff, d)
+    run_plain(v.ks.gelu_exact, [b_ff], n * ff, [u(n * ff)])
+    q35v_lin(v.ks, b_ff, ly.fc2_w, ly.fc2_b, b_xn, n, d, ff)
+    run_plain(v.ks.add_res, [b_x, b_xn], n * d, [u(n * d)])
+  }
+
+  let _post = kadd(v.ks.layernorm, [b_x, v.ln_post_w, v.ln_post_b, b_xn], 128, n, 128, [u(n), u(d), eps_u])
+  run_plain(v.ks.patch_merge, [b_xn, b_mg], n_soft * 4 * d, [u(t_grid), u(mh), u(mw), u(pw), u(d), u(1)])
+  q35v_lin(v.ks, b_mg, v.adapt_fc1, 0, b_a1, n_soft, ad, 4 * d)
+  run_plain(v.ks.gelu_exact, [b_a1], n_soft * ad, [u(n_soft * ad)])
+  q35v_lin(v.ks, b_a1, v.adapt_fc2, 0, b_a2, n_soft, ad, ad)
+  q35v_lin(v.ks, b_a2, v.proj_w, 0, b_out, n_soft, td, ad)
+  if mg.xg_commit() < 0 {
+    mg.xg_free(b_out)
+    return Err("muse_vision: encoder commit failed")
+  }
+  Ok((b_out, n_soft))
+}
+
+pub fn muse_vision_encode_all(v: MuseVision, imgs: List[chat.ChatImage]) -> (Int, Int) ! Str uses ffi {
+  if imgs.is_empty() { return Ok((0, 0)) }
+  if imgs.len() == 1 { return muse_vision_encode_one(v, imgs[0]) }
+  var chunks: List[(Bytes, Int)] = []
+  var total_soft = 0
+  for im in imgs {
+    let (b1, ns) = muse_vision_encode_one(v, im)?
+    let raw = mg.xg_read_at(b1, 0, ns * v.text_hidden * 4)
+    mg.xg_free(b1)
+    chunks.push((raw, ns))
+    total_soft += ns
+  }
+  let b_all = mg.xg_alloc(total_soft * v.text_hidden * 4)
+  if b_all == 0 { return Err("muse_vision: alloc combined buffer failed") }
+  var off = 0
+  for (raw, _) in chunks {
+    mg.xg_write_at(b_all, off, raw)
+    off += raw.len()
+  }
+  Ok((b_all, total_soft))
+}
