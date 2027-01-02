@@ -504,11 +504,15 @@ pub fn conductor_error_streak(msgs: List[json.Value]) -> Int {
   var i = msgs.len() - 1
   while i >= start {
     // Skip any trailing real assistant messages only after consuming a feedback group;
-    // at the tail of `msgs`, skip canned `"Ok."` / `"Ok, "` file-add ack pairs.
+    // at the tail of `msgs`, skip canned `"Ok."` / `"Ok, "` file-add ack pairs (never tool_calls!).
     let role0 = str_field(msgs[i], "role")
     if role0 == "assistant" {
+      let has_tcs = match msgs[i].get("tool_calls") {
+        Some(json.Value.List(cs)) => !cs.is_empty()
+        _ => false
+      }
       let atxt = text_blocks(msgs[i].get("content"), "\n").trim()
-      if atxt == "" || atxt == "Ok." || atxt.starts_with("Ok, ") {
+      if !has_tcs && (atxt == "" || atxt == "Ok." || atxt.starts_with("Ok, ")) {
         i = i - 1
         if i >= start && str_field(msgs[i], "role") == "user" {
           let utxt = text_blocks(msgs[i].get("content"), "\n").trim()
@@ -525,8 +529,12 @@ pub fn conductor_error_streak(msgs: List[json.Value]) -> Int {
     while i >= start {
       let r = str_field(msgs[i], "role")
       if r == "assistant" {
+        let has_tcs = match msgs[i].get("tool_calls") {
+          Some(json.Value.List(cs)) => !cs.is_empty()
+          _ => false
+        }
         let atxt = text_blocks(msgs[i].get("content"), "\n").trim()
-        if atxt == "" || atxt == "Ok." || atxt.starts_with("Ok, ") {
+        if !has_tcs && (atxt == "" || atxt == "Ok." || atxt.starts_with("Ok, ")) {
           i = i - 1
           if i >= start && str_field(msgs[i], "role") == "user" {
             let utxt = text_blocks(msgs[i].get("content"), "\n").trim()
@@ -553,14 +561,13 @@ pub fn conductor_error_streak(msgs: List[json.Value]) -> Int {
       }
       i = i - 1
     }
-    if !saw_feedback || !group_has_err {
+    // An error feedback round ONLY counts if preceded by an actual assistant attempt (`i >= start && role == "assistant"`),
+    // never the initial user problem prompt (`msgs[0]`, which may mention `std::invalid_argument` / `error:` in the spec)!
+    if !saw_feedback || !group_has_err || i < start || str_field(msgs[i], "role") != "assistant" {
       break
     }
     streak = streak + 1
-    // Step across the preceding real assistant attempt turn to inspect the prior round
-    if i >= start && str_field(msgs[i], "role") == "assistant" {
-      i = i - 1
-    }
+    i = i - 1
   }
   streak
 }
@@ -731,6 +738,7 @@ fn (p: PeerOpenAIBackend) call_chat(
   stream: Bool,
   on_thinking: fn(Str) -> Bool uses sync,
   on_content: fn(Str) -> Bool uses sync,
+  stop_after_think: Bool = false,
 ) -> (Gen, InkReply) uses (net.dial, sync) {
   var body_fields: List[(Str, json.Value)] = [
     ("model", jtext(p.model)),
@@ -748,6 +756,12 @@ fn (p: PeerOpenAIBackend) call_chat(
   }
   if pick.thinking_budget > 0 {
     body_fields.push(("thinking_budget", json.Value.Int(n: pick.thinking_budget)))
+  }
+  if pick.repeat_breaker {
+    body_fields.push(("repeat_breaker", json.Value.Bool(b: true)))
+  }
+  if stop_after_think {
+    body_fields.push(("xo_stop_after_think", json.Value.Bool(b: true)))
   }
   let body_str = jobj(body_fields).encode()
   let endpoint = if p.url.ends_with("/v1/chat/completions") { p.url } else { "${p.url}/v1/chat/completions" }
@@ -1098,12 +1112,12 @@ fn (c: Conductor) run_deep(
     None => match c.peer {
       Some(p) => {
         if stop_after_think {
-          // Stream from peer and abort as soon as first content token arrives (reasoning complete)
+          // Stream from peer with `xo_stop_after_think: true` and abort as soon as first content token arrives
           let saw_content = Mutex.new(false)
           return p.call_chat(msgs, tools, max_tokens, effort, pick, true, on_thinking, fn(_ct) {
             saw_content.with(fn(var x) { x = true })
             false
-          })
+          }, true)
         }
         p.call_chat(msgs, tools, max_tokens, effort, pick, stream, on_thinking, on_content)
       }

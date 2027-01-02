@@ -1169,3 +1169,277 @@ kernel void q35_deq3h(device const uint *w [[buffer(0)]], device const ushort *s
     dst[i] = half(q35_unpack3(wg, i) * sc + bi);
   }
 }
+
+// =============================================================================
+// MLX affine 8-bit (gs=64, 16 uint32 = 64 uchar/group + BF16 scale/bias) kernels
+// for mixed Q8-Spine + Q4-Body Xo-Athena Flagship serving.
+// =============================================================================
+inline float q35_dot8_q8(uchar4 q0, uchar4 q1, float4 x0, float4 x1, float sc, float bi) {
+  float dq = float(q0.x) * x0.x + float(q0.y) * x0.y + float(q0.z) * x0.z + float(q0.w) * x0.w
+           + float(q1.x) * x1.x + float(q1.y) * x1.y + float(q1.z) * x1.z + float(q1.w) * x1.w;
+  float sx = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
+  return dq * sc + sx * bi;
+}
+
+// Grid: 128 x ceil(rows/4), TG: 128. p: K, rows, nb
+kernel void q35_lin8_b(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                       device const ushort *b [[buffer(2)]], device const float *x [[buffer(3)]],
+                       device float *out [[buffer(4)]], constant uint *p [[buffer(30)]],
+                       uint2 gt [[thread_position_in_grid]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint li [[thread_index_in_simdgroup]]) {
+  uint K = p[0], N = p[1], nb = p[2];
+  uint row = gt.y * 4u + sg;
+  if (row >= N) return;
+  uint ngrp = K >> 6;
+  const device uchar *wr = ((const device uchar *)w) + ulong(row) * ulong(K);
+  const device ushort *sr = s + ulong(row) * ulong(ngrp);
+  const device ushort *br = b + ulong(row) * ulong(ngrp);
+  uint sub = li >> 3u;
+  uint col_in_g = (li & 7u) << 3u;
+
+  for (uint t0 = 0u; t0 < nb; t0 += 4u) {
+    uint tb = min(4u, nb - t0);
+    const device float *x0p = x + ulong(t0) * K;
+    if (tb == 1u) {
+      float a0 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint c = (g << 6) + col_in_g;
+          uchar4 q0 = *(const device uchar4 *)(wr + c);
+          uchar4 q1 = *(const device uchar4 *)(wr + c + 4u);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          a0 += q35_dot8_q8(q0, q1, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0);
+      if (li == 0u) out[ulong(t0) * N + row] = r0;
+    } else if (tb == 2u) {
+      const device float *x1p = x0p + K;
+      float a0 = 0.0f, a1 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint c = (g << 6) + col_in_g;
+          uchar4 q0 = *(const device uchar4 *)(wr + c);
+          uchar4 q1 = *(const device uchar4 *)(wr + c + 4u);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          a0 += q35_dot8_q8(q0, q1, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+          a1 += q35_dot8_q8(q0, q1, *(const device float4 *)(x1p + c), *(const device float4 *)(x1p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0), r1 = simd_sum(a1);
+      if (li == 0u) {
+        out[ulong(t0) * N + row] = r0;
+        out[ulong(t0 + 1u) * N + row] = r1;
+      }
+    } else if (tb == 3u) {
+      const device float *x1p = x0p + K;
+      const device float *x2p = x1p + K;
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint c = (g << 6) + col_in_g;
+          uchar4 q0 = *(const device uchar4 *)(wr + c);
+          uchar4 q1 = *(const device uchar4 *)(wr + c + 4u);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          a0 += q35_dot8_q8(q0, q1, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+          a1 += q35_dot8_q8(q0, q1, *(const device float4 *)(x1p + c), *(const device float4 *)(x1p + c + 4u), sc, bi);
+          a2 += q35_dot8_q8(q0, q1, *(const device float4 *)(x2p + c), *(const device float4 *)(x2p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0), r1 = simd_sum(a1), r2 = simd_sum(a2);
+      if (li == 0u) {
+        out[ulong(t0) * N + row] = r0;
+        out[ulong(t0 + 1u) * N + row] = r1;
+        out[ulong(t0 + 2u) * N + row] = r2;
+      }
+    } else {
+      const device float *x1p = x0p + K;
+      const device float *x2p = x1p + K;
+      const device float *x3p = x2p + K;
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint c = (g << 6) + col_in_g;
+          uchar4 q0 = *(const device uchar4 *)(wr + c);
+          uchar4 q1 = *(const device uchar4 *)(wr + c + 4u);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          a0 += q35_dot8_q8(q0, q1, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+          a1 += q35_dot8_q8(q0, q1, *(const device float4 *)(x1p + c), *(const device float4 *)(x1p + c + 4u), sc, bi);
+          a2 += q35_dot8_q8(q0, q1, *(const device float4 *)(x2p + c), *(const device float4 *)(x2p + c + 4u), sc, bi);
+          a3 += q35_dot8_q8(q0, q1, *(const device float4 *)(x3p + c), *(const device float4 *)(x3p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0), r1 = simd_sum(a1), r2 = simd_sum(a2), r3 = simd_sum(a3);
+      if (li == 0u) {
+        out[ulong(t0) * N + row] = r0;
+        out[ulong(t0 + 1u) * N + row] = r1;
+        out[ulong(t0 + 2u) * N + row] = r2;
+        out[ulong(t0 + 3u) * N + row] = r3;
+      }
+    }
+  }
+}
+
+// Residual-add variant of q35_lin8_b: out[t, row] = res[t, row] + dot(W_q8[row], x[t]).
+// Grid: 128 x ceil(rows/4), TG: 128. p: K, rows, nb
+kernel void q35_lin8_add_b(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                           device const ushort *b [[buffer(2)]], device const float *x [[buffer(3)]],
+                           device const float *res [[buffer(4)]], device float *out [[buffer(5)]],
+                           constant uint *p [[buffer(30)]],
+                           uint2 gt [[thread_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint li [[thread_index_in_simdgroup]]) {
+  uint K = p[0], N = p[1], nb = p[2];
+  uint row = gt.y * 4u + sg;
+  if (row >= N) return;
+  uint ngrp = K >> 6;
+  const device uchar *wr = ((const device uchar *)w) + ulong(row) * ulong(K);
+  const device ushort *sr = s + ulong(row) * ulong(ngrp);
+  const device ushort *br = b + ulong(row) * ulong(ngrp);
+  uint sub = li >> 3u;
+  uint col_in_g = (li & 7u) << 3u;
+
+  for (uint t0 = 0u; t0 < nb; t0 += 4u) {
+    uint tb = min(4u, nb - t0);
+    const device float *x0p = x + ulong(t0) * K;
+    if (tb == 1u) {
+      float a0 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint c = (g << 6) + col_in_g;
+          uchar4 q0 = *(const device uchar4 *)(wr + c);
+          uchar4 q1 = *(const device uchar4 *)(wr + c + 4u);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          a0 += q35_dot8_q8(q0, q1, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0);
+      if (li == 0u) out[ulong(t0) * N + row] = res[ulong(t0) * N + row] + r0;
+    } else if (tb == 2u) {
+      const device float *x1p = x0p + K;
+      float a0 = 0.0f, a1 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint c = (g << 6) + col_in_g;
+          uchar4 q0 = *(const device uchar4 *)(wr + c);
+          uchar4 q1 = *(const device uchar4 *)(wr + c + 4u);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          a0 += q35_dot8_q8(q0, q1, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+          a1 += q35_dot8_q8(q0, q1, *(const device float4 *)(x1p + c), *(const device float4 *)(x1p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0), r1 = simd_sum(a1);
+      if (li == 0u) {
+        out[ulong(t0) * N + row] = res[ulong(t0) * N + row] + r0;
+        out[ulong(t0 + 1u) * N + row] = res[ulong(t0 + 1u) * N + row] + r1;
+      }
+    } else if (tb == 3u) {
+      const device float *x1p = x0p + K;
+      const device float *x2p = x1p + K;
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint c = (g << 6) + col_in_g;
+          uchar4 q0 = *(const device uchar4 *)(wr + c);
+          uchar4 q1 = *(const device uchar4 *)(wr + c + 4u);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          a0 += q35_dot8_q8(q0, q1, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+          a1 += q35_dot8_q8(q0, q1, *(const device float4 *)(x1p + c), *(const device float4 *)(x1p + c + 4u), sc, bi);
+          a2 += q35_dot8_q8(q0, q1, *(const device float4 *)(x2p + c), *(const device float4 *)(x2p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0), r1 = simd_sum(a1), r2 = simd_sum(a2);
+      if (li == 0u) {
+        out[ulong(t0) * N + row] = res[ulong(t0) * N + row] + r0;
+        out[ulong(t0 + 1u) * N + row] = res[ulong(t0 + 1u) * N + row] + r1;
+        out[ulong(t0 + 2u) * N + row] = res[ulong(t0 + 2u) * N + row] + r2;
+      }
+    } else {
+      const device float *x1p = x0p + K;
+      const device float *x2p = x1p + K;
+      const device float *x3p = x2p + K;
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      for (uint g0 = 0u; g0 < ngrp; g0 += 4u) {
+        uint g = g0 + sub;
+        if (g < ngrp) {
+          uint c = (g << 6) + col_in_g;
+          uchar4 q0 = *(const device uchar4 *)(wr + c);
+          uchar4 q1 = *(const device uchar4 *)(wr + c + 4u);
+          float sc = q35_bf16_u16(sr[g]);
+          float bi = q35_bf16_u16(br[g]);
+          a0 += q35_dot8_q8(q0, q1, *(const device float4 *)(x0p + c), *(const device float4 *)(x0p + c + 4u), sc, bi);
+          a1 += q35_dot8_q8(q0, q1, *(const device float4 *)(x1p + c), *(const device float4 *)(x1p + c + 4u), sc, bi);
+          a2 += q35_dot8_q8(q0, q1, *(const device float4 *)(x2p + c), *(const device float4 *)(x2p + c + 4u), sc, bi);
+          a3 += q35_dot8_q8(q0, q1, *(const device float4 *)(x3p + c), *(const device float4 *)(x3p + c + 4u), sc, bi);
+        }
+      }
+      float r0 = simd_sum(a0), r1 = simd_sum(a1), r2 = simd_sum(a2), r3 = simd_sum(a3);
+      if (li == 0u) {
+        out[ulong(t0) * N + row] = res[ulong(t0) * N + row] + r0;
+        out[ulong(t0 + 1u) * N + row] = res[ulong(t0 + 1u) * N + row] + r1;
+        out[ulong(t0 + 2u) * N + row] = res[ulong(t0 + 2u) * N + row] + r2;
+        out[ulong(t0 + 3u) * N + row] = res[ulong(t0 + 3u) * N + row] + r3;
+      }
+    }
+  }
+}
+
+// Dequantize MLX affine 8-bit (gs=64) to FP16 for prefill GEMM.
+// Grid: rows * (K / 64) threads (1 thread per 64-weight group). p: K
+kernel void q35_deq8h(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                      device const ushort *b [[buffer(2)]], device half *out [[buffer(3)]],
+                      constant uint *p [[buffer(30)]], uint gidx [[thread_position_in_grid]]) {
+  float sc = q35_bf16_u16(s[gidx]);
+  float bi = q35_bf16_u16(b[gidx]);
+  const device uchar *wg = ((const device uchar *)w) + ulong(gidx) * 64u;
+  device half *dst = out + ulong(gidx) * 64u;
+  for (uint i = 0u; i < 64u; i++) {
+    dst[i] = half(float(wg[i]) * sc + bi);
+  }
+}
+
+// Single-token 8-bit MLX affine (gs=64) embedding lookup. Grid: H threads. p: H, id
+kernel void q35_emb8(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                     device const ushort *b [[buffer(2)]], device float *out [[buffer(3)]],
+                     constant uint *p [[buffer(30)]], uint tid [[thread_position_in_grid]]) {
+  uint H = p[0], id = p[1];
+  if (tid >= H) return;
+  uint ngrp = H >> 6;
+  uint g = tid >> 6;
+  const device uchar *wr = ((const device uchar *)w) + ulong(id) * ulong(H);
+  float sc = q35_bf16_u16(s[ulong(id) * ulong(ngrp) + g]);
+  float bi = q35_bf16_u16(b[ulong(id) * ulong(ngrp) + g]);
+  out[tid] = float(wr[tid]) * sc + bi;
+}
+
+// Batched 8-bit MLX affine (gs=64) embedding lookup. Grid: nb * H threads. p: H
+kernel void q35_emb8_b(device const uint *w [[buffer(0)]], device const ushort *s [[buffer(1)]],
+                       device const ushort *b [[buffer(2)]], device float *out [[buffer(3)]],
+                       device const uint *ids [[buffer(4)]], constant uint *p [[buffer(30)]],
+                       uint tid [[thread_position_in_grid]]) {
+  uint H = p[0];
+  uint t = tid / H;
+  uint c = tid % H;
+  uint id = ids[t];
+  uint ngrp = H >> 6;
+  uint g = c >> 6;
+  const device uchar *wr = ((const device uchar *)w) + ulong(id) * ulong(H);
+  float sc = q35_bf16_u16(s[ulong(id) * ulong(ngrp) + g]);
+  float bi = q35_bf16_u16(b[ulong(id) * ulong(ngrp) + g]);
+  out[tid] = float(wr[c]) * sc + bi;
+}

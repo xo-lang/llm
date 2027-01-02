@@ -259,6 +259,11 @@ struct Q35 {
   k_lin3_b: Int = 0
   k_lin3_add_b: Int = 0
   k_deq3h: Int = 0
+  k_lin8_b: Int = 0
+  k_lin8_add_b: Int = 0
+  k_deq8h: Int = 0
+  k_emb8: Int = 0
+  k_emb8_b: Int = 0
   // 64-chunk GPU argmax (avoids 248k-float CPU scan on greedy steps)
   k_argp: Int
   k_argr: Int
@@ -410,13 +415,18 @@ fn (var d: Q35Loader) buf(name: Str, dtype: Str) -> Int ! Str {
 
 fn (var d: Q35Loader) qp(name: Str) -> QP ! Str {
   var is_q3 = false
+  var is_q8 = false
   for f in d.l.files {
     match f.get(name + ".weight") {
       Some(wt) => {
         match f.get(name + ".scales") {
           Some(st) => {
-            if wt.shape.len() == 2 && st.shape.len() == 2 && wt.shape[1] == st.shape[1] * 6 {
-              is_q3 = true
+            if wt.shape.len() == 2 && st.shape.len() == 2 {
+              if wt.shape[1] == st.shape[1] * 6 {
+                is_q3 = true
+              } else if wt.shape[1] == st.shape[1] * 16 {
+                is_q8 = true
+              }
             }
           }
           None => {}
@@ -426,7 +436,7 @@ fn (var d: Q35Loader) qp(name: Str) -> QP ! Str {
       None => {}
     }
   }
-  Ok(QP{w: d.buf(name + ".weight", "U32")?, s: d.buf(name + ".scales", "BF16")?, b: d.buf(name + ".biases", "BF16")?, is_q3: is_q3})
+  Ok(QP{w: d.buf(name + ".weight", "U32")?, s: d.buf(name + ".scales", "BF16")?, b: d.buf(name + ".biases", "BF16")?, is_q3: is_q3, is_q8: is_q8})
 }
 
 // Reads a small 1D F32 or BF16 tensor (such as linear_attn.A_log) into an F32 Metal buffer.
@@ -836,6 +846,11 @@ fn load_q35(fs: Fs, dir: Str, max_pos: Int, pool_mb: Int, marks: Bool) -> Q35 ! 
     k_lin3_b: mk_kernel(src, "q35_lin3_b")?,
     k_lin3_add_b: mk_kernel(src, "q35_lin3_add_b")?,
     k_deq3h: mk_kernel(src, "q35_deq3h")?,
+    k_lin8_b: mk_kernel(src, "q35_lin8_b")?,
+    k_lin8_add_b: mk_kernel(src, "q35_lin8_add_b")?,
+    k_deq8h: mk_kernel(src, "q35_deq8h")?,
+    k_emb8: mk_kernel(src, "q35_emb8")?,
+    k_emb8_b: mk_kernel(src, "q35_emb8_b")?,
     k_argp: mk_kernel(src, "qwargp")?,
     k_argr: mk_kernel(src, "qwargr")?,
     arg_part: scratch(128)?,
@@ -1118,6 +1133,14 @@ fn (m: Q35) rms(x: Int, w: Int, out: Int) {
 }
 
 fn (m: Q35) lin(w: QP, x: Int, out: Int, rows: Int, width: Int) {
+  if w.is_q8 {
+    let _r = kadd(m.k_lin8_b, [w.w, w.s, w.b, x, out], 128, (rows + 3) / 4, 128, [u(width), u(rows), u(1)])
+    return
+  }
+  if w.is_q3 {
+    let _r = kadd(m.k_lin3_b, [w.w, w.s, w.b, x, out], 128, (rows + 3) / 4, 128, [u(width), u(rows), u(1)])
+    return
+  }
   run(m.k_lin, [w.w, w.s, w.b, x, out, m.miss], rows, [u(width)])
 }
 
@@ -1217,7 +1240,11 @@ fn (var m: Q35) step(id: Int, pos: Int) -> Int {
     mg.xg_write_at(m.miss, 0, zero.freeze())
     mg.xg_begin()
     if fresh {
-      run_plain(m.k_emb, [m.emb.w, m.emb.s, m.emb.b, m.x], h, [u(h), u(id)])
+      if m.emb.is_q8 {
+        run_plain(m.k_emb8, [m.emb.w, m.emb.s, m.emb.b, m.x], h, [u(h), u(id)])
+      } else {
+        run_plain(m.k_emb, [m.emb.w, m.emb.s, m.emb.b, m.x], h, [u(h), u(id)])
+      }
       if m.vis_embs != 0 && m.vis_cursor < m.vis_total && m.k_vis_inject != 0 && m.b_vis_pos != 0 && m.b_vis_src != 0 {
         m.vis_cursor = q35_vision_inject_chunk(m.k_vis_inject, m.vis_embs, m.vis_total, m.vis_cursor, [id], chat.Q35_IMG_TOKEN_ID, chat.Q35_VID_TOKEN_ID, m.x, m.b_vis_pos, m.b_vis_src, h, m.b_vis_cap)
       }
@@ -1225,13 +1252,17 @@ fn (var m: Q35) step(id: Int, pos: Int) -> Int {
     }
     for li in from..nl {
       let ly = m.layers[li]
+      let ly_q8_attn = ly.qkv.is_q8 || ly.z.is_q8 || ly.a.is_q8 || ly.b.is_q8 || ly.outp.is_q8 || ly.q.is_q8 || ly.k.is_q8 || ly.v.is_q8 || ly.o.is_q8
+      let ly_q8_mlp = ly.sgp.is_q8 || ly.sup.is_q8 || ly.sdp.is_q8
+      let attn_fused = fused && !ly_q8_attn
+      let mlp_fused = fused && !ly_q8_mlp
       let at = u(li * m.top_k)
       if !(mid != 0 && li == from) {
-        if !fused {
+        if !attn_fused {
           m.rms(m.x, ly.n1, m.xn)
         }
         if ly.linear {
-          if fused {
+          if attn_fused {
             run(m.k_lin4n, [ly.qkv.w, ly.qkv.s, ly.qkv.b, ly.z.w, ly.z.s, ly.z.b, ly.a.w, ly.a.s, ly.a.b, ly.b.w, ly.b.s, ly.b.b, m.x, m.qkvb, m.zb, m.ab, m.bb, m.miss, ly.n1], cdim + m.hv * m.dv + 2 * m.hv, [u(h), u(cdim), u(m.hv * m.dv), u(m.hv), fbits(m.eps)])
           } else {
             m.lin(ly.qkv, m.xn, m.qkvb, cdim, h)
@@ -1247,14 +1278,14 @@ fn (var m: Q35) step(id: Int, pos: Int) -> Int {
           run(m.k_qk, [m.cb, m.qnb, m.knb], 2 * m.hk, [u(m.dk), u(m.hk), fbits(0.000001)])
           run(m.k_delta, [m.qnb, m.knb, m.cb, m.ab, m.bb, ly.alog, ly.dtb, ly.state, m.yb, m.miss], m.hv * m.dv, [u(m.dk), u(m.hk), u(m.hv), u(m.dv), u(2 * m.hk * m.dk)])
           run(m.k_gnorm, [m.yb, m.zb, ly.gn, m.gb], m.hv, [u(m.dv), fbits(m.eps)])
-          if fused {
+          if attn_fused {
             run(m.k_linadd, [ly.outp.w, ly.outp.s, ly.outp.b, m.gb, m.x, m.h, m.miss], h, [u(m.hv * m.dv)])
           } else {
             m.lin(ly.outp, m.gb, m.o, h, m.hv * m.dv)
             m.lora(1, m.gb, m.hv * m.dv, ly.la_outp, ly.lb_outp, m.o, h)
           }
         } else {
-          if fused {
+          if attn_fused {
             run(m.k_lin3n, [ly.q.w, ly.q.s, ly.q.b, ly.k.w, ly.k.s, ly.k.b, ly.v.w, ly.v.s, ly.v.b, m.x, m.qraw, m.kraw, m.vraw, m.miss, ly.n1], 2 * qw + 2 * m.kvh * hd, [u(h), u(2 * qw), u(m.kvh * hd), fbits(m.eps)])
           } else {
             m.lin(ly.q, m.xn, m.qraw, 2 * qw, h)
@@ -1272,14 +1303,14 @@ fn (var m: Q35) step(id: Int, pos: Int) -> Int {
           let _f = kadd(m.k_flseg, [m.qh, ly.k16, ly.v16, m.fpo, m.fpm, m.fps], 128 * segs, m.kvh, 128, [u(hpg), u(hd), u(pos), u(sg), u(m.kv_cap * hd), u(segs)])
           run_plain(m.k_flmerge, [m.fpo, m.fpm, m.fps, m.att], qw / 4, [u(m.heads), u(hd), u(hpg), u(segs)])
           run_plain(m.k_agate, [m.att, m.gatev], qw, none)
-          if fused {
+          if attn_fused {
             run(m.k_linadd, [ly.o.w, ly.o.s, ly.o.b, m.att, m.x, m.h, m.miss], h, [u(qw)])
           } else {
             m.lin(ly.o, m.att, m.o, h, qw)
             m.lora(1, m.att, qw, ly.la_o, ly.lb_o, m.o, h)
           }
         }
-        if !fused {
+        if !attn_fused {
           run_plain(m.k_add, [m.x, m.o, m.h, m.miss], h, none)
         }
         m.rms(m.h, ly.n2, m.hn)
@@ -1293,7 +1324,7 @@ fn (var m: Q35) step(id: Int, pos: Int) -> Int {
           let _u3 = kadd(m.k_lin3_b, [ly.sup.w, ly.sup.s, ly.sup.b, m.hn, m.sgu], 128, (m.sinter + 3) / 4, 128, [u(h), u(m.sinter), u(1)])
           run_plain(m.k_act, [m.sgg, m.sgu, m.sff], m.sinter, none)
           let _d3 = kadd(m.k_lin3_add_b, [ly.sdp.w, ly.sdp.s, ly.sdp.b, m.sff, m.h, m.x], 128, (h + 3) / 4, 128, [u(m.sinter), u(h), u(1)])
-        } else if fused {
+        } else if mlp_fused {
           let _sm = kadd(m.k_shmlpf, [ly.sgp.w, ly.sgp.s, ly.sgp.b, ly.sup.w, ly.sup.s, ly.sup.b, m.hn, m.sff], 128, (m.sinter + 3) / 4, 128, [u(h), u(m.sinter)])
           run(m.k_linadd, [ly.sdp.w, ly.sdp.s, ly.sdp.b, m.sff, m.h, m.x, m.miss], h, [u(m.sinter)])
         } else {
@@ -1583,6 +1614,10 @@ fn q35_verify_init(m: Q35, vkind: Str) -> Q35V ! Str {
 }
 
 fn (m: Q35) vmm(v: Q35V, x: Int, xh: Int, w: QP, out: Int, rows: Int, k: Int, nb: Int) {
+  if w.is_q8 {
+    let _r = kadd(m.k_lin8_b, [w.w, w.s, w.b, x, out], 128, (rows + 3) / 4, 128, [u(k), u(rows), u(nb)])
+    return
+  }
   if w.is_q3 {
     let _r = kadd(m.k_lin3_b, [w.w, w.s, w.b, x, out], 128, (rows + 3) / 4, 128, [u(k), u(rows), u(nb)])
     return
@@ -1597,6 +1632,10 @@ fn (m: Q35) vmm(v: Q35V, x: Int, xh: Int, w: QP, out: Int, rows: Int, k: Int, nb
 }
 
 fn (m: Q35) vmm_add(v: Q35V, x: Int, xh: Int, w: QP, res: Int, out: Int, rows: Int, k: Int, nb: Int) {
+  if w.is_q8 {
+    let _r = kadd(m.k_lin8_add_b, [w.w, w.s, w.b, x, res, out], 128, (rows + 3) / 4, 128, [u(k), u(rows), u(nb)])
+    return
+  }
   if w.is_q3 {
     let _r = kadd(m.k_lin3_add_b, [w.w, w.s, w.b, x, res, out], 128, (rows + 3) / 4, 128, [u(k), u(rows), u(nb)])
     return
@@ -1757,7 +1796,11 @@ fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool, temp:
   mg.xg_write_at(m.miss, 0, zero.freeze())
 
   mg.xg_begin()
-  run_plain(v.k_embb, [m.emb.w, m.emb.s, m.emb.b, v.bx, v.ids], h * nb, [u(h)])
+  if m.emb.is_q8 {
+    run_plain(m.k_emb8_b, [m.emb.w, m.emb.s, m.emb.b, v.bx, v.ids], h * nb, [u(h)])
+  } else {
+    run_plain(v.k_embb, [m.emb.w, m.emb.s, m.emb.b, v.bx, v.ids], h * nb, [u(h)])
+  }
   for (li, ly) in m.layers.indexed() {
     run(v.k_rmsb, [v.bx, ly.n1, v.bxn, m.miss], nb, [u(h), eps])
     if use_h4 {
@@ -1768,9 +1811,17 @@ fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool, temp:
       m.lora(nb, v.bxn, h, ly.la_qkv, ly.lb_qkv, v.vqkv[li], cdim)
       m.vmm(v, v.bxn, v.xh, ly.z, v.bz, vd, h, nb)
       m.lora(nb, v.bxn, h, ly.la_z, ly.lb_z, v.bz, vd)
-      run(v.k_linb, [ly.a.w, ly.a.s, ly.a.b, v.bxn, v.va[li]], nb * m.hv, [u(h), u(m.hv)])
+      if ly.a.is_q8 {
+        let _la8 = kadd(m.k_lin8_b, [ly.a.w, ly.a.s, ly.a.b, v.bxn, v.va[li]], 128, (m.hv + 3) / 4, 128, [u(h), u(m.hv), u(nb)])
+      } else {
+        run(v.k_linb, [ly.a.w, ly.a.s, ly.a.b, v.bxn, v.va[li]], nb * m.hv, [u(h), u(m.hv)])
+      }
       m.lora(nb, v.bxn, h, ly.la_a, ly.lb_a, v.va[li], m.hv)
-      run(v.k_linb, [ly.b.w, ly.b.s, ly.b.b, v.bxn, v.vb[li]], nb * m.hv, [u(h), u(m.hv)])
+      if ly.b.is_q8 {
+        let _lb8 = kadd(m.k_lin8_b, [ly.b.w, ly.b.s, ly.b.b, v.bxn, v.vb[li]], 128, (m.hv + 3) / 4, 128, [u(h), u(m.hv), u(nb)])
+      } else {
+        run(v.k_linb, [ly.b.w, ly.b.s, ly.b.b, v.bxn, v.vb[li]], nb * m.hv, [u(h), u(m.hv)])
+      }
       m.lora(nb, v.bxn, h, ly.la_b, ly.lb_b, v.vb[li], m.hv)
       run_plain(v.k_convb, [v.vqkv[li], ly.cst, ly.conv, v.vc], nb * cdim, [u(cdim), u(nb)])
       run_plain(v.k_convst, [v.vqkv[li], ly.cst, v.vcst[li]], 3 * cdim, [u(cdim), u(nb)])
@@ -1810,13 +1861,13 @@ fn (var m: Q35) step_verify_ex(ids: List[Int], pos: Int, commit_all: Bool, temp:
     m.lora(nb, v.bhn, h, ly.la_sgp, ly.lb_sgp, v.sgg, m.sinter)
     m.vmm(v, v.bhn, v.xh, ly.sup, v.sgu, m.sinter, h, nb)
     m.lora(nb, v.bhn, h, ly.la_sup, ly.lb_sup, v.sgu, m.sinter)
-    if use_h4 && !ly.sdp.is_q3 {
+    if use_h4 && !ly.sdp.is_q3 && !ly.sdp.is_q8 {
       run_plain(v.k_actbh, [v.sgg, v.sgu, v.sffh], nb * m.sinter, none)
     } else {
       run_plain(m.k_act, [v.sgg, v.sgu, v.sff], nb * m.sinter, none)
     }
     m.vmm_add(v, v.sff, v.sffh, ly.sdp, v.bh, v.bx, h, m.sinter, nb)
-    if use_h4 {
+    if use_h4 && !ly.sdp.is_q3 && !ly.sdp.is_q8 {
       m.lora_h(nb, v.sffh, m.sinter, ly.la_sdp, ly.lb_sdp, v.bx, h)
     } else {
       m.lora(nb, v.sff, m.sinter, ly.la_sdp, ly.lb_sdp, v.bx, h)
@@ -2045,7 +2096,11 @@ fn (m: Q35) mtp_enc(mtp: Q35MTP, next_tok: Int, h_buf: Int, h_off_bytes: Int, po
   let qw = m.heads * hd
   let ly = mtp.layer
   let none: List[UInt32] = []
-  run_plain(m.k_emb, [m.emb.w, m.emb.s, m.emb.b, mtp.demb], h, [u(h), u(next_tok)])
+  if m.emb.is_q8 {
+    run_plain(m.k_emb8, [m.emb.w, m.emb.s, m.emb.b, mtp.demb], h, [u(h), u(next_tok)])
+  } else {
+    run_plain(m.k_emb, [m.emb.w, m.emb.s, m.emb.b, mtp.demb], h, [u(h), u(next_tok)])
+  }
   m.rms(mtp.demb, mtp.enorm, mtp.cat)
   mg.xg_point_at(mtp.hview, h_buf, h_off_bytes)
   m.rms(mtp.hview, mtp.hnorm, mtp.cat_h)
@@ -2870,7 +2925,9 @@ fn q35_batch(m: Q35, cap: Int) -> Q35B ! Str {
 // already in x) times w's rows: unpacked to half, then matmul2d; a
 // matrix of few rows by the row kernel on x32, the float values.
 fn (m: Q35) dense(b: Q35B, w: QP, xhalf: Int, out: Int, rows: Int, k: Int, n: Int) {
-  if w.is_q3 {
+  if w.is_q8 {
+    run_plain(m.k_deq8h, [w.w, w.s, w.b, b.wb], rows * (k / 64), [u(k)])
+  } else if w.is_q3 {
     run_plain(m.k_deq3h, [w.w, w.s, w.b, b.wb], rows * (k / 64), [u(k)])
   } else {
     run_plain(b.k_deqh, [w.w, w.s, w.b, b.wb], rows * k / 8, [u(k)])
@@ -2938,7 +2995,11 @@ fn (var m: Q35) run_many(ids: List[Int], pos0: Int, chunk: Int) -> Int {
     }
     m.tick = m.tick + 1
     mg.xg_begin()
-    run_plain(b.k_embb, [m.emb.w, m.emb.s, m.emb.b, b.bx, b.ids], h * n, [u(h)])
+    if m.emb.is_q8 {
+      run_plain(m.k_emb8_b, [m.emb.w, m.emb.s, m.emb.b, b.bx, b.ids], h * n, [u(h)])
+    } else {
+      run_plain(b.k_embb, [m.emb.w, m.emb.s, m.emb.b, b.bx, b.ids], h * n, [u(h)])
+    }
     if m.vis_embs != 0 && m.vis_cursor < m.vis_total && m.k_vis_inject != 0 && m.b_vis_pos != 0 && m.b_vis_src != 0 {
       m.vis_cursor = q35_vision_inject_chunk(m.k_vis_inject, m.vis_embs, m.vis_total, m.vis_cursor, ids[at0..(at0 + n)], chat.Q35_IMG_TOKEN_ID, chat.Q35_VID_TOKEN_ID, b.bx, m.b_vis_pos, m.b_vis_src, h, m.b_vis_cap)
     }
@@ -2951,9 +3012,17 @@ fn (var m: Q35) run_many(ids: List[Int], pos0: Int, chunk: Int) -> Int {
         m.lora(n, b.bxn, h, ly.la_qkv, ly.lb_qkv, b.wide, cdim)
         m.dense(b, ly.z, b.xh, b.bz, vd, h, n)
         m.lora(n, b.bxn, h, ly.la_z, ly.lb_z, b.bz, vd)
-        run(b.k_linb, [ly.a.w, ly.a.s, ly.a.b, b.bxn, b.ba], m.hv * n, [u(h), u(m.hv)])
+        if ly.a.is_q8 {
+          let _ba8 = kadd(m.k_lin8_b, [ly.a.w, ly.a.s, ly.a.b, b.bxn, b.ba], 128, (m.hv + 3) / 4, 128, [u(h), u(m.hv), u(n)])
+        } else {
+          run(b.k_linb, [ly.a.w, ly.a.s, ly.a.b, b.bxn, b.ba], m.hv * n, [u(h), u(m.hv)])
+        }
         m.lora(n, b.bxn, h, ly.la_a, ly.lb_a, b.ba, m.hv)
-        run(b.k_linb, [ly.b.w, ly.b.s, ly.b.b, b.bxn, b.bb], m.hv * n, [u(h), u(m.hv)])
+        if ly.b.is_q8 {
+          let _bb8 = kadd(m.k_lin8_b, [ly.b.w, ly.b.s, ly.b.b, b.bxn, b.bb], 128, (m.hv + 3) / 4, 128, [u(h), u(m.hv), u(n)])
+        } else {
+          run(b.k_linb, [ly.b.w, ly.b.s, ly.b.b, b.bxn, b.bb], m.hv * n, [u(h), u(m.hv)])
+        }
         m.lora(n, b.bxn, h, ly.la_b, ly.lb_b, b.bb, m.hv)
         run_plain(b.k_convb, [b.wide, ly.cst, ly.conv, b.wide2], n * cdim, [u(cdim), u(n)])
         run_plain(b.k_convst, [b.wide, ly.cst, b.ctmp], 3 * cdim, [u(cdim), u(n)])
