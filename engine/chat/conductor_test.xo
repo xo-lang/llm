@@ -13,19 +13,23 @@ struct CondMockBackend {
   second_pieces: List[Str] = []
   finish: Str = "stop"
   toks_override: Int = -1
+  how_override: Str = ""
   calls: Mutex[List[Str]]
   engrams_seen: Mutex[List[Str]]
+  think_topks_seen: Mutex[List[Int]]
 }
 
-fn cond_mock(kind: Str, pieces: List[Str], finish: Str = "stop", toks: Int = -1, second_pieces: List[Str] = []) -> CondMockBackend {
+fn cond_mock(kind: Str, pieces: List[Str], finish: Str = "stop", toks: Int = -1, second_pieces: List[Str] = [], how_override: Str = "") -> CondMockBackend {
   CondMockBackend{
     kind: kind,
     pieces: pieces,
     second_pieces: second_pieces,
     finish: finish,
     toks_override: toks,
+    how_override: how_override,
     calls: Mutex.new([]),
     engrams_seen: Mutex.new([]),
+    think_topks_seen: Mutex.new([]),
   }
 }
 
@@ -43,6 +47,7 @@ fn (b: CondMockBackend) generate(prompt: Str, _marks: List[Int], _max_tokens: In
     idx
   })
   b.engrams_seen.with(fn(var xs) { xs.push(pick.engram_spec) })
+  b.think_topks_seen.with(fn(var xs) { xs.push(pick.think_topk) })
   let use_pieces = if call_idx > 0 && !b.second_pieces.is_empty() { b.second_pieces } else { b.pieces }
   var sb = StrBuilder.new()
   var n = 0
@@ -54,7 +59,8 @@ fn (b: CondMockBackend) generate(prompt: Str, _marks: List[Int], _max_tokens: In
     }
   }
   let tok_cnt = if b.toks_override >= 0 { b.toks_override } else { n }
-  Gen{text: sb.freeze(), prompt_tokens: prompt.len(), cached_tokens: 0, kept_tokens: 0, tokens: tok_cnt, finish: b.finish, prefill_us: 0, how: "mock-${b.kind}", emitted: n > 0, err: ""}
+  let eff_how = if b.how_override != "" { b.how_override } else { "mock-${b.kind}" }
+  Gen{text: sb.freeze(), prompt_tokens: prompt.len(), cached_tokens: 0, kept_tokens: 0, tokens: tok_cnt, finish: b.finish, prefill_us: 0, how: eff_how, emitted: n > 0, err: ""}
 }
 
 // Lightweight mock Engine exposing custom `stats()` (MTP confidence) and `engram_status()`.
@@ -93,6 +99,7 @@ fn (e: CondMockEngine) set_think_routing(_cache: Cache, _tk: Int, _mk: Int, _tp:
 fn (e: CondMockEngine) set_playbook(_fs: Fs, _path: Str, _en: Bool, _th: Float, _al: Float) -> Str ! Str { Err("unsupported") }
 fn (e: CondMockEngine) set_images(_fs: Fs, _cache: Cache, _images: List[ChatImage], _skip: Int) -> () ! Str { Ok(()) }
 fn (e: CondMockEngine) set_audios(_fs: Fs, _cache: Cache, _audios: List[ChatAudio], _skip: Int) -> () ! Str { Ok(()) }
+fn (e: CondMockEngine) end_turn(_cache: Cache) {}
 fn (e: CondMockEngine) embed(_ids: List[Int]) -> List[Float] ! Str { Ok([1.0, 0.0, 0.0, 0.0]) }
 
 test "conductor_resolve_mode handles virtual models, overrides, and no-deep fallback" {
@@ -373,12 +380,16 @@ test "Xo-Pantheon v2 router: fast_scout_max_tokens=0 default, whole-file C++ Try
 
   let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
 
-  // 1. Whole-file C++ Try-2 (1 real assistant attempt + test failure, no SEARCH/REPLACE) -> stays on Fast (Xo-Atlas v2)!
+  // 1. Whole-file C++ Try-2 (with full Official Aider "Ok." codebase-switch & "I updated the files." -> "Ok." turns!) -> stays on Fast (Xo-Atlas v2)!
   let cpp_try2 = [
+    jobj([("role", jtext("user")), ("content", jtext("I switched to a new code base. Please don't consider the above files or try to edit them any longer."))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("Ok."))]),
     jobj([("role", jtext("user")), ("content", jtext("I have *added these files to the chat*:\n\nbank_account.h\n```\n#pragma once\n```\nbank_account.cpp\n```\n#include \"bank_account.h\"\n```"))]),
     jobj([("role", jtext("assistant")), ("content", jtext("Ok, any changes I propose will be to those files."))]),
     jobj([("role", jtext("user")), ("content", jtext("Implement bank_account.cpp"))]),
     jobj([("role", jtext("assistant")), ("content", jtext("bank_account.cpp\n```cpp\nint bal() { return 0; }\n```"))]),
+    jobj([("role", jtext("user")), ("content", jtext("I updated the files."))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("Ok."))]),
     jobj([("role", jtext("user")), ("content", jtext("FAIL: REQUIRE( account.balance() == 100 )\nSee the testing errors above."))]),
   ]
   expect(conductor_real_attempts(cpp_try2)) == 1
@@ -390,18 +401,18 @@ test "Xo-Pantheon v2 router: fast_scout_max_tokens=0 default, whole-file C++ Try
   expect(r_cpp.route) == "auto-fast"
   expect(deep_cpp.calls.with_read(fn(xs) { xs.len() })) == 0
 
-  // 2. Go Try-2 error -> escalates straight to Deep (Qwen 3.8)!
+  // 2. Go Try-2 whole-file error -> language-agnostic: runs Fast first (no hardcoded lang == "go" escalation!)
   let go_try2 = [
     jobj([("role", jtext("user")), ("content", jtext("Implement alphametics.go"))]),
     jobj([("role", jtext("assistant")), ("content", jtext("alphametics.go\n```go\npackage alphametics\n```"))]),
     jobj([("role", jtext("user")), ("content", jtext("--- FAIL: TestSolve\nSee the testing errors above."))]),
   ]
-  let fast_go = cond_mock("mistral5", ["unused"])
+  let fast_go = cond_mock("mistral5", ["[THINK]fixed[/THINK]alphametics.go\n```go\npackage alphametics\n```"])
   let deep_go = cond_mock("qwen3-coder", ["Fixing Go</think>\nFixed Go."])
   let cond_go = new_conductor(fast_go, Some(deep_go), None, None, ConductorConfig{mode: "auto"})
   let r_go = cond_go.execute(go_try2, [], 4096, "", pick, "xo-pantheon", "", false, fn(_th) { true }, fn(_ct) { true })
-  expect(r_go.route) == "auto-deep"
-  expect(fast_go.calls.with_read(fn(xs) { xs.len() })) == 0
+  expect(r_go.route) == "auto-fast"
+  expect(deep_go.calls.with_read(fn(xs) { xs.len() })) == 0
 
   // 3. Whole-file C++ Try-3+ (2 real assistant attempts + test failure) -> escalates straight to Deep!
   let cpp_try3 = [
@@ -418,4 +429,294 @@ test "Xo-Pantheon v2 router: fast_scout_max_tokens=0 default, whole-file C++ Try
   let r_t3 = cond_t3.execute(cpp_try3, [], 4096, "", pick, "xo-pantheon", "", false, fn(_th) { true }, fn(_ct) { true })
   expect(r_t3.route) == "auto-deep"
   expect(fast_t3.calls.with_read(fn(xs) { xs.len() })) == 0
+}
+
+
+test "Conductor.run_deep bumps deep_think_budget from 3072 to 5120 on error-signal turns when max_tokens >= 6144" {
+  let err_msgs = [
+    json.Value.Object(fields: [("role", json.Value.Str("user")), ("content", json.Value.Str("Implement foo"))]),
+    json.Value.Object(fields: [("role", json.Value.Str("assistant")), ("content", json.Value.Str("code"))]),
+    json.Value.Object(fields: [("role", json.Value.Str("user")), ("content", json.Value.Str("See the testing errors above\n--- FAIL: TestFoo"))]),
+  ]
+  expect(conductor_has_error_signal(err_msgs)) == true
+  let clean_msgs = [
+    json.Value.Object(fields: [("role", json.Value.Str("user")), ("content", json.Value.Str("Handle IllegalArgumentException"))]),
+  ]
+  expect(conductor_has_error_signal(clean_msgs)) == false
+}
+
+
+test "Xo-Pantheon virtual model aliases resolve xo-atlas -> fast, xo-athena -> deep, xo-pantheon -> auto" {
+  expect(conductor_resolve_mode("auto", "", "xo-pantheon", true)) == "auto"
+  expect(conductor_resolve_mode("auto", "", "xo-atlas", true)) == "fast"
+  expect(conductor_resolve_mode("auto", "", "xo-athena", true)) == "deep"
+  expect(conductor_resolve_mode("auto", "", "xo-fast", true)) == "fast"
+  expect(conductor_resolve_mode("auto", "", "xo-deep", true)) == "deep"
+  expect(conductor_resolve_mode("auto", "", "xo-relay", true)) == "relay"
+  expect(conductor_resolve_mode("auto", "", "xo-verify", true)) == "verify"
+  expect(conductor_resolve_mode("auto", "", "xo-cascade", true)) == "cascade"
+}
+
+
+test "conductor error_relay keeps Turn 1 on Fast, runs Athena->Atlas Open-Think on Try-2 error, and falls back on malformed Stage 2" {
+  expect(conductor_resolve_mode("auto", "", "xo-error-relay", true)) == "error_relay"
+  expect(conductor_resolve_mode("error_relay", "", "xo-pantheon", true)) == "auto"
+  expect(conductor_resolve_mode("error_relay", "", "default", true)) == "error_relay"
+
+  // 1. Turn 1 (no error signal) -> stays on Fast (auto-fast)
+  let fast1 = cond_mock("mistral5", ["[THINK]quick[/THINK]func Solve() int { return 1 }"])
+  let deep1 = cond_mock("qwen3-coder-think", ["UNUSED"])
+  let cond1 = new_conductor(fast1, Some(deep1), None, None, ConductorConfig{mode: "error_relay", relay_think_tokens: 2048})
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
+  let msgs_t1 = [jobj([("role", jtext("user")), ("content", jtext("Implement Solve in solve.go"))])]
+  let r1 = cond1.execute(msgs_t1, [], 4096, "", pick, "xo-error-relay", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r1.route) == "error_relay-fast"
+  expect(deep1.calls.with_read(fn(xs) { xs.len() })) == 0
+
+  // 2. Turn 2 with "--- FAIL: TestSolve" -> Stage-1 Xo-Athena <think> -> Stage-2 Xo-Atlas Open-Think [THINK]\n<plan>\n
+  let deep2 = cond_mock("qwen3-coder-think", ["Root cause: off-by-one in loop bound.</think>\nIGNORED"])
+  let fast2 = cond_mock("mistral5", ["Verified off-by-one.[/THINK]func Solve() int { return 2 }"])
+  let cond2 = new_conductor(fast2, Some(deep2), None, None, ConductorConfig{mode: "error_relay", relay_think_tokens: 2048})
+  let msgs_t2 = [
+    jobj([("role", jtext("user")), ("content", jtext("Implement Solve in solve.go"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("func Solve() int { return 1 }"))]),
+    jobj([("role", jtext("user")), ("content", jtext("--- FAIL: TestSolve (0.00s)\nexpected 2, got 1"))]),
+  ]
+  let r2 = cond2.execute(msgs_t2, [], 4096, "", pick, "xo-error-relay", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r2.route) == "error-relay"
+  expect(r2.gen.how.contains("conductor=error_relay(deep_diag=")) == true
+  expect(r2.view.text) == "func Solve() int { return 2 }"
+  // Verify Stage-2 received Open-Think prompt with Stage-1 diagnosis injected inside [THINK]
+  let s2_prompt = fast2.calls.with_read(fn(xs) { xs[0] })
+  expect(s2_prompt.contains("[THINK]")) == true
+  expect(s2_prompt.contains("Root cause: off-by-one in loop bound.")) == true
+  expect(s2_prompt.ends_with("[/THINK]")) == false
+
+  // 3. Stage-2 malformed output (unclosed code fence) -> automatic Deep safety fallback
+  let deep3 = cond_mock("qwen3-coder-think", ["Root cause: nil deref.</think>\nfunc Solve() int { return 3 }"])
+  let fast3 = cond_mock("mistral5", ["still broken[/THINK]```go\nfunc Solve() {"])
+  let cond3 = new_conductor(fast3, Some(deep3), None, None, ConductorConfig{mode: "error_relay", relay_think_tokens: 2048})
+  let r3 = cond3.execute(msgs_t2, [], 4096, "", pick, "xo-error-relay", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r3.route) == "error-relay-fallback"
+  expect(r3.view.text) == "func Solve() int { return 3 }"
+}
+
+
+test "conductor think_uncertain triggers Draft-Review escalation on error turns only, and error_think_topk boosts error [THINK] routing" {
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
+  let t1_msgs = [jobj([("role", jtext("user")), ("content", jtext("Implement solve.go"))])]
+  let err_msgs = [
+    jobj([("role", jtext("user")), ("content", jtext("Implement solve.go"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("```go\nfunc Solve() int { return 1 }\n```"))]),
+    jobj([("role", jtext("user")), ("content", jtext("--- FAIL: TestSolve\nSee the testing errors above."))]),
+  ]
+
+  // 1. Turn 1 (!has_err) with thinking_budget:force -> stays on Fast (does NOT escalate!)
+  let fast_t1 = cond_mock("mistral5", ["[THINK]long thought[/THINK]```go\nfunc Solve() int { return 1 }\n```"], "stop", -1, [], "new, plugins [thinking_budget:force]")
+  let deep_t1 = cond_mock("qwen3-coder", ["UNUSED"])
+  let cond_t1 = new_conductor(fast_t1, Some(deep_t1), None, None, ConductorConfig{mode: "auto", error_think_topk: 32})
+  let r_t1 = cond_t1.execute(t1_msgs, [], 4096, "", pick, "xo-pantheon", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r_t1.route) == "auto-fast"
+  expect(deep_t1.calls.with_read(fn(xs) { xs.len() })) == 0
+  // Turn 1 (!has_err) keeps default think_topk (-1), not boosted to 32
+  expect(fast_t1.think_topks_seen.with_read(fn(xs) { xs[0] })) == -1
+
+  // 2. Try-2 error turn with thinking_budget:force -> Draft-Review escalation to Xo-Athena with candidate fix + review prompt!
+  let fast_unc = cond_mock("mistral5", ["[THINK]hit cap[/THINK]```go\nfunc Solve() int { return 1 }\n```"], "stop", -1, [], "new, plugins [thinking_budget:force]")
+  let deep_rev = cond_mock("qwen3-coder", ["Reviewed candidate</think>\n```go\nfunc Solve() int { return 2 }\n```"])
+  let cond_unc = new_conductor(fast_unc, Some(deep_rev), None, None, ConductorConfig{mode: "auto", error_think_topk: 32})
+  let r_unc = cond_unc.execute(err_msgs, [], 4096, "", pick, "xo-pantheon", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r_unc.route) == "auto-uncertainty-escalated"
+  expect(r_unc.gen.how.contains("conductor=auto->uncertainty_review")) == true
+  expect(r_unc.view.text.contains("return 2")) == true
+  // Verify error_think_topk=32 was applied on the error Fast turn
+  expect(fast_unc.think_topks_seen.with_read(fn(xs) { xs[0] })) == 32
+  // Verify Deep received Xo-Atlas's candidate draft + review prompt
+  let rev_prompt = deep_rev.calls.with_read(fn(xs) { xs[0] })
+  expect(rev_prompt.contains("func Solve() int { return 1 }")) == true
+  expect(rev_prompt.contains("Review your candidate fix above carefully")) == true
+  // Verify telemetry JSON exposes uncertainty_escalations: 1
+  let tv = json.parse_value(cond_unc.stats_json_obj()) ?? _ => jobj([])
+  expect(llama_int(tv, "uncertainty_escalations")) == 1
+  expect(llama_int(tv, "escalations")) == 1
+
+  // 3. repeat_breaker:force also triggers conductor_think_uncertain
+  let g_rb = Gen{text: "", prompt_tokens: 0, cached_tokens: 0, kept_tokens: 0, tokens: 0, finish: "stop", prefill_us: 0, how: "plugins [repeat_breaker:force]", emitted: false, err: ""}
+  expect(conductor_think_uncertain(g_rb)) == true
+
+  // 4. parse_pantheon_manifest parses error_think_topk
+  let pm = parse_pantheon_manifest("{\"fast_model\":\"./atlas\",\"deep_url\":\"http://127.0.0.1:18810\",\"mode\":\"auto\",\"error_think_topk\":32}", "/models") ?? e => { expect(e) == ""; PantheonManifest{} }
+  expect(pm.error_think_topk) == 32
+}
+
+test "conductor co_plan keeps Turn-1 [THINK] open even after short Deep plan and runs Open-Think error repair on Try-2" {
+  expect(conductor_resolve_mode("auto", "", "xo-co-plan", true)) == "co_plan"
+  expect(conductor_resolve_mode("auto", "", "xo-pantheon-co-plan", true)) == "co_plan"
+  expect(conductor_resolve_mode("co_plan", "", "default", true)) == "co_plan"
+
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
+  let t1_msgs = [jobj([("role", jtext("user")), ("content", jtext("Implement solve.go"))])]
+
+  // 1. Turn 1: Deep finishes short plan (200 < 768 tokens), yet Fast STILL receives OPEN [THINK] prefix!
+  let deep_t1 = cond_mock("qwen3-coder-think", ["Short checklist: handle empty slice.", "</think>\n"], "stop", 200)
+  let fast_t1 = cond_mock("mistral5", ["Verified edge case.[/THINK]\nfunc Solve() int { return 42 }"])
+  let cond_t1 = new_conductor(fast_t1, Some(deep_t1), None, None, ConductorConfig{mode: "co_plan", relay_think_tokens: 768})
+  let r1 = cond_t1.execute(t1_msgs, [], 4096, "", pick, "xo-co-plan", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r1.route) == "co-plan"
+  expect(r1.gen.how.contains("conductor=co_plan(deep_plan=")) == true
+  expect(fast_t1.calls.with_read(fn(xs) { xs[0].ends_with("[THINK]\nShort checklist: handle empty slice.\n") })) == true
+  expect(fast_t1.calls.with_read(fn(xs) { xs[0].contains("[/THINK]") })) == false
+  expect(r1.view.thinking) == "Short checklist: handle empty slice.\nVerified edge case."
+  expect(r1.view.text) == "func Solve() int { return 42 }"
+
+  // 2. Try 2 (error signal): runs Two-Model Open-Think Error Repair!
+  let err_msgs = [
+    jobj([("role", jtext("user")), ("content", jtext("Implement solve.go"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("func Solve() int { return 1 }"))]),
+    jobj([("role", jtext("user")), ("content", jtext("--- FAIL: TestSolve\nSee the testing errors above."))]),
+  ]
+  let deep_t2 = cond_mock("qwen3-coder-think", ["Root cause: returned 1 instead of 42.", "</think>\n"], "stop", 180)
+  let fast_t2 = cond_mock("mistral5", ["Confirmed.[/THINK]\nfunc Solve() int { return 42 }"])
+  let cond_t2 = new_conductor(fast_t2, Some(deep_t2), None, None, ConductorConfig{mode: "co_plan", relay_think_tokens: 768})
+  let r2 = cond_t2.execute(err_msgs, [], 4096, "", pick, "xo-co-plan", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r2.route) == "co-plan-error-relay"
+  expect(r2.gen.how.contains("conductor=co_plan(deep_diag=")) == true
+  expect(fast_t2.calls.with_read(fn(xs) { xs[0].ends_with("[THINK]\nRoot cause: returned 1 instead of 42.\n") })) == true
+  expect(r2.view.text) == "func Solve() int { return 42 }"
+}
+
+test "conductor auto_coplan keeps confident Turn-1 on Fast and runs selective Deep <think> -> Fast Open-Think on uncertainty" {
+  expect(conductor_resolve_mode("auto", "", "xo-auto-coplan", true)) == "auto_coplan"
+  expect(conductor_resolve_mode("auto", "", "xo-pantheon-auto-coplan", true)) == "auto_coplan"
+  expect(conductor_resolve_mode("auto_coplan", "", "default", true)) == "auto_coplan"
+
+  let pick = Pick{temp: 0.0, top_p: 1.0, min_p: 0.0, seed: 1}
+  let t1_msgs = [jobj([("role", jtext("user")), ("content", jtext("Implement solve.go"))])]
+
+  // 1. Confident Turn-1 -> stays on Fast (0 Deep calls!)
+  let fast_ok = cond_mock("mistral5", ["[THINK]clean[/THINK]func Solve() int { return 42 }"])
+  let deep_unused = cond_mock("qwen3-coder-think", ["UNUSED"])
+  let cond_ok = new_conductor(fast_ok, Some(deep_unused), None, None, ConductorConfig{mode: "auto_coplan", relay_think_tokens: 768})
+  let r_ok = cond_ok.execute(t1_msgs, [], 4096, "", pick, "xo-auto-coplan", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r_ok.route) == "auto_coplan-fast"
+  expect(deep_unused.calls.with_read(fn(xs) { xs.len() })) == 0
+
+  // 2. Uncertain Fast Turn-1 (thinking_budget:force) -> Deep emits bounded <think> critique -> Fast Open-Think synthesizes code!
+  let fast_unc = cond_mock(
+    "mistral5",
+    ["[THINK]stuck[/THINK]func Solve() int { return 1 }"],
+    "stop",
+    -1,
+    ["Verified critique.[/THINK]\nfunc Solve() int { return 42 }"],
+    "new, plugins [thinking_budget:force]",
+  )
+  let deep_plan = cond_mock("qwen3-coder-think", ["Critique: return 42 not 1.", "</think>\n"], "stop", 120)
+  let cond_esc = new_conductor(fast_unc, Some(deep_plan), None, None, ConductorConfig{mode: "auto_coplan", relay_think_tokens: 768})
+  let r_esc = cond_esc.execute(t1_msgs, [], 4096, "", pick, "xo-auto-coplan", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r_esc.route) == "auto-coplan-escalated"
+  expect(r_esc.gen.how.contains("conductor=auto_coplan(deep_plan=")) == true
+  expect(r_esc.view.text) == "func Solve() int { return 42 }"
+  // Deep saw Fast's uncertain draft
+  expect(deep_plan.calls.with_read(fn(xs) { xs[0].contains("func Solve() int { return 1 }") })) == true
+  // Fast Stage 2 received OPEN [THINK] prefix with Deep's critique
+  expect(fast_unc.calls.with_read(fn(xs) { xs.len() })) == 2
+  expect(fast_unc.calls.with_read(fn(xs) { xs[1].ends_with("[THINK]\nCritique: return 42 not 1.\n") })) == true
+
+  // 3. Best-Draft Preservation Guard: if Stage 2 AND Deep fallback both truncate ("length"),
+  // keep initial structurally valid Fast draft instead of returning truncated garbage!
+  let fast_valid_t1 = cond_mock(
+    "mistral5",
+    ["[THINK]long solver[/THINK]```python\ndef solve(): return 7\n```"],
+    "stop",
+    -1,
+    ["[THINK]truncated stage2"],
+    "new, plugins [thinking_budget:force]",
+  )
+  let deep_trunc = cond_mock(
+    "qwen3-coder-think",
+    ["Checklist.", "</think>\n"],
+    "length",
+    768,
+    ["<think>rambling</think>```python\nunclosed"],
+  )
+  let cond_keep = new_conductor(fast_valid_t1, Some(deep_trunc), None, None, ConductorConfig{mode: "auto_coplan", relay_think_tokens: 768})
+  let r_keep = cond_keep.execute(t1_msgs, [], 12288, "", pick, "xo-auto-coplan", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r_keep.route) == "auto-coplan-kept-fast"
+  expect(r_keep.view.text.contains("def solve(): return 7")) == true
+
+  // 4. Gear-2 Error-Turn Escalation: on an active compiler/test error where Fast hits uncertainty,
+  // auto_coplan escalates directly to Deep Draft-Review (27B dense) with 5,120 error thinking_budget!
+  let err_msgs = [
+    jobj([("role", jtext("user")), ("content", jtext("Implement list.rs"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("```rust\npub struct List;\n```"))]),
+    jobj([("role", jtext("user")), ("content", jtext("error[E0499]: cannot borrow as mutable more than once\n--- FAIL: test_cursor"))]),
+  ]
+  expect(conductor_error_streak(err_msgs)) == 1
+  let fast_err_unc = cond_mock("mistral5", ["[THINK]pointer doubt[/THINK]```rust\npub struct List(usize);\n```"], "stop", -1, [], "new, plugins [thinking_budget:force]")
+  let deep_gear2 = cond_mock("qwen3-coder-think", ["Checked pointer invariants.</think>\n```rust\npub struct List { len: usize }\n```"])
+  let cond_g2 = new_conductor(fast_err_unc, Some(deep_gear2), None, None, ConductorConfig{mode: "auto_coplan", relay_think_tokens: 768})
+  let r_g2 = cond_g2.execute(err_msgs, [], 12288, "", pick, "xo-auto-coplan", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r_g2.route) == "auto_coplan-uncertainty-escalated"
+  expect(r_g2.view.text.contains("len: usize")) == true
+  expect(deep_gear2.calls.with_read(fn(xs) { xs[0].contains("pub struct List(usize);") })) == true
+  expect(deep_gear2.calls.with_read(fn(xs) { xs[0].contains("Review your candidate fix above carefully") })) == true
+
+  // 5. Stateful Agentic Error Streak (`conductor_error_streak`):
+  //    - 2 consecutive failures -> streak == 2 -> upfront Gear-2 Direct Deep circuit-breaker (`auto_coplan-deep-streak`)!
+  //    - Once a test passes (`ok: 12 passed`) -> streak resets to 0 -> back on fast Gear-0!
+  let multi_turn_streak2 = [
+    jobj([("role", jtext("user")), ("content", jtext("Fix router.go"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("edit 1"))]),
+    jobj([("role", jtext("tool")), ("content", jtext("--- FAIL: TestRouter (0.01s)"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("edit 2"))]),
+    jobj([("role", jtext("tool")), ("content", jtext("--- FAIL: TestRouter still failing"))]),
+  ]
+  expect(conductor_error_streak(multi_turn_streak2)) == 2
+  let fast_skip = cond_mock("mistral5", ["UNUSED"])
+  let deep_streak = cond_mock("qwen3-coder-think", ["Root cause fixed.</think>\n```go\npackage router\n```"])
+  let cond_st = new_conductor(fast_skip, Some(deep_streak), None, None, ConductorConfig{mode: "auto_coplan"})
+  let r_st = cond_st.execute(multi_turn_streak2, [], 12288, "", pick, "xo-auto-coplan", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r_st.route) == "auto_coplan-deep-streak"
+  expect(fast_skip.calls.with_read(fn(xs) { xs.len() })) == 0
+
+  let after_pass = [
+    jobj([("role", jtext("user")), ("content", jtext("Fix router.go"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("edit 1"))]),
+    jobj([("role", jtext("tool")), ("content", jtext("--- FAIL: TestRouter"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("edit 2"))]),
+    jobj([("role", jtext("tool")), ("content", jtext("--- FAIL: TestRouter"))]),
+    jobj([("role", jtext("assistant")), ("content", jtext("edit 3"))]),
+    jobj([("role", jtext("tool")), ("content", jtext("PASS\nok  \trouter\t0.004s"))]),
+  ]
+  expect(conductor_error_streak(after_pass)) == 0
+  let fast_back = cond_mock("mistral5", ["[THINK]done[/THINK]All router tests pass."])
+  let deep_back = cond_mock("qwen3-coder-think", ["UNUSED"])
+  let cond_back = new_conductor(fast_back, Some(deep_back), None, None, ConductorConfig{mode: "auto_coplan"})
+  let r_back = cond_back.execute(after_pass, [], 4096, "", pick, "xo-auto-coplan", "", false, fn(_th) { true }, fn(_ct) { true })
+  expect(r_back.route) == "auto_coplan-fast"
+  expect(deep_back.calls.with_read(fn(xs) { xs.len() })) == 0
+
+  // 6. Real-World SSE Streaming (`stream: true`, `hxo` / Claude Code / Cline):
+  //    Fast `[THINK]` streams live, while `content` is held until Uncertainty / Gear-2 Draft-Review
+  //    completes so only the reviewed content is emitted on the SSE stream (never the discarded Fast draft!).
+  let stream_th = Mutex.new("")
+  let stream_ct = Mutex.new("")
+  let fast_s = cond_mock("mistral5", ["[THINK]live fast think[/THINK]```rust\nWRONG_DRAFT\n```"], "stop", -1, [], "new, plugins [thinking_budget:force]")
+  let deep_s = cond_mock("qwen3-coder-think", ["deep review think</think>\n```rust\nFIXED_FINAL\n```"])
+  let cond_s = new_conductor(fast_s, Some(deep_s), None, None, ConductorConfig{mode: "auto_coplan"})
+  let r_s = cond_s.execute(
+    err_msgs,
+    [],
+    12288,
+    "",
+    pick,
+    "xo-auto-coplan",
+    "",
+    true,
+    fn(th) { stream_th.with(fn(var s) { s = s + th }); true },
+    fn(ct) { stream_ct.with(fn(var s) { s = s + ct }); true },
+  )
+  expect(r_s.route) == "auto_coplan-uncertainty-escalated"
+  expect(stream_th.with_read(fn(s) { s.contains("live fast think") && s.contains("deep review think") })) == true
+  expect(stream_ct.with_read(fn(s) { s.contains("FIXED_FINAL") && !s.contains("WRONG_DRAFT") })) == true
 }

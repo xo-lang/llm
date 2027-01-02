@@ -26,6 +26,7 @@ pub struct ConductorConfig {
   pub deep_think_budget: Int = 3072
   pub fast_scout_max_tokens: Int = 0
   pub min_mtp_accept: Float = 0.0
+  pub error_think_topk: Int = 0
 }
 
 pub struct ConductorStats {
@@ -35,6 +36,7 @@ pub struct ConductorStats {
   relay_turns: Int = 0
   escalations: Int = 0
   pulse_escalations: Int = 0
+  uncertainty_escalations: Int = 0
   engram_auto_switches: Int = 0
   fast_output_tokens: Int = 0
   deep_output_tokens: Int = 0
@@ -42,7 +44,7 @@ pub struct ConductorStats {
 
 pub fn (s: ConductorStats) json_members() -> Str {
   let em = json.encode_str(s.conductor_mode)
-  "\"pantheon_mode\":${em},\"conductor_mode\":${em},\"fast_turns\":${s.fast_turns},\"deep_turns\":${s.deep_turns},\"relay_turns\":${s.relay_turns},\"escalations\":${s.escalations},\"pulse_escalations\":${s.pulse_escalations},\"engram_auto_switches\":${s.engram_auto_switches},\"fast_output_tokens\":${s.fast_output_tokens},\"deep_output_tokens\":${s.deep_output_tokens}"
+  "\"pantheon_mode\":${em},\"conductor_mode\":${em},\"fast_turns\":${s.fast_turns},\"deep_turns\":${s.deep_turns},\"relay_turns\":${s.relay_turns},\"escalations\":${s.escalations},\"pulse_escalations\":${s.pulse_escalations},\"uncertainty_escalations\":${s.uncertainty_escalations},\"engram_auto_switches\":${s.engram_auto_switches},\"fast_output_tokens\":${s.fast_output_tokens},\"deep_output_tokens\":${s.deep_output_tokens}"
 }
 
 pub fn (s: ConductorStats) json_obj() -> Str {
@@ -136,6 +138,7 @@ pub struct PantheonManifest {
   pub pulse_action: Str = ""
   pub mode: Str = "auto"
   pub relay_think_tokens: Int = 0
+  pub error_think_topk: Int = 0
   pub ctx: Int = 0
 }
 
@@ -183,6 +186,7 @@ pub fn parse_pantheon_manifest(raw_json: Str, base_dir: Str) -> PantheonManifest
     pulse_action: str_field(v, "pulse_action").trim(),
     mode: if mode_raw != "" { mode_raw } else { "auto" },
     relay_think_tokens: llama_int(v, "relay_think_tokens"),
+    error_think_topk: llama_int(v, "error_think_topk"),
     ctx: llama_int(v, "ctx"),
   })
 }
@@ -206,18 +210,21 @@ pub fn conductor_resolve_mode(default_mode: Str, req_conductor: Str, req_model: 
     return "fast"
   }
   let rc = req_conductor.trim().to_lower()
-  if rc is "off" | "auto" | "relay" | "verify" | "cascade" | "fast" | "deep" {
+  if rc is "off" | "auto" | "auto_coplan" | "relay" | "co_plan" | "error_relay" | "verify" | "cascade" | "fast" | "deep" {
     return rc
   }
   let rm = req_model.trim().to_lower()
   if rm is "xo-pantheon" | "xo-pantheon-auto" | "xo-auto" { return "auto" }
+  if rm is "xo-pantheon-auto-coplan" | "xo-auto-coplan" { return "auto_coplan" }
   if rm is "xo-pantheon-relay" | "xo-relay" { return "relay" }
+  if rm is "xo-pantheon-co-plan" | "xo-co-plan" { return "co_plan" }
+  if rm is "xo-pantheon-error-relay" | "xo-error-relay" { return "error_relay" }
   if rm is "xo-pantheon-verify" | "xo-verify" { return "verify" }
   if rm is "xo-pantheon-cascade" | "xo-cascade" { return "cascade" }
-  if rm is "xo-pantheon-fast" | "xo-fast" { return "fast" }
-  if rm is "xo-pantheon-deep" | "xo-deep" { return "deep" }
+  if rm is "xo-pantheon-fast" | "xo-fast" | "xo-atlas" { return "fast" }
+  if rm is "xo-pantheon-deep" | "xo-deep" | "xo-athena" { return "deep" }
   let dm = default_mode.trim().to_lower()
-  if dm is "off" | "auto" | "relay" | "verify" | "cascade" | "fast" | "deep" {
+  if dm is "off" | "auto" | "auto_coplan" | "relay" | "co_plan" | "error_relay" | "verify" | "cascade" | "fast" | "deep" {
     return dm
   }
   "auto"
@@ -446,7 +453,7 @@ pub fn conductor_real_attempts(msgs: List[json.Value]) -> Int {
   for i in start..msgs.len() {
     if str_field(msgs[i], "role") == "assistant" {
       let txt = text_blocks(msgs[i].get("content"), "\n").trim()
-      if !txt.starts_with("Ok, ") {
+      if txt != "" && txt != "Ok." && !txt.starts_with("Ok, ") {
         count = count + 1
       }
     }
@@ -476,6 +483,92 @@ pub fn conductor_has_error_signal(msgs: List[json.Value]) -> Bool {
     i = i - 1
   }
   false
+}
+
+/// Count consecutive trailing error feedback rounds (`user` or `tool` groups separated
+/// by real non-ack `assistant` turns) after the last `"switched to a new code base"` marker.
+/// Resets cleanly to `0` as soon as a build/test passes or a non-error user/tool turn arrives,
+/// so multi-turn coding agents (`hxo`, Claude Code, Cline) escalate persistent 2+ bounce bug loops
+/// to Gear-2 Direct Deep review and automatically return to fast Gear-0 once tests pass.
+pub fn conductor_error_streak(msgs: List[json.Value]) -> Int {
+  var start = 0
+  for (idx, m) in msgs.indexed() {
+    if str_field(m, "role") == "user" {
+      let txt = text_blocks(m.get("content"), "\n").to_lower()
+      if txt.contains("switched to a new code base") {
+        start = idx + 1
+      }
+    }
+  }
+  var streak = 0
+  var i = msgs.len() - 1
+  while i >= start {
+    // Skip any trailing real assistant messages only after consuming a feedback group;
+    // at the tail of `msgs`, skip canned `"Ok."` / `"Ok, "` file-add ack pairs.
+    let role0 = str_field(msgs[i], "role")
+    if role0 == "assistant" {
+      let atxt = text_blocks(msgs[i].get("content"), "\n").trim()
+      if atxt == "" || atxt == "Ok." || atxt.starts_with("Ok, ") {
+        i = i - 1
+        if i >= start && str_field(msgs[i], "role") == "user" {
+          let utxt = text_blocks(msgs[i].get("content"), "\n").trim()
+          if utxt == "I updated the files." || utxt.starts_with("I have *added these files") {
+            i = i - 1
+          }
+        }
+        continue
+      }
+      break
+    }
+    var saw_feedback = false
+    var group_has_err = false
+    while i >= start {
+      let r = str_field(msgs[i], "role")
+      if r == "assistant" {
+        let atxt = text_blocks(msgs[i].get("content"), "\n").trim()
+        if atxt == "" || atxt == "Ok." || atxt.starts_with("Ok, ") {
+          i = i - 1
+          if i >= start && str_field(msgs[i], "role") == "user" {
+            let utxt = text_blocks(msgs[i].get("content"), "\n").trim()
+            if utxt == "I updated the files." || utxt.starts_with("I have *added these files") {
+              i = i - 1
+            }
+          }
+          continue
+        }
+        break
+      }
+      if r == "user" || r == "tool" {
+        let txt = text_blocks(msgs[i].get("content"), "\n")
+        let trimmed = txt.trim()
+        if trimmed != "I updated the files." && !trimmed.starts_with("I have *added these files") {
+          saw_feedback = true
+          for sig in CONDUCTOR_ERR_SIGNALS {
+            if txt.contains(sig) {
+              group_has_err = true
+              break
+            }
+          }
+        }
+      }
+      i = i - 1
+    }
+    if !saw_feedback || !group_has_err {
+      break
+    }
+    streak = streak + 1
+    // Step across the preceding real assistant attempt turn to inspect the prior round
+    if i >= start && str_field(msgs[i], "role") == "assistant" {
+      i = i - 1
+    }
+  }
+  streak
+}
+
+/// Return true if Fast hit its thinking budget cap or repeat-breaker during `[THINK]`,
+/// signaling reasoning uncertainty warranting Draft-Review escalation on error-repair turns.
+pub fn conductor_think_uncertain(g: Gen) -> Bool {
+  g.how.contains("thinking_budget:force") || g.how.contains("repeat_breaker:force")
 }
 
 /// Structural & confidence quality guard for Fast engine replies.
@@ -870,6 +963,7 @@ pub fn new_conductor(
     deep_think_budget: if cfg.deep_think_budget > 0 { cfg.deep_think_budget } else { 3072 },
     fast_scout_max_tokens: if cfg.fast_scout_max_tokens > 0 { cfg.fast_scout_max_tokens } else { 0 },
     min_mtp_accept: if cfg.min_mtp_accept > 0.0 { cfg.min_mtp_accept } else { 0.0 },
+    error_think_topk: if cfg.error_think_topk > 0 { cfg.error_think_topk } else { 0 },
   }
   Conductor{
     fast: fast,
@@ -989,8 +1083,15 @@ fn (c: Conductor) run_deep(
   var pick = pick0
   pick.engram_spec = ""
   pick.repeat_breaker = true
-  if !stop_after_think && pick.thinking_budget <= 0 && c.cfg.deep_think_budget > 0 && max_tokens > c.cfg.deep_think_budget + 512 {
-    pick.thinking_budget = c.cfg.deep_think_budget
+  if !stop_after_think && pick.thinking_budget <= 0 && c.cfg.deep_think_budget > 0 {
+    let eff_deep_budget = if c.cfg.deep_think_budget == 3072 && max_tokens >= 6144 && conductor_has_error_signal(msgs) {
+      5120
+    } else {
+      c.cfg.deep_think_budget
+    }
+    if max_tokens > eff_deep_budget + 512 {
+      pick.thinking_budget = eff_deep_budget
+    }
   }
   match c.deep {
     Some(dbe) => conductor_run_backend(dbe, msgs, tools, max_tokens, effort, pick, "", stream, on_thinking, on_content, stop_after_think)
@@ -1173,14 +1274,186 @@ pub fn (c: Conductor) execute(
     return ConductorResult{gen: g_out, view: comb_v, route: "relay"}
   }
 
-  // 4. Auto Mode: Signal-Fused Turn Router (Xo-Pantheon v2 calibration)
+  // 3b. Error-Relay & Co-Plan Error Path: Two-Model Open-Think Co-Reasoning Error Repair
+  // In `error_relay`, Turn 1 / normal turns fall right through to Fast (Xo-Atlas 95B at 146 tok/s).
+  // Try-2 whole-file compiler/test failures run Stage-1 Xo-Athena 27B root-cause diagnosis (<think>)
+  // -> Stage-2 Xo-Atlas 95B Open-Think verification & full-file codegen, with Deep safety fallback!
+  if (mode == "error_relay" || mode == "co_plan") && conductor_has_error_signal(msgs) {
+    let route_pfx = if mode == "co_plan" { "co-plan" } else { "error-relay" }
+    if wants_sr || conductor_has_tool_error(msgs) || conductor_real_attempts(msgs) >= 2 {
+      let (g, v) = c.run_deep(msgs, tools, max_tokens, deep_eff, pick, stream, on_thinking, on_content, false)
+      c.stats.with(fn(var s) {
+        s.deep_turns = s.deep_turns + 1
+        s.escalations = s.escalations + 1
+        s.deep_output_tokens = s.deep_output_tokens + g.tokens
+      })
+      var g2 = g
+      g2.how = "${g2.how}, conductor=${mode}->deep"
+      g2.parsed = Some(v)
+      return ConductorResult{gen: g2, view: v, route: "${route_pfx}-deep"}
+    }
+
+    let diag_budget = if c.cfg.relay_think_tokens > 1536 { c.cfg.relay_think_tokens } else { 2048 }
+    var s1_pick = pick
+    s1_pick.thinking_budget = diag_budget
+    let diag_cap = diag_budget + 16
+    let (g1, v1) = c.run_deep(msgs, tools, diag_cap, "high", s1_pick, stream, on_thinking, fn(_ct) { false }, true)
+    let plan = if v1.thinking != "" { v1.thinking } else { v1.text.trim() }
+    if plan != "" && g1.err == "" {
+      c.stats.with(fn(var s) {
+        s.relay_turns = s.relay_turns + 1
+        s.deep_output_tokens = s.deep_output_tokens + g1.tokens
+      })
+      var s2_pick = pick
+      s2_pick.thinking_budget = 2048
+      let s2_prompt = conductor_inject_relay_plan(c.fast.format(), msgs, tools, plan, false)
+      let s2_pre_ids = c.fast.pre_encode_relay(msgs, tools, plan, false)
+      let pre_counts = match c.fast_engine {
+        Some(fe) => engine_mtp_counts(fe)
+        None => (0, 0)
+      }
+      let fast_emitted = Mutex.new(false)
+      let (g2, v2) = conductor_run_backend(
+        c.fast,
+        msgs,
+        tools,
+        max_tokens,
+        "high",
+        s2_pick,
+        s2_prompt,
+        stream,
+        on_thinking,
+        fn(ct) {
+          fast_emitted.with(fn(var x) { x = true })
+          on_content(ct)
+        },
+        false,
+        s2_pre_ids,
+      )
+      c.stats.with(fn(var s) { s.fast_output_tokens = s.fast_output_tokens + g2.tokens })
+
+      let fast_conf = conductor_turn_confidence(c.fast_engine, pre_counts)
+      let stage2_bad = conductor_quality_suspect(g2, v2, fast_conf, c.cfg.min_mtp_accept, wants_sr, max_tokens)
+      let already_streamed = stream && fast_emitted.with_read(fn(x) { x })
+      if stage2_bad && !already_streamed {
+        c.stats.with(fn(var s) { s.escalations = s.escalations + 1 })
+        let (g3, v3) = c.run_deep(msgs, tools, max_tokens, deep_eff, pick, stream, fn(_th) { true }, on_content, false)
+        c.stats.with(fn(var s) {
+          s.deep_turns = s.deep_turns + 1
+          s.deep_output_tokens = s.deep_output_tokens + g3.tokens
+        })
+        let comb_v = InkReply{text: v3.text, thinking: if plan != "" { plan } else { v3.thinking }, calls: v3.calls}
+        var g_out = g3
+        g_out.tokens = g1.tokens + g3.tokens
+        g_out.how = "${g3.how}, conductor=${mode}->deep_fallback"
+        g_out.parsed = Some(comb_v)
+        return ConductorResult{gen: g_out, view: comb_v, route: "${route_pfx}-fallback"}
+      }
+
+      let full_plan = if v2.thinking != "" { "${plan}\n${v2.thinking}".trim() } else { plan }
+      let comb_v = InkReply{text: v2.text, thinking: full_plan, calls: v2.calls}
+      var g_out = g2
+      g_out.tokens = g1.tokens + g2.tokens
+      g_out.how = "${g2.how}, conductor=${mode}(deep_diag=${g1.tokens},fast_fix=${g2.tokens})"
+      g_out.parsed = Some(comb_v)
+      return ConductorResult{gen: g_out, view: comb_v, route: if mode == "co_plan" { "co-plan-error-relay" } else { "error-relay" }}
+    }
+  }
+
+  // 3c. Co-Plan Mode (Turn 1 / non-error turns): Open-Think Co-Planning Relay!
+  // Stage 1: Xo-Athena generates a bounded `<think>` plan (`relay_think_tokens`, e.g. 768).
+  // Stage 2: ALWAYS leaves `[THINK]` OPEN (`close_think = false`, `thinking_budget = 2048`)
+  // so Xo-Atlas 95B can verify, refine, and close `[/THINK]` before emitting code!
+  if mode == "co_plan" {
+    var s1_pick = pick
+    s1_pick.thinking_budget = c.cfg.relay_think_tokens
+    let s1_cap = c.cfg.relay_think_tokens + 16
+    let s1_eff = if effort == "" || effort == "default" || effort == "off" || effort == "none" { "high" } else { effort }
+    let (g1, v1) = c.run_deep(msgs, tools, s1_cap, s1_eff, s1_pick, stream, on_thinking, fn(_ct) { false }, true)
+    let plan = if v1.thinking != "" { v1.thinking } else { v1.text.trim() }
+    c.stats.with(fn(var s) {
+      s.relay_turns = s.relay_turns + 1
+      s.deep_output_tokens = s.deep_output_tokens + g1.tokens
+    })
+
+    let close_think = plan == ""
+    var s2_pick = pick
+    if !close_think {
+      s2_pick.thinking_budget = 2048
+    }
+    let s2_eff = if close_think { "off" } else { "high" }
+    let s2_prompt = conductor_inject_relay_plan(c.fast.format(), msgs, tools, plan, close_think)
+    let s2_pre_ids = c.fast.pre_encode_relay(msgs, tools, plan, close_think)
+    let pre_counts = match c.fast_engine {
+      Some(fe) => engine_mtp_counts(fe)
+      None => (0, 0)
+    }
+    let fast_emitted = Mutex.new(false)
+    let (g2, v2) = conductor_run_backend(
+      c.fast,
+      msgs,
+      tools,
+      max_tokens,
+      s2_eff,
+      s2_pick,
+      s2_prompt,
+      stream,
+      fn(th) {
+        if !close_think { on_thinking(th) } else { true }
+      },
+      fn(ct) {
+        fast_emitted.with(fn(var x) { x = true })
+        on_content(ct)
+      },
+      false,
+      s2_pre_ids,
+    )
+    c.stats.with(fn(var s) { s.fast_output_tokens = s.fast_output_tokens + g2.tokens })
+
+    let fast_conf = conductor_turn_confidence(c.fast_engine, pre_counts)
+    let stage2_bad = conductor_quality_suspect(g2, v2, fast_conf, c.cfg.min_mtp_accept, wants_sr, max_tokens)
+    let already_streamed = stream && fast_emitted.with_read(fn(x) { x })
+    if stage2_bad && !already_streamed {
+      c.stats.with(fn(var s) { s.escalations = s.escalations + 1 })
+      let (g3, v3) = match c.deep {
+        Some(dbe) => {
+          var deep_pick = pick
+          deep_pick.engram_spec = ""
+          let resume_prompt = conductor_inject_relay_plan(dbe.format(), msgs, tools, plan, true)
+          let resume_pre_ids = dbe.pre_encode_relay(msgs, tools, plan, true)
+          conductor_run_backend(dbe, msgs, tools, max_tokens, "off", deep_pick, resume_prompt, stream, fn(_th) { true }, on_content, false, resume_pre_ids)
+        }
+        None => c.run_deep(msgs, tools, max_tokens, deep_eff, pick, stream, fn(_th) { true }, on_content, false)
+      }
+      c.stats.with(fn(var s) {
+        s.deep_turns = s.deep_turns + 1
+        s.deep_output_tokens = s.deep_output_tokens + g3.tokens
+      })
+      let comb_v = InkReply{text: v3.text, thinking: if plan != "" { plan } else { v3.thinking }, calls: v3.calls}
+      var g_out = g3
+      g_out.tokens = g1.tokens + g3.tokens
+      g_out.how = "${g3.how}, conductor=co_plan->deep_fallback"
+      g_out.parsed = Some(comb_v)
+      return ConductorResult{gen: g_out, view: comb_v, route: "co-plan-fallback"}
+    }
+
+    let full_plan = if !close_think && v2.thinking != "" { "${plan}\n${v2.thinking}".trim() } else { plan }
+    let comb_v = InkReply{text: v2.text, thinking: full_plan, calls: v2.calls}
+    var g_out = g2
+    g_out.tokens = g1.tokens + g2.tokens
+    g_out.how = "${g2.how}, conductor=co_plan(deep_plan=${g1.tokens},fast_code=${g2.tokens})"
+    g_out.parsed = Some(comb_v)
+    return ConductorResult{gen: g_out, view: comb_v, route: "co-plan"}
+  }
+
+  // 4. Auto & Auto-CoPlan Upfront Circuit-Breaker (persistent 2+ consecutive error bounces / multi-file diff)
+  let err_streak = conductor_error_streak(msgs)
   if mode == "auto" {
     let lang = conductor_detect_domain(msgs)
     let multi_files = wants_sr && conductor_has_multi_edit_files(msgs)
     let has_err = conductor_has_error_signal(msgs)
     let tool_err = conductor_has_tool_error(msgs)
-    let attempts = conductor_real_attempts(msgs)
-    let err_to_deep = has_err && (wants_sr || tool_err || lang == "xo" || lang == "go" || attempts >= 2)
+    let err_to_deep = has_err && (wants_sr || tool_err || lang == "xo" || err_streak >= 2)
     let escalate_upfront = err_to_deep || multi_files || effort == "high" || effort == "max" || effort == "xhigh"
     if escalate_upfront {
       let (g, v) = c.run_deep(msgs, tools, max_tokens, deep_eff, pick, stream, on_thinking, on_content, false)
@@ -1194,10 +1467,35 @@ pub fn (c: Conductor) execute(
       g2.parsed = Some(v)
       return ConductorResult{gen: g2, view: v, route: "auto-deep"}
     }
+  } else if mode == "auto_coplan" && err_streak >= 2 {
+    // Gear-2 Persistent-Error Circuit-Breaker: when a real-world coding agent (`hxo`, Claude Code, Cline)
+    // hits 2+ consecutive failing compiler/test turns in a row, bypass another Fast draft and route
+    // straight to Deep (27B dense) to break the edit-fail loop; resets to Gear-0 once tests pass!
+    let (g, v) = c.run_deep(msgs, tools, max_tokens, deep_eff, pick, stream, on_thinking, on_content, false)
+    c.stats.with(fn(var s) {
+      s.deep_turns = s.deep_turns + 1
+      s.escalations = s.escalations + 1
+      s.deep_output_tokens = s.deep_output_tokens + g.tokens
+    })
+    var g2 = g
+    g2.how = "${g2.how}, conductor=auto_coplan->deep_streak(${err_streak})"
+    g2.parsed = Some(v)
+    return ConductorResult{gen: g2, view: v, route: "auto_coplan-deep-streak"}
   }
 
-  // 5. Fast Draft -> Xo-Pulse Early Spiral Abort / Quality Guard / Verify / Cascade Escalation
-  let buffer_fast = mode == "verify" || !stream
+  // 5. Fast Draft -> Xo-Pulse Early Spiral Abort / Uncertainty Draft-Review / Quality Guard Escalation
+  let has_err_now = conductor_has_error_signal(msgs)
+  var fast_pick = pick
+  if c.cfg.error_think_topk > 0 && has_err_now {
+    fast_pick.think_topk = c.cfg.error_think_topk
+    fast_pick.think_mink = c.cfg.error_think_topk
+  }
+  // For streaming clients (`hxo`, Claude Code `/v1/messages`, Cline `/v1/chat/completions`), stream Fast's
+  // `[THINK]` live (`0.1s` TTFT at `145 tok/s`) in `auto` and `auto_coplan`, while holding `content` in
+  // `verify`, `auto_coplan`, and `auto` error-repair turns so post-generation Uncertainty / Draft-Review
+  // and the Best-Draft Preservation Guard work identically on `stream: true` and `stream: false`!
+  let stream_fast_think = stream && mode != "verify"
+  let hold_fast_content = !stream || mode == "verify" || mode == "auto_coplan" || (mode == "auto" && has_err_now)
   let fast_max_toks = if mode == "auto" && c.cfg.fast_scout_max_tokens > 0 && max_tokens > c.cfg.fast_scout_max_tokens {
     c.cfg.fast_scout_max_tokens
   } else {
@@ -1214,13 +1512,19 @@ pub fn (c: Conductor) execute(
     tools,
     fast_max_toks,
     effort,
-    pick,
+    fast_pick,
     "",
-    !buffer_fast && stream,
-    on_thinking,
+    stream && (stream_fast_think || !hold_fast_content),
+    fn(th) {
+      if stream_fast_think { on_thinking(th) } else { true }
+    },
     fn(ct) {
-      fast_content_emitted.with(fn(var x) { x = true })
-      on_content(ct)
+      if !hold_fast_content {
+        fast_content_emitted.with(fn(var x) { x = true })
+        on_content(ct)
+      } else {
+        true
+      }
     },
     false,
   )
@@ -1233,40 +1537,230 @@ pub fn (c: Conductor) execute(
     Some(fe) => engine_pulse_triggered(fe)
     None => (false, 0.0, 0)
   }
-  let suspect = pulse_trig || conductor_quality_suspect(g_fast, v_fast, fast_conf, c.cfg.min_mtp_accept, wants_sr, fast_max_toks)
-  let can_escalate = buffer_fast || !fast_content_emitted.with_read(fn(x) { x })
+  let think_uncertain = (mode == "auto" && has_err_now && conductor_think_uncertain(g_fast)) || (mode == "auto_coplan" && conductor_think_uncertain(g_fast))
+  let auto_coplan_err = mode == "auto_coplan" && has_err_now && (wants_sr || conductor_has_tool_error(msgs) || err_streak >= 2)
+  let qual_suspect = conductor_quality_suspect(g_fast, v_fast, fast_conf, c.cfg.min_mtp_accept, wants_sr, fast_max_toks)
+  let suspect = pulse_trig || qual_suspect || think_uncertain || auto_coplan_err
+  let uncertainty_only = think_uncertain && !pulse_trig && !qual_suspect && !auto_coplan_err
+  let can_escalate = hold_fast_content || !fast_content_emitted.with_read(fn(x) { x })
+  let have_valid_fast_backup = !qual_suspect && !pulse_trig && (v_fast.text.trim() != "" || !v_fast.calls.is_empty())
   if can_escalate && suspect {
-    if !buffer_fast && stream && pulse_trig {
-      let _ = on_thinking("\n[Xo-Pulse: spiral detected at step ${pulse_step}; escalating to Deep reasoner...]\n")
+    if stream && stream_fast_think {
+      if pulse_trig {
+        let _ = on_thinking("\n[Xo-Pulse: spiral detected at step ${pulse_step}; escalating to Deep reasoner...]\n")
+      } else {
+        let _ = on_thinking("\n[Xo-Conductor: escalating candidate draft to Deep reasoner...]\n")
+      }
+    }
+    // Preserve adaptive 5,120 error-turn Deep thinking budget even when synthetic Draft-Review
+    // assistant+user critique messages are appended at the tail of `plan_msgs` / `deep_msgs`!
+    var deep_pick = pick
+    if has_err_now && deep_pick.thinking_budget <= 0 && c.cfg.deep_think_budget == 3072 && max_tokens >= 6144 {
+      deep_pick.thinking_budget = 5120
+    }
+    // 2-Gear Escalation Staircase for `auto_coplan`:
+    // - Gear 1 (`!has_err_now`, non-error uncertainty): Deep emits a compact `relay_think_tokens` (<think>)
+    //   architectural checklist -> spliced into Fast's OPEN `[THINK]` stream (`145 tok/s` synthesis).
+    // - Gear 2 (`has_err_now`, active compiler/test error where Fast is uncertain or failed format/tool):
+    //   falls straight through to Direct Deep (27B dense) Draft-Review so 27B active weights write the
+    //   surgical code/pointer patch directly instead of handing synthesis back to Fast a second time!
+    if mode == "auto_coplan" && !has_err_now {
+      c.stats.with(fn(var s) {
+        s.escalations = s.escalations + 1
+        s.relay_turns = s.relay_turns + 1
+        if pulse_trig { s.pulse_escalations = s.pulse_escalations + 1 }
+        if think_uncertain { s.uncertainty_escalations = s.uncertainty_escalations + 1 }
+      })
+      var plan_msgs = msgs
+      if (think_uncertain || qual_suspect) && !pulse_trig && v_fast.text.trim() != "" {
+        plan_msgs = []
+        for m in msgs { plan_msgs.push(m) }
+        plan_msgs.push(jobj([("role", jtext("assistant")), ("content", jtext(v_fast.text))]))
+        plan_msgs.push(jobj([("role", jtext("user")), ("content", jtext("Critique the candidate solution above and derive a concise root-cause & edge-case invariant checklist to fix every remaining bug."))]))
+      }
+      var s1_pick = pick
+      s1_pick.thinking_budget = c.cfg.relay_think_tokens
+      let s1_cap = c.cfg.relay_think_tokens + 16
+      let (g1, v1) = c.run_deep(plan_msgs, tools, s1_cap, "high", s1_pick, stream, on_thinking, fn(_ct) { false }, true)
+      let plan = if v1.thinking != "" { v1.thinking } else { v1.text.trim() }
+      c.stats.with(fn(var s) { s.deep_output_tokens = s.deep_output_tokens + g1.tokens })
+      if plan != "" && g1.err == "" {
+        var s2_pick = pick
+        s2_pick.thinking_budget = 2048
+        let s2_prompt = conductor_inject_relay_plan(c.fast.format(), msgs, tools, plan, false)
+        let s2_pre_ids = c.fast.pre_encode_relay(msgs, tools, plan, false)
+        let s2_pre_counts = match c.fast_engine {
+          Some(fe) => engine_mtp_counts(fe)
+          None => (0, 0)
+        }
+        // Buffer Stage-2 `content` while streaming Stage-2 `[THINK]` live so if Stage-2 truncates/fails,
+        // `s2_bad` can cleanly fall back to `run_deep` (and the Best-Draft Guard) even on `stream: true`!
+        let (g2, v2) = conductor_run_backend(
+          c.fast,
+          msgs,
+          tools,
+          max_tokens,
+          "high",
+          s2_pick,
+          s2_prompt,
+          stream,
+          on_thinking,
+          fn(_ct) { true },
+          false,
+          s2_pre_ids,
+        )
+        c.stats.with(fn(var s) { s.fast_output_tokens = s.fast_output_tokens + g2.tokens })
+        let s2_conf = conductor_turn_confidence(c.fast_engine, s2_pre_counts)
+        let s2_bad = conductor_quality_suspect(g2, v2, s2_conf, c.cfg.min_mtp_accept, wants_sr, max_tokens)
+        if s2_bad {
+          let fb_emitted = Mutex.new(false)
+          let (g3, v3) = c.run_deep(plan_msgs, tools, max_tokens, deep_eff, deep_pick, stream, fn(_th) { true }, fn(ct) {
+            if !have_valid_fast_backup {
+              fb_emitted.with(fn(var x) { x = true })
+              on_content(ct)
+            } else {
+              true
+            }
+          }, false)
+          c.stats.with(fn(var s) {
+            s.deep_turns = s.deep_turns + 1
+            s.deep_output_tokens = s.deep_output_tokens + g3.tokens
+          })
+          // Best-Draft Preservation Guard: never overwrite a structurally valid initial `v_fast` draft
+          // with a truncated (`finish == "length"`) or malformed fallback!
+          let g3_bad = conductor_quality_suspect(g3, v3, (1.0, 0.0), 0.0, wants_sr, max_tokens)
+          if g3_bad && have_valid_fast_backup && !fb_emitted.with_read(fn(x) { x }) {
+            if stream {
+              if !stream_fast_think && v_fast.thinking != "" { let _ = on_thinking(v_fast.thinking) }
+              if v_fast.text != "" { let _ = on_content(v_fast.text) }
+            }
+            var g_keep = g_fast
+            g_keep.how = "${g_keep.how}, conductor=auto_coplan->kept_valid_fast"
+            g_keep.parsed = Some(v_fast)
+            return ConductorResult{gen: g_keep, view: v_fast, route: "auto-coplan-kept-fast"}
+          }
+          if stream && !fb_emitted.with_read(fn(x) { x }) && v3.text != "" {
+            let _ = on_content(v3.text)
+          }
+          let comb_v = InkReply{text: v3.text, thinking: if plan != "" { plan } else { v3.thinking }, calls: v3.calls}
+          var g_out = g3
+          g_out.tokens = g1.tokens + g3.tokens
+          g_out.how = "${g3.how}, conductor=auto_coplan->deep_fallback"
+          g_out.parsed = Some(comb_v)
+          return ConductorResult{gen: g_out, view: comb_v, route: "auto-coplan-fallback"}
+        }
+        if stream && v2.text != "" {
+          let _ = on_content(v2.text)
+        }
+        let full_plan = if v2.thinking != "" { "${plan}\n${v2.thinking}".trim() } else { plan }
+        let comb_v = InkReply{text: v2.text, thinking: full_plan, calls: v2.calls}
+        var g_out = g2
+        g_out.tokens = g1.tokens + g2.tokens
+        g_out.how = "${g2.how}, conductor=auto_coplan(deep_plan=${g1.tokens},fast_code=${g2.tokens})"
+        g_out.parsed = Some(comb_v)
+        return ConductorResult{gen: g_out, view: comb_v, route: "auto-coplan-escalated"}
+      }
+      // If Deep plan failed or was empty, fall back to full Deep generation (with best-draft guard)
+      let fb_emitted = Mutex.new(false)
+      let (g_deep, v_deep) = c.run_deep(plan_msgs, tools, max_tokens, deep_eff, deep_pick, stream, on_thinking, fn(ct) {
+        if !have_valid_fast_backup {
+          fb_emitted.with(fn(var x) { x = true })
+          on_content(ct)
+        } else {
+          true
+        }
+      }, false)
+      c.stats.with(fn(var s) {
+        s.deep_turns = s.deep_turns + 1
+        s.deep_output_tokens = s.deep_output_tokens + g_deep.tokens
+      })
+      let gd_bad = conductor_quality_suspect(g_deep, v_deep, (1.0, 0.0), 0.0, wants_sr, max_tokens)
+      if gd_bad && have_valid_fast_backup && !fb_emitted.with_read(fn(x) { x }) {
+        if stream {
+          if !stream_fast_think && v_fast.thinking != "" { let _ = on_thinking(v_fast.thinking) }
+          if v_fast.text != "" { let _ = on_content(v_fast.text) }
+        }
+        var g_keep = g_fast
+        g_keep.how = "${g_keep.how}, conductor=auto_coplan->kept_valid_fast"
+        g_keep.parsed = Some(v_fast)
+        return ConductorResult{gen: g_keep, view: v_fast, route: "auto-coplan-kept-fast"}
+      }
+      if stream && !fb_emitted.with_read(fn(x) { x }) && v_deep.text != "" {
+        let _ = on_content(v_deep.text)
+      }
+      var g2 = g_deep
+      g2.how = "${g2.how}, conductor=auto_coplan->deep_fallback"
+      g2.parsed = Some(v_deep)
+      return ConductorResult{gen: g2, view: v_deep, route: "auto-coplan-fallback"}
     }
     c.stats.with(fn(var s) {
       s.escalations = s.escalations + 1
       if pulse_trig { s.pulse_escalations = s.pulse_escalations + 1 }
+      if think_uncertain { s.uncertainty_escalations = s.uncertainty_escalations + 1 }
       s.deep_turns = s.deep_turns + 1
     })
     var deep_msgs = msgs
-    if mode == "verify" && !pulse_trig && v_fast.text.trim() != "" {
+    if (mode == "verify" || think_uncertain || (mode == "auto_coplan" && has_err_now)) && !pulse_trig && v_fast.text.trim() != "" {
       deep_msgs = []
       for m in msgs { deep_msgs.push(m) }
       deep_msgs.push(jobj([("role", jtext("assistant")), ("content", jtext(v_fast.text))]))
-      deep_msgs.push(jobj([("role", jtext("user")), ("content", jtext("The previous draft appears incomplete or has malformed code/diff formatting. Please provide a complete, clean, properly formatted response."))]))
+      let rev_prompt = if think_uncertain || has_err_now {
+        "Review your candidate fix above carefully against all requirements, compiler/type rules, and failing test cases. Fix any remaining logic, edge-case, or compilation bugs and output the complete, properly formatted solution."
+      } else {
+        "The previous draft appears incomplete or has malformed code/diff formatting. Please provide a complete, clean, properly formatted response."
+      }
+      deep_msgs.push(jobj([("role", jtext("user")), ("content", jtext(rev_prompt))]))
     }
-    let (g_deep, v_deep) = c.run_deep(deep_msgs, tools, max_tokens, deep_eff, pick, stream, on_thinking, on_content, false)
+    let rev_emitted = Mutex.new(false)
+    let (g_deep, v_deep) = c.run_deep(deep_msgs, tools, max_tokens, deep_eff, deep_pick, stream, fn(th) {
+      if mode == "verify" { true } else { on_thinking(th) }
+    }, fn(ct) {
+      if mode != "verify" && !have_valid_fast_backup {
+        rev_emitted.with(fn(var x) { x = true })
+        on_content(ct)
+      } else {
+        true
+      }
+    }, false)
     c.stats.with(fn(var s) { s.deep_output_tokens = s.deep_output_tokens + g_deep.tokens })
+    let gd_bad = conductor_quality_suspect(g_deep, v_deep, (1.0, 0.0), 0.0, wants_sr, max_tokens)
+    if gd_bad && have_valid_fast_backup && !rev_emitted.with_read(fn(x) { x }) {
+      if stream {
+        if !stream_fast_think && v_fast.thinking != "" { let _ = on_thinking(v_fast.thinking) }
+        if v_fast.text != "" { let _ = on_content(v_fast.text) }
+      }
+      var g_keep = g_fast
+      g_keep.how = "${g_keep.how}, conductor=${mode}->kept_valid_fast"
+      g_keep.parsed = Some(v_fast)
+      return ConductorResult{gen: g_keep, view: v_fast, route: "${mode}-kept-fast"}
+    }
+    if stream && !rev_emitted.with_read(fn(x) { x }) {
+      if mode == "verify" && v_deep.thinking != "" { let _ = on_thinking(v_deep.thinking) }
+      if v_deep.text != "" { let _ = on_content(v_deep.text) }
+    }
     var g2 = g_deep
     g2.how = if pulse_trig {
       "${g2.how}, conductor=${mode}->pulse_escalate(sig=${pulse_sig},step=${pulse_step})"
+    } else if uncertainty_only {
+      "${g2.how}, conductor=${mode}->uncertainty_review"
     } else {
       "${g2.how}, conductor=${mode}->deep_repair"
     }
     g2.parsed = Some(v_deep)
-    return ConductorResult{gen: g2, view: v_deep, route: if pulse_trig { "${mode}-pulse-escalated" } else { "${mode}-escalated" }}
+    let esc_route = if pulse_trig {
+      "${mode}-pulse-escalated"
+    } else if uncertainty_only {
+      "${mode}-uncertainty-escalated"
+    } else {
+      "${mode}-escalated"
+    }
+    return ConductorResult{gen: g2, view: v_deep, route: esc_route}
   }
 
-  // If `verify` buffered a clean Fast draft on a streaming request, emit it now
-  if buffer_fast && stream {
-    if v_fast.thinking != "" { let _ = on_thinking(v_fast.thinking) }
-    if v_fast.text != "" { let _ = on_content(v_fast.text) }
+  // Flush any buffered Fast draft on a streaming request (`verify`, `auto_coplan`, or `auto` error turn)
+  if stream && hold_fast_content {
+    if !stream_fast_think && v_fast.thinking != "" { let _ = on_thinking(v_fast.thinking) }
+    if !fast_content_emitted.with_read(fn(x) { x }) && v_fast.text != "" { let _ = on_content(v_fast.text) }
   }
   var g_ok = g_fast
   g_ok.how = "${g_ok.how}, conductor=${mode}->fast"
